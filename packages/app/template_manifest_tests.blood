@@ -1,0 +1,1091 @@
+namespace sitecrafter.app
+
+priv fn template_manifest_test_parse_ok(result: TemplateManifestParseResult) -> TemplateManifest {
+    match result {
+        .Valid(manifest) => manifest.clone(),
+        .Invalid { errors: _ } => {
+            assert false
+            template_manifest_default(.Landing)
+        }
+    }
+}
+
+priv fn template_manifest_test_roundtrip(manifest: TemplateManifest) -> TemplateManifest {
+    let serialized = match template_manifest_serialize(manifest) {
+        .Serialized { text } => text,
+        .Invalid { errors: _ } => {
+            assert false
+            ""
+        }
+    }
+    template_manifest_test_parse_ok(template_manifest_parse(serialized))
+}
+
+priv fn template_manifest_test_updated(result: TemplateManifestEditResult) -> str {
+    match result {
+        .Updated { text, changed: _ } => text.clone(),
+        .Fallback { reason: _, text: _ } => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn template_manifest_test_changed(result: TemplateManifestEditResult) -> bool {
+    match result {
+        .Updated { text: _, changed } => changed,
+        .Fallback { reason: _, text: _ } => {
+            assert false
+            false
+        }
+    }
+}
+
+priv fn template_manifest_test_plan_files(plan: TemplateManifestSettingsPlan) -> Vec<TemplateManifestFilePlan> {
+    match plan {
+        .Planned { files } => files.clone(),
+        .Fallback { reason: _, files: _ } => {
+            assert false
+            Vec.new<TemplateManifestFilePlan>()
+        }
+    }
+}
+
+priv fn template_manifest_test_find_file(files: Vec<TemplateManifestFilePlan>, path: str) -> TemplateManifestFilePlan {
+    for file in files {
+        if file.relative_path == path { return file.clone() }
+    }
+    assert false
+    TemplateManifestFilePlan {
+        relative_path: "",
+        original_text: "",
+        planned_text: "",
+        changed: false,
+    }
+}
+
+priv fn template_manifest_test_page_manifest() -> TemplateManifest {
+    let base = template_manifest_default(.Landing)
+    let ids: Vec<str> = ["hero", "features", "gallery", "testimonial", "cta", "rich_text", "contact"]
+    template_manifest_with_page_binding(base, TemplateManifestPageBinding {
+        page_path: "_content/index.md",
+        layout: "home.html",
+        section_slot: "sections",
+        section_ids: ids,
+    })
+}
+
+priv fn template_manifest_test_field(id: str, value: str) -> TemplateManifestFieldValue {
+    TemplateManifestFieldValue { id: id.clone(), value: value.clone() }
+}
+
+priv fn template_manifest_test_item(fields: Vec<TemplateManifestFieldValue>) -> TemplateManifestItemValue {
+    TemplateManifestItemValue { fields: fields.clone() }
+}
+
+priv fn template_manifest_test_full_sections() -> Vec<TemplateManifestSectionValue> {
+    let hero_fields: Vec<TemplateManifestFieldValue> = []
+    hero_fields.push(template_manifest_test_field("eyebrow", "Studio"))
+    hero_fields.push(template_manifest_test_field("title", "Clear design: for good work"))
+    hero_fields.push(template_manifest_test_field("lede", "First line\nSecond line with # and \"quotes\""))
+    let actions: Vec<TemplateManifestItemValue> = []
+    let action1: Vec<TemplateManifestFieldValue> = []
+    action1.push(template_manifest_test_field("label", "Start a project"))
+    action1.push(template_manifest_test_field("url", "/contact/"))
+    actions.push(template_manifest_test_item(action1))
+    let action2: Vec<TemplateManifestFieldValue> = []
+    action2.push(template_manifest_test_field("label", "How we work"))
+    action2.push(template_manifest_test_field("url", "/about/"))
+    actions.push(template_manifest_test_item(action2))
+    let hero_lists: Vec<TemplateManifestListValue> = []
+    hero_lists.push(TemplateManifestListValue { id: "actions", items: actions })
+    let hero = TemplateManifestSectionValue {
+        schema_id: "hero",
+        fields: hero_fields,
+        lists: hero_lists,
+    }
+
+    let feature_fields: Vec<TemplateManifestFieldValue> = []
+    feature_fields.push(template_manifest_test_field("title", "Services"))
+    let features_items: Vec<TemplateManifestItemValue> = []
+    let feature1: Vec<TemplateManifestFieldValue> = []
+    feature1.push(template_manifest_test_field("title", "Design"))
+    feature1.push(template_manifest_test_field("description", "Accessible, clear layouts"))
+    features_items.push(template_manifest_test_item(feature1))
+    let features_lists: Vec<TemplateManifestListValue> = []
+    features_lists.push(TemplateManifestListValue { id: "items", items: features_items })
+    let features = TemplateManifestSectionValue {
+        schema_id: "features",
+        fields: feature_fields,
+        lists: features_lists,
+    }
+
+    let gallery_items: Vec<TemplateManifestItemValue> = []
+    let image1: Vec<TemplateManifestFieldValue> = []
+    image1.push(template_manifest_test_field("image", "/assets/photo.png"))
+    image1.push(template_manifest_test_field("alt", "Team at work"))
+    image1.push(template_manifest_test_field("caption", "Studio session"))
+    gallery_items.push(template_manifest_test_item(image1))
+    let gallery_lists: Vec<TemplateManifestListValue> = []
+    gallery_lists.push(TemplateManifestListValue { id: "items", items: gallery_items })
+    let gallery = TemplateManifestSectionValue {
+        schema_id: "gallery",
+        fields: [],
+        lists: gallery_lists,
+    }
+
+    let cta_fields: Vec<TemplateManifestFieldValue> = []
+    cta_fields.push(template_manifest_test_field("title", "Have a project in mind?"))
+    cta_fields.push(template_manifest_test_field("text", "Tell us what you are building."))
+    cta_fields.push(template_manifest_test_field("button_label", "Get in touch"))
+    cta_fields.push(template_manifest_test_field("button_url", "/contact/"))
+    let cta = TemplateManifestSectionValue {
+        schema_id: "cta",
+        fields: cta_fields,
+        lists: [],
+    }
+
+    let rich_fields: Vec<TemplateManifestFieldValue> = []
+    rich_fields.push(template_manifest_test_field("title", "About"))
+    rich_fields.push(template_manifest_test_field("body", "## Heading\n\nSome **Markdown** with a [link](/about/)."))
+    let rich = TemplateManifestSectionValue {
+        schema_id: "rich_text",
+        fields: rich_fields,
+        lists: [],
+    }
+
+    let sections: Vec<TemplateManifestSectionValue> = []
+    sections.push(hero)
+    sections.push(features)
+    sections.push(gallery)
+    sections.push(cta)
+    sections.push(rich)
+    sections
+}
+
+test "template manifest default manifests validate and expose versioned state paths" {
+    assert template_manifest_format_version() == 1u64
+    assert template_manifest_state_dir() == ".bouze/site-crafter"
+    assert template_manifest_file_path() == ".bouze/site-crafter/template-manifest.json"
+    let landing = template_manifest_default(.Landing)
+    assert landing.format_version == 1u64
+    assert landing.template_id == "sitecrafter.landing"
+    assert landing.kind == .Landing
+    assert template_manifest_validate(landing.clone()).is_empty()
+    assert template_manifest_validate(template_manifest_default(.Blog)).is_empty()
+    assert template_manifest_validate(template_manifest_default(.Docs)).is_empty()
+    assert template_manifest_validate(template_manifest_default(.Custom)).is_empty()
+    assert template_manifest_section_by_id(landing, "hero") is .Some
+    assert template_manifest_section_by_id(landing, "features") is .Some
+    assert template_manifest_section_by_id(landing, "gallery") is .Some
+    assert template_manifest_section_by_id(landing, "cta") is .Some
+    assert template_manifest_section_by_id(landing, "rich_text") is .Some
+    assert template_manifest_setting_by_id(landing, "accent_color") is .Some
+}
+
+test "template manifest JSON round-trips deterministically with settings pages and section schemas" {
+    let manifest = template_manifest_test_page_manifest()
+    let first = match template_manifest_serialize(manifest.clone()) {
+        .Serialized { text } => text,
+        .Invalid { errors: _ } => { assert false; "" }
+    }
+    let second = match template_manifest_serialize(manifest.clone()) {
+        .Serialized { text } => text,
+        .Invalid { errors: _ } => { assert false; "" }
+    }
+    assert first == second
+    assert first.starts_with("{")
+    assert first.ends_with("}")
+    let parsed = template_manifest_test_parse_ok(template_manifest_parse(first))
+    assert parsed == manifest
+    assert parsed.nav.file == "_data/nav.yml"
+    assert parsed.pages.len() == 1u64
+    assert parsed.pages[0u64].page_path == "_content/index.md"
+    assert parsed.pages[0u64].section_ids.len() == 7u64
+    assert parsed.settings.len() == manifest.settings.len()
+    assert parsed.sections.len() == manifest.sections.len()
+    let again = match template_manifest_serialize(parsed) {
+        .Serialized { text } => text,
+        .Invalid { errors: _ } => { assert false; "" }
+    }
+    assert again == first
+}
+
+test "template manifest validation reports structural errors and rejects bad serialization" {
+    let base = template_manifest_default(.Landing)
+    // Unsupported version
+    let versioned = TemplateManifest {
+        format_version: 99u64,
+        template_id: base.template_id.clone(),
+        template_name: base.template_name.clone(),
+        template_version: base.template_version.clone(),
+        kind: base.kind,
+        site_data_file: base.site_data_file.clone(),
+        settings: base.settings.clone(),
+        nav: base.nav.clone(),
+        pages: base.pages.clone(),
+        sections: base.sections.clone(),
+    }
+    let errors = template_manifest_validate(versioned)
+    assert errors.contains(.UnsupportedFormatVersion { found: 99u64 })
+    assert template_manifest_serialize(TemplateManifest {
+        format_version: 2u64,
+        template_id: base.template_id.clone(),
+        template_name: base.template_name.clone(),
+        template_version: base.template_version.clone(),
+        kind: base.kind,
+        site_data_file: base.site_data_file.clone(),
+        settings: base.settings.clone(),
+        nav: base.nav.clone(),
+        pages: base.pages.clone(),
+        sections: base.sections.clone(),
+    }) is .Invalid
+
+    // Duplicate setting id, unsafe path, invalid CSS token, duplicate section key, bad bounds.
+    let dup_settings = base.settings.clone()
+    dup_settings.push(base.settings[0u64].clone())
+    let bad_site = base.settings.clone()
+    bad_site.push(TemplateManifestSetting {
+        id: "weird",
+        label: "Weird",
+        kind: .Text,
+        target: TemplateManifestSettingTarget {
+            kind: .SiteData,
+            file: "../outside.yml",
+            key: "ignored",
+            update_all_scopes: true,
+        },
+        default_value: "",
+        required: false,
+        help: "",
+    })
+    let bad_css = base.settings.clone()
+    bad_css.push(TemplateManifestSetting {
+        id: "bad_token",
+        label: "Bad token",
+        kind: .Color,
+        target: TemplateManifestSettingTarget {
+            kind: .CssToken,
+            file: "_content/assets/styles.css",
+            key: "accent",
+            update_all_scopes: true,
+        },
+        default_value: "",
+        required: false,
+        help: "",
+    })
+    let bad_sections = base.sections.clone()
+    let weird_fields: Vec<TemplateManifestSectionField> = [
+        template_manifest_test_field_schema("title", "Title", true),
+        template_manifest_test_field_schema("title", "Again", false),
+        template_manifest_test_field_schema("type", "Reserved", false),
+    ]
+    let weird_repeaters: Vec<TemplateManifestSectionRepeater> = [TemplateManifestSectionRepeater {
+        id: "items",
+        label: "Items",
+        item_fields: [],
+        min_items: 3u64,
+        max_items: 2u64,
+    }]
+    let weird_section = TemplateManifestSectionSchema {
+        id: "hero",
+        label: "Duplicate",
+        description: "",
+        fields: weird_fields,
+        repeaters: weird_repeaters,
+    }
+    bad_sections.push(weird_section)
+    let bad_page = base.pages.clone()
+    let missing_ids: Vec<str> = ["missing_section"]
+    bad_page.push(TemplateManifestPageBinding {
+        page_path: "_content/index.md",
+        layout: "",
+        section_slot: "sections",
+        section_ids: missing_ids,
+    })
+    let manifest = TemplateManifest {
+        format_version: 1u64,
+        template_id: base.template_id.clone(),
+        template_name: base.template_name.clone(),
+        template_version: base.template_version.clone(),
+        kind: base.kind,
+        site_data_file: base.site_data_file.clone(),
+        settings: dup_settings,
+        nav: base.nav.clone(),
+        pages: bad_page,
+        sections: bad_sections,
+    }
+    let all = template_manifest_validate(manifest)
+    assert all.contains(.DuplicateSettingId { id: "site_title" })
+    assert all.contains(.DuplicateSectionId { id: "hero" })
+    assert all.contains(.DuplicateSectionKey { section: "hero", key: "title" })
+    assert all.contains(.EmptyRepeater { section: "hero", repeater: "items" })
+    assert all.contains(.InvalidRepeaterBounds { section: "hero", repeater: "items" })
+    assert all.contains(.UnknownSection { id: "missing_section" })
+    assert all.contains(.ReservedSectionKey { section: "hero", key: "type" })
+    assert all.contains(.InvalidValue { field: "page.layout", detail: "layout must not be empty" })
+
+    let path_manifest = TemplateManifest {
+        format_version: 1u64,
+        template_id: "",
+        template_name: "",
+        template_version: "",
+        kind: .Custom,
+        site_data_file: "../site.yml",
+        settings: bad_site,
+        nav: TemplateManifestNavSchema { file: "/abs/nav.yml", label_key: "same", url_key: "same" },
+        pages: [],
+        sections: [],
+    }
+    let path_errors = template_manifest_validate(path_manifest)
+    assert path_errors.contains(.MissingTemplateId)
+    assert path_errors.contains(.MissingTemplateName)
+    assert path_errors.contains(.MissingTemplateVersion)
+    assert path_errors.contains(.InvalidRelativePath { path: "../site.yml" })
+    assert path_errors.contains(.InvalidRelativePath { path: "/abs/nav.yml" })
+    assert path_errors.contains(.InvalidRelativePath { path: "../outside.yml" })
+    assert path_errors.contains(.InvalidNavSchema { detail: "label and url keys must differ" })
+
+    let token_manifest = TemplateManifest {
+        format_version: 1u64,
+        template_id: base.template_id.clone(),
+        template_name: base.template_name.clone(),
+        template_version: base.template_version.clone(),
+        kind: base.kind,
+        site_data_file: base.site_data_file.clone(),
+        settings: bad_css,
+        nav: base.nav.clone(),
+        pages: [],
+        sections: base.sections.clone(),
+    }
+    assert template_manifest_validate(token_manifest).contains(.InvalidCssToken { token: "accent" })
+}
+
+priv fn template_manifest_test_field_schema(
+    id: str,
+    label: str,
+    required: bool,
+) -> TemplateManifestSectionField {
+    TemplateManifestSectionField {
+        id: id.clone(),
+        label: label.clone(),
+        kind: .Text,
+        required,
+        help: "",
+        default_value: "",
+    }
+}
+
+test "template manifest parse rejects malformed unknown duplicate and invalid JSON" {
+    assert template_manifest_parse("") is .Invalid
+    assert template_manifest_parse("{not json") is .Invalid
+    assert template_manifest_parse("[]") is .Invalid
+    let manifest = template_manifest_default(.Landing)
+    let text = match template_manifest_serialize(manifest) {
+        .Serialized { text } => text,
+        .Invalid { errors: _ } => { assert false; "" }
+    }
+    let with_unknown = text.replace("\"format_version\":", "\"extra_key\":1,\"format_version\":")
+    let unknown_result = template_manifest_parse(with_unknown)
+    assert unknown_result is .Invalid
+    match unknown_result {
+        .Invalid { errors } => {
+            let found: bool = false
+            for err in errors {
+                if err == (.UnknownSerializedKey { key: "extra_key" }) { found = true }
+            }
+            assert found
+        }
+        .Valid(_) => { assert false }
+    }
+    let with_duplicate = text.replace("\"template_name\":", "\"template_name\":\"Again\",\"template_name\":")
+    let dup_result = template_manifest_parse(with_duplicate)
+    assert dup_result is .Invalid
+    match dup_result {
+        .Invalid { errors } => {
+            let found: bool = false
+            for err in errors {
+                if err == (.DuplicateSerializedKey { key: "template_name" }) { found = true }
+            }
+            assert found
+        }
+        .Valid(_) => { assert false }
+    }
+    let bad_version = text.replace("\"format_version\":1", "\"format_version\":7")
+    let version_result = template_manifest_parse(bad_version)
+    assert version_result is .Invalid
+    match version_result {
+        .Invalid { errors } => {
+            assert errors.contains(.UnsupportedFormatVersion { found: 7u64 })
+        }
+        .Valid(_) => { assert false }
+    }
+    let trailing = template_manifest_parse("${text} trailing")
+    assert trailing is .Invalid
+    let wrong_type = template_manifest_parse("{\"format_version\":\"one\"}")
+    assert wrong_type is .Invalid
+    let empty_object = template_manifest_parse("{}")
+    assert empty_object is .Invalid
+    match empty_object {
+        .Invalid { errors } => {
+            assert errors.contains(.UnsupportedFormatVersion { found: 0u64 })
+            assert errors.contains(.MissingTemplateId)
+            assert errors.contains(.MissingTemplateName)
+            assert errors.contains(.MissingTemplateVersion)
+        }
+        .Valid(_) => { assert false }
+    }
+}
+
+test "template manifest setting value validation accepts safe values and rejects unsafe ones" {
+    let manifest = template_manifest_default(.Landing)
+    let title = template_manifest_setting_by_id(manifest, "site_title") ?? manifest.settings[0u64].clone()
+    let email = template_manifest_setting_by_id(manifest, "contact_email") ?? manifest.settings[0u64].clone()
+    let accent = template_manifest_setting_by_id(manifest, "accent_color") ?? manifest.settings[0u64].clone()
+    let font = template_manifest_setting_by_id(manifest, "body_font") ?? manifest.settings[0u64].clone()
+    let favicon = template_manifest_setting_by_id(manifest, "site_favicon") ?? manifest.settings[0u64].clone()
+    assert template_manifest_validate_setting_value(title, "Northstar Studio").is_none()
+    assert template_manifest_validate_setting_value(title, "Line\nBreak").is_some()
+    assert template_manifest_validate_setting_value(email, "hello@example.com").is_none()
+    assert template_manifest_validate_setting_value(email, "not-an-email").is_some()
+    assert template_manifest_validate_setting_value(accent, "#b42318").is_none()
+    assert template_manifest_validate_setting_value(accent, "#zzzzzz").is_some()
+    assert template_manifest_validate_setting_value(accent, "red; color: blue").is_some()
+    assert template_manifest_validate_setting_value(font, "Georgia, \"Times New Roman\", serif").is_none()
+    assert template_manifest_validate_setting_value(font, "Arial; }").is_some()
+    assert template_manifest_validate_setting_value(favicon, "/assets/favicon.svg").is_none()
+    assert template_manifest_validate_setting_value(favicon, "../secret.png").is_some()
+    assert template_manifest_validate_setting_value(favicon, "javascript:alert(1)").is_some()
+}
+
+test "template manifest detects managed observed and incompatible projects with raw-source fallback" {
+    let manifest = template_manifest_default(.Landing)
+    let serialized = match template_manifest_serialize(manifest.clone()) {
+        .Serialized { text } => text,
+        .Invalid { errors: _ } => { assert false; "" }
+    }
+    let sources: Vec<str> = ["_data/site.yml", "_data/nav.yml", "_content/assets/styles.css"]
+    let managed = template_manifest_detect_project(.Some(serialized.clone()), sources.clone())
+    assert managed.status == .Managed
+    assert managed.structured_available
+    assert managed.edit_source_available
+    assert managed.manifest is .Some
+    assert managed.reasons.is_empty()
+
+    let observed = template_manifest_detect_project(.None, sources.clone())
+    assert observed.status == .Observed
+    assert !observed.structured_available
+    assert observed.edit_source_available
+    assert observed.manifest is .None
+    assert observed.reasons.contains(.NoManifest)
+
+    let missing_css: Vec<str> = ["_data/site.yml", "_data/nav.yml"]
+    let incompatible = template_manifest_detect_project(.Some(serialized.clone()), missing_css)
+    assert incompatible.status == .Incompatible
+    assert !incompatible.structured_available
+    assert incompatible.edit_source_available
+    assert incompatible.manifest is .Some
+    let found_missing: bool = false
+    for reason in incompatible.reasons {
+        if reason == (.MissingSourceFile { path: "_content/assets/styles.css" }) {
+            found_missing = true
+        }
+    }
+    assert found_missing
+
+    let invalid = template_manifest_detect_project(.Some("{bad"), sources.clone())
+    assert invalid.status == .Incompatible
+    assert !invalid.structured_available
+    assert invalid.edit_source_available
+    assert invalid.manifest is .None
+    let expected_errors: Vec<TemplateManifestError> = [.Malformed { reason: "invalid manifest JSON" }]
+    assert invalid.reasons.contains(.InvalidManifest { errors: expected_errors })
+    let wrong_version = template_manifest_detect_project(
+        .Some(serialized.replace("\"format_version\":1", "\"format_version\":4")),
+        sources,
+    )
+    assert wrong_version.status == .Incompatible
+    assert wrong_version.edit_source_available
+}
+
+test "site yaml update preserves comments order unknown keys and line endings" {
+    let original = "# Header comment\r\ntitle: Old Name # keep this\r\ndescription: Keep me\r\ncustom_key: untouched\r\nemail: hello@example.com\r\n"
+    let result = template_manifest_update_site_yml(original, TemplateManifestSiteEdit { path: "_data/site.yml", key: "title", value: "New: Name #1" })
+    assert template_manifest_test_changed(result)
+    let updated = template_manifest_test_updated(result)
+    assert updated.starts_with("# Header comment\r\n")
+    assert updated.contains("title: \"New: Name #1\" # keep this\r\n")
+    assert updated.contains("description: Keep me\r\n")
+    assert updated.contains("custom_key: untouched\r\n")
+    assert updated.contains("email: hello@example.com\r\n")
+
+    // Same semantic value leaves quoted spelling and spacing untouched.
+    let quoted = "title: \"Old Name\"  # note\nother: 1\n"
+    let no_change = template_manifest_update_site_yml(quoted, TemplateManifestSiteEdit { path: "_data/site.yml", key: "title", value: "Old Name" })
+    assert !template_manifest_test_changed(no_change)
+    assert template_manifest_test_updated(no_change) == quoted
+
+    // Missing key is appended preserving the existing newline style.
+    let appended = template_manifest_test_updated(
+        template_manifest_update_site_yml("title: Site\n", TemplateManifestSiteEdit { path: "_data/site.yml", key: "tagline", value: "Clear work" }),
+    )
+    assert appended == "title: Site\ntagline: Clear work\n"
+
+    // Empty file gets a scalar line.
+    let empty_added = template_manifest_test_updated(
+        template_manifest_update_site_yml("", TemplateManifestSiteEdit { path: "_data/site.yml", key: "title", value: "Fresh" }),
+    )
+    assert empty_added == "title: Fresh\n"
+
+    // Malformed, duplicate, and nested non-scalar targets fall back with original text intact.
+    let malformed = "title: Site\nthis is not a key value line\n"
+    let fallback = template_manifest_update_site_yml(malformed, TemplateManifestSiteEdit { path: "_data/site.yml", key: "title", value: "New" })
+    assert fallback is .Fallback
+    assert template_manifest_test_fallback_text(fallback) == malformed
+
+    let duplicate = "title: One\ntitle: Two\n"
+    let dup = template_manifest_update_site_yml(duplicate, TemplateManifestSiteEdit { path: "_data/site.yml", key: "title", value: "New" })
+    assert dup is .Fallback
+    assert template_manifest_test_fallback_text(dup) == duplicate
+
+    let nested = "title:\n  nested: value\nother: 1\n"
+    let nested_result = template_manifest_update_site_yml(nested, TemplateManifestSiteEdit { path: "_data/site.yml", key: "title", value: "New" })
+    assert nested_result is .Fallback
+    assert template_manifest_test_fallback_text(nested_result) == nested
+
+    let flow = "title: [a, b]\n"
+    let flow_result = template_manifest_update_site_yml(flow, TemplateManifestSiteEdit { path: "_data/site.yml", key: "title", value: "New" })
+    assert flow_result is .Fallback
+    assert template_manifest_test_fallback_text(flow_result) == flow
+}
+
+priv fn template_manifest_test_fallback_text(result: TemplateManifestEditResult) -> str {
+    match result {
+        .Updated { text: _, changed: _ } => {
+            assert false
+            ""
+        }
+        .Fallback { reason: _, text } => text.clone(),
+    }
+}
+
+test "css token update preserves comments scopes and untouched declarations" {
+    let css = "/* --accent: not this; */\n:root {\n  --accent: #111111; /* primary */\n  --accent-ink: #ffffff;\n  --bg: #fafafa;\n}\n@media (prefers-color-scheme: dark) {\n  :root {\n    --accent: #222222;\n  }\n}\n"
+    let all = template_manifest_update_css_token(css, TemplateManifestCssEdit { path: "_content/assets/styles.css", token: "--accent", value: "#b42318", update_all_scopes: true })
+    assert template_manifest_test_changed(all)
+    let updated = template_manifest_test_updated(all)
+    assert updated.contains("/* --accent: not this; */\n")
+    assert updated.contains("  --accent: #b42318; /* primary */\n")
+    assert updated.contains("  --accent-ink: #ffffff;\n")
+    assert updated.contains("    --accent: #b42318;\n")
+    assert updated.contains("  --bg: #fafafa;\n")
+
+    let first_only = template_manifest_update_css_token(css, TemplateManifestCssEdit { path: "_content/assets/styles.css", token: "--accent", value: "#b42318", update_all_scopes: false })
+    let first_updated = template_manifest_test_updated(first_only)
+    assert first_updated.contains("  --accent: #b42318; /* primary */\n")
+    assert first_updated.contains("    --accent: #222222;\n")
+
+    let same = template_manifest_update_css_token(css, TemplateManifestCssEdit { path: "_content/assets/styles.css", token: "--accent", value: "#111111", update_all_scopes: true })
+    // The dark scope value differs, so updating all scopes changes the file.
+    assert template_manifest_test_changed(same)
+
+    let already = ":root {\n  --accent: #111111;\n}\n"
+    let unchanged_css = template_manifest_update_css_token(already, TemplateManifestCssEdit { path: "_content/assets/styles.css", token: "--accent", value: "#111111", update_all_scopes: true })
+    assert !template_manifest_test_changed(unchanged_css)
+    assert template_manifest_test_updated(unchanged_css) == already
+
+    let missing = template_manifest_update_css_token(css, TemplateManifestCssEdit { path: "_content/assets/styles.css", token: "--missing", value: "#000000", update_all_scopes: true })
+    assert missing is .Fallback
+    assert template_manifest_test_fallback_text(missing) == css
+
+    let invalid = template_manifest_update_css_token(css, TemplateManifestCssEdit { path: "_content/assets/styles.css", token: "--accent", value: "#111; }", update_all_scopes: true })
+    assert invalid is .Fallback
+    assert template_manifest_test_fallback_text(invalid) == css
+
+    let crlf = ":root {\r\n  --accent: #111111;\r\n}\r\n"
+    let crlf_updated = template_manifest_test_updated(
+        template_manifest_update_css_token(crlf, TemplateManifestCssEdit { path: "_content/assets/styles.css", token: "--accent", value: "#444444", update_all_scopes: true }),
+    )
+    assert crlf_updated == ":root {\r\n  --accent: #444444;\r\n}\r\n"
+
+    let inline = ":root { --accent: #111111; --bg: #ffffff; }\n"
+    let inline_updated = template_manifest_test_updated(
+        template_manifest_update_css_token(inline, TemplateManifestCssEdit { path: "_content/assets/styles.css", token: "--accent", value: "#222222", update_all_scopes: true }),
+    )
+    assert inline_updated == ":root { --accent: #222222; --bg: #ffffff; }\n"
+}
+
+test "navigation update preserves comments unknown keys and order while adding removing and reordering" {
+    let nav = TemplateManifestNavSchema {
+        file: "_data/nav.yml",
+        label_key: "label",
+        url_key: "url",
+    }
+    let original = "# Primary navigation\n- label: Home # start\n  url: /\n  icon: home\n- label: About\n  url: /about/\n- label: Contact\n  url: /contact/\n"
+    let same_entries: Vec<TemplateManifestNavEntry> = [
+        TemplateManifestNavEntry { label: "Home", url: "/" },
+        TemplateManifestNavEntry { label: "About", url: "/about/" },
+        TemplateManifestNavEntry { label: "Contact", url: "/contact/" },
+    ]
+    let unchanged = template_manifest_update_nav_yml(original, nav.clone(), same_entries)
+    assert !template_manifest_test_changed(unchanged)
+    assert template_manifest_test_updated(unchanged) == original
+
+    let renamed_and_reordered: Vec<TemplateManifestNavEntry> = [
+        TemplateManifestNavEntry { label: "Contact us", url: "/contact/" },
+        TemplateManifestNavEntry { label: "Home", url: "/" },
+        TemplateManifestNavEntry { label: "About", url: "/about/" },
+    ]
+    let updated = template_manifest_test_updated(
+        template_manifest_update_nav_yml(original, nav.clone(), renamed_and_reordered),
+    )
+    assert updated.starts_with("# Primary navigation\n")
+    assert updated.contains("- label: Contact us\n  url: /contact/\n")
+    assert updated.contains("- label: Home # start\n  url: /\n  icon: home\n")
+    assert updated.contains("- label: About\n  url: /about/\n")
+    let contact_pos = updated.find("- label: Contact us") ?? 0u64
+    let home_pos = updated.find("- label: Home") ?? 0u64
+    assert contact_pos < home_pos
+
+    let removed: Vec<TemplateManifestNavEntry> = [
+        TemplateManifestNavEntry { label: "Home", url: "/" },
+    ]
+    let removed_text = template_manifest_test_updated(
+        template_manifest_update_nav_yml(original, nav.clone(), removed),
+    )
+    assert removed_text == "# Primary navigation\n- label: Home # start\n  url: /\n  icon: home\n"
+
+    let added: Vec<TemplateManifestNavEntry> = [
+        TemplateManifestNavEntry { label: "Home", url: "/" },
+        TemplateManifestNavEntry { label: "About", url: "/about/" },
+        TemplateManifestNavEntry { label: "Contact", url: "/contact/" },
+        TemplateManifestNavEntry { label: "Blog", url: "https://example.com/blog/" },
+    ]
+    let added_text = template_manifest_test_updated(
+        template_manifest_update_nav_yml(original, nav.clone(), added),
+    )
+    assert added_text.ends_with("- label: Blog\n  url: https://example.com/blog/\n")
+
+    let crlf = "# Nav\r\n- label: Home\r\n  url: /\r\n"
+    let crlf_entries: Vec<TemplateManifestNavEntry> = [
+        TemplateManifestNavEntry { label: "Start", url: "/" },
+        TemplateManifestNavEntry { label: "New", url: "/new/" },
+    ]
+    let crlf_text = template_manifest_test_updated(
+        template_manifest_update_nav_yml(crlf, nav.clone(), crlf_entries),
+    )
+    assert crlf_text == "# Nav\r\n- label: Start\r\n  url: /\r\n- label: New\r\n  url: /new/\r\n"
+
+    let missing_field_nav = "- url: /old/\n"
+    let fixed_entries: Vec<TemplateManifestNavEntry> = [
+        TemplateManifestNavEntry { label: "Old", url: "/old/" },
+    ]
+    let fixed = template_manifest_test_updated(
+        template_manifest_update_nav_yml(missing_field_nav, nav.clone(), fixed_entries),
+    )
+    assert fixed.contains("- url: /old/\n")
+    assert fixed.contains("  label: Old\n")
+
+    let one_entry: Vec<TemplateManifestNavEntry> = [
+        TemplateManifestNavEntry { label: "Home", url: "/" },
+    ]
+    let empty_nav = template_manifest_test_updated(
+        template_manifest_update_nav_yml("", nav.clone(), one_entry.clone()),
+    )
+    assert empty_nav == "- label: Home\n  url: /\n"
+
+    let not_list = "primary:\n  - label: Home\n    url: /\n"
+    let fallback = template_manifest_update_nav_yml(not_list, nav.clone(), one_entry)
+    assert fallback is .Fallback
+    assert template_manifest_test_fallback_text(fallback) == not_list
+
+    let bad_entries: Vec<TemplateManifestNavEntry> = [
+        TemplateManifestNavEntry { label: "Bad", url: "javascript:alert(1)" },
+    ]
+    let bad_result = template_manifest_update_nav_yml(original, nav, bad_entries)
+    assert bad_result is .Fallback
+    assert template_manifest_test_fallback_text(bad_result) == original
+}
+
+test "settings plan updates ordinary data and css files preserving untouched source" {
+    let manifest = template_manifest_default(.Landing)
+    let site = "# Header comment\ntitle: Old Name\ndescription: Keep this\ncustom_key: untouched\n"
+    let css = "/* tokens */\n:root {\n  --accent: #111111; /* primary */\n  --bg: #ffffff;\n}\n@media (prefers-color-scheme: dark) {\n  :root {\n    --accent: #222222;\n    --bg: #000000;\n  }\n}\n"
+    let files: Vec<TemplateManifestSourceFile> = [
+        TemplateManifestSourceFile { relative_path: "_data/site.yml", text: site.clone() },
+        TemplateManifestSourceFile { relative_path: "_content/assets/styles.css", text: css },
+    ]
+    let values: Vec<TemplateManifestSettingValue> = [
+        TemplateManifestSettingValue { id: "site_title", value: "New Studio" },
+        TemplateManifestSettingValue { id: "accent_color", value: "#b42318" },
+        TemplateManifestSettingValue { id: "background_color", value: "#fdf6ec" },
+    ]
+    let planned = template_manifest_test_plan_files(
+        template_manifest_plan_settings(manifest.clone(), files.clone(), values),
+    )
+    assert planned.len() == 2u64
+    let site_file = template_manifest_test_find_file(planned.clone(), "_data/site.yml")
+    assert site_file.changed
+    assert site_file.planned_text.contains("# Header comment\n")
+    assert site_file.planned_text.contains("title: New Studio\n")
+    assert site_file.planned_text.contains("description: Keep this\n")
+    assert site_file.planned_text.contains("custom_key: untouched\n")
+    assert !site_file.planned_text.contains("sections:")
+
+    let css_file = template_manifest_test_find_file(planned, "_content/assets/styles.css")
+    assert css_file.changed
+    assert css_file.planned_text.contains("/* tokens */\n")
+    assert css_file.planned_text.contains("  --accent: #b42318; /* primary */\n")
+    assert css_file.planned_text.contains("    --accent: #b42318;\n")
+    assert css_file.planned_text.contains("  --bg: #fdf6ec;\n")
+    assert css_file.planned_text.contains("    --bg: #fdf6ec;\n")
+
+    let same_values: Vec<TemplateManifestSettingValue> = [
+        TemplateManifestSettingValue { id: "site_title", value: "Old Name" },
+        TemplateManifestSettingValue { id: "accent_color", value: "#111111" },
+        TemplateManifestSettingValue { id: "background_color", value: "#ffffff" },
+    ]
+    // accent_color updates all scopes, so the dark scope still changes.
+    let same_plan = template_manifest_test_plan_files(
+        template_manifest_plan_settings(manifest.clone(), files.clone(), same_values),
+    )
+    let css_same = template_manifest_test_find_file(same_plan.clone(), "_content/assets/styles.css")
+    assert css_same.changed
+    let site_same = template_manifest_test_find_file(same_plan, "_data/site.yml")
+    assert !site_same.changed
+    assert site_same.planned_text == site
+
+    // Invalid setting value falls back and returns every original file untouched.
+    let bad_values: Vec<TemplateManifestSettingValue> = [
+        TemplateManifestSettingValue { id: "site_title", value: "Updated" },
+        TemplateManifestSettingValue { id: "accent_color", value: "not-a-color; }" },
+    ]
+    let fallback = template_manifest_plan_settings(manifest.clone(), files.clone(), bad_values)
+    assert fallback is .Fallback
+    match fallback {
+        .Fallback { reason: _, files: originals } => {
+            for file in originals {
+                assert !file.changed
+                assert file.planned_text == file.original_text
+            }
+        }
+        .Planned { files: _ } => { assert false }
+    }
+
+    let unknown_values: Vec<TemplateManifestSettingValue> = [
+        TemplateManifestSettingValue { id: "not_a_setting", value: "x" },
+    ]
+    let unknown_plan = template_manifest_plan_settings(manifest.clone(), files.clone(), unknown_values)
+    assert unknown_plan is .Fallback
+    match unknown_plan {
+        .Fallback { reason: _, files: originals } => {
+            for file in originals { assert !file.changed }
+        }
+        .Planned { files: _ } => { assert false }
+    }
+
+    let only_site: Vec<TemplateManifestSourceFile> = [
+        TemplateManifestSourceFile { relative_path: "_data/site.yml", text: site.clone() },
+    ]
+    let css_values: Vec<TemplateManifestSettingValue> = [
+        TemplateManifestSettingValue { id: "accent_color", value: "#b42318" },
+    ]
+    let missing_plan = template_manifest_plan_settings(manifest.clone(), only_site, css_values)
+    assert missing_plan is .Fallback
+
+    let bad_site_files: Vec<TemplateManifestSourceFile> = [
+        TemplateManifestSourceFile { relative_path: "_data/site.yml", text: "title: [a, b]\n" },
+    ]
+    let one_title: Vec<TemplateManifestSettingValue> = [
+        TemplateManifestSettingValue { id: "site_title", value: "New" },
+    ]
+    let bad_site_plan = template_manifest_plan_settings(manifest, bad_site_files, one_title)
+    assert bad_site_plan is .Fallback
+    match bad_site_plan {
+        .Fallback { reason: _, files: originals } => {
+            assert originals[0u64].planned_text == "title: [a, b]\n"
+            assert !originals[0u64].changed
+        }
+        .Planned { files: _ } => { assert false }
+    }
+}
+
+test "page sections serialize to ordinary front matter and round-trip without touching custom body" {
+    let manifest = template_manifest_test_page_manifest()
+    let page = "---\ntitle: Home\nlayout: home.html\ncustom_key: keep\n# note before closing\n---\n# Body heading\n\nCustom <div class=\"widget\">HTML</div> and {{ site.title }}.\n"
+    let sections = template_manifest_test_full_sections()
+    let planned = template_manifest_plan_page_sections(page, "_content/index.md", manifest.clone(), sections.clone())
+    assert template_manifest_test_changed(planned.clone())
+    let updated = template_manifest_test_updated(planned)
+    assert !updated.contains("<script")
+    assert updated.contains("title: Home\n")
+    assert updated.contains("layout: home.html\n")
+    assert updated.contains("custom_key: keep\n")
+    assert updated.contains("# note before closing\n")
+    assert updated.contains("sections:\n  - type: hero\n")
+    assert updated.contains("    title: \"Clear design: for good work\"\n")
+    assert updated.contains("    lede: ")
+    assert updated.contains("First line")
+    assert updated.contains("Second line with # and")
+    assert updated.contains("quotes")
+    assert updated.contains("    actions:\n      - label: Start a project\n        url: /contact/\n")
+    assert updated.contains("      - image: /assets/photo.png\n")
+    assert updated.contains("        alt: Team at work\n")
+    assert updated.contains("  - type: cta\n")
+    assert updated.contains("  - type: rich_text\n")
+    assert updated.contains("    body: ")
+    assert updated.contains("Some **Markdown** with a [link](/about/).")
+    assert updated.ends_with("---\n# Body heading\n\nCustom <div class=\"widget\">HTML</div> and {{ site.title }}.\n")
+
+    let read = template_manifest_read_page_sections(updated.clone(), "_content/index.md", manifest.clone())
+    match read {
+        .Structured { sections: parsed, has_sections_key, section_slot } => {
+            assert has_sections_key
+            assert section_slot == "sections"
+            assert parsed == sections
+        }
+        .CodeOnly { reason: _ } => { assert false }
+    }
+
+    // Replanning the same sections is byte-identical and reports no change.
+    let again = template_manifest_plan_page_sections(updated.clone(), "_content/index.md", manifest.clone(), sections)
+    assert !template_manifest_test_changed(again.clone())
+    assert template_manifest_test_updated(again) == updated
+}
+
+test "page sections support add remove reorder and empty structured lists" {
+    let manifest = template_manifest_test_page_manifest()
+    let page = "---\ntitle: Home\nlayout: home.html\n---\nBody with [link](/about/) and <aside>raw</aside>.\n"
+    let empty_read = template_manifest_read_page_sections(page, "_content/index.md", manifest.clone())
+    match empty_read {
+        .Structured { sections, has_sections_key, section_slot } => {
+            assert sections.is_empty()
+            assert !has_sections_key
+            assert section_slot == "sections"
+        }
+        .CodeOnly { reason: _ } => { assert false }
+    }
+
+    let base_sections = template_manifest_test_full_sections()
+    let hero = base_sections[0u64].clone()
+    let rich = base_sections[4u64].clone()
+    let reordered: Vec<TemplateManifestSectionValue> = [rich, hero.clone()]
+    let updated = template_manifest_test_updated(
+        template_manifest_plan_page_sections(page, "_content/index.md", manifest.clone(), reordered.clone()),
+    )
+    assert updated.contains("  - type: rich_text\n")
+    let rich_pos = updated.find("  - type: rich_text") ?? 0u64
+    let hero_pos = updated.find("  - type: hero") ?? 0u64
+    assert rich_pos < hero_pos
+    assert updated.ends_with("---\nBody with [link](/about/) and <aside>raw</aside>.\n")
+    match template_manifest_read_page_sections(updated.clone(), "_content/index.md", manifest.clone()) {
+        .Structured { sections, has_sections_key: _, section_slot: _ } => assert sections == reordered,
+        .CodeOnly { reason: _ } => { assert false }
+    }
+
+    // Removing every section writes an ordinary empty YAML list, not a proprietary store.
+    let cleared = template_manifest_test_updated(
+        template_manifest_plan_page_sections(updated.clone(), "_content/index.md", manifest.clone(), Vec.new<TemplateManifestSectionValue>()),
+    )
+    assert cleared.contains("sections: []\n")
+    match template_manifest_read_page_sections(cleared.clone(), "_content/index.md", manifest.clone()) {
+        .Structured { sections, has_sections_key, section_slot: _ } => {
+            assert has_sections_key
+            assert sections.is_empty()
+        }
+        .CodeOnly { reason: _ } => { assert false }
+    }
+    let cleared_again = template_manifest_plan_page_sections(cleared.clone(), "_content/index.md", manifest.clone(), Vec.new<TemplateManifestSectionValue>())
+    assert !template_manifest_test_changed(cleared_again.clone())
+    assert template_manifest_test_updated(cleared_again) == cleared
+
+    // Adding a section to an empty list restores the list block.
+    let added = template_manifest_test_updated(
+        template_manifest_plan_page_sections(cleared, "_content/index.md", manifest.clone(), [hero.clone()]),
+    )
+    assert added.contains("sections:\n  - type: hero\n")
+    assert added.contains("layout: home.html\n")
+
+    // Explicit empty repeater lists round-trip as ordinary YAML flow lists.
+    let feature_fields: Vec<TemplateManifestFieldValue> = [
+        TemplateManifestFieldValue { id: "title", value: "Services" },
+    ]
+    let empty_items: Vec<TemplateManifestItemValue> = []
+    let feature_lists: Vec<TemplateManifestListValue> = [
+        TemplateManifestListValue { id: "items", items: empty_items },
+    ]
+    let empty_features: Vec<TemplateManifestSectionValue> = [TemplateManifestSectionValue {
+        schema_id: "features",
+        fields: feature_fields,
+        lists: feature_lists,
+    }]
+    let list_page = template_manifest_test_updated(
+        template_manifest_plan_page_sections(page, "_content/index.md", manifest.clone(), empty_features.clone()),
+    )
+    assert list_page.contains("    items: []\n")
+    match template_manifest_read_page_sections(list_page.clone(), "_content/index.md", manifest.clone()) {
+        .Structured { sections, has_sections_key: _, section_slot: _ } => {
+            assert sections == empty_features
+        }
+        .CodeOnly { reason: _ } => { assert false }
+    }
+
+    // CRLF pages keep their line endings and other front matter untouched.
+    let crlf_page = "---\r\ntitle: Home\r\nlayout: home.html\r\n---\r\nBody\r\n"
+    let crlf_page_new = template_manifest_test_updated(
+        template_manifest_plan_page_sections(crlf_page, "_content/index.md", manifest.clone(), [hero.clone()]),
+    )
+    assert crlf_page_new.starts_with("---\r\ntitle: Home\r\nlayout: home.html\r\nsections:\r\n")
+    assert crlf_page_new.ends_with("---\r\nBody\r\n")
+    match template_manifest_read_page_sections(crlf_page_new, "_content/index.md", manifest) {
+        .Structured { sections, has_sections_key: _, section_slot: _ } => assert sections.len() == 1u64,
+        .CodeOnly { reason: _ } => { assert false }
+    }
+}
+
+test "page sections mark custom incompatible content code-only and never overwrite it" {
+    let manifest = template_manifest_test_page_manifest()
+
+    let about = "---\ntitle: About\nlayout: page.html\n---\nAbout body.\n"
+    match template_manifest_read_page_sections(about, "_content/about.md", manifest.clone()) {
+        .Structured { sections: _, has_sections_key: _, section_slot: _ } => { assert false }
+        .CodeOnly { reason } => {
+            assert reason == (.PageNotInManifest { page_path: "_content/about.md" })
+        }
+    }
+    let about_plan = template_manifest_plan_page_sections(about, "_content/about.md", manifest.clone(), Vec.new<TemplateManifestSectionValue>())
+    assert about_plan is .Fallback
+    assert template_manifest_test_fallback_text(about_plan) == about
+
+    let wrong_layout = "---\ntitle: Home\nlayout: page.html\n---\nBody.\n"
+    match template_manifest_read_page_sections(wrong_layout, "_content/index.md", manifest.clone()) {
+        .CodeOnly { reason } => {
+            assert reason == (.PageLayoutMismatch {
+                page_path: "_content/index.md",
+                expected: "home.html",
+                found: "page.html",
+            })
+        }
+        .Structured { .. } => { assert false }
+    }
+    let layout_plan = template_manifest_plan_page_sections(wrong_layout, "_content/index.md", manifest.clone(), Vec.new<TemplateManifestSectionValue>())
+    assert layout_plan is .Fallback
+    assert template_manifest_test_fallback_text(layout_plan) == wrong_layout
+
+    let toml_page = "+++\ntitle = \"Home\"\nlayout = \"home.html\"\n+++\nBody.\n"
+    let toml_read = template_manifest_read_page_sections(toml_page, "_content/index.md", manifest.clone())
+    assert toml_read is .CodeOnly
+    let no_fm = "# Just Markdown\n"
+    let no_fm_read = template_manifest_read_page_sections(no_fm, "_content/index.md", manifest.clone())
+    assert no_fm_read is .CodeOnly
+
+    let scalar_sections = "---\ntitle: Home\nlayout: home.html\nsections: custom text\n---\nBody.\n"
+    match template_manifest_read_page_sections(scalar_sections, "_content/index.md", manifest.clone()) {
+        .CodeOnly { reason } => {
+            assert reason == (.PageSectionsUnrecognized { page_path: "_content/index.md" })
+        }
+        .Structured { .. } => { assert false }
+    }
+    let scalar_plan = template_manifest_plan_page_sections(
+        scalar_sections,
+        "_content/index.md",
+        manifest.clone(),
+        template_manifest_test_full_sections(),
+    )
+    assert scalar_plan is .Fallback
+    assert template_manifest_test_fallback_text(scalar_plan) == scalar_sections
+
+    let comment_sections = "---\ntitle: Home\nlayout: home.html\nsections:\n  # external editor note\n  - type: hero\n    title: Hi\n---\nBody.\n"
+    match template_manifest_read_page_sections(comment_sections, "_content/index.md", manifest.clone()) {
+        .CodeOnly { reason } => {
+            assert reason == (.PageSectionsComments { page_path: "_content/index.md" })
+        }
+        .Structured { .. } => { assert false }
+    }
+    let comment_plan = template_manifest_plan_page_sections(
+        comment_sections,
+        "_content/index.md",
+        manifest.clone(),
+        template_manifest_test_full_sections(),
+    )
+    assert comment_plan is .Fallback
+    assert template_manifest_test_fallback_text(comment_plan) == comment_sections
+
+    let custom_field_sections = "---\ntitle: Home\nlayout: home.html\nsections:\n  - type: hero\n    title: Hi\n    custom_html: <div>custom</div>\n---\nBody.\n"
+    let custom_field_read = template_manifest_read_page_sections(
+        custom_field_sections,
+        "_content/index.md",
+        manifest.clone(),
+    )
+    assert custom_field_read is .CodeOnly
+    let custom_field_plan = template_manifest_plan_page_sections(
+        custom_field_sections,
+        "_content/index.md",
+        manifest.clone(),
+        template_manifest_test_full_sections(),
+    )
+    assert custom_field_plan is .Fallback
+    assert template_manifest_test_fallback_text(custom_field_plan) == custom_field_sections
+
+    let unknown_type = "---\ntitle: Home\nlayout: home.html\nsections:\n  - type: marketing_custom\n    title: Hi\n---\nBody.\n"
+    let unknown_read = template_manifest_read_page_sections(unknown_type, "_content/index.md", manifest.clone())
+    assert unknown_read is .CodeOnly
+    let unknown_plan = template_manifest_plan_page_sections(
+        unknown_type,
+        "_content/index.md",
+        manifest.clone(),
+        template_manifest_test_full_sections(),
+    )
+    assert unknown_plan is .Fallback
+    assert template_manifest_test_fallback_text(unknown_plan) == unknown_type
+
+    let invalid_existing = "---\ntitle: Home\nlayout: home.html\nsections:\n  - type: hero\n    lede: Missing title\n---\nBody.\n"
+    match template_manifest_read_page_sections(invalid_existing, "_content/index.md", manifest.clone()) {
+        .CodeOnly { reason } => {
+            match reason {
+                .PageSectionsInvalid { errors, .. } => {
+                    assert !errors.is_empty()
+                }
+                _ => { assert false }
+            }
+        }
+        .Structured { .. } => { assert false }
+    }
+
+    let base_page = "---\ntitle: Home\nlayout: home.html\n---\nBody.\n"
+    let bad_hero_fields: Vec<TemplateManifestFieldValue> = [
+        TemplateManifestFieldValue { id: "lede", value: "No title" },
+    ]
+    let bad_hero: Vec<TemplateManifestSectionValue> = [
+        TemplateManifestSectionValue {
+            schema_id: "hero",
+            fields: bad_hero_fields,
+            lists: [],
+        },
+    ]
+    let bad_plan = template_manifest_plan_page_sections(
+        base_page,
+        "_content/index.md",
+        manifest.clone(),
+        bad_hero,
+    )
+    assert bad_plan is .Fallback
+    assert template_manifest_test_fallback_text(bad_plan) == base_page
+
+    let unknown_section: Vec<TemplateManifestSectionValue> = [
+        TemplateManifestSectionValue {
+            schema_id: "unknown_section",
+            fields: [],
+            lists: [],
+        },
+    ]
+    let unknown_section_plan = template_manifest_plan_page_sections(
+        base_page,
+        "_content/index.md",
+        manifest,
+        unknown_section,
+    )
+    assert unknown_section_plan is .Fallback
+    assert template_manifest_test_fallback_text(unknown_section_plan) == base_page
+}
+

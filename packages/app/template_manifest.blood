@@ -1,0 +1,3904 @@
+namespace sitecrafter.app
+
+/// Managed-template manifest model for Site Crafter (AUT-07, AUT-08).
+///
+/// The manifest is app-side, versioned project metadata stored under
+/// `.bouze/site-crafter/`. It describes the supported starter template,
+/// editable site/design settings, the navigation source, and structured page
+/// section schemas. It never replaces project source: settings plan edits to
+/// ordinary `_data/*.yml` and template CSS, and sections serialize to ordinary
+/// YAML front matter consumed by layouts.
+pub fn template_manifest_format_version() -> u64 { 1u64 }
+
+pub fn template_manifest_state_dir() -> str { ".bouze/site-crafter" }
+
+pub fn template_manifest_file_path() -> str { ".bouze/site-crafter/template-manifest.json" }
+
+@derive(Copy, Eq, Show)
+pub enum TemplateManifestTemplateKind {
+    Landing
+    Blog
+    Docs
+    Custom
+}
+
+@derive(Copy, Eq, Show)
+pub enum TemplateManifestSettingKind {
+    Text
+    MultilineText
+    Url
+    Email
+    Color
+    FontFamily
+    Image
+}
+
+@derive(Copy, Eq, Show)
+pub enum TemplateManifestSettingTargetKind {
+    SiteData
+    CssToken
+}
+
+/// Where one editable setting is written. SiteData targets a top-level scalar
+/// key in an ordinary data YAML file; CssToken targets a CSS custom property.
+@derive(Eq, Show)
+pub struct TemplateManifestSettingTarget {
+    pub kind: TemplateManifestSettingTargetKind
+    pub file: str
+    pub key: str
+    pub update_all_scopes: bool = true
+}
+
+@derive(Eq, Show)
+pub struct TemplateManifestSetting {
+    pub id: str
+    pub label: str
+    pub kind: TemplateManifestSettingKind
+    pub target: TemplateManifestSettingTarget
+    pub default_value: str = ""
+    pub required: bool = false
+    pub help: str = ""
+}
+
+@derive(Eq, Show)
+pub struct TemplateManifestNavSchema {
+    pub file: str = "_data/nav.yml"
+    pub label_key: str = "label"
+    pub url_key: str = "url"
+}
+
+@derive(Eq, Show)
+pub struct TemplateManifestNavEntry {
+    pub label: str
+    pub url: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum TemplateManifestFieldKind {
+    Text
+    MultilineText
+    Url
+    Email
+    Markdown
+    Image
+}
+
+@derive(Eq, Show)
+pub struct TemplateManifestSectionField {
+    pub id: str
+    pub label: str
+    pub kind: TemplateManifestFieldKind = .Text
+    pub required: bool = false
+    pub help: str = ""
+    pub default_value: str = ""
+}
+
+@derive(Eq, Show)
+pub struct TemplateManifestSectionRepeater {
+    pub id: str
+    pub label: str
+    pub item_fields: Vec<TemplateManifestSectionField>
+    pub min_items: u64 = 0u64
+    pub max_items: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct TemplateManifestSectionSchema {
+    pub id: str
+    pub label: str
+    pub description: str = ""
+    pub fields: Vec<TemplateManifestSectionField>
+    pub repeaters: Vec<TemplateManifestSectionRepeater>
+}
+
+/// A page that the manifest marks as structured. Its YAML front matter must
+/// have the expected layout and may contain only the allowed section types.
+@derive(Eq, Show)
+pub struct TemplateManifestPageBinding {
+    pub page_path: str
+    pub layout: str
+    pub section_slot: str = "sections"
+    pub section_ids: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct TemplateManifest {
+    pub format_version: u64
+    pub template_id: str
+    pub template_name: str
+    pub template_version: str
+    pub kind: TemplateManifestTemplateKind
+    pub site_data_file: str
+    pub settings: Vec<TemplateManifestSetting>
+    pub nav: TemplateManifestNavSchema
+    pub pages: Vec<TemplateManifestPageBinding>
+    pub sections: Vec<TemplateManifestSectionSchema>
+}
+
+/// One value entered for a named setting.
+@derive(Eq, Show)
+pub struct TemplateManifestSettingValue {
+    pub id: str
+    pub value: str
+}
+
+/// One target edit for an ordinary data YAML scalar.
+@derive(Eq, Show)
+pub struct TemplateManifestSiteEdit {
+    pub path: str
+    pub key: str
+    pub value: str
+}
+
+/// One target edit for a CSS custom property declaration.
+@derive(Eq, Show)
+pub struct TemplateManifestCssEdit {
+    pub path: str
+    pub token: str
+    pub value: str
+    pub update_all_scopes: bool = true
+}
+
+/// One scalar field value within a structured section or repeater item.
+@derive(Eq, Show)
+pub struct TemplateManifestFieldValue {
+    pub id: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct TemplateManifestItemValue {
+    pub fields: Vec<TemplateManifestFieldValue>
+}
+
+@derive(Eq, Show)
+pub struct TemplateManifestListValue {
+    pub id: str
+    pub items: Vec<TemplateManifestItemValue>
+}
+
+@derive(Eq, Show)
+pub struct TemplateManifestSectionValue {
+    pub schema_id: str
+    pub fields: Vec<TemplateManifestFieldValue>
+    pub lists: Vec<TemplateManifestListValue>
+}
+
+@derive(Eq, Show)
+pub enum TemplateManifestError {
+    Malformed { reason: str }
+    UnsupportedFormatVersion { found: u64 }
+    MissingTemplateId
+    MissingTemplateName
+    MissingTemplateVersion
+    InvalidIdentifier { kind: str, value: str }
+    DuplicateSettingId { id: str }
+    DuplicateTarget { file: str, key: str }
+    InvalidRelativePath { path: str }
+    InvalidCssToken { token: str }
+    InvalidYamlKey { key: str }
+    InvalidNavSchema { detail: str }
+    DuplicateSectionId { id: str }
+    EmptySectionSchema { section: str }
+    DuplicateSectionKey { section: str, key: str }
+    ReservedSectionKey { section: str, key: str }
+    DuplicateRepeaterId { section: str, repeater: str }
+    EmptyRepeater { section: str, repeater: str }
+    InvalidRepeaterBounds { section: str, repeater: str }
+    DuplicatePagePath { path: str }
+    UnknownSection { id: str }
+    UnknownSetting { id: str }
+    UnknownSectionValue { id: str }
+    UnknownField { section: str, field: str }
+    DuplicateFieldValue { section: str, field: str }
+    MissingRequiredField { section: str, field: str }
+    UnknownList { section: str, list: str }
+    DuplicateListValue { section: str, list: str }
+    UnknownListItemField { section: str, list: str, field: str }
+    DuplicateListItemField { section: str, list: str, field: str }
+    MissingRequiredListItemField { section: str, list: str, field: str }
+    MissingRequiredList { section: str, list: str }
+    ListBoundsExceeded { section: str, list: str }
+    InvalidValue { field: str, detail: str }
+    UnknownSerializedKey { key: str }
+    DuplicateSerializedKey { key: str }
+    UnknownSerializedValue { field: str, value: str }
+}
+
+@derive(Eq, Show)
+pub enum TemplateManifestParseResult {
+    Valid(TemplateManifest)
+    Invalid { errors: Vec<TemplateManifestError> }
+}
+
+@derive(Eq, Show)
+pub enum TemplateManifestSerializeResult {
+    Serialized { text: str }
+    Invalid { errors: Vec<TemplateManifestError> }
+}
+
+/// Why structured editing is unavailable and raw source editing must be used.
+@derive(Eq, Show)
+pub enum TemplateManifestFallbackReason {
+    NoManifest
+    InvalidManifest { errors: Vec<TemplateManifestError> }
+    MissingSourceFile { path: str }
+    PageNotInManifest { page_path: str }
+    PageLayoutMismatch { page_path: str, expected: str, found: str }
+    PageFrontMatterUnsupported { page_path: str }
+    PageSectionsComments { page_path: str }
+    PageSectionsUnrecognized { page_path: str }
+    PageSectionsInvalid { page_path: str, errors: Vec<TemplateManifestError> }
+    SettingsTargetUnsupported { path: str, key: str }
+    SettingsTargetMalformed { path: str, key: str }
+    SettingsDuplicateKey { path: str, key: str }
+    SettingsMissingFile { path: str }
+    NavFormatUnsupported { path: str }
+    CssTokenNotFound { path: str, token: str }
+    CssValueInvalid { token: str, value: str }
+    InvalidValue { errors: Vec<TemplateManifestError> }
+    UnknownSetting { id: str }
+    UnsupportedSourceShape { path: str }
+}
+
+@derive(Eq, Show)
+pub enum TemplateManifestEditResult {
+    Updated { text: str, changed: bool }
+    Fallback { reason: TemplateManifestFallbackReason, text: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TemplateManifestProjectStatus {
+    Managed
+    Observed
+    Incompatible
+}
+
+@derive(Eq, Show)
+pub struct TemplateManifestProjectDetection {
+    pub status: TemplateManifestProjectStatus
+    pub manifest: Option<TemplateManifest>
+    pub structured_available: bool
+    pub edit_source_available: bool
+    pub reasons: Vec<TemplateManifestFallbackReason>
+}
+
+/// Compatibility state of one page against the manifest's structured schema.
+@derive(Eq, Show)
+pub enum TemplateManifestPageRead {
+    Structured {
+        sections: Vec<TemplateManifestSectionValue>,
+        has_sections_key: bool,
+        section_slot: str,
+    }
+    CodeOnly { reason: TemplateManifestFallbackReason }
+}
+
+@derive(Eq, Show)
+pub struct TemplateManifestSourceFile {
+    pub relative_path: str
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct TemplateManifestFilePlan {
+    pub relative_path: str
+    pub original_text: str
+    pub planned_text: str
+    pub changed: bool
+}
+
+@derive(Eq, Show)
+pub enum TemplateManifestSettingsPlan {
+    Planned { files: Vec<TemplateManifestFilePlan> }
+    Fallback { reason: TemplateManifestFallbackReason, files: Vec<TemplateManifestFilePlan> }
+}
+
+/// Built-in manifest for one of the supported starter templates.
+pub fn template_manifest_default(kind: TemplateManifestTemplateKind) -> TemplateManifest {
+    let template_id = "sitecrafter.landing"
+    let template_name = "Landing page"
+    if kind == .Blog {
+        template_id = "sitecrafter.blog"
+        template_name = "Blog / personal site"
+    } else if kind == .Docs {
+        template_id = "sitecrafter.docs"
+        template_name = "Documentation"
+    } else if kind == .Custom {
+        template_id = "sitecrafter.custom"
+        template_name = "Custom template"
+    }
+    let settings = template_manifest_default_settings()
+    let sections = template_manifest_default_sections()
+    let pages: Vec<TemplateManifestPageBinding> = []
+    TemplateManifest {
+        format_version: template_manifest_format_version(),
+        template_id,
+        template_name,
+        template_version: "1.0.0",
+        kind,
+        site_data_file: "_data/site.yml",
+        settings,
+        nav: TemplateManifestNavSchema {
+            file: "_data/nav.yml",
+            label_key: "label",
+            url_key: "url",
+        },
+        pages,
+        sections,
+    }
+}
+
+pub fn template_manifest_with_page_binding(
+    manifest: TemplateManifest,
+    binding: TemplateManifestPageBinding,
+) -> TemplateManifest {
+    let pages = manifest.pages.clone()
+    pages.push(binding.clone())
+    TemplateManifest {
+        format_version: manifest.format_version,
+        template_id: manifest.template_id.clone(),
+        template_name: manifest.template_name.clone(),
+        template_version: manifest.template_version.clone(),
+        kind: manifest.kind,
+        site_data_file: manifest.site_data_file.clone(),
+        settings: manifest.settings.clone(),
+        nav: TemplateManifestNavSchema {
+            file: manifest.nav.file.clone(),
+            label_key: manifest.nav.label_key.clone(),
+            url_key: manifest.nav.url_key.clone(),
+        },
+        pages,
+        sections: manifest.sections.clone(),
+    }
+}
+
+priv fn template_manifest_default_settings() -> Vec<TemplateManifestSetting> {
+    let items: Vec<TemplateManifestSetting> = []
+    items.push(template_manifest_site_setting(
+        "site_title", "Site title", .Text, "title", "Northstar Studio", true,
+    ))
+    items.push(template_manifest_site_setting(
+        "site_description", "Site description", .Text, "description",
+        "A small design studio helping mission-driven teams launch clear, accessible websites.", false,
+    ))
+    items.push(template_manifest_site_setting(
+        "site_tagline", "Tagline", .Text, "tagline", "Clear design for teams doing good work.", false,
+    ))
+    items.push(template_manifest_site_setting(
+        "site_language", "Language", .Text, "language", "en", false,
+    ))
+    items.push(template_manifest_site_setting(
+        "site_author", "Author", .Text, "author", "Northstar Studio", false,
+    ))
+    items.push(template_manifest_site_setting(
+        "contact_email", "Contact email", .Email, "email", "hello@example.com", false,
+    ))
+    items.push(template_manifest_site_setting(
+        "site_location", "Location", .Text, "location", "Portland, Oregon", false,
+    ))
+    items.push(template_manifest_site_setting(
+        "site_logo", "Logo", .Image, "logo", "", false,
+    ))
+    items.push(template_manifest_site_setting(
+        "site_favicon", "Favicon", .Image, "favicon", "/assets/favicon.svg", false,
+    ))
+    items.push(template_manifest_css_setting(
+        "accent_color", "Primary accent color", .Color, "_content/assets/styles.css", "--accent", "#b42318", true,
+    ))
+    items.push(template_manifest_css_setting(
+        "accent_ink", "Accent text color", .Color, "_content/assets/styles.css", "--accent-ink", "#ffffff", true,
+    ))
+    items.push(template_manifest_css_setting(
+        "background_color", "Background color", .Color, "_content/assets/styles.css", "--bg", "#fbf7f0", true,
+    ))
+    items.push(template_manifest_css_setting(
+        "body_color", "Body text color", .Color, "_content/assets/styles.css", "--ink", "#1d1a16", true,
+    ))
+    items.push(template_manifest_css_setting(
+        "heading_font", "Heading font", .FontFamily, "_content/assets/styles.css", "--font-serif",
+        "Georgia, \"Times New Roman\", serif", true,
+    ))
+    items.push(template_manifest_css_setting(
+        "body_font", "Body font", .FontFamily, "_content/assets/styles.css", "--font-sans",
+        "system-ui, -apple-system, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif", true,
+    ))
+    items
+}
+
+priv fn template_manifest_site_setting(
+    id: str,
+    label: str,
+    kind: TemplateManifestSettingKind,
+    key: str,
+    default_value: str,
+    required: bool,
+) -> TemplateManifestSetting {
+    TemplateManifestSetting {
+        id: id.clone(),
+        label: label.clone(),
+        kind,
+        target: TemplateManifestSettingTarget {
+            kind: .SiteData,
+            file: "_data/site.yml",
+            key: key.clone(),
+            update_all_scopes: true,
+        },
+        default_value: default_value.clone(),
+        required,
+        help: "",
+    }
+}
+
+priv fn template_manifest_css_setting(
+    id: str,
+    label: str,
+    kind: TemplateManifestSettingKind,
+    file: str,
+    token: str,
+    default_value: str,
+    update_all_scopes: bool,
+) -> TemplateManifestSetting {
+    TemplateManifestSetting {
+        id: id.clone(),
+        label: label.clone(),
+        kind,
+        target: TemplateManifestSettingTarget {
+            kind: .CssToken,
+            file: file.clone(),
+            key: token.clone(),
+            update_all_scopes,
+        },
+        default_value: default_value.clone(),
+        required: false,
+        help: "",
+    }
+}
+
+priv fn template_manifest_default_sections() -> Vec<TemplateManifestSectionSchema> {
+    let sections: Vec<TemplateManifestSectionSchema> = []
+    sections.push(template_manifest_hero_schema())
+    sections.push(template_manifest_features_schema())
+    sections.push(template_manifest_gallery_schema())
+    sections.push(template_manifest_testimonial_schema())
+    sections.push(template_manifest_cta_schema())
+    sections.push(template_manifest_contact_schema())
+    sections.push(template_manifest_rich_text_schema())
+    sections
+}
+
+priv fn template_manifest_field(
+    id: str,
+    label: str,
+    kind: TemplateManifestFieldKind,
+    required: bool,
+) -> TemplateManifestSectionField {
+    TemplateManifestSectionField {
+        id: id.clone(),
+        label: label.clone(),
+        kind,
+        required,
+        help: "",
+        default_value: "",
+    }
+}
+
+priv fn template_manifest_repeater(
+    id: str,
+    label: str,
+    move item_fields: Vec<TemplateManifestSectionField>,
+    min_items: u64,
+    max_items: u64,
+) -> TemplateManifestSectionRepeater {
+    TemplateManifestSectionRepeater {
+        id: id.clone(),
+        label: label.clone(),
+        item_fields,
+        min_items,
+        max_items,
+    }
+}
+
+priv fn template_manifest_hero_schema() -> TemplateManifestSectionSchema {
+    let fields: Vec<TemplateManifestSectionField> = []
+    fields.push(template_manifest_field("eyebrow", "Eyebrow", .Text, false))
+    fields.push(template_manifest_field("title", "Title", .Text, true))
+    fields.push(template_manifest_field("lede", "Introduction", .MultilineText, false))
+    let action_fields: Vec<TemplateManifestSectionField> = []
+    action_fields.push(template_manifest_field("label", "Button label", .Text, true))
+    action_fields.push(template_manifest_field("url", "Button link", .Url, true))
+    let repeaters: Vec<TemplateManifestSectionRepeater> = []
+    repeaters.push(template_manifest_repeater("actions", "Buttons", move action_fields, 0u64, 2u64))
+    TemplateManifestSectionSchema {
+        id: "hero",
+        label: "Hero",
+        description: "Opening headline, introduction, and optional buttons.",
+        fields,
+        repeaters,
+    }
+}
+
+priv fn template_manifest_features_schema() -> TemplateManifestSectionSchema {
+    let fields: Vec<TemplateManifestSectionField> = []
+    fields.push(template_manifest_field("eyebrow", "Eyebrow", .Text, false))
+    fields.push(template_manifest_field("title", "Heading", .Text, true))
+    fields.push(template_manifest_field("intro", "Introduction", .MultilineText, false))
+    let item_fields: Vec<TemplateManifestSectionField> = []
+    item_fields.push(template_manifest_field("title", "Item title", .Text, true))
+    item_fields.push(template_manifest_field("description", "Item description", .MultilineText, false))
+    item_fields.push(template_manifest_field("link", "Item link", .Url, false))
+    let repeaters: Vec<TemplateManifestSectionRepeater> = []
+    repeaters.push(template_manifest_repeater("items", "Items", move item_fields, 0u64, 0u64))
+    TemplateManifestSectionSchema {
+        id: "features",
+        label: "Features / services",
+        description: "A list of services, features, or cards.",
+        fields,
+        repeaters,
+    }
+}
+
+priv fn template_manifest_gallery_schema() -> TemplateManifestSectionSchema {
+    let fields: Vec<TemplateManifestSectionField> = []
+    fields.push(template_manifest_field("title", "Heading", .Text, false))
+    fields.push(template_manifest_field("intro", "Introduction", .MultilineText, false))
+    let item_fields: Vec<TemplateManifestSectionField> = []
+    item_fields.push(template_manifest_field("image", "Image", .Image, true))
+    item_fields.push(template_manifest_field("alt", "Alt text", .Text, true))
+    item_fields.push(template_manifest_field("caption", "Caption", .Text, false))
+    let repeaters: Vec<TemplateManifestSectionRepeater> = []
+    repeaters.push(template_manifest_repeater("items", "Images", move item_fields, 1u64, 0u64))
+    TemplateManifestSectionSchema {
+        id: "gallery",
+        label: "Gallery",
+        description: "A gallery of images with alt text and captions.",
+        fields,
+        repeaters,
+    }
+}
+
+priv fn template_manifest_testimonial_schema() -> TemplateManifestSectionSchema {
+    let fields: Vec<TemplateManifestSectionField> = []
+    fields.push(template_manifest_field("quote", "Quote", .MultilineText, true))
+    fields.push(template_manifest_field("author", "Author", .Text, true))
+    fields.push(template_manifest_field("role", "Role", .Text, false))
+    let repeaters: Vec<TemplateManifestSectionRepeater> = []
+    TemplateManifestSectionSchema {
+        id: "testimonial",
+        label: "Testimonial",
+        description: "A customer quote with attribution.",
+        fields,
+        repeaters,
+    }
+}
+
+priv fn template_manifest_cta_schema() -> TemplateManifestSectionSchema {
+    let fields: Vec<TemplateManifestSectionField> = []
+    fields.push(template_manifest_field("title", "Heading", .Text, true))
+    fields.push(template_manifest_field("text", "Text", .MultilineText, false))
+    fields.push(template_manifest_field("button_label", "Button label", .Text, false))
+    fields.push(template_manifest_field("button_url", "Button link", .Url, false))
+    let repeaters: Vec<TemplateManifestSectionRepeater> = []
+    TemplateManifestSectionSchema {
+        id: "cta",
+        label: "Call to action",
+        description: "A closing call to action.",
+        fields,
+        repeaters,
+    }
+}
+
+priv fn template_manifest_contact_schema() -> TemplateManifestSectionSchema {
+    let fields: Vec<TemplateManifestSectionField> = []
+    fields.push(template_manifest_field("title", "Heading", .Text, true))
+    fields.push(template_manifest_field("intro", "Introduction", .MultilineText, false))
+    fields.push(template_manifest_field("email", "Email", .Email, false))
+    fields.push(template_manifest_field("phone", "Phone", .Text, false))
+    fields.push(template_manifest_field("address", "Address", .MultilineText, false))
+    let repeaters: Vec<TemplateManifestSectionRepeater> = []
+    TemplateManifestSectionSchema {
+        id: "contact",
+        label: "Contact",
+        description: "Contact details.",
+        fields,
+        repeaters,
+    }
+}
+
+priv fn template_manifest_rich_text_schema() -> TemplateManifestSectionSchema {
+    let fields: Vec<TemplateManifestSectionField> = []
+    fields.push(template_manifest_field("title", "Heading", .Text, false))
+    fields.push(template_manifest_field("body", "Markdown body", .Markdown, true))
+    let repeaters: Vec<TemplateManifestSectionRepeater> = []
+    TemplateManifestSectionSchema {
+        id: "rich_text",
+        label: "Rich text",
+        description: "A free-form Markdown block.",
+        fields,
+        repeaters,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+pub fn template_manifest_validate(manifest: TemplateManifest) -> Vec<TemplateManifestError> {
+    let errors: Vec<TemplateManifestError> = []
+    if manifest.format_version != template_manifest_format_version() {
+        errors.push(.UnsupportedFormatVersion { found: manifest.format_version })
+    }
+    if manifest.template_id.trim().is_empty() {
+        errors.push(.MissingTemplateId)
+    } else if !template_manifest_valid_identifier(manifest.template_id, true) {
+        errors.push(.InvalidIdentifier { kind: "template", value: manifest.template_id.clone() })
+    }
+    if manifest.template_name.trim().is_empty() {
+        errors.push(.MissingTemplateName)
+    }
+    if manifest.template_version.trim().is_empty() {
+        errors.push(.MissingTemplateVersion)
+    }
+    if !template_manifest_valid_relative_path(manifest.site_data_file) {
+        errors.push(.InvalidRelativePath { path: manifest.site_data_file.clone() })
+    }
+    if !template_manifest_valid_relative_path(manifest.nav.file) {
+        errors.push(.InvalidRelativePath { path: manifest.nav.file.clone() })
+    }
+    if !template_manifest_valid_yaml_key(manifest.nav.label_key) {
+        errors.push(.InvalidYamlKey { key: manifest.nav.label_key.clone() })
+    }
+    if !template_manifest_valid_yaml_key(manifest.nav.url_key) {
+        errors.push(.InvalidYamlKey { key: manifest.nav.url_key.clone() })
+    }
+    if manifest.nav.label_key == manifest.nav.url_key {
+        errors.push(.InvalidNavSchema { detail: "label and url keys must differ" })
+    }
+
+    let setting_ids: Vec<str> = []
+    let targets: Vec<str> = []
+    for setting in manifest.settings {
+        if !template_manifest_valid_identifier(setting.id, false) {
+            errors.push(.InvalidIdentifier { kind: "setting", value: setting.id.clone() })
+        }
+        if template_manifest_list_contains(setting_ids, setting.id) {
+            errors.push(.DuplicateSettingId { id: setting.id.clone() })
+        } else {
+            setting_ids.push(setting.id.clone())
+        }
+        if !template_manifest_valid_relative_path(setting.target.file) {
+            errors.push(.InvalidRelativePath { path: setting.target.file.clone() })
+        }
+        if setting.target.kind == .CssToken {
+            if !template_manifest_valid_css_token(setting.target.key) {
+                errors.push(.InvalidCssToken { token: setting.target.key.clone() })
+            }
+        } else if !template_manifest_valid_yaml_key(setting.target.key) {
+            errors.push(.InvalidYamlKey { key: setting.target.key.clone() })
+        }
+        let target_id = "${setting.target.file}\n${setting.target.key}"
+        if template_manifest_list_contains(targets, target_id) {
+            errors.push(.DuplicateTarget {
+                file: setting.target.file.clone(),
+                key: setting.target.key.clone(),
+            })
+        } else {
+            targets.push(target_id)
+        }
+        if !setting.default_value.is_empty() {
+            let invalid = template_manifest_validate_setting_value(setting, setting.default_value)
+            if invalid is .Some(err) { errors.push(err) }
+        }
+    }
+
+    let section_ids: Vec<str> = []
+    for section in manifest.sections {
+        if !template_manifest_valid_identifier(section.id, false) {
+            errors.push(.InvalidIdentifier { kind: "section", value: section.id.clone() })
+        }
+        if template_manifest_list_contains(section_ids, section.id) {
+            errors.push(.DuplicateSectionId { id: section.id.clone() })
+        } else {
+            section_ids.push(section.id.clone())
+        }
+        if section.fields.is_empty() && section.repeaters.is_empty() {
+            errors.push(.EmptySectionSchema { section: section.id.clone() })
+        }
+        let keys: Vec<str> = []
+        for field in section.fields {
+            if !template_manifest_valid_identifier(field.id, false) {
+                errors.push(.InvalidIdentifier { kind: "field", value: field.id.clone() })
+            }
+            if field.id == "type" {
+                errors.push(.ReservedSectionKey { section: section.id.clone(), key: "type" })
+            }
+            if template_manifest_list_contains(keys, field.id) {
+                errors.push(.DuplicateSectionKey { section: section.id.clone(), key: field.id.clone() })
+            } else {
+                keys.push(field.id.clone())
+            }
+        }
+        let repeaters: Vec<str> = []
+        for repeater in section.repeaters {
+            if !template_manifest_valid_identifier(repeater.id, false) {
+                errors.push(.InvalidIdentifier { kind: "repeater", value: repeater.id.clone() })
+            }
+            if repeater.id == "type" {
+                errors.push(.ReservedSectionKey { section: section.id.clone(), key: "type" })
+            }
+            if template_manifest_list_contains(repeaters, repeater.id) {
+                errors.push(.DuplicateRepeaterId { section: section.id.clone(), repeater: repeater.id.clone() })
+            } else {
+                repeaters.push(repeater.id.clone())
+            }
+            if template_manifest_list_contains(keys, repeater.id) {
+                errors.push(.DuplicateSectionKey { section: section.id.clone(), key: repeater.id.clone() })
+            } else {
+                keys.push(repeater.id.clone())
+            }
+            if repeater.item_fields.is_empty() {
+                errors.push(.EmptyRepeater { section: section.id.clone(), repeater: repeater.id.clone() })
+            }
+            if repeater.max_items > 0u64 && repeater.max_items < repeater.min_items {
+                errors.push(.InvalidRepeaterBounds { section: section.id.clone(), repeater: repeater.id.clone() })
+            }
+            let item_ids: Vec<str> = []
+            for field in repeater.item_fields {
+                if !template_manifest_valid_identifier(field.id, false) {
+                    errors.push(.InvalidIdentifier { kind: "field", value: field.id.clone() })
+                }
+                if template_manifest_list_contains(item_ids, field.id) {
+                    errors.push(.DuplicateSectionKey { section: section.id.clone(), key: field.id.clone() })
+                } else {
+                    item_ids.push(field.id.clone())
+                }
+            }
+        }
+    }
+
+    let page_paths: Vec<str> = []
+    for page in manifest.pages {
+        if !template_manifest_valid_relative_path(page.page_path) {
+            errors.push(.InvalidRelativePath { path: page.page_path.clone() })
+        }
+        let page_key = template_manifest_lower_ascii(page.page_path.replace("\\", "/"))
+        if template_manifest_list_contains(page_paths, page_key) {
+            errors.push(.DuplicatePagePath { path: page.page_path.clone() })
+        } else {
+            page_paths.push(page_key)
+        }
+        if page.layout.trim().is_empty() {
+            errors.push(.InvalidValue { field: "page.layout", detail: "layout must not be empty" })
+        }
+        if !template_manifest_valid_yaml_key(page.section_slot) {
+            errors.push(.InvalidYamlKey { key: page.section_slot.clone() })
+        }
+        for section_id in page.section_ids {
+            if !template_manifest_list_contains(section_ids, section_id) {
+                errors.push(.UnknownSection { id: section_id.clone() })
+            }
+        }
+    }
+    errors
+}
+
+/// Validate one setting value against its kind. Returns the first error.
+pub fn template_manifest_validate_setting_value(
+    setting: TemplateManifestSetting,
+    value: str,
+) -> Option<TemplateManifestError> {
+    match setting.kind {
+        .Text => {
+            if template_manifest_has_forbidden_single_line(value) {
+                .Some(.InvalidValue { field: setting.id.clone(), detail: "text must be a single line" })
+            } else { .None }
+        }
+        .MultilineText => {
+            if template_manifest_has_nul_or_control(value) {
+                .Some(.InvalidValue { field: setting.id.clone(), detail: "text contains control characters" })
+            } else { .None }
+        }
+        .Email => {
+            if !template_manifest_valid_email(value) {
+                .Some(.InvalidValue { field: setting.id.clone(), detail: "invalid email address" })
+            } else { .None }
+        }
+        .Url => {
+            if !template_manifest_valid_url(value) {
+                .Some(.InvalidValue { field: setting.id.clone(), detail: "invalid URL" })
+            } else { .None }
+        }
+        .Color => {
+            if !template_manifest_valid_color(value) {
+                .Some(.InvalidValue { field: setting.id.clone(), detail: "invalid CSS color" })
+            } else { .None }
+        }
+        .FontFamily => {
+            if !template_manifest_valid_font_family(value) {
+                .Some(.InvalidValue { field: setting.id.clone(), detail: "invalid font family" })
+            } else { .None }
+        }
+        .Image => {
+            if !template_manifest_valid_image_path(value) {
+                .Some(.InvalidValue { field: setting.id.clone(), detail: "invalid image path" })
+            } else { .None }
+        }
+    }
+}
+
+/// Validate section values against the manifest schema and optional page binding.
+pub fn template_manifest_validate_section_values(
+    manifest: TemplateManifest,
+    binding: TemplateManifestPageBinding,
+    sections: Vec<TemplateManifestSectionValue>,
+) -> Vec<TemplateManifestError> {
+    let errors: Vec<TemplateManifestError> = []
+    for section in sections {
+        if !binding.section_ids.is_empty() && !template_manifest_list_contains(binding.section_ids, section.schema_id) {
+            errors.push(.UnknownSectionValue { id: section.schema_id.clone() })
+            continue
+        }
+        let schema_opt = template_manifest_section_by_id(manifest, section.schema_id)
+        if schema_opt is .None {
+            errors.push(.UnknownSectionValue { id: section.schema_id.clone() })
+            continue
+        }
+        let schema = match schema_opt {
+            .Some(found) => found,
+            .None => continue,
+        }
+        let seen_fields: Vec<str> = []
+        for value in section.fields {
+            if template_manifest_list_contains(seen_fields, value.id) {
+                errors.push(.DuplicateFieldValue { section: schema.id.clone(), field: value.id.clone() })
+                continue
+            }
+            seen_fields.push(value.id.clone())
+            let field_opt = template_manifest_schema_field_by_id(schema, value.id)
+            if field_opt is .None {
+                errors.push(.UnknownField { section: schema.id.clone(), field: value.id.clone() })
+                continue
+            }
+            let field = match field_opt {
+                .Some(found) => found,
+                .None => continue,
+            }
+            if field.required && value.value.trim().is_empty() {
+                errors.push(.MissingRequiredField { section: schema.id.clone(), field: field.id.clone() })
+            } else if !value.value.is_empty() {
+                let detail = template_manifest_validate_field_value(field, value.value)
+                if detail is .Some(reason) {
+                    errors.push(.InvalidValue {
+                        field: "${schema.id}.${field.id}",
+                        detail: reason.clone(),
+                    })
+                }
+            }
+        }
+        for field in schema.fields {
+            if !template_manifest_list_contains(seen_fields, field.id) {
+                if field.required && field.default_value.trim().is_empty() {
+                    errors.push(.MissingRequiredField { section: schema.id.clone(), field: field.id.clone() })
+                }
+            }
+        }
+        let seen_lists: Vec<str> = []
+        for list in section.lists {
+            if template_manifest_list_contains(seen_lists, list.id) {
+                errors.push(.DuplicateListValue { section: schema.id.clone(), list: list.id.clone() })
+                continue
+            }
+            seen_lists.push(list.id.clone())
+            let repeater_opt = template_manifest_repeater_by_id(schema, list.id)
+            if repeater_opt is .None {
+                errors.push(.UnknownList { section: schema.id.clone(), list: list.id.clone() })
+                continue
+            }
+            let repeater = match repeater_opt {
+                .Some(found) => found,
+                .None => continue,
+            }
+            if list.items.len() < repeater.min_items
+                || (repeater.max_items > 0u64 && list.items.len() > repeater.max_items) {
+                errors.push(.ListBoundsExceeded { section: schema.id.clone(), list: repeater.id.clone() })
+            }
+            for item in list.items {
+                let seen_item: Vec<str> = []
+                for value in item.fields {
+                    if template_manifest_list_contains(seen_item, value.id) {
+                        errors.push(.DuplicateListItemField {
+                            section: schema.id.clone(),
+                            list: repeater.id.clone(),
+                            field: value.id.clone(),
+                        })
+                        continue
+                    }
+                    seen_item.push(value.id.clone())
+                    let field_opt = template_manifest_list_item_field(repeater, value.id)
+                    if field_opt is .None {
+                        errors.push(.UnknownListItemField {
+                            section: schema.id.clone(),
+                            list: repeater.id.clone(),
+                            field: value.id.clone(),
+                        })
+                        continue
+                    }
+                    let field = match field_opt {
+                        .Some(found) => found,
+                        .None => continue,
+                    }
+                    if field.required && value.value.trim().is_empty() {
+                        errors.push(.MissingRequiredListItemField {
+                            section: schema.id.clone(),
+                            list: repeater.id.clone(),
+                            field: field.id.clone(),
+                        })
+                    } else if !value.value.is_empty() {
+                        let detail = template_manifest_validate_field_value(field, value.value)
+                        if detail is .Some(reason) {
+                            errors.push(.InvalidValue {
+                                field: "${schema.id}.${repeater.id}.${field.id}",
+                                detail: reason.clone(),
+                            })
+                        }
+                    }
+                }
+                for field in repeater.item_fields {
+                    if !template_manifest_list_contains(seen_item, field.id) {
+                        if field.required && field.default_value.trim().is_empty() {
+                            errors.push(.MissingRequiredListItemField {
+                                section: schema.id.clone(),
+                                list: repeater.id.clone(),
+                                field: field.id.clone(),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        for repeater in schema.repeaters {
+            if repeater.min_items > 0u64 && !template_manifest_list_contains(seen_lists, repeater.id) {
+                errors.push(.MissingRequiredList { section: schema.id.clone(), list: repeater.id.clone() })
+            }
+        }
+    }
+    errors
+}
+
+pub fn template_manifest_validate_nav_entries(entries: Vec<TemplateManifestNavEntry>) -> Vec<TemplateManifestError> {
+    let errors: Vec<TemplateManifestError> = []
+    let index = 0u64
+    for entry in entries {
+        if entry.label.trim().is_empty() || template_manifest_has_forbidden_single_line(entry.label) {
+            errors.push(.InvalidValue {
+                field: "nav.label[${index}]",
+                detail: "label must be non-empty single-line text",
+            })
+        }
+        if !template_manifest_valid_url(entry.url) {
+            errors.push(.InvalidValue {
+                field: "nav.url[${index}]",
+                detail: "invalid navigation URL",
+            })
+        }
+        index += 1u64
+    }
+    errors
+}
+
+// ---------------------------------------------------------------------------
+// Lookup and shared validation helpers
+// ---------------------------------------------------------------------------
+
+pub fn template_manifest_setting_by_id(manifest: TemplateManifest, id: str) -> Option<TemplateManifestSetting> {
+    for setting in manifest.settings {
+        if setting.id == id { return .Some(setting.clone()) }
+    }
+    .None
+}
+
+pub fn template_manifest_section_by_id(manifest: TemplateManifest, id: str) -> Option<TemplateManifestSectionSchema> {
+    for section in manifest.sections {
+        if section.id == id { return .Some(section.clone()) }
+    }
+    .None
+}
+
+pub fn template_manifest_page_binding(manifest: TemplateManifest, page_path: str) -> Option<TemplateManifestPageBinding> {
+    let wanted = template_manifest_path_key(page_path)
+    for page in manifest.pages {
+        if template_manifest_path_key(page.page_path) == wanted { return .Some(page.clone()) }
+    }
+    .None
+}
+
+priv fn template_manifest_schema_field_by_id(
+    schema: TemplateManifestSectionSchema,
+    id: str,
+) -> Option<TemplateManifestSectionField> {
+    for field in schema.fields {
+        if field.id == id { return .Some(field.clone()) }
+    }
+    .None
+}
+
+priv fn template_manifest_repeater_by_id(
+    schema: TemplateManifestSectionSchema,
+    id: str,
+) -> Option<TemplateManifestSectionRepeater> {
+    for repeater in schema.repeaters {
+        if repeater.id == id { return .Some(repeater.clone()) }
+    }
+    .None
+}
+
+priv fn template_manifest_list_item_field(
+    repeater: TemplateManifestSectionRepeater,
+    id: str,
+) -> Option<TemplateManifestSectionField> {
+    for field in repeater.item_fields {
+        if field.id == id { return .Some(field.clone()) }
+    }
+    .None
+}
+
+pub fn template_manifest_validate_field_value(field: TemplateManifestSectionField, value: str) -> Option<str> {
+    match field.kind {
+        .Text => {
+            if template_manifest_has_forbidden_single_line(value) {
+                return .Some("text must be a single line")
+            }
+        }
+        .MultilineText => {
+            if template_manifest_has_nul_or_control(value) {
+                return .Some("text contains control characters")
+            }
+        }
+        .Markdown => {
+            if template_manifest_has_nul_or_control(value) {
+                return .Some("Markdown contains control characters")
+            }
+        }
+        .Url => {
+            if !template_manifest_valid_url(value) {
+                return .Some("invalid URL")
+            }
+        }
+        .Email => {
+            if !template_manifest_valid_email(value) {
+                return .Some("invalid email address")
+            }
+        }
+        .Image => {
+            if !template_manifest_valid_image_path(value) {
+                return .Some("invalid image path")
+            }
+        }
+    }
+    .None
+}
+
+priv fn template_manifest_list_contains(list: Vec<str>, needle: str) -> bool {
+    for item in list {
+        if item == needle { return true }
+    }
+    false
+}
+
+priv fn template_manifest_valid_identifier(value: str, allow_dot: bool) -> bool {
+    if value.is_empty() || value.trim() != value { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit = b >= 48u8 && b <= 57u8
+        let allowed = alpha || digit || b == 95u8 || b == 45u8 || (allow_dot && b == 46u8)
+        if !allowed { return false }
+    }
+    let first = value.byte(0u64)
+    let first_alpha = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)
+    first_alpha || first == 95u8
+}
+
+priv fn template_manifest_valid_relative_path(path: str) -> bool {
+    if path.is_empty() || path.trim() != path { return false }
+    if path.contains("\\") { return false }
+    if path.starts_with("/") { return false }
+    if path.len() >= 2u64 && path.byte(1u64) == 58u8 { return false }
+    if path.ends_with("/") { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    for segment in path.split("/") {
+        if segment.is_empty() || segment == "." || segment == ".." { return false }
+    }
+    true
+}
+
+priv fn template_manifest_valid_yaml_key(key: str) -> bool {
+    if key.is_empty() { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        let alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit = b >= 48u8 && b <= 57u8
+        let allowed = alpha || digit || b == 95u8 || b == 45u8
+        if !allowed { return false }
+        if i == 0u64 && !alpha && b != 95u8 { return false }
+    }
+    true
+}
+
+priv fn template_manifest_valid_css_token(token: str) -> bool {
+    if token.len() <= 2u64 || !token.starts_with("--") { return false }
+    for i in 2..token.len() {
+        let b = token.byte(i)
+        let alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit = b >= 48u8 && b <= 57u8
+        if !(alpha || digit || b == 45u8 || b == 95u8) { return false }
+    }
+    true
+}
+
+priv fn template_manifest_valid_email(value: str) -> bool {
+    if value.trim() != value || template_manifest_has_forbidden_single_line(value) { return false }
+    let at_opt = template_manifest_find_byte(value, 64u8, 0u64)
+    if at_opt is .None { return false }
+    let at = at_opt ?? 0u64
+    if at == 0u64 || at + 1u64 >= value.len() { return false }
+    if template_manifest_find_byte(value, 64u8, at + 1u64) is .Some { return false }
+    let domain = value[at + 1u64..value.len()]
+    if domain.contains(" ") || !domain.contains(".") { return false }
+    if domain.starts_with(".") || domain.ends_with(".") { return false }
+    if value[0u64..at].contains(" ") { return false }
+    true
+}
+
+priv fn template_manifest_valid_url(value: str) -> bool {
+    if value.is_empty() || value.trim() != value { return false }
+    if template_manifest_has_forbidden_single_line(value) { return false }
+    let lower = template_manifest_lower_ascii(value)
+    if lower.starts_with("javascript:") || lower.starts_with("data:") || lower.starts_with("vbscript:") {
+        return false
+    }
+    let colon_opt = template_manifest_find_byte(value, 58u8, 0u64)
+    if colon_opt is .Some(colon) {
+        let delimiter = value.len()
+        for i in 0..value.len() {
+            if i >= colon { break }
+            let b = value.byte(i)
+            if b == 47u8 || b == 63u8 || b == 35u8 {
+                delimiter = i
+                break
+            }
+        }
+        if colon < delimiter && colon > 0u64 {
+            let scheme = template_manifest_lower_ascii(value[0u64..colon])
+            if scheme != "http" && scheme != "https" && scheme != "mailto" && scheme != "tel" {
+                return false
+            }
+        }
+    }
+    if value.starts_with("//") { return false }
+    true
+}
+
+priv fn template_manifest_valid_color(value: str) -> bool {
+    if value.is_empty() || value.trim() != value || template_manifest_has_forbidden_single_line(value) {
+        return false
+    }
+    if value.starts_with("#") {
+        let n = value.len()
+        if n != 4u64 && n != 5u64 && n != 7u64 && n != 9u64 { return false }
+        for i in 1..n {
+            if !template_manifest_hex_byte(value.byte(i)) { return false }
+        }
+        return true
+    }
+    let lower = template_manifest_lower_ascii(value)
+    let functional = lower.starts_with("rgb(") || lower.starts_with("rgba(")
+        || lower.starts_with("hsl(") || lower.starts_with("hsla(") || lower.starts_with("oklch(")
+    if functional {
+        if !value.ends_with(")") { return false }
+        return !template_manifest_css_value_forbidden(value)
+    }
+    if value.len() > 32u64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !alpha && b != 45u8 { return false }
+    }
+    true
+}
+
+priv fn template_manifest_valid_font_family(value: str) -> bool {
+    if value.is_empty() || value.trim() != value || template_manifest_has_forbidden_single_line(value) {
+        return false
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 59u8 || b == 123u8 || b == 125u8 || b == 92u8 { return false }
+    }
+    if value.contains("/*") || value.contains("*/") { return false }
+    true
+}
+
+priv fn template_manifest_valid_image_path(value: str) -> bool {
+    if value.is_empty() || value.trim() != value || template_manifest_has_forbidden_single_line(value) {
+        return false
+    }
+    if value.contains("\\") { return false }
+    if value.starts_with("//") { return false }
+    let lower = template_manifest_lower_ascii(value)
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return template_manifest_valid_url(value)
+    }
+    if lower.starts_with("javascript:") || lower.starts_with("data:") || lower.starts_with("vbscript:") {
+        return false
+    }
+    if value.len() >= 2u64 && value.byte(1u64) == 58u8 { return false }
+    let path = if value.starts_with("/") { value[1u64..value.len()].clone() } else { value.clone() }
+    if path.is_empty() || path.ends_with("/") { return false }
+    for segment in path.split("/") {
+        if segment.is_empty() || segment == "." || segment == ".." { return false }
+    }
+    true
+}
+
+priv fn template_manifest_has_forbidden_single_line(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn template_manifest_has_nul_or_control(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 10u8 || b == 13u8 || b == 9u8 { continue }
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn template_manifest_find_byte(value: str, target: u8, start: u64) -> Option<u64> {
+    let i = start
+    while i < value.len() {
+        if value.byte(i) == target { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn template_manifest_ascii_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn template_manifest_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn template_manifest_hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn template_manifest_lower_ascii(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn template_manifest_path_key(path: str) -> str {
+    let replaced = path.replace("\\", "/")
+    let start = 0u64
+    while start + 1u64 < replaced.len() && replaced.byte(start) == 46u8 && replaced.byte(start + 1u64) == 47u8 {
+        start += 2u64
+    }
+    template_manifest_lower_ascii(replaced[start..replaced.len()].clone())
+}
+
+priv fn template_manifest_css_value_forbidden(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 59u8 || b == 123u8 || b == 125u8 || b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    if value.contains("/*") || value.contains("*/") { return true }
+    false
+}
+
+
+// ---------------------------------------------------------------------------
+// Line-oriented text and YAML scalar helpers
+// ---------------------------------------------------------------------------
+
+priv struct TemplateManifestLineText {
+    pub text: str
+    pub eol: str
+}
+
+priv struct TemplateManifestLineSpan {
+    pub start: u64
+    pub content_end: u64
+    pub end: u64
+    pub text: str
+    pub eol: str
+}
+
+priv fn template_manifest_scan_line_text(text: str) -> Vec<TemplateManifestLineText> {
+    let lines: Vec<TemplateManifestLineText> = []
+    let i = 0u64
+    let start = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 {
+            let content_end = i
+            let end = if b == 13u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8 {
+                i + 2u64
+            } else {
+                i + 1u64
+            }
+            lines.push(TemplateManifestLineText {
+                text: text[start..content_end].clone(),
+                eol: text[content_end..end].clone(),
+            })
+            i = end
+            start = end
+        } else {
+            i += 1u64
+        }
+    }
+    if start < text.len() {
+        lines.push(TemplateManifestLineText {
+            text: text[start..text.len()].clone(),
+            eol: "",
+        })
+    }
+    lines
+}
+
+priv fn template_manifest_scan_line_spans(text: str) -> Vec<TemplateManifestLineSpan> {
+    let lines: Vec<TemplateManifestLineSpan> = []
+    let i = 0u64
+    let start = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 {
+            let content_end = i
+            let end = if b == 13u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8 {
+                i + 2u64
+            } else {
+                i + 1u64
+            }
+            lines.push(TemplateManifestLineSpan {
+                start,
+                content_end,
+                end,
+                text: text[start..content_end].clone(),
+                eol: text[content_end..end].clone(),
+            })
+            i = end
+            start = end
+        } else {
+            i += 1u64
+        }
+    }
+    if start < text.len() {
+        lines.push(TemplateManifestLineSpan {
+            start,
+            content_end: text.len(),
+            end: text.len(),
+            text: text[start..text.len()].clone(),
+            eol: "",
+        })
+    }
+    lines
+}
+
+priv fn template_manifest_detect_eol(text: str) -> str {
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 {
+            if i > 0u64 && text.byte(i - 1u64) == 13u8 { return "\r\n" }
+            return "\n"
+        }
+        if b == 13u8 {
+            if i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8 { return "\r\n" }
+            return "\r"
+        }
+        i += 1u64
+    }
+    "\n"
+}
+
+priv fn template_manifest_replace_range(text: str, start: u64, end: u64, replacement: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + replacement.len())
+    out.push_str(text[0u64..start])
+    out.push_str(replacement)
+    out.push_str(text[end..text.len()])
+    out.to_str() ?? ""
+}
+
+priv fn template_manifest_leading_spaces(line: str) -> u64 {
+    let i = 0u64
+    while i < line.len() && line.byte(i) == 32u8 { i += 1u64 }
+    i
+}
+
+priv fn template_manifest_line_has_tab_indent(line: str) -> bool {
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 32u8 { i += 1u64 } else { return b == 9u8 }
+    }
+    false
+}
+
+/// Quote-aware YAML comment start search from `start` to end of line.
+priv fn template_manifest_yaml_comment_start(line: str, start: u64) -> Option<u64> {
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let i = start
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39u8 {
+                if i + 1u64 < line.len() && line.byte(i + 1u64) == 39u8 {
+                    i += 1u64
+                } else {
+                    in_single = false
+                }
+            }
+        } else if b == 34u8 {
+            in_double = true
+        } else if b == 39u8 {
+            in_single = true
+        } else if b == 35u8 && (i == 0u64 || line.byte(i - 1u64) == 32u8 || line.byte(i - 1u64) == 9u8) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn template_manifest_find_colon(line: str, start: u64) -> Option<u64> {
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let i = start
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39u8 {
+                if i + 1u64 < line.len() && line.byte(i + 1u64) == 39u8 {
+                    i += 1u64
+                } else {
+                    in_single = false
+                }
+            }
+        } else if b == 34u8 {
+            in_double = true
+        } else if b == 39u8 {
+            in_single = true
+        } else if b == 58u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parse a single YAML scalar (plain, single-quoted, or double-quoted) on one line.
+/// Returns None for unsupported flow collections, block scalars, anchors, or malformed quotes.
+priv fn template_manifest_yaml_parse_scalar(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Some("") }
+    let first = trimmed.byte(0u64)
+    if first == 91u8 || first == 123u8 || first == 124u8 || first == 62u8
+        || first == 38u8 || first == 42u8 || first == 33u8 || first == 37u8
+        || first == 64u8 || first == 96u8 {
+        return .None
+    }
+    if first == 34u8 {
+        let out = std.bytes.Bytes.with_capacity(trimmed.len())
+        let i = 1u64
+        let closed = false
+        let close_at = 0u64
+        while i < trimmed.len() {
+            let b = trimmed.byte(i)
+            if b == 92u8 {
+                if i + 1u64 >= trimmed.len() { return .None }
+                let next = trimmed.byte(i + 1u64)
+                if next == 110u8 {
+                    out.push_byte(10u8)
+                } else if next == 114u8 {
+                    out.push_byte(13u8)
+                } else if next == 116u8 {
+                    out.push_byte(9u8)
+                } else if next == 34u8 {
+                    out.push_byte(34u8)
+                } else if next == 92u8 {
+                    out.push_byte(92u8)
+                } else if next == 117u8 {
+                    if i + 5u64 >= trimmed.len() { return .None }
+                    let cp = template_manifest_hex4(trimmed, i + 2u64)
+                    if cp is .None { return .None }
+                    let code = cp ?? 0u64
+                    if code <= 127u64 {
+                        out.push_byte(code.to_u8())
+                    } else {
+                        // Keep non-ASCII escapes as literal backslash-u form rejected as malformed.
+                        return .None
+                    }
+                    i += 4u64
+                } else {
+                    out.push_byte(next)
+                }
+                i += 2u64
+                continue
+            }
+            if b == 34u8 {
+                closed = true
+                close_at = i
+                break
+            }
+            out.push_byte(b)
+            i += 1u64
+        }
+        if !closed { return .None }
+        let tail = trimmed[close_at + 1u64..trimmed.len()].trim()
+        if !tail.is_empty() && !tail.starts_with("#") { return .None }
+        return .Some(out.to_str() ?? "")
+    }
+    if first == 39u8 {
+        let out = std.bytes.Bytes.with_capacity(trimmed.len())
+        let i = 1u64
+        let closed = false
+        let close_at = 0u64
+        while i < trimmed.len() {
+            let b = trimmed.byte(i)
+            if b == 39u8 {
+                if i + 1u64 < trimmed.len() && trimmed.byte(i + 1u64) == 39u8 {
+                    out.push_byte(39u8)
+                    i += 2u64
+                    continue
+                }
+                closed = true
+                close_at = i
+                break
+            }
+            out.push_byte(b)
+            i += 1u64
+        }
+        if !closed { return .None }
+        let tail = trimmed[close_at + 1u64..trimmed.len()].trim()
+        if !tail.is_empty() && !tail.starts_with("#") { return .None }
+        return .Some(out.to_str() ?? "")
+    }
+    let comment_opt = template_manifest_yaml_comment_start(trimmed, 0u64)
+    let plain = if comment_opt is .Some(pos) {
+        trimmed[0u64..pos].trim().clone()
+    } else {
+        trimmed.clone()
+    }
+    if plain.is_empty() { return .Some("") }
+    if plain.starts_with("- ") || plain == "-" { return .None }
+    .Some(plain)
+}
+
+priv fn template_manifest_hex4(text: str, start: u64) -> Option<u64> {
+    if start + 4u64 > text.len() { return .None }
+    let value = 0u64
+    for i in 0..4u64 {
+        let b = text.byte(start + i)
+        let digit = if b >= 48u8 && b <= 57u8 {
+            b.to_u64() - 48u64
+        } else if b >= 65u8 && b <= 70u8 {
+            b.to_u64() - 55u64
+        } else if b >= 97u8 && b <= 102u8 {
+            b.to_u64() - 87u64
+        } else {
+            return .None
+        }
+        value = value * 16u64 + digit
+    }
+    .Some(value)
+}
+
+priv fn template_manifest_yaml_plain_safe(value: str) -> bool {
+    if value.is_empty() || value.trim() != value { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    let first = value.byte(0u64)
+    if first == 45u8 || first == 63u8 || first == 58u8 || first == 44u8
+        || first == 91u8 || first == 93u8 || first == 123u8 || first == 125u8
+        || first == 35u8 || first == 38u8 || first == 42u8 || first == 33u8
+        || first == 124u8 || first == 62u8 || first == 39u8 || first == 34u8
+        || first == 37u8 || first == 64u8 || first == 96u8 || first == 46u8
+        || (first >= 48u8 && first <= 57u8) {
+        return false
+    }
+    if value.contains(": ") || value.ends_with(":") || value.contains("# ")
+        || value.starts_with("#") || value.ends_with(":") {
+        return false
+    }
+    let lower = template_manifest_lower_ascii(value)
+    if lower == "true" || lower == "false" || lower == "yes" || lower == "no"
+        || lower == "on" || lower == "off" || lower == "null" || lower == "~" {
+        return false
+    }
+    true
+}
+
+priv fn template_manifest_yaml_format_scalar(value: str) -> str {
+    if template_manifest_yaml_plain_safe(value) { return value.clone() }
+    let out = std.bytes.Bytes.with_capacity(value.len() + 8u64)
+    out.push_byte(34u8)
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 || b == 127u8 {
+            out.push_str("\\u00")
+            out.push_byte(template_manifest_hex_digit(b / 16u8))
+            out.push_byte(template_manifest_hex_digit(b % 16u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+    out.to_str() ?? ""
+}
+
+priv fn template_manifest_yaml_update_line(line: str, colon: u64, formatted: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len() + formatted.len())
+    out.push_str(line[0u64..colon + 1u64])
+    out.push_byte(32u8)
+    out.push_str(formatted)
+    let comment_opt = template_manifest_yaml_comment_start(line, colon + 1u64)
+    if comment_opt is .Some(pos) {
+        out.push_byte(32u8)
+        out.push_str(line[pos..line.len()])
+    }
+    out.to_str() ?? ""
+}
+
+/// Losslessly plan one top-level scalar update in an ordinary data YAML file.
+/// Comments, unknown keys, ordering, quotes of untouched lines, and line endings stay intact.
+pub fn template_manifest_update_site_yml(
+    text: str,
+    edit: TemplateManifestSiteEdit,
+) -> TemplateManifestEditResult {
+    let path = edit.path
+    let key = edit.key
+    let value = edit.value
+    if !template_manifest_valid_yaml_key(key) {
+        return .Fallback {
+            reason: .SettingsTargetMalformed { path: path.clone(), key: key.clone() },
+            text: text.clone(),
+        }
+    }
+    let spans = template_manifest_scan_line_spans(text)
+    let target_index: Option<u64> = .None
+    let duplicate = false
+    let index = 0u64
+    for line in spans {
+        let raw = line.text
+        let trimmed = raw.trim()
+        if template_manifest_line_has_tab_indent(raw) {
+            return .Fallback {
+                reason: .SettingsTargetMalformed { path: path.clone(), key: key.clone() },
+                text: text.clone(),
+            }
+        }
+        let indent = template_manifest_leading_spaces(raw)
+        if indent > 0u64 || trimmed.is_empty() || trimmed.starts_with("#") {
+            index += 1u64
+            continue
+        }
+        if trimmed == "---" || trimmed == "..." {
+            index += 1u64
+            continue
+        }
+        let colon_opt = template_manifest_find_colon(raw, 0u64)
+        if colon_opt is .None {
+            return .Fallback {
+                reason: .SettingsTargetMalformed { path: path.clone(), key: key.clone() },
+                text: text.clone(),
+            }
+        }
+        let colon = colon_opt ?? 0u64
+        let line_key = raw[0u64..colon].trim()
+        if line_key == key {
+            if target_index is .Some { duplicate = true }
+            target_index = .Some(index)
+        }
+        index += 1u64
+    }
+    if duplicate {
+        return .Fallback {
+            reason: .SettingsDuplicateKey { path: path.clone(), key: key.clone() },
+            text: text.clone(),
+        }
+    }
+    if target_index is .Some(target) {
+        let line = spans[target]
+        let colon = template_manifest_find_colon(line.text, 0u64) ?? 0u64
+        let raw_value = line.text[colon + 1u64..line.text.len()]
+        let comment_opt = template_manifest_yaml_comment_start(line.text, colon + 1u64)
+        let value_part = if comment_opt is .Some(pos) {
+            line.text[colon + 1u64..pos].trim().clone()
+        } else {
+            raw_value.trim().clone()
+        }
+        if value_part.starts_with("|") || value_part.starts_with(">")
+            || value_part.starts_with("[") || value_part.starts_with("{") {
+            return .Fallback {
+                reason: .SettingsTargetUnsupported { path: path.clone(), key: key.clone() },
+                text: text.clone(),
+            }
+        }
+        if value_part.is_empty() {
+            // An empty scalar followed by indented lines is a nested block, not a scalar field.
+            let next = target + 1u64
+            while next < spans.len() {
+                let next_line = spans[next].text
+                let next_trimmed = next_line.trim()
+                if next_trimmed.is_empty() || next_trimmed.starts_with("#") {
+                    next += 1u64
+                    continue
+                }
+                if template_manifest_leading_spaces(next_line) > 0u64
+                    || template_manifest_line_has_tab_indent(next_line) {
+                    return .Fallback {
+                        reason: .SettingsTargetUnsupported { path: path.clone(), key: key.clone() },
+                        text: text.clone(),
+                    }
+                }
+                break
+            }
+        }
+        let old_opt = template_manifest_yaml_parse_scalar(value_part)
+        if old_opt is .None {
+            return .Fallback {
+                reason: .SettingsTargetUnsupported { path: path.clone(), key: key.clone() },
+                text: text.clone(),
+            }
+        }
+        if old_opt is .Some(old) && old == value {
+            return .Updated { text: text.clone(), changed: false }
+        }
+        let formatted = template_manifest_yaml_format_scalar(value)
+        let new_line = template_manifest_yaml_update_line(line.text, colon, formatted)
+        let new_text = template_manifest_replace_range(text, line.start, line.content_end, new_line)
+        return .Updated { text: new_text, changed: true }
+    }
+    let eol = template_manifest_detect_eol(text)
+    let formatted = template_manifest_yaml_format_scalar(value)
+    let out = std.bytes.Bytes.with_capacity(text.len() + key.len() + formatted.len() + 8u64)
+    out.push_str(text)
+    if !text.is_empty() && !text.ends_with("\n") && !text.ends_with("\r") {
+        out.push_str(eol)
+    }
+    out.push_str(key)
+    out.push_str(": ")
+    out.push_str(formatted)
+    out.push_str(eol)
+    .Updated { text: out.to_str() ?? "", changed: true }
+}
+
+/// Plan a CSS custom property edit. Comments, rules, other declarations, and
+/// line endings stay intact; `update_all_scopes` replaces every declaration
+/// (for example light and dark `:root` blocks) instead of the first only.
+pub fn template_manifest_update_css_token(
+    css_text: str,
+    edit: TemplateManifestCssEdit,
+) -> TemplateManifestEditResult {
+    let path = edit.path
+    let token = edit.token
+    let value = edit.value
+    let update_all_scopes = edit.update_all_scopes
+    if !template_manifest_valid_css_token(token) {
+        return .Fallback {
+            reason: .CssValueInvalid { token: token.clone(), value: value.clone() },
+            text: css_text.clone(),
+        }
+    }
+    let trimmed = value.trim()
+    if trimmed.is_empty() || trimmed != value || template_manifest_css_value_forbidden(value) {
+        return .Fallback {
+            reason: .CssValueInvalid { token: token.clone(), value: value.clone() },
+            text: css_text.clone(),
+        }
+    }
+    let lines = template_manifest_scan_line_text(css_text)
+    let out = std.bytes.Bytes.with_capacity(css_text.len() + value.len() + 16u64)
+    let in_comment = false
+    let remaining = if update_all_scopes { std.u64.MAX } else { 1u64 }
+    let replaced_total = 0u64
+    for line in lines {
+        let (new_line, next_comment, count) = template_manifest_css_line_replace(line.text, in_comment, token, trimmed, remaining)
+        in_comment = next_comment
+        replaced_total += count
+        if remaining != std.u64.MAX {
+            if count >= remaining { remaining = 0u64 } else { remaining -= count }
+        }
+        out.push_str(new_line)
+        out.push_str(line.eol)
+    }
+    if replaced_total == 0u64 {
+        return .Fallback {
+            reason: .CssTokenNotFound { path: path.clone(), token: token.clone() },
+            text: css_text.clone(),
+        }
+    }
+    let new_text = out.to_str() ?? ""
+    .Updated { text: new_text.clone(), changed: new_text != css_text }
+}
+
+priv fn template_manifest_css_line_replace(
+    line: str,
+    initial_in_comment: bool,
+    token: str,
+    value: str,
+    limit: u64,
+) -> (str, bool, u64) {
+    let out = std.bytes.Bytes.with_capacity(line.len() + value.len() + 8u64)
+    let in_comment = initial_in_comment
+    let replaced = 0u64
+    let i = 0u64
+    let copied_to = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_comment {
+            if b == 42u8 && i + 1u64 < line.len() && line.byte(i + 1u64) == 47u8 {
+                in_comment = false
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if b == 47u8 && i + 1u64 < line.len() && line.byte(i + 1u64) == 42u8 {
+            in_comment = true
+            i += 2u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            let quote = b
+            i += 1u64
+            while i < line.len() {
+                let qb = line.byte(i)
+                if qb == 92u8 && quote == 34u8 && i + 1u64 < line.len() {
+                    i += 2u64
+                    continue
+                }
+                if qb == quote { i += 1u64; break }
+                i += 1u64
+            }
+            continue
+        }
+        let can_replace = limit > 0u64 && replaced < limit
+        if can_replace && b == 45u8 && i + token.len() <= line.len() {
+            let candidate = line[i..i + token.len()]
+            if candidate == token {
+                let prev_ok = i == 0u64 || !template_manifest_css_ident_byte(line.byte(i - 1u64))
+                let after = i + token.len()
+                let colon = after
+                while colon < line.len() && (line.byte(colon) == 32u8 || line.byte(colon) == 9u8) {
+                    colon += 1u64
+                }
+                let next_ok = colon < line.len() && line.byte(colon) == 58u8
+                if prev_ok && next_ok {
+                    let value_start = template_manifest_css_skip_spaces(line, colon + 1u64)
+                    let value_end = template_manifest_css_value_end(line, value_start)
+                    out.push_str(line[copied_to..value_start])
+                    out.push_str(value)
+                    copied_to = value_end
+                    i = value_end
+                    replaced += 1u64
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    out.push_str(line[copied_to..line.len()])
+    (out.to_str() ?? "", in_comment, replaced)
+}
+
+priv fn template_manifest_css_ident_byte(b: u8) -> bool {
+    template_manifest_ascii_letter(b) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+}
+
+priv fn template_manifest_css_skip_spaces(line: str, start: u64) -> u64 {
+    let i = start
+    while i < line.len() && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
+    i
+}
+
+priv fn template_manifest_css_value_end(line: str, start: u64) -> u64 {
+    let i = start
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_double = false
+            }
+            i += 1u64
+            continue
+        }
+        if in_single {
+            if b == 92u8 && i + 1u64 < line.len() {
+                i += 2u64
+                continue
+            }
+            if b == 39u8 { in_single = false }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 {
+            in_double = true
+            i += 1u64
+            continue
+        }
+        if b == 39u8 {
+            in_single = true
+            i += 1u64
+            continue
+        }
+        if b == 47u8 && i + 1u64 < line.len() && line.byte(i + 1u64) == 42u8 {
+            break
+        }
+        if b == 59u8 || b == 125u8 { break }
+        i += 1u64
+    }
+    // Trim trailing whitespace from the replaced span while preserving it in the suffix.
+    let end = i
+    while end > start && (line.byte(end - 1u64) == 32u8 || line.byte(end - 1u64) == 9u8) {
+        end -= 1u64
+    }
+    end
+}
+
+
+// ---------------------------------------------------------------------------
+// Navigation YAML planning
+// ---------------------------------------------------------------------------
+
+priv struct TemplateManifestNavRawBlock {
+    pub pre: Vec<TemplateManifestLineText>
+    pub lines: Vec<TemplateManifestLineText>
+}
+
+priv struct TemplateManifestNavBlock {
+    pub pre: Vec<TemplateManifestLineText>
+    pub lines: Vec<TemplateManifestLineText>
+    pub label: str
+    pub url: str
+    pub base_indent: u64
+    pub label_line: Option<u64>
+    pub url_line: Option<u64>
+}
+
+priv struct TemplateManifestNavParsed {
+    pub prefix: Vec<TemplateManifestLineText>
+    pub entries: Vec<TemplateManifestNavBlock>
+    pub suffix: Vec<TemplateManifestLineText>
+}
+
+priv fn template_manifest_spaces(count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count)
+    for i in 0..count { out.push_byte(32u8) }
+    out.to_str() ?? ""
+}
+
+priv fn template_manifest_parse_nav_lines(
+    lines: Vec<TemplateManifestLineText>,
+    nav: TemplateManifestNavSchema,
+) -> Option<TemplateManifestNavParsed> {
+    let pending: Vec<TemplateManifestLineText> = []
+    let prefix: Vec<TemplateManifestLineText> = []
+    let raw_blocks: Vec<TemplateManifestNavRawBlock> = []
+    let active = false
+    let current_pre: Vec<TemplateManifestLineText> = []
+    let current_lines: Vec<TemplateManifestLineText> = []
+
+    for line in lines {
+        let raw = line.text
+        if template_manifest_line_has_tab_indent(raw) { return .None }
+        let trimmed = raw.trim()
+        let indent = template_manifest_leading_spaces(raw)
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            if active && indent > 0u64 {
+                current_lines.push(line.clone())
+            } else {
+                if active {
+                    raw_blocks.push(TemplateManifestNavRawBlock {
+                        pre: std.mem.take(mut current_pre),
+                        lines: std.mem.take(mut current_lines),
+                    })
+                    active = false
+                }
+                pending.push(line.clone())
+            }
+            continue
+        }
+        if indent == 0u64 {
+            if !trimmed.starts_with("-") { return .None }
+            if trimmed.len() > 1u64 {
+                let second = trimmed.byte(1u64)
+                if second != 32u8 && second != 9u8 { return .None }
+            }
+            if active {
+                raw_blocks.push(TemplateManifestNavRawBlock {
+                    pre: std.mem.take(mut current_pre),
+                    lines: std.mem.take(mut current_lines),
+                })
+                active = false
+            }
+            if raw_blocks.is_empty() {
+                for p in pending { prefix.push(p.clone()) }
+            } else {
+                for p in pending { current_pre.push(p.clone()) }
+            }
+            pending.clear()
+            current_lines.push(line.clone())
+            active = true
+        } else {
+            if !active { return .None }
+            current_lines.push(line.clone())
+        }
+    }
+    if active {
+        raw_blocks.push(TemplateManifestNavRawBlock {
+            pre: std.mem.take(mut current_pre),
+            lines: std.mem.take(mut current_lines),
+        })
+    }
+    let suffix: Vec<TemplateManifestLineText> = []
+    if raw_blocks.is_empty() {
+        for p in pending { prefix.push(p.clone()) }
+    } else {
+        for p in pending { suffix.push(p.clone()) }
+    }
+
+    let entries: Vec<TemplateManifestNavBlock> = []
+    for block in raw_blocks {
+        let parsed_opt = template_manifest_parse_nav_block(block, nav)
+        if parsed_opt is .None { return .None }
+        let parsed = parsed_opt ?? TemplateManifestNavBlock {
+            pre: [],
+            lines: [],
+            label: "",
+            url: "",
+            base_indent: 2u64,
+            label_line: .None,
+            url_line: .None,
+        }
+        entries.push(parsed)
+    }
+    .Some(TemplateManifestNavParsed { prefix, entries, suffix })
+}
+
+priv fn template_manifest_parse_nav_block(
+    block: TemplateManifestNavRawBlock,
+    nav: TemplateManifestNavSchema,
+) -> Option<TemplateManifestNavBlock> {
+    if block.lines.is_empty() { return .None }
+    let header = block.lines[0u64].text
+    if !header.starts_with("-") { return .None }
+    let content_start = template_manifest_after_dash(header)
+    let header_has_field = content_start < header.len() && header.byte(content_start) != 35u8
+    let base_indent = if header_has_field {
+        content_start
+    } else {
+        let found: u64 = 2u64
+        let scanned = false
+        let scan_index = 1u64
+        while scan_index < block.lines.len() {
+            let line = block.lines[scan_index].text
+            let trimmed = line.trim()
+            if trimmed.is_empty() || trimmed.starts_with("#") {
+                scan_index += 1u64
+                continue
+            }
+            found = template_manifest_leading_spaces(line)
+            scanned = true
+            break
+        }
+        if !scanned { 2u64 } else { found }
+    }
+
+    let label_line: Option<u64> = .None
+    let url_line: Option<u64> = .None
+    let label = ""
+    let url = ""
+    let last_target_field = false
+    let li = 0u64
+    while li < block.lines.len() {
+        let line = block.lines[li].text
+        let trimmed = line.trim()
+        let indent = template_manifest_leading_spaces(line)
+        if li == 0u64 {
+            if !header_has_field {
+                last_target_field = false
+                li += 1u64
+                continue
+            }
+        } else {
+            if trimmed.is_empty() || trimmed.starts_with("#") {
+                li += 1u64
+                continue
+            }
+            if indent < base_indent { return .None }
+            if indent > base_indent {
+                if last_target_field { return .None }
+                li += 1u64
+                continue
+            }
+        }
+        let text_from = if li == 0u64 { content_start } else { indent }
+        let colon_opt = template_manifest_find_colon(line, text_from)
+        if colon_opt is .None { return .None }
+        let colon = colon_opt ?? 0u64
+        let field_key = line[text_from..colon].trim()
+        if field_key.is_empty() { return .None }
+        let value_opt = template_manifest_yaml_parse_scalar(line[colon + 1u64..line.len()])
+        if value_opt is .None { return .None }
+        let value = value_opt ?? ""
+        if field_key == nav.label_key {
+            if label_line is .Some { return .None }
+            label_line = .Some(li)
+            label = value
+            last_target_field = true
+        } else if field_key == nav.url_key {
+            if url_line is .Some { return .None }
+            url_line = .Some(li)
+            url = value
+            last_target_field = true
+        } else {
+            last_target_field = false
+        }
+        li += 1u64
+    }
+    .Some(TemplateManifestNavBlock {
+        pre: block.pre.clone(),
+        lines: block.lines.clone(),
+        label,
+        url,
+        base_indent,
+        label_line,
+        url_line,
+    })
+}
+
+priv fn template_manifest_after_dash(line: str) -> u64 {
+    if !line.starts_with("-") { return 0u64 }
+    let i = 1u64
+    while i < line.len() && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
+    i
+}
+
+priv fn template_manifest_insert_nav_line(
+    move lines: Vec<TemplateManifestLineText>,
+    at: u64,
+    text: str,
+    eol: str,
+) -> Vec<TemplateManifestLineText> {
+    let out: Vec<TemplateManifestLineText> = []
+    let index = 0u64
+    let inserted = false
+    for line in move lines {
+        if !inserted && index == at {
+            out.push(TemplateManifestLineText { text: text.clone(), eol: eol.clone() })
+            inserted = true
+        }
+        out.push(line)
+        index += 1u64
+    }
+    if !inserted {
+        out.push(TemplateManifestLineText { text: text.clone(), eol: eol.clone() })
+    }
+    out
+}
+
+/// Losslessly plan a navigation list update in an ordinary `_data/nav.yml`.
+/// Existing entries are matched by URL then label so per-entry comments and
+/// unknown keys move with their entry; untouched lines and file line endings stay intact.
+pub fn template_manifest_update_nav_yml(
+    text: str,
+    nav: TemplateManifestNavSchema,
+    entries: Vec<TemplateManifestNavEntry>,
+) -> TemplateManifestEditResult {
+    let schema_errors: Vec<TemplateManifestError> = []
+    if !template_manifest_valid_relative_path(nav.file) {
+        schema_errors.push(.InvalidRelativePath { path: nav.file.clone() })
+    }
+    if !template_manifest_valid_yaml_key(nav.label_key) {
+        schema_errors.push(.InvalidYamlKey { key: nav.label_key.clone() })
+    }
+    if !template_manifest_valid_yaml_key(nav.url_key) {
+        schema_errors.push(.InvalidYamlKey { key: nav.url_key.clone() })
+    }
+    if nav.label_key == nav.url_key {
+        schema_errors.push(.InvalidNavSchema { detail: "label and url keys must differ" })
+    }
+    let entry_errors = template_manifest_validate_nav_entries(entries)
+    for err in entry_errors { schema_errors.push(err.clone()) }
+    if !schema_errors.is_empty() {
+        return .Fallback {
+            reason: .InvalidValue { errors: schema_errors },
+            text: text.clone(),
+        }
+    }
+
+    let lines = template_manifest_scan_line_text(text)
+    let parsed_opt = template_manifest_parse_nav_lines(lines, nav)
+    if parsed_opt is .None {
+        return .Fallback {
+            reason: .NavFormatUnsupported { path: nav.file.clone() },
+            text: text.clone(),
+        }
+    }
+    let parsed = parsed_opt ?? TemplateManifestNavParsed { prefix: [], entries: [], suffix: [] }
+    let file_eol = template_manifest_detect_eol(text)
+    let final_lines: Vec<TemplateManifestLineText> = []
+    for line in parsed.prefix { final_lines.push(line.clone()) }
+
+    let used: Vec<bool> = []
+    for i in 0..parsed.entries.len() { used.push(false) }
+
+    for desired in entries {
+        let match_index: Option<u64> = .None
+        let i = 0u64
+        while i < parsed.entries.len() {
+            if !used[i] && parsed.entries[i].url == desired.url {
+                match_index = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+        if match_index is .None {
+            i = 0u64
+            while i < parsed.entries.len() {
+                if !used[i] && parsed.entries[i].label == desired.label {
+                    match_index = .Some(i)
+                    break
+                }
+                i += 1u64
+            }
+        }
+        if match_index is .Some(matched) {
+            used[matched] = true
+            let source = parsed.entries[matched].clone()
+            for pre in source.pre { final_lines.push(pre.clone()) }
+
+            let label_formatted = template_manifest_yaml_format_scalar(desired.label)
+            let url_formatted = template_manifest_yaml_format_scalar(desired.url)
+            let updated: Vec<TemplateManifestLineText> = []
+            let li = 0u64
+            for line in source.lines {
+                let is_label = source.label_line is .Some(lpos) && lpos == li
+                let is_url = source.url_line is .Some(upos) && upos == li
+                let text_out = if is_label && source.label != desired.label {
+                    let colon = template_manifest_find_colon(line.text, 0u64) ?? 0u64
+                    template_manifest_yaml_update_line(line.text, colon, label_formatted)
+                } else if is_url && source.url != desired.url {
+                    let colon = template_manifest_find_colon(line.text, 0u64) ?? 0u64
+                    template_manifest_yaml_update_line(line.text, colon, url_formatted)
+                } else {
+                    line.text.clone()
+                }
+                updated.push(TemplateManifestLineText { text: text_out, eol: line.eol.clone() })
+                li += 1u64
+            }
+
+            let mut_label_line = source.label_line
+            let mut_url_line = source.url_line
+            if source.label_line is .None {
+                let label_text = "${template_manifest_spaces(source.base_indent)}${nav.label_key}: ${label_formatted}"
+                updated = template_manifest_insert_nav_line(move updated, 1u64, label_text, file_eol)
+                mut_label_line = .Some(1u64)
+                if mut_url_line is .Some(old) { mut_url_line = .Some(old + 1u64) }
+            }
+            if mut_url_line is .None {
+                let insert_at = if mut_label_line is .Some(lpos) { lpos + 1u64 } else { 1u64 }
+                let url_text = "${template_manifest_spaces(source.base_indent)}${nav.url_key}: ${url_formatted}"
+                updated = template_manifest_insert_nav_line(move updated, insert_at, url_text, file_eol)
+            }
+            for line in updated { final_lines.push(line.clone()) }
+        } else {
+            let header = TemplateManifestLineText {
+                text: "- ${nav.label_key}: ${template_manifest_yaml_format_scalar(desired.label)}",
+                eol: file_eol.clone(),
+            }
+            let continuation = TemplateManifestLineText {
+                text: "  ${nav.url_key}: ${template_manifest_yaml_format_scalar(desired.url)}",
+                eol: file_eol.clone(),
+            }
+            final_lines.push(header)
+            final_lines.push(continuation)
+        }
+    }
+    for line in parsed.suffix { final_lines.push(line.clone()) }
+
+    let out = std.bytes.Bytes.with_capacity(text.len() + 64u64)
+    let total = final_lines.len()
+    let index = 0u64
+    for line in final_lines {
+        out.push_str(line.text)
+        if index + 1u64 < total && line.eol.is_empty() {
+            out.push_str(file_eol)
+        } else {
+            out.push_str(line.eol)
+        }
+        index += 1u64
+    }
+    let new_text = out.to_str() ?? ""
+    .Updated { text: new_text.clone(), changed: new_text != text }
+}
+
+
+// ---------------------------------------------------------------------------
+// Manifest-driven settings planning
+// ---------------------------------------------------------------------------
+
+priv fn template_manifest_fallback_setting() -> TemplateManifestSetting {
+    TemplateManifestSetting {
+        id: "",
+        label: "",
+        kind: .Text,
+        target: TemplateManifestSettingTarget {
+            kind: .SiteData,
+            file: "",
+            key: "",
+            update_all_scopes: true,
+        },
+        default_value: "",
+        required: false,
+        help: "",
+    }
+}
+
+priv fn template_manifest_original_file_plans(files: Vec<TemplateManifestSourceFile>) -> Vec<TemplateManifestFilePlan> {
+    let plans: Vec<TemplateManifestFilePlan> = []
+    for file in files {
+        plans.push(TemplateManifestFilePlan {
+            relative_path: file.relative_path.clone(),
+            original_text: file.text.clone(),
+            planned_text: file.text.clone(),
+            changed: false,
+        })
+    }
+    plans
+}
+
+/// Plan setting edits from the manifest across data YAML and CSS files.
+/// All planned file changes are pure; any invalid value, missing target, or
+/// unsafe source shape returns a fallback carrying the unchanged files.
+pub fn template_manifest_plan_settings(
+    manifest: TemplateManifest,
+    files: Vec<TemplateManifestSourceFile>,
+    values: Vec<TemplateManifestSettingValue>,
+) -> TemplateManifestSettingsPlan {
+    let manifest_errors = template_manifest_validate(manifest)
+    if !manifest_errors.is_empty() {
+        return .Fallback {
+            reason: .InvalidManifest { errors: manifest_errors },
+            files: template_manifest_original_file_plans(files),
+        }
+    }
+
+    let value_errors: Vec<TemplateManifestError> = []
+    for value in values {
+        let setting_opt = template_manifest_setting_by_id(manifest, value.id)
+        if setting_opt is .None {
+            value_errors.push(.UnknownSetting { id: value.id.clone() })
+            continue
+        }
+        let setting = setting_opt ?? template_manifest_fallback_setting()
+        let invalid = template_manifest_validate_setting_value(setting, value.value)
+        if invalid is .Some(err) { value_errors.push(err) }
+    }
+    if !value_errors.is_empty() {
+        return .Fallback {
+            reason: .InvalidValue { errors: value_errors },
+            files: template_manifest_original_file_plans(files),
+        }
+    }
+
+    let paths: Vec<str> = []
+    let originals: Vec<str> = []
+    let texts: Vec<str> = []
+    for file in files {
+        paths.push(file.relative_path.clone())
+        originals.push(file.text.clone())
+        texts.push(file.text.clone())
+    }
+
+    for value in values {
+        let setting_opt = template_manifest_setting_by_id(manifest, value.id)
+        if setting_opt is .None {
+            return .Fallback {
+                reason: .UnknownSetting { id: value.id.clone() },
+                files: template_manifest_original_file_plans(files),
+            }
+        }
+        let setting = setting_opt ?? template_manifest_fallback_setting()
+        let target_key = template_manifest_path_key(setting.target.file)
+        let file_index_opt: Option<u64> = .None
+        for i in 0..paths.len() {
+            if template_manifest_path_key(paths[i]) == target_key {
+                file_index_opt = .Some(i)
+                break
+            }
+        }
+        if file_index_opt is .None {
+            return .Fallback {
+                reason: .SettingsMissingFile { path: setting.target.file.clone() },
+                files: template_manifest_original_file_plans(files),
+            }
+        }
+        let file_index = file_index_opt ?? 0u64
+        let edit = if setting.target.kind == .CssToken {
+            template_manifest_update_css_token(
+                texts[file_index],
+                TemplateManifestCssEdit {
+                    path: setting.target.file.clone(),
+                    token: setting.target.key.clone(),
+                    value: value.value.clone(),
+                    update_all_scopes: setting.target.update_all_scopes,
+                },
+            )
+        } else {
+            template_manifest_update_site_yml(
+                texts[file_index],
+                TemplateManifestSiteEdit {
+                    path: setting.target.file.clone(),
+                    key: setting.target.key.clone(),
+                    value: value.value.clone(),
+                },
+            )
+        }
+        match edit {
+            .Updated { text: next_text, changed: _ } => {
+                texts[file_index] = next_text
+            }
+            .Fallback { reason, text: _ } => {
+                return .Fallback {
+                    reason,
+                    files: template_manifest_original_file_plans(files),
+                }
+            }
+        }
+    }
+
+    let plans: Vec<TemplateManifestFilePlan> = []
+    for i in 0..paths.len() {
+        let planned = texts[i].clone()
+        let original = originals[i].clone()
+        let changed = planned != original
+        plans.push(TemplateManifestFilePlan {
+            relative_path: paths[i].clone(),
+            original_text: original,
+            planned_text: planned,
+            changed,
+        })
+    }
+    .Planned { files: plans }
+}
+
+
+// ---------------------------------------------------------------------------
+// Structured page section parsing, validation, and front matter serialization
+// ---------------------------------------------------------------------------
+
+priv struct TemplateManifestBlockLine {
+    pub indent: u64
+    pub content: str
+}
+
+priv fn template_manifest_fm_content_lines(
+    page_text: str,
+    fm: sitecrafter.editor.FrontMatter,
+) -> Vec<TemplateManifestLineSpan> {
+    let all = template_manifest_scan_line_spans(page_text)
+    let inside: Vec<TemplateManifestLineSpan> = []
+    for line in all {
+        if line.start >= fm.content.start && line.end <= fm.content.end {
+            inside.push(line.clone())
+        }
+    }
+    inside
+}
+
+priv fn template_manifest_sections_block_last(
+    fm_lines: Vec<TemplateManifestLineSpan>,
+    key_index: u64,
+) -> u64 {
+    let last = key_index
+    let j = key_index + 1u64
+    while j < fm_lines.len() {
+        let raw = fm_lines[j].text
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            j += 1u64
+            continue
+        }
+        let indent = template_manifest_leading_spaces(raw)
+        if trimmed.starts_with("#") && indent == 0u64 {
+            j += 1u64
+            continue
+        }
+        if indent == 0u64 { break }
+        last = j
+        j += 1u64
+    }
+    last
+}
+
+priv fn template_manifest_block_field(content: str) -> Option<(str, str)> {
+    let colon_opt = template_manifest_find_colon(content, 0u64)
+    if colon_opt is .None { return .None }
+    let colon = colon_opt ?? 0u64
+    let key = content[0u64..colon].trim()
+    if !template_manifest_valid_yaml_key(key) { return .None }
+    .Some((key.clone(), content[colon + 1u64..content.len()].trim().clone()))
+}
+
+priv fn template_manifest_parse_section_item(
+    item_lines: Vec<TemplateManifestBlockLine>,
+    field_indent: u64,
+    binding: TemplateManifestPageBinding,
+    manifest: TemplateManifest,
+) -> Option<TemplateManifestSectionValue> {
+    let type_value = ""
+    let type_found = false
+    let scan = 0u64
+    while scan < item_lines.len() {
+        let line = item_lines[scan]
+        if line.indent != field_indent {
+            if line.indent < field_indent { return .None }
+            scan += 1u64
+            continue
+        }
+        let pair_opt = template_manifest_block_field(line.content)
+        if pair_opt is .None { return .None }
+        let (key, raw_value) = pair_opt ?? ("", "")
+        if key == "type" {
+            if type_found { return .None }
+            let parsed = template_manifest_yaml_parse_scalar(raw_value)
+            if parsed is .None { return .None }
+            type_value = parsed ?? ""
+            type_found = true
+        }
+        scan += 1u64
+    }
+    if !type_found { return .None }
+    let schema_opt = template_manifest_section_by_id(manifest, type_value)
+    if schema_opt is .None { return .None }
+    let schema = schema_opt ?? TemplateManifestSectionSchema {
+        id: "",
+        label: "",
+        description: "",
+        fields: [],
+        repeaters: [],
+    }
+    if !binding.section_ids.is_empty() && !template_manifest_list_contains(binding.section_ids, schema.id) {
+        return .None
+    }
+
+    let fields: Vec<TemplateManifestFieldValue> = []
+    let lists: Vec<TemplateManifestListValue> = []
+    let seen: Vec<str> = []
+    let k = 0u64
+    while k < item_lines.len() {
+        let line = item_lines[k]
+        if line.indent != field_indent { return .None }
+        let pair_opt = template_manifest_block_field(line.content)
+        if pair_opt is .None { return .None }
+        let (key, raw_value) = pair_opt ?? ("", "")
+        if template_manifest_list_contains(seen, key) { return .None }
+        seen.push(key.clone())
+        let nested: Vec<TemplateManifestBlockLine> = []
+        let m = k + 1u64
+        while m < item_lines.len() && item_lines[m].indent > field_indent {
+            nested.push(item_lines[m].clone())
+            m += 1u64
+        }
+        if key == "type" {
+            if !nested.is_empty() { return .None }
+            let parsed = template_manifest_yaml_parse_scalar(raw_value)
+            if parsed is .None { return .None }
+            let value = parsed ?? ""
+            if value != type_value { return .None }
+        } else {
+            let field_opt = template_manifest_schema_field_by_id(schema, key)
+            let repeater_opt = template_manifest_repeater_by_id(schema, key)
+            if field_opt is .Some(field) {
+                if !nested.is_empty() { return .None }
+                let parsed = template_manifest_yaml_parse_scalar(raw_value)
+                if parsed is .None { return .None }
+                let value = parsed ?? ""
+                let _ = field
+                fields.push(TemplateManifestFieldValue { id: key.clone(), value })
+            } else if repeater_opt is .Some(repeater) {
+                let trimmed_raw = raw_value.trim()
+                let items_opt: Option<Vec<TemplateManifestItemValue>> = if !nested.is_empty() {
+                    template_manifest_parse_repeater_items(nested, repeater)
+                } else if trimmed_raw.is_empty() || trimmed_raw == "[]" {
+                    .Some(Vec.new<TemplateManifestItemValue>())
+                } else {
+                    .None
+                }
+                if items_opt is .None { return .None }
+                let items = items_opt ?? Vec.new<TemplateManifestItemValue>()
+                lists.push(TemplateManifestListValue { id: key.clone(), items })
+            } else {
+                return .None
+            }
+        }
+        k = m
+    }
+    .Some(TemplateManifestSectionValue {
+        schema_id: schema.id.clone(),
+        fields,
+        lists,
+    })
+}
+
+priv fn template_manifest_parse_repeater_items(
+    nested: Vec<TemplateManifestBlockLine>,
+    repeater: TemplateManifestSectionRepeater,
+) -> Option<Vec<TemplateManifestItemValue>> {
+    if nested.is_empty() { return .Some(Vec.new<TemplateManifestItemValue>()) }
+    let item_indent = nested[0u64].indent
+    let items: Vec<TemplateManifestItemValue> = []
+    let i = 0u64
+    while i < nested.len() {
+        let line = nested[i]
+        if line.indent != item_indent { return .None }
+        if !line.content.starts_with("-") { return .None }
+        if line.content.len() > 1u64 {
+            let second = line.content.byte(1u64)
+            if second != 32u8 && second != 9u8 { return .None }
+        }
+        let j = i + 1u64
+        while j < nested.len() && nested[j].indent > item_indent { j += 1u64 }
+        if j < nested.len() && nested[j].indent != item_indent { return .None }
+
+        let dash_start = template_manifest_after_dash(line.content)
+        let header_rest = if dash_start < line.content.len() {
+            line.content[dash_start..line.content.len()].trim().clone()
+        } else {
+            ""
+        }
+        let item_lines: Vec<TemplateManifestBlockLine> = []
+        if header_rest == "{}" {
+            if j > i + 1u64 { return .None }
+            items.push(TemplateManifestItemValue { fields: [] })
+            i = j
+            continue
+        }
+        if !header_rest.is_empty() && !header_rest.starts_with("#") {
+            item_lines.push(TemplateManifestBlockLine {
+                indent: item_indent + dash_start,
+                content: header_rest,
+            })
+        }
+        let k = i + 1u64
+        while k < j {
+            item_lines.push(nested[k].clone())
+            k += 1u64
+        }
+        if item_lines.is_empty() {
+            items.push(TemplateManifestItemValue { fields: [] })
+            i = j
+            continue
+        }
+        let field_indent = item_lines[0u64].indent
+        if field_indent <= item_indent { return .None }
+        let fields: Vec<TemplateManifestFieldValue> = []
+        let seen: Vec<str> = []
+        let f = 0u64
+        while f < item_lines.len() {
+            let fline = item_lines[f]
+            if fline.indent != field_indent { return .None }
+            let pair_opt = template_manifest_block_field(fline.content)
+            if pair_opt is .None { return .None }
+            let (key, raw_value) = pair_opt ?? ("", "")
+            if template_manifest_list_contains(seen, key) { return .None }
+            seen.push(key.clone())
+            let field_opt = template_manifest_list_item_field(repeater, key)
+            if field_opt is .None { return .None }
+            let fm = f + 1u64
+            while fm < item_lines.len() && item_lines[fm].indent > field_indent {
+                return .None
+            }
+            let parsed = template_manifest_yaml_parse_scalar(raw_value)
+            if parsed is .None { return .None }
+            let value = parsed ?? ""
+            fields.push(TemplateManifestFieldValue { id: key.clone(), value })
+            f += 1u64
+        }
+        items.push(TemplateManifestItemValue { fields })
+        i = j
+    }
+    .Some(items)
+}
+
+priv fn template_manifest_parse_sections_block(
+    block_lines: Vec<TemplateManifestLineSpan>,
+    binding: TemplateManifestPageBinding,
+    manifest: TemplateManifest,
+) -> Option<Vec<TemplateManifestSectionValue>> {
+    let lines: Vec<TemplateManifestBlockLine> = []
+    for span in block_lines {
+        let raw = span.text
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { continue }
+        let indent = template_manifest_leading_spaces(raw)
+        lines.push(TemplateManifestBlockLine { indent, content: trimmed.clone() })
+    }
+    if lines.is_empty() { return .None }
+    let item_indent = lines[0u64].indent
+    if item_indent == 0u64 { return .None }
+    let sections: Vec<TemplateManifestSectionValue> = []
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        if line.indent != item_indent { return .None }
+        if !line.content.starts_with("-") { return .None }
+        if line.content.len() > 1u64 {
+            let second = line.content.byte(1u64)
+            if second != 32u8 && second != 9u8 { return .None }
+        }
+        let j = i + 1u64
+        while j < lines.len() && lines[j].indent > item_indent { j += 1u64 }
+        if j < lines.len() && lines[j].indent != item_indent { return .None }
+
+        let dash_start = template_manifest_after_dash(line.content)
+        let header_rest = if dash_start < line.content.len() {
+            line.content[dash_start..line.content.len()].trim().clone()
+        } else {
+            ""
+        }
+        let item_lines: Vec<TemplateManifestBlockLine> = []
+        if !header_rest.is_empty() && !header_rest.starts_with("#") {
+            item_lines.push(TemplateManifestBlockLine {
+                indent: item_indent + dash_start,
+                content: header_rest,
+            })
+        }
+        let k = i + 1u64
+        while k < j {
+            item_lines.push(lines[k].clone())
+            k += 1u64
+        }
+        if item_lines.is_empty() { return .None }
+        let field_indent = item_lines[0u64].indent
+        if field_indent <= item_indent { return .None }
+        let section_opt = template_manifest_parse_section_item(item_lines, field_indent, binding, manifest)
+        if section_opt is .None { return .None }
+        let section = section_opt ?? TemplateManifestSectionValue {
+            schema_id: "",
+            fields: [],
+            lists: [],
+        }
+        sections.push(section)
+        i = j
+    }
+    .Some(sections)
+}
+
+/// Read structured sections from one page without mutating it.
+/// Custom, malformed, commented, or schema-incompatible section data returns CodeOnly.
+pub fn template_manifest_read_page_sections(
+    page_text: str,
+    page_path: str,
+    manifest: TemplateManifest,
+) -> TemplateManifestPageRead {
+    let manifest_errors = template_manifest_validate(manifest)
+    if !manifest_errors.is_empty() {
+        return .CodeOnly { reason: .InvalidManifest { errors: manifest_errors } }
+    }
+    let binding_opt = template_manifest_page_binding(manifest, page_path)
+    if binding_opt is .None {
+        return .CodeOnly { reason: .PageNotInManifest { page_path: page_path.clone() } }
+    }
+    let binding = binding_opt ?? TemplateManifestPageBinding {
+        page_path: "",
+        layout: "",
+        section_slot: "sections",
+        section_ids: [],
+    }
+    let fm_opt = sitecrafter.editor.detect_front_matter(page_text)
+    if fm_opt is .None {
+        return .CodeOnly { reason: .PageFrontMatterUnsupported { page_path: page_path.clone() } }
+    }
+    let fm = fm_opt ?? sitecrafter.editor.FrontMatter {
+        kind: .Yaml,
+        span: sitecrafter.editor.Span.new(0u64, 0u64),
+        content: sitecrafter.editor.Span.new(0u64, 0u64),
+    }
+    if fm.kind != .Yaml {
+        return .CodeOnly { reason: .PageFrontMatterUnsupported { page_path: page_path.clone() } }
+    }
+    let fm_lines = template_manifest_fm_content_lines(page_text, fm)
+    let layout_value = ""
+    let layout_count = 0u64
+    let slot_count = 0u64
+    let slot_index = 0u64
+    let slot_colon = 0u64
+    let index = 0u64
+    for line in fm_lines {
+        let raw = line.text
+        if template_manifest_line_has_tab_indent(raw) {
+            return .CodeOnly { reason: .PageFrontMatterUnsupported { page_path: page_path.clone() } }
+        }
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            index += 1u64
+            continue
+        }
+        let indent = template_manifest_leading_spaces(raw)
+        if indent > 0u64 {
+            index += 1u64
+            continue
+        }
+        let colon_opt = template_manifest_find_colon(raw, 0u64)
+        if colon_opt is .None {
+            return .CodeOnly { reason: .PageFrontMatterUnsupported { page_path: page_path.clone() } }
+        }
+        let colon = colon_opt ?? 0u64
+        let key = raw[0u64..colon].trim()
+        if key == "layout" {
+            layout_count += 1u64
+            let comment_opt = template_manifest_yaml_comment_start(raw, colon + 1u64)
+            let value_part = if comment_opt is .Some(pos) {
+                raw[colon + 1u64..pos].trim().clone()
+            } else {
+                raw[colon + 1u64..raw.len()].trim().clone()
+            }
+            let parsed = template_manifest_yaml_parse_scalar(value_part)
+            if parsed is .None {
+                return .CodeOnly { reason: .PageFrontMatterUnsupported { page_path: page_path.clone() } }
+            }
+            layout_value = parsed ?? ""
+        } else if key == binding.section_slot {
+            slot_count += 1u64
+            slot_index = index
+            slot_colon = colon
+        }
+        index += 1u64
+    }
+    if layout_count > 1u64 || slot_count > 1u64 {
+        return .CodeOnly { reason: .PageSectionsUnrecognized { page_path: page_path.clone() } }
+    }
+    if layout_count == 0u64 || layout_value != binding.layout {
+        return .CodeOnly {
+            reason: .PageLayoutMismatch {
+                page_path: page_path.clone(),
+                expected: binding.layout.clone(),
+                found: layout_value.clone(),
+            },
+        }
+    }
+    if slot_count == 0u64 {
+        return .Structured {
+            sections: [],
+            has_sections_key: false,
+            section_slot: binding.section_slot.clone(),
+        }
+    }
+
+    let slot_line = fm_lines[slot_index]
+    let comment_opt = template_manifest_yaml_comment_start(slot_line.text, slot_colon + 1u64)
+    if comment_opt is .Some {
+        return .CodeOnly { reason: .PageSectionsComments { page_path: page_path.clone() } }
+    }
+    let slot_value = slot_line.text[slot_colon + 1u64..slot_line.text.len()].trim()
+    let block_last = template_manifest_sections_block_last(fm_lines, slot_index)
+    if slot_value == "[]" {
+        if block_last != slot_index {
+            return .CodeOnly { reason: .PageSectionsUnrecognized { page_path: page_path.clone() } }
+        }
+        return .Structured {
+            sections: [],
+            has_sections_key: true,
+            section_slot: binding.section_slot.clone(),
+        }
+    }
+    if !slot_value.is_empty() {
+        return .CodeOnly { reason: .PageSectionsUnrecognized { page_path: page_path.clone() } }
+    }
+    if block_last == slot_index {
+        return .CodeOnly { reason: .PageSectionsUnrecognized { page_path: page_path.clone() } }
+    }
+    let block_lines: Vec<TemplateManifestLineSpan> = []
+    let j = slot_index + 1u64
+    while j <= block_last {
+        let raw = fm_lines[j].text
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            if template_manifest_line_has_tab_indent(raw) {
+                return .CodeOnly { reason: .PageSectionsUnrecognized { page_path: page_path.clone() } }
+            }
+            if trimmed.starts_with("#") || template_manifest_yaml_comment_start(raw, 0u64) is .Some {
+                return .CodeOnly { reason: .PageSectionsComments { page_path: page_path.clone() } }
+            }
+        }
+        block_lines.push(fm_lines[j].clone())
+        j += 1u64
+    }
+    let parsed_sections = template_manifest_parse_sections_block(block_lines, binding, manifest)
+    if parsed_sections is .None {
+        return .CodeOnly { reason: .PageSectionsUnrecognized { page_path: page_path.clone() } }
+    }
+    let sections = parsed_sections ?? Vec.new<TemplateManifestSectionValue>()
+    let value_errors = template_manifest_validate_section_values(manifest, binding, sections)
+    if !value_errors.is_empty() {
+        return .CodeOnly {
+            reason: .PageSectionsInvalid {
+                page_path: page_path.clone(),
+                errors: value_errors,
+            },
+        }
+    }
+    .Structured {
+        sections,
+        has_sections_key: true,
+        section_slot: binding.section_slot.clone(),
+    }
+}
+
+
+priv fn template_manifest_effective_field_value(
+    values: Vec<TemplateManifestFieldValue>,
+    field: TemplateManifestSectionField,
+) -> Option<str> {
+    for value in values {
+        if value.id == field.id {
+            if !value.value.is_empty() { return .Some(value.value.clone()) }
+            if field.required && !field.default_value.is_empty() {
+                return .Some(field.default_value.clone())
+            }
+            return .None
+        }
+    }
+    if field.required && !field.default_value.is_empty() {
+        .Some(field.default_value.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn template_manifest_serialize_sections_block(
+    slot: str,
+    manifest: TemplateManifest,
+    sections: Vec<TemplateManifestSectionValue>,
+    eol: str,
+) -> str {
+    let lines: Vec<str> = []
+    if sections.is_empty() {
+        lines.push("${slot}: []")
+    } else {
+        lines.push("${slot}:")
+        for section in sections {
+            let schema_opt = template_manifest_section_by_id(manifest, section.schema_id)
+            if schema_opt is .Some(schema) {
+                lines.push("  - type: ${template_manifest_yaml_format_scalar(schema.id)}")
+                for field in schema.fields {
+                    let value_opt = template_manifest_effective_field_value(section.fields, field)
+                    if value_opt is .Some(value) {
+                        lines.push("    ${field.id}: ${template_manifest_yaml_format_scalar(value)}")
+                    }
+                }
+                for repeater in schema.repeaters {
+                    let items: Option<Vec<TemplateManifestItemValue>> = .None
+                    for list in section.lists {
+                        if list.id == repeater.id { items = .Some(list.items.clone()) }
+                    }
+                    if items is .Some(list_items) {
+                        if list_items.len() == 0u64 {
+                            lines.push("    ${repeater.id}: []")
+                        } else {
+                            lines.push("    ${repeater.id}:")
+                            for item in list_items {
+                                let first = true
+                                for field in repeater.item_fields {
+                                    let value_opt = template_manifest_effective_field_value(item.fields, field)
+                                    if value_opt is .Some(value) {
+                                        let formatted = template_manifest_yaml_format_scalar(value)
+                                        if first {
+                                            lines.push("      - ${field.id}: ${formatted}")
+                                            first = false
+                                        } else {
+                                            lines.push("        ${field.id}: ${formatted}")
+                                        }
+                                    }
+                                }
+                                if first {
+                                    lines.push("      - {}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(eol.len() * lines.len() + 64u64)
+    for line in lines {
+        out.push_str(line)
+        out.push_str(eol)
+    }
+    out.to_str() ?? ""
+}
+
+pub fn template_manifest_plan_page_sections(
+    page_text: str,
+    page_path: str,
+    manifest: TemplateManifest,
+    sections: Vec<TemplateManifestSectionValue>,
+) -> TemplateManifestEditResult {
+    let manifest_errors = template_manifest_validate(manifest)
+    if !manifest_errors.is_empty() {
+        return .Fallback {
+            reason: .InvalidManifest { errors: manifest_errors },
+            text: page_text.clone(),
+        }
+    }
+    let binding_opt = template_manifest_page_binding(manifest, page_path)
+    if binding_opt is .None {
+        return .Fallback {
+            reason: .PageNotInManifest { page_path: page_path.clone() },
+            text: page_text.clone(),
+        }
+    }
+    let binding = binding_opt ?? TemplateManifestPageBinding {
+        page_path: "",
+        layout: "",
+        section_slot: "sections",
+        section_ids: [],
+    }
+    let section_errors = template_manifest_validate_section_values(manifest, binding, sections)
+    if !section_errors.is_empty() {
+        return .Fallback {
+            reason: .PageSectionsInvalid {
+                page_path: page_path.clone(),
+                errors: section_errors,
+            },
+            text: page_text.clone(),
+        }
+    }
+
+    let read = template_manifest_read_page_sections(page_text, page_path, manifest)
+    let read_reason_opt: Option<TemplateManifestFallbackReason> = .None
+    match read {
+        .Structured { .. } => {}
+        .CodeOnly { reason } => { read_reason_opt = .Some(reason) }
+    }
+    if read_reason_opt is .Some(reason) {
+        return .Fallback { reason, text: page_text.clone() }
+    }
+
+    let fm_opt = sitecrafter.editor.detect_front_matter(page_text)
+    if fm_opt is .None {
+        return .Fallback {
+            reason: .PageFrontMatterUnsupported { page_path: page_path.clone() },
+            text: page_text.clone(),
+        }
+    }
+    let fm = fm_opt ?? sitecrafter.editor.FrontMatter {
+        kind: .Yaml,
+        span: sitecrafter.editor.Span.new(0u64, 0u64),
+        content: sitecrafter.editor.Span.new(0u64, 0u64),
+    }
+    let fm_lines = template_manifest_fm_content_lines(page_text, fm)
+    let slot_index_opt: Option<u64> = .None
+    let index = 0u64
+    for line in fm_lines {
+        let raw = line.text
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            index += 1u64
+            continue
+        }
+        if template_manifest_leading_spaces(raw) == 0u64 {
+            let colon_opt = template_manifest_find_colon(raw, 0u64)
+            if colon_opt is .Some(colon) {
+                let key = raw[0u64..colon].trim()
+                if key == binding.section_slot {
+                    slot_index_opt = .Some(index)
+                    break
+                }
+            }
+        }
+        index += 1u64
+    }
+    let eol = template_manifest_detect_eol(page_text)
+    let block_text = template_manifest_serialize_sections_block(binding.section_slot, manifest, sections, eol)
+    let new_text = if slot_index_opt is .Some(slot_index) {
+        let block_last = template_manifest_sections_block_last(fm_lines, slot_index)
+        let start = fm_lines[slot_index].start
+        let end = fm_lines[block_last].end
+        template_manifest_replace_range(page_text, start, end, block_text)
+    } else {
+        template_manifest_replace_range(page_text, fm.content.end, fm.content.end, block_text)
+    }
+    .Updated { text: new_text.clone(), changed: new_text != page_text }
+}
+
+
+// ---------------------------------------------------------------------------
+// Versioned manifest JSON serialization and parsing
+// ---------------------------------------------------------------------------
+
+priv fn template_manifest_json_string(mut out: std.bytes.Bytes, value: str) {
+    out.push_byte(34u8)
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(template_manifest_hex_digit(b / 16u8))
+            out.push_byte(template_manifest_hex_digit(b % 16u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn template_manifest_json_key(mut out: std.bytes.Bytes, key: str) {
+    template_manifest_json_string(mut out, key)
+    out.push_byte(58u8)
+}
+
+priv fn template_manifest_json_bool(mut out: std.bytes.Bytes, value: bool) {
+    if value { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn template_manifest_kind_name(kind: TemplateManifestTemplateKind) -> str {
+    match kind {
+        .Landing => "landing",
+        .Blog => "blog",
+        .Docs => "docs",
+        .Custom => "custom",
+    }
+}
+
+priv fn template_manifest_setting_kind_name(kind: TemplateManifestSettingKind) -> str {
+    match kind {
+        .Text => "text",
+        .MultilineText => "multiline_text",
+        .Url => "url",
+        .Email => "email",
+        .Color => "color",
+        .FontFamily => "font_family",
+        .Image => "image",
+    }
+}
+
+priv fn template_manifest_target_kind_name(kind: TemplateManifestSettingTargetKind) -> str {
+    match kind {
+        .SiteData => "site_data",
+        .CssToken => "css_token",
+    }
+}
+
+priv fn template_manifest_field_kind_name(kind: TemplateManifestFieldKind) -> str {
+    match kind {
+        .Text => "text",
+        .MultilineText => "multiline_text",
+        .Url => "url",
+        .Email => "email",
+        .Markdown => "markdown",
+        .Image => "image",
+    }
+}
+
+priv fn template_manifest_json_setting(mut out: std.bytes.Bytes, setting: TemplateManifestSetting) {
+    out.push_byte(123u8)
+    template_manifest_json_key(mut out, "id")
+    template_manifest_json_string(mut out, setting.id)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "label")
+    template_manifest_json_string(mut out, setting.label)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "kind")
+    template_manifest_json_string(mut out, template_manifest_setting_kind_name(setting.kind))
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "target")
+    out.push_byte(123u8)
+    template_manifest_json_key(mut out, "kind")
+    template_manifest_json_string(mut out, template_manifest_target_kind_name(setting.target.kind))
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "file")
+    template_manifest_json_string(mut out, setting.target.file)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "key")
+    template_manifest_json_string(mut out, setting.target.key)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "update_all_scopes")
+    template_manifest_json_bool(mut out, setting.target.update_all_scopes)
+    out.push_byte(125u8)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "default_value")
+    template_manifest_json_string(mut out, setting.default_value)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "required")
+    template_manifest_json_bool(mut out, setting.required)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "help")
+    template_manifest_json_string(mut out, setting.help)
+    out.push_byte(125u8)
+}
+
+priv fn template_manifest_json_field(mut out: std.bytes.Bytes, field: TemplateManifestSectionField) {
+    out.push_byte(123u8)
+    template_manifest_json_key(mut out, "id")
+    template_manifest_json_string(mut out, field.id)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "label")
+    template_manifest_json_string(mut out, field.label)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "kind")
+    template_manifest_json_string(mut out, template_manifest_field_kind_name(field.kind))
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "required")
+    template_manifest_json_bool(mut out, field.required)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "help")
+    template_manifest_json_string(mut out, field.help)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "default_value")
+    template_manifest_json_string(mut out, field.default_value)
+    out.push_byte(125u8)
+}
+
+priv fn template_manifest_json_manifest(mut out: std.bytes.Bytes, manifest: TemplateManifest) {
+    out.push_byte(123u8)
+    template_manifest_json_key(mut out, "format_version")
+    out.push_u64(manifest.format_version)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "template_id")
+    template_manifest_json_string(mut out, manifest.template_id)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "template_name")
+    template_manifest_json_string(mut out, manifest.template_name)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "template_version")
+    template_manifest_json_string(mut out, manifest.template_version)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "kind")
+    template_manifest_json_string(mut out, template_manifest_kind_name(manifest.kind))
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "site_data_file")
+    template_manifest_json_string(mut out, manifest.site_data_file)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "nav")
+    out.push_byte(123u8)
+    template_manifest_json_key(mut out, "file")
+    template_manifest_json_string(mut out, manifest.nav.file)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "label_key")
+    template_manifest_json_string(mut out, manifest.nav.label_key)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "url_key")
+    template_manifest_json_string(mut out, manifest.nav.url_key)
+    out.push_byte(125u8)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "settings")
+    out.push_byte(91u8)
+    let si = 0u64
+    for setting in manifest.settings {
+        if si > 0u64 { out.push_byte(44u8) }
+        template_manifest_json_setting(mut out, setting)
+        si += 1u64
+    }
+    out.push_byte(93u8)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "pages")
+    out.push_byte(91u8)
+    let pi = 0u64
+    for page in manifest.pages {
+        if pi > 0u64 { out.push_byte(44u8) }
+        out.push_byte(123u8)
+        template_manifest_json_key(mut out, "page_path")
+        template_manifest_json_string(mut out, page.page_path)
+        out.push_byte(44u8)
+        template_manifest_json_key(mut out, "layout")
+        template_manifest_json_string(mut out, page.layout)
+        out.push_byte(44u8)
+        template_manifest_json_key(mut out, "section_slot")
+        template_manifest_json_string(mut out, page.section_slot)
+        out.push_byte(44u8)
+        template_manifest_json_key(mut out, "section_ids")
+        out.push_byte(91u8)
+        let idi = 0u64
+        for id in page.section_ids {
+            if idi > 0u64 { out.push_byte(44u8) }
+            template_manifest_json_string(mut out, id)
+            idi += 1u64
+        }
+        out.push_byte(93u8)
+        out.push_byte(125u8)
+        pi += 1u64
+    }
+    out.push_byte(93u8)
+    out.push_byte(44u8)
+    template_manifest_json_key(mut out, "sections")
+    out.push_byte(91u8)
+    let sci = 0u64
+    for section in manifest.sections {
+        if sci > 0u64 { out.push_byte(44u8) }
+        out.push_byte(123u8)
+        template_manifest_json_key(mut out, "id")
+        template_manifest_json_string(mut out, section.id)
+        out.push_byte(44u8)
+        template_manifest_json_key(mut out, "label")
+        template_manifest_json_string(mut out, section.label)
+        out.push_byte(44u8)
+        template_manifest_json_key(mut out, "description")
+        template_manifest_json_string(mut out, section.description)
+        out.push_byte(44u8)
+        template_manifest_json_key(mut out, "fields")
+        out.push_byte(91u8)
+        let fi = 0u64
+        for field in section.fields {
+            if fi > 0u64 { out.push_byte(44u8) }
+            template_manifest_json_field(mut out, field)
+            fi += 1u64
+        }
+        out.push_byte(93u8)
+        out.push_byte(44u8)
+        template_manifest_json_key(mut out, "repeaters")
+        out.push_byte(91u8)
+        let ri = 0u64
+        for repeater in section.repeaters {
+            if ri > 0u64 { out.push_byte(44u8) }
+            out.push_byte(123u8)
+            template_manifest_json_key(mut out, "id")
+            template_manifest_json_string(mut out, repeater.id)
+            out.push_byte(44u8)
+            template_manifest_json_key(mut out, "label")
+            template_manifest_json_string(mut out, repeater.label)
+            out.push_byte(44u8)
+            template_manifest_json_key(mut out, "item_fields")
+            out.push_byte(91u8)
+            let ifi = 0u64
+            for field in repeater.item_fields {
+                if ifi > 0u64 { out.push_byte(44u8) }
+                template_manifest_json_field(mut out, field)
+                ifi += 1u64
+            }
+            out.push_byte(93u8)
+            out.push_byte(44u8)
+            template_manifest_json_key(mut out, "min_items")
+            out.push_u64(repeater.min_items)
+            out.push_byte(44u8)
+            template_manifest_json_key(mut out, "max_items")
+            out.push_u64(repeater.max_items)
+            out.push_byte(125u8)
+            ri += 1u64
+        }
+        out.push_byte(93u8)
+        out.push_byte(125u8)
+        sci += 1u64
+    }
+    out.push_byte(93u8)
+    out.push_byte(125u8)
+}
+
+pub fn template_manifest_serialize(manifest: TemplateManifest) -> TemplateManifestSerializeResult {
+    let errors = template_manifest_validate(manifest)
+    if !errors.is_empty() {
+        return .Invalid { errors }
+    }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    template_manifest_json_manifest(mut out, manifest)
+    .Serialized { text: out.to_str() ?? "" }
+}
+
+priv fn template_manifest_json_check_keys(
+    cursor: std.json.Cursor,
+    allowed: Vec<str>,
+    mut errors: Vec<TemplateManifestError>,
+) fails { std.json.Bad } {
+    let scan = cursor
+    let seen: Vec<str> = []
+    while scan.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if template_manifest_list_contains(seen, key) {
+            errors.push(.DuplicateSerializedKey { key: key.clone() })
+        } else {
+            seen.push(key.clone())
+        }
+        if !template_manifest_list_contains(allowed, key) {
+            errors.push(.UnknownSerializedKey { key: key.clone() })
+        }
+    }
+}
+
+priv fn template_manifest_parse_setting_kind(
+    name: str,
+    mut errors: Vec<TemplateManifestError>,
+) -> TemplateManifestSettingKind {
+    if name == "text" { return .Text }
+    if name == "multiline_text" { return .MultilineText }
+    if name == "url" { return .Url }
+    if name == "email" { return .Email }
+    if name == "color" { return .Color }
+    if name == "font_family" { return .FontFamily }
+    if name == "image" { return .Image }
+    errors.push(.UnknownSerializedValue { field: "setting.kind", value: name.clone() })
+    .Text
+}
+
+priv fn template_manifest_parse_target_kind(
+    name: str,
+    mut errors: Vec<TemplateManifestError>,
+) -> TemplateManifestSettingTargetKind {
+    if name == "site_data" { return .SiteData }
+    if name == "css_token" { return .CssToken }
+    errors.push(.UnknownSerializedValue { field: "setting.target.kind", value: name.clone() })
+    .SiteData
+}
+
+priv fn template_manifest_parse_field_kind(
+    name: str,
+    mut errors: Vec<TemplateManifestError>,
+) -> TemplateManifestFieldKind {
+    if name == "text" { return .Text }
+    if name == "multiline_text" { return .MultilineText }
+    if name == "url" { return .Url }
+    if name == "email" { return .Email }
+    if name == "markdown" { return .Markdown }
+    if name == "image" { return .Image }
+    errors.push(.UnknownSerializedValue { field: "section.field.kind", value: name.clone() })
+    .Text
+}
+
+priv fn template_manifest_parse_template_kind(
+    name: str,
+    mut errors: Vec<TemplateManifestError>,
+) -> TemplateManifestTemplateKind {
+    if name == "landing" { return .Landing }
+    if name == "blog" { return .Blog }
+    if name == "docs" { return .Docs }
+    if name == "custom" { return .Custom }
+    errors.push(.UnknownSerializedValue { field: "kind", value: name.clone() })
+    .Custom
+}
+
+priv fn template_manifest_parse_field(
+    cursor: std.json.Cursor,
+    mut errors: Vec<TemplateManifestError>,
+) -> TemplateManifestSectionField fails { std.json.Bad } {
+    let allowed: Vec<str> = ["id", "label", "kind", "required", "help", "default_value"]
+    template_manifest_json_check_keys(cursor, allowed, mut errors)?
+    let id = cursor.str_or("id", "")?
+    let label = cursor.str_or("label", "")?
+    let kind_name = cursor.str_or("kind", "text")?
+    let required = cursor.bool_or("required", false)?
+    let help = cursor.str_or("help", "")?
+    let default_value = cursor.str_or("default_value", "")?
+    let kind = template_manifest_parse_field_kind(kind_name, mut errors)
+    TemplateManifestSectionField {
+        id,
+        label,
+        kind,
+        required,
+        help,
+        default_value,
+    }
+}
+
+priv fn template_manifest_parse_repeater(
+    cursor: std.json.Cursor,
+    mut errors: Vec<TemplateManifestError>,
+) -> TemplateManifestSectionRepeater fails { std.json.Bad } {
+    let allowed: Vec<str> = ["id", "label", "item_fields", "min_items", "max_items"]
+    template_manifest_json_check_keys(cursor, allowed, mut errors)?
+    let id = cursor.str_or("id", "")?
+    let label = cursor.str_or("label", "")?
+    let min_items = cursor.u64_or("min_items", 0u64)?
+    let max_items = cursor.u64_or("max_items", 0u64)?
+    let item_fields: Vec<TemplateManifestSectionField> = []
+    let fields_opt = cursor.opt_field("item_fields")?
+    if fields_opt is .Some(fields_cursor) {
+        let head = fields_cursor
+        while head.next_elem()? is .Some(elem) {
+            item_fields.push(template_manifest_parse_field(elem, mut errors)?)
+        }
+    }
+    TemplateManifestSectionRepeater {
+        id,
+        label,
+        item_fields,
+        min_items,
+        max_items,
+    }
+}
+
+priv fn template_manifest_parse_section_schema(
+    cursor: std.json.Cursor,
+    mut errors: Vec<TemplateManifestError>,
+) -> TemplateManifestSectionSchema fails { std.json.Bad } {
+    let allowed: Vec<str> = ["id", "label", "description", "fields", "repeaters"]
+    template_manifest_json_check_keys(cursor, allowed, mut errors)?
+    let id = cursor.str_or("id", "")?
+    let label = cursor.str_or("label", "")?
+    let description = cursor.str_or("description", "")?
+    let fields: Vec<TemplateManifestSectionField> = []
+    let fields_opt = cursor.opt_field("fields")?
+    if fields_opt is .Some(fields_cursor) {
+        let head = fields_cursor
+        while head.next_elem()? is .Some(elem) {
+            fields.push(template_manifest_parse_field(elem, mut errors)?)
+        }
+    }
+    let repeaters: Vec<TemplateManifestSectionRepeater> = []
+    let repeaters_opt = cursor.opt_field("repeaters")?
+    if repeaters_opt is .Some(repeaters_cursor) {
+        let head = repeaters_cursor
+        while head.next_elem()? is .Some(elem) {
+            repeaters.push(template_manifest_parse_repeater(elem, mut errors)?)
+        }
+    }
+    TemplateManifestSectionSchema {
+        id,
+        label,
+        description,
+        fields,
+        repeaters,
+    }
+}
+
+priv fn template_manifest_parse_setting(
+    cursor: std.json.Cursor,
+    mut errors: Vec<TemplateManifestError>,
+) -> TemplateManifestSetting fails { std.json.Bad } {
+    let allowed: Vec<str> = ["id", "label", "kind", "target", "default_value", "required", "help"]
+    template_manifest_json_check_keys(cursor, allowed, mut errors)?
+    let id = cursor.str_or("id", "")?
+    let label = cursor.str_or("label", "")?
+    let kind_name = cursor.str_or("kind", "text")?
+    let kind = template_manifest_parse_setting_kind(kind_name, mut errors)
+    let target_cursor = cursor.field("target")?
+    let target_allowed: Vec<str> = ["kind", "file", "key", "update_all_scopes"]
+    template_manifest_json_check_keys(target_cursor, target_allowed, mut errors)?
+    let target_kind_name = target_cursor.str_or("kind", "site_data")?
+    let target_kind = template_manifest_parse_target_kind(target_kind_name, mut errors)
+    let target_file = target_cursor.str_or("file", "")?
+    let target_key = target_cursor.str_or("key", "")?
+    let update_all_scopes = target_cursor.bool_or("update_all_scopes", true)?
+    let default_value = cursor.str_or("default_value", "")?
+    let required = cursor.bool_or("required", false)?
+    let help = cursor.str_or("help", "")?
+    TemplateManifestSetting {
+        id,
+        label,
+        kind,
+        target: TemplateManifestSettingTarget {
+            kind: target_kind,
+            file: target_file,
+            key: target_key,
+            update_all_scopes,
+        },
+        default_value,
+        required,
+        help,
+    }
+}
+
+priv fn template_manifest_parse_page(
+    cursor: std.json.Cursor,
+    mut errors: Vec<TemplateManifestError>,
+) -> TemplateManifestPageBinding fails { std.json.Bad } {
+    let allowed: Vec<str> = ["page_path", "layout", "section_slot", "section_ids"]
+    template_manifest_json_check_keys(cursor, allowed, mut errors)?
+    let page_path = cursor.str_or("page_path", "")?
+    let layout = cursor.str_or("layout", "")?
+    let section_slot = cursor.str_or("section_slot", "sections")?
+    let section_ids: Vec<str> = []
+    let ids_opt = cursor.opt_field("section_ids")?
+    if ids_opt is .Some(ids_cursor) {
+        let head = ids_cursor
+        while head.next_elem()? is .Some(elem) {
+            section_ids.push(elem.as_str()?)
+        }
+    }
+    TemplateManifestPageBinding {
+        page_path,
+        layout,
+        section_slot,
+        section_ids,
+    }
+}
+
+priv fn template_manifest_parse_manifest(
+    cursor: std.json.Cursor,
+    mut errors: Vec<TemplateManifestError>,
+) -> TemplateManifest fails { std.json.Bad } {
+    let allowed: Vec<str> = [
+        "format_version", "template_id", "template_name", "template_version",
+        "kind", "site_data_file", "nav", "settings", "pages", "sections",
+    ]
+    template_manifest_json_check_keys(cursor, allowed, mut errors)?
+    let format_version = cursor.u64_or("format_version", 0u64)?
+    let template_id = cursor.str_or("template_id", "")?
+    let template_name = cursor.str_or("template_name", "")?
+    let template_version = cursor.str_or("template_version", "")?
+    let kind_name = cursor.str_or("kind", "custom")?
+    let kind = template_manifest_parse_template_kind(kind_name, mut errors)
+    let site_data_file = cursor.str_or("site_data_file", "")?
+    let nav = TemplateManifestNavSchema {
+        file: "_data/nav.yml",
+        label_key: "label",
+        url_key: "url",
+    }
+    let nav_opt = cursor.opt_field("nav")?
+    if nav_opt is .Some(nav_cursor) {
+        let nav_allowed: Vec<str> = ["file", "label_key", "url_key"]
+        template_manifest_json_check_keys(nav_cursor, nav_allowed, mut errors)?
+        nav = TemplateManifestNavSchema {
+            file: nav_cursor.str_or("file", "_data/nav.yml")?,
+            label_key: nav_cursor.str_or("label_key", "label")?,
+            url_key: nav_cursor.str_or("url_key", "url")?,
+        }
+    }
+    let settings: Vec<TemplateManifestSetting> = []
+    let settings_opt = cursor.opt_field("settings")?
+    if settings_opt is .Some(settings_cursor) {
+        let head = settings_cursor
+        while head.next_elem()? is .Some(elem) {
+            settings.push(template_manifest_parse_setting(elem, mut errors)?)
+        }
+    }
+    let pages: Vec<TemplateManifestPageBinding> = []
+    let pages_opt = cursor.opt_field("pages")?
+    if pages_opt is .Some(pages_cursor) {
+        let head = pages_cursor
+        while head.next_elem()? is .Some(elem) {
+            pages.push(template_manifest_parse_page(elem, mut errors)?)
+        }
+    }
+    let sections: Vec<TemplateManifestSectionSchema> = []
+    let sections_opt = cursor.opt_field("sections")?
+    if sections_opt is .Some(sections_cursor) {
+        let head = sections_cursor
+        while head.next_elem()? is .Some(elem) {
+            sections.push(template_manifest_parse_section_schema(elem, mut errors)?)
+        }
+    }
+    TemplateManifest {
+        format_version,
+        template_id,
+        template_name,
+        template_version,
+        kind,
+        site_data_file,
+        settings,
+        nav,
+        pages,
+        sections,
+    }
+}
+
+pub fn template_manifest_parse(text: str) -> TemplateManifestParseResult {
+    let bytes = std.bytes.of_str(text)
+    let stream = std.json.Cursor.new(bytes.view_of())
+    let errors: Vec<TemplateManifestError> = []
+    let manifest_opt: Option<TemplateManifest> = .None
+    let bad = false
+    try {
+        let first_opt = stream.next_doc()?
+        if first_opt is .Some(doc) {
+            let parsed = template_manifest_parse_manifest(doc, mut errors)?
+            manifest_opt = .Some(parsed)
+            if stream.next_doc()? is .Some { bad = true }
+        } else {
+            bad = true
+        }
+    } catch {
+        std.json.Bad { .. } => { bad = true }
+    }
+    if bad {
+        return .Invalid { errors: [.Malformed { reason: "invalid manifest JSON" }] }
+    }
+    if !errors.is_empty() {
+        return .Invalid { errors }
+    }
+    let manifest = manifest_opt ?? TemplateManifest {
+        format_version: 0u64,
+        template_id: "",
+        template_name: "",
+        template_version: "",
+        kind: .Custom,
+        site_data_file: "",
+        settings: [],
+        nav: TemplateManifestNavSchema { file: "", label_key: "", url_key: "" },
+        pages: [],
+        sections: [],
+    }
+    let validation = template_manifest_validate(manifest)
+    if !validation.is_empty() {
+        return .Invalid { errors: validation }
+    }
+    .Valid(manifest)
+}
+
+
+// ---------------------------------------------------------------------------
+// Managed / observed / incompatible project detection
+// ---------------------------------------------------------------------------
+
+priv fn template_manifest_required_source_paths(manifest: TemplateManifest) -> Vec<str> {
+    let paths: Vec<str> = []
+    let keys: Vec<str> = []
+    let site_key = template_manifest_path_key(manifest.site_data_file)
+    if !template_manifest_list_contains(keys, site_key) {
+        keys.push(site_key)
+        paths.push(manifest.site_data_file.clone())
+    }
+    let nav_key = template_manifest_path_key(manifest.nav.file)
+    if !template_manifest_list_contains(keys, nav_key) {
+        keys.push(nav_key)
+        paths.push(manifest.nav.file.clone())
+    }
+    for setting in manifest.settings {
+        let key = template_manifest_path_key(setting.target.file)
+        if !template_manifest_list_contains(keys, key) {
+            keys.push(key)
+            paths.push(setting.target.file.clone())
+        }
+    }
+    paths
+}
+
+priv fn template_manifest_missing_source_paths(
+    manifest: TemplateManifest,
+    source_paths: Vec<str>,
+) -> Vec<str> {
+    let present: Vec<str> = []
+    for path in source_paths {
+        present.push(template_manifest_path_key(path))
+    }
+    let missing: Vec<str> = []
+    for required in template_manifest_required_source_paths(manifest) {
+        let key = template_manifest_path_key(required)
+        if !template_manifest_list_contains(present, key) {
+            missing.push(required.clone())
+        }
+    }
+    missing
+}
+
+/// Detect whether a project is managed by this manifest, observed (no
+/// manifest, raw source editing only), or incompatible (invalid manifest or
+/// missing required source files). Raw source editing is always available.
+pub fn template_manifest_detect_project(
+    manifest_text: Option<str>,
+    source_paths: Vec<str>,
+) -> TemplateManifestProjectDetection {
+    if manifest_text is .None {
+        return TemplateManifestProjectDetection {
+            status: .Observed,
+            manifest: .None,
+            structured_available: false,
+            edit_source_available: true,
+            reasons: [.NoManifest],
+        }
+    }
+    let text = manifest_text ?? ""
+    match template_manifest_parse(text) {
+        .Invalid { errors } => TemplateManifestProjectDetection {
+            status: .Incompatible,
+            manifest: .None,
+            structured_available: false,
+            edit_source_available: true,
+            reasons: [.InvalidManifest { errors }],
+        },
+        .Valid(manifest) => {
+            let missing = template_manifest_missing_source_paths(manifest, source_paths)
+            if missing.is_empty() {
+                TemplateManifestProjectDetection {
+                    status: .Managed,
+                    manifest: .Some(manifest.clone()),
+                    structured_available: true,
+                    edit_source_available: true,
+                    reasons: [],
+                }
+            } else {
+                let reasons: Vec<TemplateManifestFallbackReason> = []
+                for path in missing {
+                    reasons.push(.MissingSourceFile { path: path.clone() })
+                }
+                TemplateManifestProjectDetection {
+                    status: .Incompatible,
+                    manifest: .Some(manifest),
+                    structured_available: false,
+                    edit_source_available: true,
+                    reasons,
+                }
+            }
+        }
+    }
+}
+
