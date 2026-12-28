@@ -37,6 +37,9 @@ struct ShellState {
     selection_caret: u64
     composition_text: str
     composition_caret: u64
+    diagnostics: Vec<sitecrafter.app.Diagnostic>
+    diagnostic_summary: str
+    raw_log_excerpt: str
 }
 
 priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
@@ -73,6 +76,25 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
             v.text("preview_generation", "Generation ${s.generation} | Project: ${s.project_root} | Bouze: ${s.bouze_program}", muted)
         }
         let editor_text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+        if s.diagnostics.len() > 0u64 || !s.raw_log_excerpt.is_empty() {
+            v.col("diagnostics_card", ui.Box { h: .Hug, gap: 4.0, style: card }) { mut v =>
+                v.text("diagnostics_heading", "Build diagnostics", title)
+                if !s.diagnostic_summary.is_empty() {
+                    v.text("diagnostics_summary", s.diagnostic_summary, muted)
+                }
+                let shown = if s.diagnostics.len() < 3u64 { s.diagnostics.len() } else { 3u64 }
+                for i in 0..shown {
+                    let diagnostic = s.diagnostics[i]
+                    v.text("diagnostic_${i}", sitecrafter.app.diagnostic_line_label(diagnostic), muted)
+                }
+                if s.diagnostics.len() > shown {
+                    v.text("diagnostic_more", "+${s.diagnostics.len() - shown} more diagnostic(s)", muted)
+                }
+                if s.diagnostics.len() == 0u64 && !s.raw_log_excerpt.is_empty() {
+                    v.text("diagnostic_raw", s.raw_log_excerpt, muted)
+                }
+            }
+        }
         v.col("editor_host", ui.Box { h: .Fill, w: .Fill }) { mut v =>
             sitecrafter.editor.ui.draw_source_editable(
                 s.book,
@@ -261,11 +283,35 @@ priv fn shell_save_active(mut s: ShellState) needs { std.sys.Fs } {
     }
 }
 
+priv fn shell_excerpt(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let end = max_bytes
+    while end > 0u64 && !sitecrafter.editor.is_utf8_boundary(text, end) {
+        end -= 1u64
+    }
+    "${text[0u64..end].clone()}..."
+}
+
+priv fn shell_record_build_output(mut s: ShellState, move output: sitecrafter.app.BuildOutput) {
+    let failed = output.failed
+    let parse_fallback = output.parse_fallback
+    let summary = sitecrafter.app.build_output_summary(output)
+    let count = output.diagnostics.len()
+    let raw = output.raw_log.clone()
+    s.diagnostics = output.diagnostics
+    s.diagnostic_summary = summary
+    if failed && (count == 0u64 || parse_fallback) {
+        s.raw_log_excerpt = shell_excerpt(raw, 600u64)
+    } else {
+        s.raw_log_excerpt = ""
+    }
+}
+
 @derive(Eq, Show)
 enum BuildPoll {
     Idle
     Running
-    Completed { job: sitecrafter.app.PreviewBuildJob, ok: bool }
+    Completed { job: sitecrafter.app.PreviewBuildJob, exit_code: i64, stdout: str, stderr: str }
 }
 
 struct ActiveBuild {
@@ -323,10 +369,11 @@ priv fn shell_drain_stderr(mut child: std.sys.IoChild, mut out: std.bytes.Bytes)
     }
 }
 
-priv fn shell_exit_ok(exit: std.sys.Exit) -> bool {
+priv fn shell_exit_code(exit: std.sys.Exit) -> i64 {
     match exit {
-        .Code { code } => code == 0,
-        .Signal { .. } | .Unknown => false,
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128i64 + number.to_i64(),
+        .Unknown => -1i64,
     }
 }
 
@@ -347,15 +394,17 @@ priv fn shell_build_poll(mut slot: BuildSlot) -> BuildPoll needs { std.sys.Proce
             }
             match exit_opt {
                 Option.Some(exit) => {
-                    let ok = shell_exit_ok(exit)
-                    let ActiveBuild { job, child, out: _, err: _ } = active
+                    let exit_code = shell_exit_code(exit)
+                    let ActiveBuild { job, child, out, err } = active
                     let _closed: Option<std.sys.Output> = try {
                         Option.Some(child.close()?)
                     } catch {
                         std.sys.IoError { .. } => Option.None,
                     }
+                    let stdout = out.into_str_lossy()
+                    let stderr = err.into_str_lossy()
                     slot.active = Option.None
-                    .Completed { job, ok }
+                    .Completed { job, exit_code, stdout, stderr }
                 },
                 Option.None => {
                     slot.active = Option.Some(active)
@@ -513,6 +562,9 @@ pub fn main() -> u8 {
             selection_caret: 0u64,
             composition_text: "",
             composition_caret: 0u64,
+            diagnostics: Vec<sitecrafter.app.Diagnostic>.new(),
+            diagnostic_summary: "",
+            raw_log_excerpt: "",
         }
         sitecrafter.app.PreviewRuntime.request_initial_build(mut runtime, std.perf.now_ns() / 1_000_000u64)
         let build_slot = BuildSlot {}
@@ -532,7 +584,11 @@ pub fn main() -> u8 {
                     .Tick => {
                         let now_ms = std.perf.now_ns() / 1_000_000u64
                         match shell_build_poll(mut build_slot) {
-                            .Completed { job, ok } => {
+                            .Completed { job, exit_code, stdout, stderr } => {
+                                let command = sitecrafter.app.preview_command_line(bouze_program, project_root, job.staging_root, options)
+                                let output = sitecrafter.app.parse_build_output(command, exit_code, stdout, stderr, project_root)
+                                let ok = !output.failed
+                                shell_record_build_output(mut s, move output)
                                 let _ = sitecrafter.app.PreviewRuntime.complete_build(mut runtime, job, ok)
                                 shell_try_start_build(mut build_slot, mut runtime, now_ms, bouze_program, project_root, options)
                             },

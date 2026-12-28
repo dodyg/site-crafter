@@ -54,6 +54,36 @@ pub fn parse_build_output(command: str, exit_code: i64, stdout: str, stderr: str
     }
 }
 
+pub fn diagnostic_severity_label(severity: DiagnosticSeverity) -> str {
+    match severity {
+        .Error => "error"
+        .Warning => "warning"
+    }
+}
+
+/// Human-readable location for a diagnostic, omitting absent line/column data.
+pub fn diagnostic_location(diagnostic: Diagnostic) -> str {
+    if diagnostic.line == 0u64 { return diagnostic.path.clone() }
+    if diagnostic.column == 0u64 { return "${diagnostic.path}:${diagnostic.line}" }
+    "${diagnostic.path}:${diagnostic.line}:${diagnostic.column}"
+}
+
+/// One-line shell/panel label for a build diagnostic.
+pub fn diagnostic_line_label(diagnostic: Diagnostic) -> str {
+    "${diagnostic_severity_label(diagnostic.severity)} ${diagnostic_location(diagnostic)}: ${diagnostic.message}"
+}
+
+/// Short summary for a completed build's diagnostics.
+pub fn build_output_summary(output: BuildOutput) -> str {
+    let count = output.diagnostics.len()
+    if count == 0u64 {
+        if output.failed { return "Build failed." }
+        return ""
+    }
+    if output.failed { return "Build failed with ${count} diagnostic(s)." }
+    "Build succeeded with ${count} diagnostic(s)."
+}
+
 /// Convert a diagnostic line/column to a valid UTF-8 byte offset in the referenced file text.
 pub fn diagnostic_offset(text: str, diagnostic: Diagnostic) -> Option<u64> {
     if diagnostic.line == 0u64 { return .None }
