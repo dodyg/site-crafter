@@ -9,7 +9,9 @@ pub enum SourceMsg {
 /// Input surfaced from the Source view editor to a host-owned document projection.
 pub enum SourceInput {
     Event(ui.InputEvent)
-    Caret { offset: u64 }
+    Caret { offset: u64, extend: bool }
+    Drag { offset: u64 }
+    Release
 }
 
 /// State supplied by the host to the plain v.editor source baseline.
@@ -40,24 +42,26 @@ pub fn draw_source_mapped<Msg>(
         path,
         outline,
         "",
+        "",
         wrap,
         |move _input: SourceInput| -> ui.Reply<Msg> { .Pass },
         mut v,
     )
 }
 
-/// Draw the Source view with host-projected input, including pointer caret hit-testing.
+/// Draw the Source view with host-projected input, pointer selection, and inline IME preedit.
 pub fn draw_source_editable<Msg>(
     book: ui.SharedDocument,
     pane: ui.authority.Owner,
     path: str,
     outline: Vec<sitecrafter.editor.OutlineItem>,
     text: str,
+    composition: str,
     wrap: |SourceMsg| -> Msg from { wrap },
     on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
     mut v: ui.View<Msg>,
 ) {
-    draw_source_core(book, pane, path, outline, text, wrap, on_input, mut v)
+    draw_source_core(book, pane, path, outline, text, composition, wrap, on_input, mut v)
 }
 
 priv fn draw_source_core<Msg>(
@@ -66,6 +70,7 @@ priv fn draw_source_core<Msg>(
     path: str,
     outline: Vec<sitecrafter.editor.OutlineItem>,
     text: str,
+    composition: str,
     wrap: |SourceMsg| -> Msg from { wrap },
     on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
     mut v: ui.View<Msg>,
@@ -101,14 +106,58 @@ priv fn draw_source_core<Msg>(
                 let font = ui.Font.body()
                 let lines = source_measure_lines(mut v, text, font)
                 let line_height = ui.Font.effective_pt(font) * 1.2307692
-                v.editor_in("source_editor", path, .Fill, .Fill, font, book, pane)
-                v.on_input(|move event: ui.InputEvent| -> ui.Reply<Msg> {
-                    if event.kind is .Down { button: .Left, .. } {
-                        let offset = source_hit_caret(text, lines, line_height, event.x, event.y)
-                        return on_input(SourceInput.Caret { offset })
+                v.stack("editor_stack", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+                    v.editor_in("source_editor", path, .Fill, .Fill, font, book, pane)
+                    v.on_input(|move event: ui.InputEvent| -> ui.Reply<Msg> {
+                        if event.kind is .Down { button: .Left, .. } {
+                            let offset = source_hit_caret(text, lines, line_height, event.x, event.y)
+                            return on_input(SourceInput.Caret { offset, extend: event.mods.shift })
+                        }
+                        if event.kind is .Move {
+                            let offset = source_hit_caret(text, lines, line_height, event.x, event.y)
+                            return on_input(SourceInput.Drag { offset })
+                        }
+                        if event.kind is .Up { button: .Left } || event.kind is .Cancel {
+                            return on_input(SourceInput.Release)
+                        }
+                        on_input(SourceInput.Event(event))
+                    })
+                    if !composition.is_empty() {
+                        let caret = match book.session(pane) {
+                            Option.Some(session) => session.selection.caret,
+                            Option.None => 0u64,
+                        }
+                        let bounded = if caret > text.len() { text.len() } else { caret }
+                        let row = source_caret_row(lines, bounded, text.len())
+                        if lines.len() > 0u64 {
+                            let line = lines[row]
+                            let prefix_end = if bounded < line.0 {
+                                line.0
+                            } else if bounded > line.1 {
+                                line.1
+                            } else {
+                                bounded
+                            }
+                            let preedit_x = 8.0 + v.measure_text(text[line.0..prefix_end], font)
+                            let preedit_y = 9.0 + row.to_f32() * line_height
+                            let preedit_style = v.style(ui.Style {
+                                bg: .Some(t.surface)
+                                color: .Some(t.text)
+                                border_w: 1.0
+                                border: .Some(t.accent)
+                                radius: 3.0
+                                pad: ui.Insets.xy(3.0, 1.0)
+                            })
+                            v.col("preedit_overlay", ui.Box {
+                                w: .Fill
+                                h: .Fill
+                                pad: ui.Insets { left: preedit_x, top: preedit_y, right: 0.0, bottom: 0.0 }
+                            }) { mut v =>
+                                v.text_box("preedit_text", composition, .Hug, .Hug, preedit_style)
+                            }
+                        }
                     }
-                    on_input(SourceInput.Event(event))
-                })
+                }
             }
         }
     }
@@ -132,6 +181,17 @@ priv fn source_measure_lines<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font)
         i += 1u64
     }
     lines
+}
+
+priv fn source_caret_row(lines: Vec<(u64, u64, f32)>, offset: u64, text_len: u64) -> u64 {
+    if lines.len() == 0u64 { return 0u64 }
+    let row = lines.len() - 1u64
+    for i in 0..lines.len() {
+        let start = lines[i].0
+        let next_start = if i + 1u64 < lines.len() { lines[i + 1u64].0 } else { text_len + 1u64 }
+        if offset >= start && offset < next_start { return i }
+    }
+    row
 }
 
 priv fn source_hit_caret(text: str, lines: Vec<(u64, u64, f32)>, line_height: f32, x: f32, y: f32) -> u64 {

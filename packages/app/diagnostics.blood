@@ -174,6 +174,8 @@ priv fn diag_word_at(line: str, at: u64, word: str) -> bool {
 }
 
 priv fn diag_find_location(line: str, project_root: str) -> Option<(str, u64, u64, u64, u64)> {
+    let phrase = diag_find_phrase_location(line, project_root)
+    if phrase is .Some { return phrase }
     let i = 0u64
     while i < line.len() {
         if line.byte(i) == 58u8 && i + 1u64 < line.len() && diag_digit(line.byte(i + 1u64)) {
@@ -211,6 +213,68 @@ priv fn diag_find_location(line: str, project_root: str) -> Option<(str, u64, u6
     .None
 }
 
+/// Parse Bouze's `stage: /path: yaml(line,col): message` and `stage: /path: line N, col M: message` forms.
+priv fn diag_find_phrase_location(line: str, project_root: str) -> Option<(str, u64, u64, u64, u64)> {
+    let i = 0u64
+    while i < line.len() {
+        if line.byte(i) == 58u8 {
+            let j = i + 1u64
+            while j < line.len() && diag_space(line.byte(j)) { j += 1u64 }
+            let parsed = diag_parse_line_col_phrase(line, j)
+            if parsed is .Some {
+                let (line_no, column, loc_end) = match parsed {
+                    .Some(found) => found,
+                    .None => (0u64, 0u64, 0u64),
+                }
+                let path_start = i
+                while path_start > 0u64 && !diag_path_delim(line.byte(path_start - 1u64)) {
+                    path_start -= 1u64
+                }
+                let raw = if i > path_start { line[path_start..i].clone() } else { "" }
+                if diag_looks_like_path(raw) && line_no >= 1u64 {
+                    let path = diag_normalize_path(raw, project_root)
+                    return .Some((path, line_no, column, path_start, loc_end))
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn diag_parse_line_col_phrase(line: str, at: u64) -> Option<(u64, u64, u64)> {
+    if diag_word_at(line, at, "yaml(") {
+        let mut_num = at + 5u64
+        let start = mut_num
+        while mut_num < line.len() && diag_digit(line.byte(mut_num)) { mut_num += 1u64 }
+        if mut_num == start || mut_num >= line.len() || line.byte(mut_num) != 44u8 { return .None }
+        let line_no = diag_parse_u64(line, start, mut_num)
+        mut_num += 1u64
+        let col_start = mut_num
+        while mut_num < line.len() && diag_digit(line.byte(mut_num)) { mut_num += 1u64 }
+        if mut_num == col_start || mut_num >= line.len() || line.byte(mut_num) != 41u8 { return .None }
+        return .Some((line_no, diag_parse_u64(line, col_start, mut_num), mut_num + 1u64))
+    }
+    if !diag_word_at(line, at, "line") { return .None }
+    let mut_pos = at + 4u64
+    if mut_pos >= line.len() || !diag_space(line.byte(mut_pos)) { return .None }
+    while mut_pos < line.len() && diag_space(line.byte(mut_pos)) { mut_pos += 1u64 }
+    let line_start = mut_pos
+    while mut_pos < line.len() && diag_digit(line.byte(mut_pos)) { mut_pos += 1u64 }
+    if mut_pos == line_start { return .None }
+    let line_no = diag_parse_u64(line, line_start, mut_pos)
+    while mut_pos < line.len() && (diag_space(line.byte(mut_pos)) || line.byte(mut_pos) == 44u8) { mut_pos += 1u64 }
+    let is_column = diag_word_at(line, mut_pos, "column")
+    let col_key_len = if is_column { 6u64 } else if diag_word_at(line, mut_pos, "col") { 3u64 } else { return .None }
+    mut_pos += col_key_len
+    if mut_pos >= line.len() || !diag_space(line.byte(mut_pos)) { return .None }
+    while mut_pos < line.len() && diag_space(line.byte(mut_pos)) { mut_pos += 1u64 }
+    let col_start = mut_pos
+    while mut_pos < line.len() && diag_digit(line.byte(mut_pos)) { mut_pos += 1u64 }
+    if mut_pos == col_start { return .None }
+    .Some((line_no, diag_parse_u64(line, col_start, mut_pos), mut_pos))
+}
+
 priv fn diag_normalize_path(raw: str, project_root: str) -> str {
     let slashed = diag_slashes(raw)
     let start = 0u64
@@ -224,6 +288,9 @@ priv fn diag_normalize_path(raw: str, project_root: str) -> str {
         && diag_slice_eq(slashed, start, root, 0u64, root_end)
         && start + root_end < slashed.len() && slashed.byte(start + root_end) == 47u8 {
         start = start + root_end + 1u64
+    }
+    while start < slashed.len() && slashed.byte(start) == 47u8 {
+        start += 1u64
     }
     slashed[start..slashed.len()].clone()
 }

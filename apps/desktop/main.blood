@@ -9,7 +9,11 @@ enum Msg {
     Command(sitecrafter.editor.EditorCommand)
     Text { text: str }
     Key(sitecrafter.app.DocumentInputKey)
-    Caret { offset: u64 }
+    ExtendKey(sitecrafter.app.DocumentInputKey)
+    Caret { offset: u64, extend: bool }
+    Drag { offset: u64 }
+    Release
+    Blur
     Composing { text: str, caret: u64 }
 }
 
@@ -35,6 +39,7 @@ struct ShellState {
     editor_generation: u64
     selection_anchor: u64
     selection_caret: u64
+    dragging: bool
     composition_text: str
     composition_caret: u64
     diagnostics: Vec<sitecrafter.app.Diagnostic>
@@ -102,6 +107,7 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
                 s.path,
                 s.outline,
                 editor_text,
+                s.composition_text,
                 |msg: sitecrafter.editor.ui.SourceMsg| -> Msg {
                     match msg {
                         .Command(command) => .Command(command),
@@ -141,30 +147,38 @@ priv fn shell_refresh_view(mut state: ShellState, runtime: sitecrafter.app.Previ
     state.generation = sitecrafter.app.PreviewRuntime.reload_generation(runtime)
 }
 
+priv fn shell_move_reply(key: sitecrafter.app.DocumentInputKey, extend: bool) -> ui.Reply<Msg> {
+    if extend { return .Send(.ExtendKey(key)) }
+    .Send(.Key(key))
+}
+
 priv fn shell_source_input_reply(move input: sitecrafter.editor.ui.SourceInput) -> ui.Reply<Msg> {
     match input {
-        .Caret { offset } => .Send(.Caret { offset }),
+        .Caret { offset, extend } => .Send(.Caret { offset, extend }),
+        .Drag { offset } => .Send(.Drag { offset }),
+        .Release => .Send(.Release),
         .Event(event) => match event.kind {
             .Text { text } => .Send(.Text { text: text.clone() }),
             .Composing { text, caret } => .Send(.Composing { text: text.clone(), caret }),
-            .Blur => .Send(.Composing { text: "", caret: 0u64 }),
+            .Blur => .Send(.Blur),
             .Key { key, .. } => {
                 if event.mods.ctrl || event.mods.cmd {
                     if key is .Char { ch: 115u32 } { return .Send(.Save) }
                     return .Pass
                 }
+                let extend = event.mods.shift
                 match key {
                     .Backspace => .Send(.Key(.Backspace)),
                     .Delete => .Send(.Key(.Delete)),
                     .Enter => .Send(.Key(.Enter)),
                     .Tab => .Send(.Key(.Tab)),
                     .Space => .Send(.Key(.Space)),
-                    .Left => .Send(.Key(.Left)),
-                    .Right => .Send(.Key(.Right)),
-                    .Up => .Send(.Key(.Up)),
-                    .Down => .Send(.Key(.Down)),
-                    .Home => .Send(.Key(.Home)),
-                    .End => .Send(.Key(.End)),
+                    .Left => shell_move_reply(.Left, extend),
+                    .Right => shell_move_reply(.Right, extend),
+                    .Up => shell_move_reply(.Up, extend),
+                    .Down => shell_move_reply(.Down, extend),
+                    .Home => shell_move_reply(.Home, extend),
+                    .End => shell_move_reply(.End, extend),
                     _ => .Pass,
                 }
             },
@@ -173,17 +187,41 @@ priv fn shell_source_input_reply(move input: sitecrafter.editor.ui.SourceInput) 
     }
 }
 
-priv fn shell_place_caret(mut s: ShellState, offset: u64, mut cmds: ui.Cmds<Msg>) {
+priv fn shell_place_caret(mut s: ShellState, offset: u64, extend: bool, mut cmds: ui.Cmds<Msg>) {
     let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
     let text = text_opt ?? ""
     let bounded = if offset > text.len() { text.len() } else { offset }
-    s.selection_anchor = bounded
+    if !extend {
+        s.selection_anchor = bounded
+    }
     s.selection_caret = bounded
+    s.dragging = true
     s.composition_text = ""
     s.composition_caret = 0u64
-    let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: bounded, caret: bounded }, 0.0)
+    let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: s.selection_anchor, caret: s.selection_caret }, 0.0)
     cmds.focus(shell_editor_field_key())
-    s.editor_note = "Caret placed."
+    s.editor_note = if extend { "Selection extended." } else { "Caret placed." }
+}
+
+priv fn shell_drag_selection(mut s: ShellState, offset: u64, mut cmds: ui.Cmds<Msg>) {
+    if !s.dragging { return }
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    let bounded = if offset > text.len() { text.len() } else { offset }
+    s.selection_caret = bounded
+    let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: s.selection_anchor, caret: s.selection_caret }, 0.0)
+    cmds.focus(shell_editor_field_key())
+    s.editor_note = "Selecting text."
+}
+
+priv fn shell_pointer_release(mut s: ShellState) {
+    if !s.dragging { return }
+    s.dragging = false
+    if s.selection_anchor != s.selection_caret {
+        s.editor_note = "Selection ready."
+    } else {
+        s.editor_note = "Caret placed."
+    }
 }
 
 priv fn shell_reload_editor(mut s: ShellState, next_generation: u64) -> bool {
@@ -222,6 +260,7 @@ priv fn shell_reload_editor(mut s: ShellState, next_generation: u64) -> bool {
 }
 
 priv fn shell_apply_command(mut s: ShellState, command: sitecrafter.editor.EditorCommand) {
+    s.dragging = false
     let start = if s.selection_anchor < s.selection_caret { s.selection_anchor } else { s.selection_caret }
     let end = if s.selection_anchor < s.selection_caret { s.selection_caret } else { s.selection_anchor }
     let selection = sitecrafter.editor.Span.new(start, end)
@@ -245,10 +284,11 @@ priv fn shell_apply_command(mut s: ShellState, command: sitecrafter.editor.Edito
 }
 
 priv fn shell_editor_field_key() -> ui.Id {
-    ui.key("shell_root").child("editor_host").child("source_root").child("source_body").child("editor_panel").child("source_editor")
+    ui.key("shell_root").child("editor_host").child("source_root").child("source_body").child("editor_panel").child("editor_stack").child("source_editor")
 }
 
 priv fn shell_apply_document_input(mut s: ShellState, input: sitecrafter.app.DocumentInput, mut cmds: ui.Cmds<Msg>) {
+    s.dragging = false
     let selection = sitecrafter.app.DocumentSelection { anchor: s.selection_anchor, caret: s.selection_caret }
     match sitecrafter.app.document_input_apply(mut s.session, s.active_id, selection, input) {
         Option.Some(outcome) => {
@@ -499,8 +539,12 @@ pub fn main() -> u8 {
         let base_path = std.sys.Env.var_non_empty("SITECRAFTER_BASE_PATH") ?? ""
         let staging_root = std.sys.Env.var_non_empty("SITECRAFTER_STAGING") ?? "${project_root}/.bouze/preview"
         let output_root = std.sys.Env.var_non_empty("SITECRAFTER_OUTPUT") ?? "${project_root}/_site"
-        let workflow_path = std.sys.Env.var_non_empty("SITECRAFTER_WORKFLOW") ?? "bouze.yml"
-        let options = sitecrafter.app.PreviewOptions { include_drafts: true, parallelism: 0u64 }
+        let workflow_path = std.sys.Env.var_non_empty("SITECRAFTER_WORKFLOW") ?? ""
+        let options = sitecrafter.app.PreviewOptions {
+            include_drafts: true
+            parallelism: 0u64
+            workflow_path: workflow_path.clone()
+        }
 
         let initial_file = std.sys.Env.var_non_empty("SITECRAFTER_FILE") ?? "${project_root}/_content/page.md"
         let session = sitecrafter.app.TabSession.new()
@@ -560,6 +604,7 @@ pub fn main() -> u8 {
             editor_generation: 0u64,
             selection_anchor: 0u64,
             selection_caret: 0u64,
+            dragging: false,
             composition_text: "",
             composition_caret: 0u64,
             diagnostics: Vec<sitecrafter.app.Diagnostic>.new(),
@@ -608,7 +653,16 @@ pub fn main() -> u8 {
                         shell_apply_document_input(mut s, .Text { text }, mut cmds)
                     },
                     .Key(key) => shell_apply_document_input(mut s, .Key(key), mut cmds),
-                    .Caret { offset } => shell_place_caret(mut s, offset, mut cmds),
+                    .ExtendKey(key) => shell_apply_document_input(mut s, .Extend(key), mut cmds),
+                    .Caret { offset, extend } => shell_place_caret(mut s, offset, extend, mut cmds),
+                    .Drag { offset } => shell_drag_selection(mut s, offset, mut cmds),
+                    .Release => shell_pointer_release(mut s),
+                    .Blur => {
+                        s.dragging = false
+                        s.composition_text = ""
+                        s.composition_caret = 0u64
+                        s.editor_note = "Composition cleared."
+                    },
                     .Composing { text, caret } => {
                         s.composition_text = text
                         s.composition_caret = caret

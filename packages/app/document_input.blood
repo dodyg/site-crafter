@@ -19,6 +19,7 @@ pub enum DocumentInputKey {
 pub enum DocumentInput {
     Text { text: str }
     Key(DocumentInputKey)
+    Extend(DocumentInputKey)
 }
 
 @derive(Copy, Eq, Show)
@@ -135,6 +136,24 @@ pub fn document_input_apply(
         .Key(.Down) => {
             let next = doc_input_move_line(text, end, false)
             Option.Some(DocumentInputOutcome { selection: DocumentSelection { anchor: next, caret: next }, changed: false })
+        },
+        .Extend(key) => {
+            let next_opt: Option<u64> = match key {
+                .Left => if caret > 0u64 { Option.Some(doc_input_prev_boundary(text, caret)) } else { Option.Some(caret) },
+                .Right => if caret < text.len() { Option.Some(doc_input_next_boundary(text, caret)) } else { Option.Some(caret) },
+                .Home => Option.Some(doc_input_line_start(text, caret)),
+                .End => Option.Some(doc_input_line_end(text, caret)),
+                .Up => Option.Some(doc_input_move_line(text, caret, true)),
+                .Down => Option.Some(doc_input_move_line(text, caret, false)),
+                _ => Option.None,
+            }
+            match next_opt {
+                Option.Some(next) => Option.Some(DocumentInputOutcome {
+                    selection: DocumentSelection { anchor, caret: next }
+                    changed: false
+                }),
+                Option.None => Option.None,
+            }
         },
     }
 }

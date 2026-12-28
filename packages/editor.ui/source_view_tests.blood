@@ -15,7 +15,60 @@ test "source view renders toolbar and v.editor headlessly" {
     let outline = sitecrafter.editor.outline_for("# Hello\n", .Markdown)
     let state = SourceState { book: move book, pane, path: "post.md", outline }
     let _ = w.step_with(state, mut sh, text, draw_source)
-    let delta = w.edit_document(mut state.book, ui.key("source_root").child("source_body").child("editor_panel").child("source_editor"), 0u64,
+    let delta = w.edit_document(mut state.book, ui.key("source_root").child("source_body").child("editor_panel").child("editor_stack").child("source_editor"), 0u64,
         .Replace { selection: ui.doc.Selection { anchor: 0u64, caret: 0u64 }, text: "X" })
     assert delta.is_some()
+}
+
+test "source view maps caret rows and pointer positions" {
+    let lines: Vec<(u64, u64, f32)> = [(0u64, 2u64, 10.0f32), (3u64, 5u64, 10.0f32)]
+    assert source_caret_row(lines, 0u64, 5u64) == 0u64
+    assert source_caret_row(lines, 2u64, 5u64) == 0u64
+    assert source_caret_row(lines, 3u64, 5u64) == 1u64
+    assert source_caret_row(lines, 5u64, 5u64) == 1u64
+    assert source_caret_row(lines, 9u64, 5u64) == 1u64
+    let end_of_first = source_hit_caret("ab\ncd", lines, 16.0f32, 18.0f32, 9.0f32)
+    assert end_of_first == 2u64
+    let middle_of_second = source_hit_caret("ab\ncd", lines, 16.0f32, 13.0f32, 25.0f32)
+    assert middle_of_second == 4u64
+}
+
+priv struct PreeditState {
+    book: ui.SharedDocument
+    pane: ui.authority.Owner
+    outline: Vec<sitecrafter.editor.OutlineItem>
+}
+
+priv fn preedit_draw(s: PreeditState, mut v: ui.View<SourceMsg>) {
+    draw_source_editable(
+        s.book,
+        s.pane,
+        "post.md",
+        s.outline,
+        "# Hello\n",
+        "にほん",
+        |msg: SourceMsg| -> SourceMsg { msg },
+        |move _input: SourceInput| -> ui.Reply<SourceMsg> { .Pass },
+        mut v,
+    )
+}
+
+test "source view renders inline IME composition headlessly" {
+    let w = ui.Scene.open_in<SourceMsg>(1u64, 64u64, 800.0, 600.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let .Some(book) = ui.SharedDocument.new(ui.key("preedit_book"), "# Hello\n", ui.doc.HistoryLimit {}, 1u64) else {
+        assert false
+        return
+    }
+    let .Some(pane) = book.mount(ui.key("preedit_editor"), 1u64) else {
+        assert false
+        return
+    }
+    assert book.session(pane) is .Some(_)
+    let _ = book.position(pane, 0u64, ui.doc.Selection { anchor: 7u64, caret: 7u64 }, 0.0)
+    let outline = sitecrafter.editor.outline_for("# Hello\n", .Markdown)
+    let state = PreeditState { book: move book, pane, outline }
+    let frame = w.step_with(state, mut sh, text, preedit_draw)
+    assert frame != .Idle
 }
