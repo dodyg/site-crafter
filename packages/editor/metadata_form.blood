@@ -1,0 +1,1497 @@
+namespace sitecrafter.editor
+
+/// Whether a document's front matter can be edited through the structured form or only as raw source.
+@derive(Copy, Eq, Show)
+pub enum MetadataFormStatus {
+    Editable
+    TomlRawOnly
+    NoFrontMatter
+    Unclosed
+    Malformed
+    Unsupported
+}
+
+/// Known Bouze front-matter keys exposed by the metadata form.
+@derive(Copy, Eq, Show)
+pub enum MetadataFormKey {
+    Title
+    Description
+    Date
+    Draft
+    Future
+    Tags
+    Collection
+    Layout
+    Permalink
+    Search
+    Sitemap
+    Noindex
+    Robots
+}
+
+/// Shape of one top-level front-matter value.
+/// Scalar and Empty can be rewritten in place; Flow and Block are preserved verbatim
+/// until the field itself is explicitly changed.
+@derive(Copy, Eq, Show)
+pub enum MetadataFormValueKind {
+    Empty
+    Scalar
+    Flow
+    Block
+}
+
+/// Why a metadata form request was rejected. The source text is never modified on rejection.
+@derive(Copy, Eq, Show)
+pub enum MetadataFormError {
+    RawOnly
+    MalformedFrontMatter
+    UnsupportedStructure
+    InvalidKey
+    KeyExists
+    InvalidValue
+    InvalidBoolean
+}
+
+/// Result of a metadata form edit request.
+/// Unchanged means no edit should be applied, preserving exact bytes.
+pub enum MetadataFormOutcome {
+    Unchanged
+    Planned(EditPlan)
+    Rejected(MetadataFormError)
+}
+
+/// One top-level key in YAML front matter with exact source spans.
+@derive(Eq, Show)
+pub struct MetadataFormField {
+    pub key: str
+    pub known_key: Option<MetadataFormKey>
+    pub kind: MetadataFormValueKind
+    /// Decoded scalar value, or exact raw value text for Flow and Block fields.
+    pub value: str
+    /// Exact key-line value token as written, including quotes; empty for Empty fields.
+    pub raw_value: str
+    /// Exact source bytes of the whole entry, including continuation lines and final line ending.
+    pub source: str
+    pub key_span: Span
+    /// Span replaced when setting a new inline value; empty at colon + 1 when the field had no token.
+    pub value_span: Span
+    pub entry_span: Span
+}
+
+/// Parsed metadata form view of one Markdown document.
+@derive(Eq, Show)
+pub struct MetadataForm {
+    pub status: MetadataFormStatus
+    pub front_matter_span: Span
+    pub content_span: Span
+    pub body_start: u64
+    pub newline: str
+    pub bom_len: u64
+    pub fields: Vec<MetadataFormField>
+}
+
+@derive(Copy)
+priv struct MfLineInfo {
+    start: u64
+    content_end: u64
+    next: u64
+    indent: u64
+    blank: bool
+    comment: bool
+    tab_indent: bool
+}
+
+@derive(Copy)
+priv struct MfInline {
+    ok: bool
+    kind: MetadataFormValueKind
+    token_start: u64
+    token_end: u64
+    needs_continuation: bool
+}
+
+priv struct MfQuoted {
+    ok: bool
+    closed: bool
+    end: u64
+    decoded: str
+}
+
+priv struct MfSetOp {
+    key: str
+    logical: str
+    serialized: str
+    is_bool: bool
+    bool_flag: bool
+    add_only: bool
+}
+
+/// Canonical list of known Bouze front-matter keys in form order.
+pub fn metadata_form_known_keys() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("title")
+    out.push("description")
+    out.push("date")
+    out.push("draft")
+    out.push("future")
+    out.push("tags")
+    out.push("collection")
+    out.push("layout")
+    out.push("permalink")
+    out.push("search")
+    out.push("sitemap")
+    out.push("noindex")
+    out.push("robots")
+    out
+}
+
+/// Match a front-matter key name against the supported known keys.
+pub fn metadata_form_known_key(name: str) -> Option<MetadataFormKey> {
+    if name == "title" { return .Some(.Title) }
+    if name == "description" { return .Some(.Description) }
+    if name == "date" { return .Some(.Date) }
+    if name == "draft" { return .Some(.Draft) }
+    if name == "future" { return .Some(.Future) }
+    if name == "tags" { return .Some(.Tags) }
+    if name == "collection" { return .Some(.Collection) }
+    if name == "layout" { return .Some(.Layout) }
+    if name == "permalink" { return .Some(.Permalink) }
+    if name == "search" { return .Some(.Search) }
+    if name == "sitemap" { return .Some(.Sitemap) }
+    if name == "noindex" { return .Some(.Noindex) }
+    if name == "robots" { return .Some(.Robots) }
+    .None
+}
+
+pub fn metadata_form_key_name(key: MetadataFormKey) -> str {
+    match key {
+        .Title => "title",
+        .Description => "description",
+        .Date => "date",
+        .Draft => "draft",
+        .Future => "future",
+        .Tags => "tags",
+        .Collection => "collection",
+        .Layout => "layout",
+        .Permalink => "permalink",
+        .Search => "search",
+        .Sitemap => "sitemap",
+        .Noindex => "noindex",
+        .Robots => "robots",
+    }
+}
+
+/// Known keys whose form control is a boolean and whose input must parse as a YAML boolean.
+pub fn metadata_form_known_key_is_bool(key: MetadataFormKey) -> bool {
+    match key {
+        .Draft => true,
+        .Future => true,
+        .Search => true,
+        .Sitemap => true,
+        .Noindex => true,
+        _ => false,
+    }
+}
+
+/// Map a form status to the validation error returned when editing is attempted.
+pub fn metadata_form_status_error(status: MetadataFormStatus) -> Option<MetadataFormError> {
+    match status {
+        .Editable => .None,
+        .NoFrontMatter => .None,
+        .TomlRawOnly => .Some(.RawOnly),
+        .Unclosed => .Some(.MalformedFrontMatter),
+        .Malformed => .Some(.MalformedFrontMatter),
+        .Unsupported => .Some(.UnsupportedStructure),
+    }
+}
+
+/// Parse front matter into a lossless metadata form model without changing source text.
+pub fn metadata_form_parse(text: str) -> MetadataForm {
+    let bom = mf_bom_len(text)
+    let fm_opt = detect_front_matter(text)
+    if fm_opt is .Some(fm) {
+        let nl = mf_newline_from(text, fm.span.start)
+        if fm.kind == .Toml {
+            return MetadataForm {
+                status: .TomlRawOnly,
+                front_matter_span: fm.span,
+                content_span: fm.content,
+                body_start: fm.span.end,
+                newline: nl,
+                bom_len: bom,
+                fields: [],
+            }
+        }
+        return mf_parse_yaml(text, fm, nl, bom)
+    }
+    let unclosed = mf_opener_without_close(text, bom)
+    MetadataForm {
+        status: if unclosed { .Unclosed } else { .NoFrontMatter },
+        front_matter_span: Span.new(bom, bom),
+        content_span: Span.new(bom, bom),
+        body_start: 0u64,
+        newline: mf_newline_from(text, bom),
+        bom_len: bom,
+        fields: [],
+    }
+}
+
+/// Look up one parsed field by exact key name (first match).
+pub fn metadata_form_field(form: MetadataForm, key: str) -> Option<MetadataFormField> {
+    let idx_opt = mf_field_index(form, key)
+    if idx_opt is .None { return .None }
+    .Some(mf_owned_field(form, idx_opt ?? 0u64))
+}
+
+/// Logical value of one field: decoded scalar, empty string, or raw Flow/Block text.
+pub fn metadata_form_value(form: MetadataForm, key: str) -> Option<str> {
+    let idx_opt = mf_field_index(form, key)
+    if idx_opt is .None { return .None }
+    let idx = idx_opt ?? 0u64
+    .Some(form.fields[idx].value.clone())
+}
+
+/// Parsed boolean value of a scalar field such as draft, future, search, sitemap, or noindex.
+pub fn metadata_form_bool_value(form: MetadataForm, key: str) -> Option<bool> {
+    let idx_opt = mf_field_index(form, key)
+    if idx_opt is .None { return .None }
+    let idx = idx_opt ?? 0u64
+    if form.fields[idx].kind != .Scalar { return .None }
+    mf_parse_bool_str(form.fields[idx].value)
+}
+
+/// Exact source bytes of the closed front matter region, including delimiters (YAML or TOML).
+pub fn metadata_form_raw_source(text: str, form: MetadataForm) -> Option<str> {
+    if form.status == .NoFrontMatter || form.status == .Unclosed { return .None }
+    let span = form.front_matter_span
+    if span.start > span.end || span.end > text.len() || span.is_empty() { return .None }
+    .Some(text[span.start..span.end].clone())
+}
+
+/// Parse a flat list from a Flow sequence (`[a, b]`) or a block sequence (`- a`) field.
+/// Nested or complex items return None so callers fall back to raw editing.
+pub fn metadata_form_list_items(field: MetadataFormField) -> Option<Vec<str>> {
+    if field.kind == .Flow { return mf_flow_list_items(field.raw_value) }
+    if field.kind == .Block { return mf_block_list_items(field) }
+    .None
+}
+
+/// Set one known or custom scalar field. Updates the value in place or appends a new key.
+/// Supported boolean keys validate their input; a missing front matter block is created losslessly.
+pub fn metadata_form_set_field(text: str, key: str, value: str) -> MetadataFormOutcome {
+    if !mf_valid_key_input(key) { return .Rejected(.InvalidKey) }
+    if !mf_valid_value_input(value) { return .Rejected(.InvalidValue) }
+    let known_opt = metadata_form_known_key(key)
+    let is_bool = mf_key_is_bool_opt(known_opt)
+    if is_bool {
+        let parsed_opt = mf_parse_bool_str(value)
+        if parsed_opt is .None { return .Rejected(.InvalidBoolean) }
+        let flag = parsed_opt ?? false
+        let op = MfSetOp {
+            key: key.clone(),
+            logical: value.clone(),
+            serialized: mf_format_bool(flag),
+            is_bool: true,
+            bool_flag: flag,
+            add_only: false,
+        }
+        return mf_set_prepared(text, op)
+    }
+    let serialized = mf_format_scalar_for_key(known_opt, value)
+    mf_set_prepared(text, MfSetOp {
+        key: key.clone(),
+        logical: value.clone(),
+        serialized,
+        is_bool: false,
+        bool_flag: false,
+        add_only: false,
+    })
+}
+
+/// Add a new field only; fails with KeyExists when the key is already present.
+pub fn metadata_form_add_field(text: str, key: str, value: str) -> MetadataFormOutcome {
+    if !mf_valid_key_input(key) { return .Rejected(.InvalidKey) }
+    if !mf_valid_value_input(value) { return .Rejected(.InvalidValue) }
+    let known_opt = metadata_form_known_key(key)
+    let is_bool = mf_key_is_bool_opt(known_opt)
+    if is_bool {
+        let parsed_opt = mf_parse_bool_str(value)
+        if parsed_opt is .None { return .Rejected(.InvalidBoolean) }
+        let flag = parsed_opt ?? false
+        let op = MfSetOp {
+            key: key.clone(),
+            logical: value.clone(),
+            serialized: mf_format_bool(flag),
+            is_bool: true,
+            bool_flag: flag,
+            add_only: true,
+        }
+        return mf_set_prepared(text, op)
+    }
+    let serialized = mf_format_scalar_for_key(known_opt, value)
+    mf_set_prepared(text, MfSetOp {
+        key: key.clone(),
+        logical: value.clone(),
+        serialized,
+        is_bool: false,
+        bool_flag: false,
+        add_only: true,
+    })
+}
+
+/// Set a boolean field from a typed checkbox value, writing canonical true/false.
+pub fn metadata_form_set_bool_field(text: str, key: str, flag: bool) -> MetadataFormOutcome {
+    if !mf_valid_key_input(key) { return .Rejected(.InvalidKey) }
+    let logical = if flag { "true" } else { "false" }
+    mf_set_prepared(text, MfSetOp {
+        key: key.clone(),
+        logical: logical.clone(),
+        serialized: mf_format_bool(flag),
+        is_bool: true,
+        bool_flag: flag,
+        add_only: false,
+    })
+}
+
+/// Set a flat list field as a YAML flow sequence, preserving untouched fields byte for byte.
+pub fn metadata_form_set_list_field(text: str, key: str, items: Vec<str>) -> MetadataFormOutcome {
+    if !mf_valid_key_input(key) { return .Rejected(.InvalidKey) }
+    for i in 0..items.len() {
+        if !mf_valid_value_input(items[i]) { return .Rejected(.InvalidValue) }
+    }
+    let serialized = mf_format_list(items)
+    mf_set_list_prepared(text, key, items, serialized)
+}
+
+/// Remove one top-level field and its continuation lines; missing keys are Unchanged.
+pub fn metadata_form_remove_field(text: str, key: str) -> MetadataFormOutcome {
+    if !mf_valid_key_input(key) { return .Rejected(.InvalidKey) }
+    let form = metadata_form_parse(text)
+    let status_err = metadata_form_status_error(form.status)
+    if status_err is .Some(err) { return .Rejected(err) }
+    if form.status == .NoFrontMatter { return .Unchanged }
+    let idx_opt = mf_field_index(form, key)
+    if idx_opt is .None { return .Unchanged }
+    let idx = idx_opt ?? 0u64
+    let entry = form.fields[idx].entry_span
+    let edits: Vec<Edit> = [Edit.delete(entry)]
+    .Planned(EditPlan {
+        edits,
+        selection: Span.new(entry.start, entry.start),
+    })
+}
+
+priv fn mf_key_is_bool_opt(known_opt: Option<MetadataFormKey>) -> bool {
+    if known_opt is .Some(key) { return metadata_form_known_key_is_bool(key) }
+    false
+}
+
+priv fn mf_set_prepared(text: str, op: MfSetOp) -> MetadataFormOutcome {
+    let form = metadata_form_parse(text)
+    let status_err = metadata_form_status_error(form.status)
+    if status_err is .Some(err) { return .Rejected(err) }
+    if form.status == .NoFrontMatter {
+        return mf_new_front_matter_outcome(form, op.key, op.serialized)
+    }
+    let idx_opt = mf_field_index(form, op.key)
+    if op.add_only {
+        if idx_opt is .Some(_) { return .Rejected(.KeyExists) }
+    }
+    if idx_opt is .None {
+        return mf_append_field_outcome(form, op.key, op.serialized)
+    }
+    let idx = idx_opt ?? 0u64
+    let field = form.fields[idx]
+    if op.is_bool {
+        if field.kind == .Scalar {
+            let existing_opt = mf_parse_bool_str(field.value)
+            if existing_opt is .Some(existing) {
+                if existing == op.bool_flag { return .Unchanged }
+            }
+        }
+    } else {
+        if field.kind == .Scalar && field.value == op.logical { return .Unchanged }
+        if field.kind == .Empty && op.logical.is_empty() { return .Unchanged }
+        if field.kind == .Flow && field.raw_value == op.serialized { return .Unchanged }
+    }
+    if field.kind == .Block {
+        return mf_replace_block_outcome(text, form, idx, op.serialized)
+    }
+    let span = field.value_span
+    let replacement = if span.is_empty() { " ${op.serialized}" } else { op.serialized.clone() }
+    let token_start = if span.is_empty() { span.start + 1u64 } else { span.start }
+    let edits: Vec<Edit> = [Edit.replace(span, replacement)]
+    .Planned(EditPlan {
+        edits,
+        selection: Span.new(token_start, token_start + op.serialized.len()),
+    })
+}
+
+priv fn mf_set_list_prepared(text: str, key: str, items: Vec<str>, serialized: str) -> MetadataFormOutcome {
+    let form = metadata_form_parse(text)
+    let status_err = metadata_form_status_error(form.status)
+    if status_err is .Some(err) { return .Rejected(err) }
+    if form.status == .NoFrontMatter {
+        return mf_new_front_matter_outcome(form, key, serialized)
+    }
+    let idx_opt = mf_field_index(form, key)
+    if idx_opt is .None {
+        return mf_append_field_outcome(form, key, serialized)
+    }
+    let idx = idx_opt ?? 0u64
+    let field = mf_owned_field(form, idx)
+    if field.kind == .Flow && field.raw_value == serialized { return .Unchanged }
+    let existing_opt = metadata_form_list_items(field)
+    if existing_opt is .Some(existing) {
+        if mf_str_vec_eq(existing, items) { return .Unchanged }
+    }
+    if field.kind == .Block {
+        return mf_replace_block_outcome(text, form, idx, serialized)
+    }
+    let span = field.value_span
+    let replacement = if span.is_empty() { " ${serialized}" } else { serialized.clone() }
+    let token_start = if span.is_empty() { span.start + 1u64 } else { span.start }
+    let edits: Vec<Edit> = [Edit.replace(span, replacement)]
+    .Planned(EditPlan {
+        edits,
+        selection: Span.new(token_start, token_start + serialized.len()),
+    })
+}
+
+priv fn mf_replace_block_outcome(text: str, form: MetadataForm, idx: u64, serialized: str) -> MetadataFormOutcome {
+    let entry = form.fields[idx].entry_span
+    let span = form.fields[idx].value_span
+    let preserve_comments = form.fields[idx].raw_value.is_empty()
+    let line_next = mf_next_line_start(text, entry.start)
+    let replacement = if span.is_empty() { " ${serialized}" } else { serialized.clone() }
+    let edits: Vec<Edit> = []
+    edits.push(Edit.replace(span, replacement))
+    if entry.end > line_next {
+        mf_append_block_deletions(text, line_next, entry.end, preserve_comments, mut edits)
+    }
+    let token_start = if span.is_empty() { span.start + 1u64 } else { span.start }
+    .Planned(EditPlan {
+        edits,
+        selection: Span.new(token_start, token_start + serialized.len()),
+    })
+}
+
+priv fn mf_append_block_deletions(text: str, start: u64, end: u64, preserve_comments: bool, mut edits: Vec<Edit>) {
+    if end <= start { return }
+    let del_start: Option<u64> = .None
+    let del_end = 0u64
+    let line = start
+    while line < end {
+        let info = mf_line_info(text, line, end)
+        let keep = preserve_comments && mf_line_is_comment_any_indent(text, info)
+        if keep {
+            if del_start is .Some(ds) {
+                edits.push(Edit.delete(Span.new(ds, del_end)))
+                del_start = .None
+            }
+        } else {
+            if del_start is .None {
+                del_start = .Some(info.start)
+                del_end = info.next
+            } else {
+                del_end = info.next
+            }
+        }
+        if info.next <= line { break }
+        line = info.next
+    }
+    if del_start is .Some(ds) {
+        edits.push(Edit.delete(Span.new(ds, del_end)))
+    }
+}
+
+priv fn mf_append_field_outcome(form: MetadataForm, key: str, serialized: str) -> MetadataFormOutcome {
+    let at = form.content_span.end
+    let key_text = mf_format_key(key)
+    let line = "${key_text}: ${serialized}${form.newline}"
+    let edits: Vec<Edit> = [Edit.insert(at, line)]
+    let token_start = at + key_text.len() + 2u64
+    .Planned(EditPlan {
+        edits,
+        selection: Span.new(token_start, token_start + serialized.len()),
+    })
+}
+
+priv fn mf_new_front_matter_outcome(form: MetadataForm, key: str, serialized: str) -> MetadataFormOutcome {
+    let at = form.bom_len
+    let key_text = mf_format_key(key)
+    let nl = form.newline
+    let block = "---${nl}${key_text}: ${serialized}${nl}---${nl}"
+    let edits: Vec<Edit> = [Edit.insert(at, block)]
+    let token_start = at + 3u64 + nl.len() + key_text.len() + 2u64
+    .Planned(EditPlan {
+        edits,
+        selection: Span.new(token_start, token_start + serialized.len()),
+    })
+}
+
+priv fn mf_owned_field(form: MetadataForm, index: u64) -> MetadataFormField {
+    let f = form.fields[index]
+    MetadataFormField {
+        key: f.key.clone(),
+        known_key: f.known_key,
+        kind: f.kind,
+        value: f.value.clone(),
+        raw_value: f.raw_value.clone(),
+        source: f.source.clone(),
+        key_span: f.key_span,
+        value_span: f.value_span,
+        entry_span: f.entry_span,
+    }
+}
+
+priv fn mf_field_index(form: MetadataForm, key: str) -> Option<u64> {
+    for i in 0..form.fields.len() {
+        if form.fields[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mf_parse_yaml(text: str, fm: FrontMatter, nl: str, bom: u64) -> MetadataForm {
+    let fields: Vec<MetadataFormField> = []
+    let malformed = false
+    let unsupported = false
+    let current: Option<u64> = .None
+    let same_indent_seq = false
+    let limit = fm.content.end
+    let line = fm.content.start
+    while line < limit {
+        let info = mf_line_info(text, line, limit)
+        if info.tab_indent {
+            malformed = true
+            line = info.next
+            continue
+        }
+        if info.blank {
+            line = info.next
+            continue
+        }
+        if info.indent > 0u64 {
+            if current is .None {
+                malformed = true
+            } else {
+                let idx = current ?? 0u64
+                let kind = fields[idx].kind
+                let comment_only = mf_line_is_comment_any_indent(text, info)
+                if comment_only && kind != .Block {
+                    // An indented comment between fields stays untouched and does not make the field a block.
+                } else {
+                    if kind == .Empty || kind == .Scalar || kind == .Flow {
+                        fields[idx].kind = .Block
+                    }
+                    fields[idx].entry_span = Span.new(fields[idx].entry_span.start, info.next)
+                }
+            }
+            line = info.next
+            continue
+        }
+        if info.comment {
+            line = info.next
+            continue
+        }
+        if mf_is_seq_item(text, info.start, info.content_end) {
+            if current is .None {
+                malformed = true
+            } else {
+                let idx = current ?? 0u64
+                let kind = fields[idx].kind
+                if kind == .Empty {
+                    fields[idx].kind = .Block
+                    same_indent_seq = true
+                    fields[idx].entry_span = Span.new(fields[idx].entry_span.start, info.next)
+                } else if kind == .Block && same_indent_seq {
+                    fields[idx].entry_span = Span.new(fields[idx].entry_span.start, info.next)
+                } else {
+                    malformed = true
+                }
+            }
+            line = info.next
+            continue
+        }
+        let key_start = info.start
+        let key_end = 0u64
+        let key_text = ""
+        let colon = 0u64
+        let key_ok = false
+        let quoted_key = false
+        let first = text.byte(key_start)
+        if first == 34u8 || first == 39u8 {
+            let q = mf_quoted_token(text, key_start, info.content_end)
+            if !q.ok || !q.closed {
+                malformed = true
+            } else {
+                let after = mf_skip_hspace(text, q.end, info.content_end)
+                if after < info.content_end && text.byte(after) == 58u8 {
+                    key_end = q.end
+                    key_text = q.decoded.clone()
+                    colon = after
+                    key_ok = true
+                    quoted_key = true
+                } else {
+                    malformed = true
+                }
+            }
+        } else {
+            let colon_opt = mf_find_key_colon(text, key_start, info.content_end)
+            if colon_opt is .None {
+                malformed = true
+            } else {
+                colon = colon_opt ?? 0u64
+                let trimmed_end = mf_trim_hspace_left(text, key_start, colon)
+                if trimmed_end <= key_start {
+                    malformed = true
+                } else {
+                    key_end = trimmed_end
+                    key_text = text[key_start..key_end].clone()
+                    key_ok = true
+                }
+            }
+        }
+        if !key_ok {
+            line = info.next
+            continue
+        }
+        if !quoted_key && mf_key_is_indicator(key_text) { unsupported = true }
+        let duplicate = false
+        for i in 0..fields.len() {
+            if fields[i].key == key_text { duplicate = true }
+        }
+        if duplicate { unsupported = true }
+        let value_start = mf_skip_hspace(text, colon + 1u64, info.content_end)
+        let inline = mf_scan_inline(text, value_start, info.content_end, colon)
+        if !inline.ok {
+            malformed = true
+            line = info.next
+            continue
+        }
+        if inline.needs_continuation { unsupported = true }
+        let raw_val = if inline.kind == .Empty { "" } else { text[inline.token_start..inline.token_end].clone() }
+        let logical = if inline.kind == .Scalar { mf_decoded_scalar(text, inline, info.content_end) } else if inline.kind == .Empty { "" } else { raw_val.clone() }
+        let field = MetadataFormField {
+            key: key_text.clone(),
+            known_key: metadata_form_known_key(key_text),
+            kind: inline.kind,
+            value: logical,
+            raw_value: raw_val.clone(),
+            source: text[line..info.next].clone(),
+            key_span: Span.new(key_start, key_end),
+            value_span: Span.new(inline.token_start, inline.token_end),
+            entry_span: Span.new(line, info.next),
+        }
+        fields.push(field)
+        current = .Some(fields.len() - 1u64)
+        same_indent_seq = false
+        line = info.next
+    }
+    for i in 0..fields.len() {
+        let entry = fields[i].entry_span
+        fields[i].source = text[entry.start..entry.end].clone()
+        if fields[i].kind == .Block {
+            let value_end = mf_trim_trailing_line_ending(text, entry.end)
+            if fields[i].value_span.start <= value_end {
+                fields[i].value = text[fields[i].value_span.start..value_end].clone()
+            }
+        }
+    }
+    let status = if malformed { MetadataFormStatus.Malformed } else if unsupported { MetadataFormStatus.Unsupported } else { MetadataFormStatus.Editable }
+    MetadataForm {
+        status,
+        front_matter_span: fm.span,
+        content_span: fm.content,
+        body_start: fm.span.end,
+        newline: nl.clone(),
+        bom_len: bom,
+        fields,
+    }
+}
+
+priv fn mf_decoded_scalar(text: str, inline: MfInline, line_end: u64) -> str {
+    let start = inline.token_start
+    let end = inline.token_end
+    if start >= end || start >= line_end { return "" }
+    let first = text.byte(start)
+    if first == 34u8 || first == 39u8 {
+        let q = mf_quoted_token(text, start, line_end)
+        if q.ok && q.closed { return q.decoded }
+        return ""
+    }
+    text[start..end].clone()
+}
+
+priv fn mf_line_info(text: str, start: u64, limit: u64) -> MfLineInfo {
+    let content_end = start
+    while content_end < limit {
+        let b = text.byte(content_end)
+        if b == 10u8 || b == 13u8 { break }
+        content_end += 1u64
+    }
+    let next = if content_end >= limit {
+        content_end
+    } else if text.byte(content_end) == 10u8 {
+        content_end + 1u64
+    } else if content_end + 1u64 < limit && text.byte(content_end + 1u64) == 10u8 {
+        content_end + 2u64
+    } else {
+        content_end + 1u64
+    }
+    let clamped_next = if next > limit { limit } else { next }
+    let i = start
+    let indent = 0u64
+    let tab_indent = false
+    while i < content_end {
+        let b = text.byte(i)
+        if b == 32u8 {
+            indent += 1u64
+            i += 1u64
+            continue
+        }
+        if b == 9u8 {
+            tab_indent = true
+            indent += 1u64
+            i += 1u64
+            continue
+        }
+        break
+    }
+    let blank = i >= content_end
+    let comment = !blank && indent == 0u64 && text.byte(i) == 35u8
+    MfLineInfo {
+        start,
+        content_end,
+        next: clamped_next,
+        indent,
+        blank,
+        comment,
+        tab_indent,
+    }
+}
+
+priv fn mf_scan_inline(text: str, value_start: u64, line_end: u64, colon: u64) -> MfInline {
+    let empty = MfInline {
+        ok: true,
+        kind: .Empty,
+        token_start: colon + 1u64,
+        token_end: colon + 1u64,
+        needs_continuation: false,
+    }
+    if value_start >= line_end { return empty }
+    let first = text.byte(value_start)
+    if first == 35u8 { return empty }
+    if first == 34u8 || first == 39u8 {
+        let q = mf_quoted_token(text, value_start, line_end)
+        if !q.ok {
+            return MfInline { ok: false, kind: .Scalar, token_start: value_start, token_end: line_end, needs_continuation: false }
+        }
+        if !q.closed {
+            return MfInline {
+                ok: true,
+                kind: .Block,
+                token_start: value_start,
+                token_end: line_end,
+                needs_continuation: true,
+            }
+        }
+        let tail = mf_skip_hspace(text, q.end, line_end)
+        if tail < line_end && text.byte(tail) != 35u8 {
+            return MfInline { ok: false, kind: .Scalar, token_start: value_start, token_end: q.end, needs_continuation: false }
+        }
+        return MfInline { ok: true, kind: .Scalar, token_start: value_start, token_end: q.end, needs_continuation: false }
+    }
+    if first == 91u8 || first == 123u8 {
+        return mf_scan_flow(text, value_start, line_end)
+    }
+    if first == 124u8 || first == 62u8 {
+        return mf_scan_block_header(text, value_start, line_end)
+    }
+    let end = mf_plain_token_end(text, value_start, line_end)
+    if end <= value_start { return empty }
+    MfInline {
+        ok: true,
+        kind: .Scalar,
+        token_start: value_start,
+        token_end: end,
+        needs_continuation: false,
+    }
+}
+
+priv fn mf_scan_flow(text: str, start: u64, line_end: u64) -> MfInline {
+    let stack: Vec<u8> = []
+    let i = start
+    let in_double = false
+    let in_single = false
+    let closed = false
+    let closed_at = 0u64
+    let bad = false
+    while i < line_end {
+        let b = text.byte(i)
+        if in_double {
+            if b == 92u8 {
+                if i + 1u64 >= line_end {
+                    bad = true
+                    break
+                }
+                i += 2u64
+                continue
+            }
+            if b == 34u8 { in_double = false }
+            i += 1u64
+            continue
+        }
+        if in_single {
+            if b == 39u8 {
+                if i + 1u64 < line_end && text.byte(i + 1u64) == 39u8 {
+                    i += 2u64
+                    continue
+                }
+                in_single = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 {
+            in_double = true
+            i += 1u64
+            continue
+        }
+        if b == 39u8 {
+            in_single = true
+            i += 1u64
+            continue
+        }
+        if b == 91u8 || b == 123u8 {
+            stack.push(b)
+            i += 1u64
+            continue
+        }
+        if b == 93u8 || b == 125u8 {
+            let expect = if b == 93u8 { 91u8 } else { 123u8 }
+            if stack.len() == 0u64 {
+                bad = true
+                break
+            }
+            if stack[stack.len() - 1u64] != expect {
+                bad = true
+                break
+            }
+            stack = stack.slice(0u64, stack.len() - 1u64)
+            if stack.len() == 0u64 {
+                closed = true
+                closed_at = i + 1u64
+                break
+            }
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    if bad {
+        return MfInline { ok: false, kind: .Flow, token_start: start, token_end: line_end, needs_continuation: false }
+    }
+    if !closed {
+        return MfInline {
+            ok: true,
+            kind: .Block,
+            token_start: start,
+            token_end: line_end,
+            needs_continuation: true,
+        }
+    }
+    let tail = mf_skip_hspace(text, closed_at, line_end)
+    if tail < line_end && text.byte(tail) != 35u8 {
+        return MfInline { ok: false, kind: .Flow, token_start: start, token_end: closed_at, needs_continuation: false }
+    }
+    MfInline {
+        ok: true,
+        kind: .Flow,
+        token_start: start,
+        token_end: closed_at,
+        needs_continuation: false,
+    }
+}
+
+priv fn mf_scan_block_header(text: str, start: u64, line_end: u64) -> MfInline {
+    let i = start + 1u64
+    let ok = true
+    while i < line_end {
+        let b = text.byte(i)
+        if b == 32u8 || b == 9u8 || b == 35u8 { break }
+        if b == 43u8 || b == 45u8 || (b >= 48u8 && b <= 57u8) {
+            i += 1u64
+            continue
+        }
+        ok = false
+        break
+    }
+    let token_end = i
+    let tail = mf_skip_hspace(text, i, line_end)
+    if tail < line_end && text.byte(tail) != 35u8 { ok = false }
+    if !ok {
+        return MfInline { ok: false, kind: .Block, token_start: start, token_end: line_end, needs_continuation: false }
+    }
+    MfInline {
+        ok: true,
+        kind: .Block,
+        token_start: start,
+        token_end,
+        needs_continuation: false,
+    }
+}
+
+priv fn mf_plain_token_end(text: str, start: u64, line_end: u64) -> u64 {
+    let end = line_end
+    let i = start
+    while i < line_end {
+        if text.byte(i) == 35u8 && i > start && (text.byte(i - 1u64) == 32u8 || text.byte(i - 1u64) == 9u8) {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    while end > start && (text.byte(end - 1u64) == 32u8 || text.byte(end - 1u64) == 9u8) {
+        end -= 1u64
+    }
+    end
+}
+
+priv fn mf_quoted_token(text: str, start: u64, limit: u64) -> MfQuoted {
+    if start >= limit { return MfQuoted { ok: false, closed: false, end: limit, decoded: "" } }
+    let quote = text.byte(start)
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    let i = start + 1u64
+    let closed = false
+    let end = limit
+    let bad = false
+    while i < limit {
+        let b = text.byte(i)
+        if quote == 34u8 {
+            if b == 92u8 {
+                if i + 1u64 >= limit {
+                    bad = true
+                    break
+                }
+                let n = text.byte(i + 1u64)
+                let mapped = if n == 110u8 { 10u8 } else if n == 116u8 { 9u8 } else if n == 114u8 { 13u8 } else if n == 48u8 { 0u8 } else { n }
+                out.push_byte(mapped)
+                i += 2u64
+                continue
+            }
+            if b == 34u8 {
+                closed = true
+                end = i + 1u64
+                break
+            }
+        } else if quote == 39u8 {
+            if b == 39u8 {
+                if i + 1u64 < limit && text.byte(i + 1u64) == 39u8 {
+                    out.push_byte(39u8)
+                    i += 2u64
+                    continue
+                }
+                closed = true
+                end = i + 1u64
+                break
+            }
+        } else {
+            bad = true
+            break
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    if bad || !closed {
+        return MfQuoted { ok: !bad, closed: false, end: limit, decoded: "" }
+    }
+    MfQuoted { ok: true, closed: true, end, decoded: out.to_str() ?? "" }
+}
+
+priv fn mf_find_key_colon(text: str, start: u64, end: u64) -> Option<u64> {
+    let first: Option<u64> = .None
+    let i = start
+    while i < end {
+        if text.byte(i) == 58u8 {
+            if first is .None { first = .Some(i) }
+            if i + 1u64 >= end || text.byte(i + 1u64) == 32u8 || text.byte(i + 1u64) == 9u8 {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    first
+}
+
+priv fn mf_line_is_comment_any_indent(text: str, info: MfLineInfo) -> bool {
+    if info.blank { return false }
+    let pos = info.start + info.indent
+    if pos >= info.content_end { return false }
+    text.byte(pos) == 35u8
+}
+
+priv fn mf_is_seq_item(text: str, start: u64, end: u64) -> bool {
+    if start >= end || text.byte(start) != 45u8 { return false }
+    if start + 1u64 >= end { return true }
+    let b = text.byte(start + 1u64)
+    b == 32u8 || b == 9u8
+}
+
+priv fn mf_key_is_indicator(key: str) -> bool {
+    if key.is_empty() { return true }
+    let b = key.byte(0u64)
+    b == 63u8 || b == 38u8 || b == 42u8 || b == 33u8 || b == 91u8 || b == 123u8 || b == 124u8 || b == 62u8 || b == 37u8 || b == 64u8 || b == 96u8 || b == 35u8
+}
+
+priv fn mf_skip_hspace(text: str, start: u64, limit: u64) -> u64 {
+    let i = start
+    while i < limit {
+        let b = text.byte(i)
+        if b != 32u8 && b != 9u8 { break }
+        i += 1u64
+    }
+    i
+}
+
+priv fn mf_trim_hspace_left(text: str, start: u64, end: u64) -> u64 {
+    let e = end
+    while e > start && (text.byte(e - 1u64) == 32u8 || text.byte(e - 1u64) == 9u8) {
+        e -= 1u64
+    }
+    e
+}
+
+priv fn mf_bom_len(text: str) -> u64 {
+    if text.len() >= 3u64 && text.byte(0u64) == 239u8 && text.byte(1u64) == 187u8 && text.byte(2u64) == 191u8 {
+        3u64
+    } else {
+        0u64
+    }
+}
+
+priv fn mf_line_content_end(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return i }
+        i += 1u64
+    }
+    i
+}
+
+priv fn mf_next_line_start(text: str, line_start: u64) -> u64 {
+    let end = mf_line_content_end(text, line_start)
+    if end >= text.len() { return end }
+    if text.byte(end) == 10u8 { return end + 1u64 }
+    if end + 1u64 < text.len() && text.byte(end + 1u64) == 10u8 { end + 2u64 } else { end + 1u64 }
+}
+
+priv fn mf_newline_from(text: str, start: u64) -> str {
+    let i = start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 { return "\n" }
+        if b == 13u8 {
+            if i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8 { return "\r\n" }
+            return "\r"
+        }
+        i += 1u64
+    }
+    "\n"
+}
+
+priv fn mf_opener_without_close(text: str, start: u64) -> bool {
+    if start + 3u64 > text.len() { return false }
+    let end = mf_line_content_end(text, start)
+    if end < start + 3u64 { return false }
+    let first = text.byte(start)
+    let second = text.byte(start + 1u64)
+    let third = text.byte(start + 2u64)
+    let dash = first == 45u8 && second == 45u8 && third == 45u8
+    let plus = first == 43u8 && second == 43u8 && third == 43u8
+    if !dash && !plus { return false }
+    let i = start + 3u64
+    while i < end {
+        let b = text.byte(i)
+        if b != 32u8 && b != 9u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mf_trim_trailing_line_ending(text: str, end: u64) -> u64 {
+    let e = end
+    if e > 0u64 && text.byte(e - 1u64) == 10u8 {
+        e -= 1u64
+        if e > 0u64 && text.byte(e - 1u64) == 13u8 { e -= 1u64 }
+    } else if e > 0u64 && text.byte(e - 1u64) == 13u8 {
+        e -= 1u64
+    }
+    e
+}
+
+priv fn mf_valid_key_input(key: str) -> bool {
+    if key.is_empty() { return false }
+    let trimmed = key.trim()
+    if trimmed.len() != key.len() { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+priv fn mf_valid_value_input(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 10u8 || b == 13u8 { return false }
+        if b < 32u8 && b != 9u8 { return false }
+        if b == 127u8 { return false }
+    }
+    true
+}
+
+priv fn mf_parse_bool_str(value: str) -> Option<bool> {
+    let lower = mf_ascii_lower(value.trim())
+    if lower == "true" || lower == "yes" || lower == "on" { return .Some(true) }
+    if lower == "false" || lower == "no" || lower == "off" { return .Some(false) }
+    .None
+}
+
+priv fn mf_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn mf_format_bool(flag: bool) -> str {
+    if flag { "true" } else { "false" }
+}
+
+priv fn mf_format_scalar_for_key(known_opt: Option<MetadataFormKey>, value: str) -> str {
+    if known_opt is .Some(key) {
+        if key == .Date {
+            if mf_plain_safe_date(value) { return value.clone() }
+            return mf_quote(value)
+        }
+    }
+    if mf_plain_safe_string(value) { return value.clone() }
+    mf_quote(value)
+}
+
+priv fn mf_plain_indicator(b: u8) -> bool {
+    b == 45u8 || b == 63u8 || b == 58u8 || b == 44u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8
+        || b == 35u8 || b == 38u8 || b == 42u8 || b == 33u8 || b == 124u8 || b == 62u8 || b == 39u8
+        || b == 34u8 || b == 37u8 || b == 64u8 || b == 96u8
+}
+
+priv fn mf_reserved_literal(value: str) -> bool {
+    let lower = mf_ascii_lower(value)
+    lower == "true" || lower == "false" || lower == "yes" || lower == "no" || lower == "on" || lower == "off"
+        || lower == "null" || lower == "~" || lower == "y" || lower == "n"
+}
+
+priv fn mf_looks_numeric(value: str) -> bool {
+    if value.is_empty() { return false }
+    let i = 0u64
+    let b0 = value.byte(0u64)
+    if b0 == 43u8 || b0 == 45u8 { i = 1u64 }
+    if i >= value.len() { return false }
+    let digits = 0u64
+    let dots = 0u64
+    while i < value.len() {
+        let b = value.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            digits += 1u64
+        } else if b == 46u8 {
+            dots += 1u64
+            if dots > 1u64 { return false }
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    digits > 0u64
+}
+
+priv fn mf_plain_safe_string(value: str) -> bool {
+    if value.is_empty() { return false }
+    if value.trim().len() != value.len() { return false }
+    if mf_reserved_literal(value) { return false }
+    if mf_looks_numeric(value) { return false }
+    if mf_plain_indicator(value.byte(0u64)) { return false }
+    let last = value.byte(value.len() - 1u64)
+    if last == 58u8 || last == 32u8 || last == 9u8 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+        if b == 58u8 || b == 35u8 || b == 44u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8
+            || b == 38u8 || b == 42u8 || b == 33u8 || b == 124u8 || b == 62u8 || b == 39u8 || b == 34u8
+            || b == 37u8 || b == 64u8 || b == 96u8 || b == 63u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mf_plain_safe_date(value: str) -> bool {
+    if value.is_empty() { return false }
+    if value.trim().len() != value.len() { return false }
+    if mf_plain_indicator(value.byte(0u64)) { return false }
+    let last = value.byte(value.len() - 1u64)
+    if last == 58u8 || last == 32u8 || last == 9u8 { return false }
+    let i = 0u64
+    while i < value.len() {
+        let b = value.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+        if b == 35u8 || b == 44u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 || b == 39u8 || b == 34u8 {
+            return false
+        }
+        if b == 58u8 && i + 1u64 < value.len() {
+            let n = value.byte(i + 1u64)
+            if n == 32u8 || n == 9u8 { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mf_plain_key_safe(key: str) -> bool {
+    if key.is_empty() { return false }
+    if mf_plain_indicator(key.byte(0u64)) { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+        if b == 58u8 || b == 35u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 || b == 44u8
+            || b == 38u8 || b == 42u8 || b == 33u8 || b == 124u8 || b == 62u8 || b == 39u8 || b == 34u8
+            || b == 37u8 || b == 64u8 || b == 96u8 || b == 63u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mf_format_key(key: str) -> str {
+    if mf_plain_key_safe(key) { return key.clone() }
+    mf_quote(key)
+}
+
+priv fn mf_quote(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 2u64)
+    out.push_byte(34u8)
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b == 0u8 {
+            out.push_byte(92u8)
+            out.push_byte(48u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+    out.to_str() ?? ""
+}
+
+priv fn mf_format_list(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte(91u8)
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_str(", ") }
+        let item = items[i]
+        if mf_plain_safe_string(item) {
+            out.push_str(item)
+        } else {
+            out.push_str(mf_quote(item))
+        }
+    }
+    out.push_byte(93u8)
+    out.to_str() ?? "[]"
+}
+
+priv fn mf_str_vec_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn mf_flow_list_items(token: str) -> Option<Vec<str>> {
+    if token.len() < 2u64 { return .None }
+    if token.byte(0u64) != 91u8 || token.byte(token.len() - 1u64) != 93u8 { return .None }
+    let items: Vec<str> = []
+    let inner_start = 1u64
+    let inner_end = token.len() - 1u64
+    if inner_end <= inner_start { return .Some(items) }
+    let seg_start = inner_start
+    let i = inner_start
+    let in_double = false
+    let in_single = false
+    let depth = 0u64
+    let ok = true
+    while i < inner_end {
+        let b = token.byte(i)
+        if in_double {
+            if b == 92u8 && i + 1u64 < inner_end {
+                i += 2u64
+                continue
+            }
+            if b == 34u8 { in_double = false }
+            i += 1u64
+            continue
+        }
+        if in_single {
+            if b == 39u8 {
+                if i + 1u64 < inner_end && token.byte(i + 1u64) == 39u8 {
+                    i += 2u64
+                    continue
+                }
+                in_single = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 {
+            in_double = true
+            i += 1u64
+            continue
+        }
+        if b == 39u8 {
+            in_single = true
+            i += 1u64
+            continue
+        }
+        if b == 91u8 || b == 123u8 {
+            depth += 1u64
+            i += 1u64
+            continue
+        }
+        if b == 93u8 || b == 125u8 {
+            if depth == 0u64 {
+                ok = false
+                break
+            }
+            depth -= 1u64
+            i += 1u64
+            continue
+        }
+        if b == 44u8 && depth == 0u64 {
+            let seg = token[seg_start..i].trim()
+            let parsed_opt = mf_list_scalar(seg)
+            if parsed_opt is .None { return .None }
+            items.push(parsed_opt ?? "")
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if !ok || in_double || in_single || depth != 0u64 { return .None }
+    let last_seg = token[seg_start..inner_end].trim()
+    if last_seg.is_empty() { return .Some(items) }
+    let last_opt = mf_list_scalar(last_seg)
+    if last_opt is .None { return .None }
+    items.push(last_opt ?? "")
+    .Some(items)
+}
+
+priv fn mf_list_scalar(seg: str) -> Option<str> {
+    if seg.is_empty() { return .None }
+    let first = seg.byte(0u64)
+    if first == 91u8 || first == 123u8 { return .None }
+    if first == 34u8 || first == 39u8 {
+        let q = mf_quoted_token(seg, 0u64, seg.len())
+        if !q.ok || !q.closed { return .None }
+        let tail = seg[q.end..seg.len()].trim()
+        if !tail.is_empty() { return .None }
+        return .Some(q.decoded)
+    }
+    .Some(seg.trim().clone())
+}
+
+priv fn mf_strip_comment_text(s: str) -> str {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return "" }
+    if trimmed.byte(0u64) == 35u8 { return "" }
+    let in_double = false
+    let in_single = false
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if in_double {
+            if b == 92u8 && i + 1u64 < s.len() {
+                i += 2u64
+                continue
+            }
+            if b == 34u8 { in_double = false }
+            i += 1u64
+            continue
+        }
+        if in_single {
+            if b == 39u8 {
+                if i + 1u64 < s.len() && s.byte(i + 1u64) == 39u8 {
+                    i += 2u64
+                    continue
+                }
+                in_single = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 {
+            in_double = true
+            i += 1u64
+            continue
+        }
+        if b == 39u8 {
+            in_single = true
+            i += 1u64
+            continue
+        }
+        if b == 35u8 && i > 0u64 && (s.byte(i - 1u64) == 32u8 || s.byte(i - 1u64) == 9u8) {
+            return s[0u64..i].trim().clone()
+        }
+        i += 1u64
+    }
+    trimmed.clone()
+}
+
+priv fn mf_block_list_items(field: MetadataFormField) -> Option<Vec<str>> {
+    if !field.raw_value.is_empty() { return .None }
+    let lines = field.source.lines()
+    if lines.len() < 2u64 { return .None }
+    let items: Vec<str> = []
+    for li in 1..lines.len() {
+        let line = lines[li]
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        if trimmed.byte(0u64) == 35u8 { continue }
+        if trimmed.byte(0u64) != 45u8 { return .None }
+        if trimmed.len() > 1u64 {
+            let nb = trimmed.byte(1u64)
+            if nb != 32u8 && nb != 9u8 { return .None }
+        }
+        let after = if trimmed.len() > 1u64 { mf_strip_comment_text(trimmed[2u64..trimmed.len()]) } else { "" }
+        let parsed_opt = mf_list_scalar(after)
+        if parsed_opt is .None { return .None }
+        items.push(parsed_opt ?? "")
+    }
+    .Some(items)
+}

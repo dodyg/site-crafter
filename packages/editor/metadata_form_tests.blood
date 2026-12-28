@@ -1,0 +1,496 @@
+namespace sitecrafter.editor
+
+priv fn mf_missing_field() -> MetadataFormField {
+    MetadataFormField {
+        key: ""
+        known_key: .None
+        kind: .Empty
+        value: ""
+        raw_value: ""
+        source: ""
+        key_span: Span.new(0u64, 0u64)
+        value_span: Span.new(0u64, 0u64)
+        entry_span: Span.new(0u64, 0u64)
+    }
+}
+
+priv fn mf_field(form: MetadataForm, key: str) -> MetadataFormField {
+    let found = metadata_form_field(form, key)
+    match found {
+        .Some(field) => field,
+        .None => {
+            assert false
+            mf_missing_field()
+        },
+    }
+}
+
+priv fn mf_items(field: MetadataFormField) -> Vec<str> {
+    let found = metadata_form_list_items(field)
+    match found {
+        .Some(items) => items,
+        .None => {
+            assert false
+            let empty: Vec<str> = []
+            empty
+        },
+    }
+}
+
+priv fn mf_apply(text: str, move outcome: MetadataFormOutcome) -> str {
+    match move outcome {
+        .Planned(plan) => apply_edits(text, plan.edits) ?? "__apply_failed__",
+        .Unchanged => text.clone(),
+        .Rejected(_) => {
+            assert false
+            "__rejected__"
+        },
+    }
+}
+
+priv fn mf_error(move outcome: MetadataFormOutcome) -> MetadataFormError {
+    match move outcome {
+        .Rejected(err) => err,
+        .Planned(_) => {
+            assert false
+            .RawOnly
+        },
+        .Unchanged => {
+            assert false
+            .RawOnly
+        },
+    }
+}
+
+priv fn mf_unchanged(move outcome: MetadataFormOutcome) -> bool {
+    match move outcome {
+        .Unchanged => true,
+        _ => false,
+    }
+}
+
+test "metadata form exposes supported known keys and boolean classification" {
+    let names = metadata_form_known_keys()
+    assert names.len() == 13u64
+    assert names[0u64] == "title"
+    assert names[1u64] == "description"
+    assert names[2u64] == "date"
+    assert names[3u64] == "draft"
+    assert names[4u64] == "future"
+    assert names[5u64] == "tags"
+    assert names[6u64] == "collection"
+    assert names[7u64] == "layout"
+    assert names[8u64] == "permalink"
+    assert names[9u64] == "search"
+    assert names[10u64] == "sitemap"
+    assert names[11u64] == "noindex"
+    assert names[12u64] == "robots"
+
+    assert metadata_form_known_key("title") == .Some(.Title)
+    assert metadata_form_known_key("description") == .Some(.Description)
+    assert metadata_form_known_key("date") == .Some(.Date)
+    assert metadata_form_known_key("draft") == .Some(.Draft)
+    assert metadata_form_known_key("future") == .Some(.Future)
+    assert metadata_form_known_key("tags") == .Some(.Tags)
+    assert metadata_form_known_key("collection") == .Some(.Collection)
+    assert metadata_form_known_key("layout") == .Some(.Layout)
+    assert metadata_form_known_key("permalink") == .Some(.Permalink)
+    assert metadata_form_known_key("search") == .Some(.Search)
+    assert metadata_form_known_key("sitemap") == .Some(.Sitemap)
+    assert metadata_form_known_key("noindex") == .Some(.Noindex)
+    assert metadata_form_known_key("robots") == .Some(.Robots)
+    assert metadata_form_known_key("custom") is .None
+    assert metadata_form_key_name(.Permalink) == "permalink"
+    assert metadata_form_key_name(.Robots) == "robots"
+    assert metadata_form_known_key_is_bool(.Draft)
+    assert metadata_form_known_key_is_bool(.Future)
+    assert metadata_form_known_key_is_bool(.Search)
+    assert metadata_form_known_key_is_bool(.Sitemap)
+    assert metadata_form_known_key_is_bool(.Noindex)
+    assert !metadata_form_known_key_is_bool(.Title)
+    assert !metadata_form_known_key_is_bool(.Robots)
+}
+
+test "metadata form parses known custom flow and nested fields with exact source" {
+    let text = "---\n# page metadata\ntitle: \"Hello: World\" # keep\ndescription: A simple site\ndate: 2026-01-02\ndraft: false\ntags: [blood, web]\ncustom:\n  nested: value\n  list:\n    - one\n    - two\nmenu:\n- Home\n- Docs\nlayout: post\n---\n# Body\ntitle: not front matter\n"
+    let form = metadata_form_parse(text)
+    assert form.status == .Editable
+    assert form.newline == "\n"
+    assert form.bom_len == 0u64
+    assert form.fields.len() == 8u64
+
+    assert form.fields[0u64].key == "title"
+    assert form.fields[0u64].known_key == .Some(.Title)
+    assert form.fields[0u64].kind == .Scalar
+    assert form.fields[0u64].value == "Hello: World"
+    assert form.fields[0u64].raw_value == "\"Hello: World\""
+    assert form.fields[0u64].entry_span.start == 20u64
+
+    assert form.fields[1u64].key == "description"
+    assert form.fields[1u64].value == "A simple site"
+    assert form.fields[2u64].key == "date"
+    assert form.fields[2u64].value == "2026-01-02"
+    assert form.fields[3u64].key == "draft"
+    assert form.fields[3u64].kind == .Scalar
+    assert metadata_form_bool_value(form, "draft") == .Some(false)
+
+    assert form.fields[4u64].key == "tags"
+    assert form.fields[4u64].known_key == .Some(.Tags)
+    assert form.fields[4u64].kind == .Flow
+    assert form.fields[4u64].value == "[blood, web]"
+
+    assert form.fields[5u64].key == "custom"
+    assert form.fields[5u64].known_key is .None
+    assert form.fields[5u64].kind == .Block
+    assert form.fields[5u64].source == "custom:\n  nested: value\n  list:\n    - one\n    - two\n"
+
+    assert form.fields[6u64].key == "menu"
+    assert form.fields[6u64].kind == .Block
+    assert form.fields[6u64].source == "menu:\n- Home\n- Docs\n"
+
+    assert form.fields[7u64].key == "layout"
+    assert form.fields[7u64].value == "post"
+
+    assert metadata_form_value(form, "title") == .Some("Hello: World")
+    assert metadata_form_value(form, "missing") is .None
+    assert metadata_form_bool_value(form, "draft") == .Some(false)
+    assert metadata_form_bool_value(form, "title") is .None
+    assert text[form.body_start..text.len()].clone() == "# Body\ntitle: not front matter\n"
+    assert metadata_form_raw_source(text, form) == .Some(text[0u64..form.front_matter_span.end].clone())
+
+    let tags_items = mf_items(mf_field(form, "tags"))
+    assert tags_items.len() == 2u64
+    assert tags_items[0u64] == "blood"
+    assert tags_items[1u64] == "web"
+    assert metadata_form_list_items(mf_field(form, "custom")) is .None
+}
+
+test "metadata form no-op edits keep exact bytes including BOM and CRLF" {
+    let bom = "﻿"
+    let text = "${bom}---\r\n# kept comment\r\ntitle: \"Hello\" # note\r\ndraft: no\r\ndescription: Plain\r\ncustom:\r\n  nested: true\r\n---\r\nBody\r\n"
+    let form = metadata_form_parse(text)
+    assert form.status == .Editable
+    assert form.bom_len == 3u64
+    assert form.newline == "\r\n"
+    assert metadata_form_value(form, "title") == .Some("Hello")
+    assert metadata_form_bool_value(form, "draft") == .Some(false)
+    assert metadata_form_value(form, "custom") == .Some("\r\n  nested: true")
+
+    assert mf_unchanged(metadata_form_set_field(text, "title", "Hello"))
+    assert mf_unchanged(metadata_form_set_field(text, "draft", "false"))
+    assert mf_unchanged(metadata_form_set_field(text, "description", "Plain"))
+    assert mf_apply(text, metadata_form_set_field(text, "title", "Hello")) == text
+
+    let empty_text = "---\ntitle:\n---\nBody\n"
+    assert mf_unchanged(metadata_form_set_field(empty_text, "title", ""))
+    let listed = "---\ntags:\n  - one\n  - two\n---\nBody\n"
+    assert mf_unchanged(metadata_form_set_list_field(listed, "tags", ["one", "two"]))
+}
+
+test "metadata form scalar edits change only the value token and preserve comments spacing and body" {
+    let text = "---\n# top\ntitle:   Old Title   # keep me\ncustom:\n  nested: value\ntags:\n  - one\n  - two\nlayout: post # layout note\n---\n# Body\nTitle in body stays Old Title\n"
+    let updated = mf_apply(text, metadata_form_set_field(text, "title", "New: Title"))
+    assert updated == "---\n# top\ntitle:   \"New: Title\"   # keep me\ncustom:\n  nested: value\ntags:\n  - one\n  - two\nlayout: post # layout note\n---\n# Body\nTitle in body stays Old Title\n"
+
+    let plain = mf_apply(text, metadata_form_set_field(text, "title", "Simple"))
+    assert plain == "---\n# top\ntitle:   Simple   # keep me\ncustom:\n  nested: value\ntags:\n  - one\n  - two\nlayout: post # layout note\n---\n# Body\nTitle in body stays Old Title\n"
+
+    let layout = mf_apply(text, metadata_form_set_field(text, "layout", "page"))
+    assert layout == "---\n# top\ntitle:   Old Title   # keep me\ncustom:\n  nested: value\ntags:\n  - one\n  - two\nlayout: page # layout note\n---\n# Body\nTitle in body stays Old Title\n"
+
+    let removed = mf_apply(text, metadata_form_remove_field(text, "custom"))
+    assert removed == "---\n# top\ntitle:   Old Title   # keep me\ntags:\n  - one\n  - two\nlayout: post # layout note\n---\n# Body\nTitle in body stays Old Title\n"
+}
+
+test "metadata form adds fields at the end and creates front matter losslessly when missing" {
+    let text = "---\r\ntitle: Hi\r\n---\r\nBody\r\n"
+    let added_robots = mf_apply(text, metadata_form_add_field(text, "robots", "noindex, nofollow"))
+    assert added_robots == "---\r\ntitle: Hi\r\nrobots: \"noindex, nofollow\"\r\n---\r\nBody\r\n"
+
+    let added_custom = mf_apply(text, metadata_form_set_field(text, "author", "Ada"))
+    assert added_custom == "---\r\ntitle: Hi\r\nauthor: Ada\r\n---\r\nBody\r\n"
+    assert mf_error(metadata_form_add_field(text, "title", "Other")) == .KeyExists
+
+    let added_bool = mf_apply(text, metadata_form_add_field(text, "future", "no"))
+    assert added_bool == "---\r\ntitle: Hi\r\nfuture: false\r\n---\r\nBody\r\n"
+
+    let empty_fm = "---\n---\nBody\n"
+    assert metadata_form_parse(empty_fm).status == .Editable
+    let filled = mf_apply(empty_fm, metadata_form_set_field(empty_fm, "layout", "default"))
+    assert filled == "---\nlayout: default\n---\nBody\n"
+
+    let plain = "# Body\nhello\n"
+    assert metadata_form_parse(plain).status == .NoFrontMatter
+    assert metadata_form_raw_source(plain, metadata_form_parse(plain)) is .None
+    assert mf_unchanged(metadata_form_remove_field(plain, "title"))
+    let created = mf_apply(plain, metadata_form_set_field(plain, "title", "Hello World"))
+    assert created == "---\ntitle: Hello World\n---\n# Body\nhello\n"
+
+    let bom = "﻿"
+    let bom_body = "${bom}# Body\r\nhello\r\n"
+    assert metadata_form_parse(bom_body).bom_len == 3u64
+    let bom_created = mf_apply(bom_body, metadata_form_set_field(bom_body, "draft", "true"))
+    assert bom_created == "${bom}---\r\ndraft: true\r\n---\r\n# Body\r\nhello\r\n"
+}
+
+test "metadata form preserves nested custom values and replaces or removes block fields cleanly" {
+    let text = "---\ntitle: Home\nmenu:\n  main:\n    - label: Home\n      url: /\n    - label: Blog\n      url: /blog/\nfooter: |\n  line one\n  line two\n# comment before tags\ntags:\n- blood\n- web\n---\nBody\n"
+    let form = metadata_form_parse(text)
+    assert form.status == .Editable
+    assert form.fields.len() == 4u64
+    assert form.fields[0u64].key == "title"
+    assert form.fields[1u64].key == "menu"
+    assert form.fields[1u64].kind == .Block
+    assert form.fields[2u64].key == "footer"
+    assert form.fields[2u64].kind == .Block
+    assert form.fields[3u64].key == "tags"
+    assert form.fields[3u64].kind == .Block
+    assert form.fields[3u64].source == "tags:\n- blood\n- web\n"
+
+    let tag_items = mf_items(mf_field(form, "tags"))
+    assert tag_items.len() == 2u64
+    assert tag_items[0u64] == "blood"
+    assert tag_items[1u64] == "web"
+    assert metadata_form_list_items(mf_field(form, "menu")) is .None
+    assert metadata_form_list_items(mf_field(form, "footer")) is .None
+    assert mf_unchanged(metadata_form_remove_field(text, "main"))
+    assert mf_unchanged(metadata_form_remove_field(text, "label"))
+
+    let edited_title = mf_apply(text, metadata_form_set_field(text, "title", "Landing"))
+    assert edited_title == "---\ntitle: Landing\nmenu:\n  main:\n    - label: Home\n      url: /\n    - label: Blog\n      url: /blog/\nfooter: |\n  line one\n  line two\n# comment before tags\ntags:\n- blood\n- web\n---\nBody\n"
+
+    let flat_menu = mf_apply(text, metadata_form_set_field(text, "menu", "none"))
+    assert flat_menu == "---\ntitle: Home\nmenu: none\nfooter: |\n  line one\n  line two\n# comment before tags\ntags:\n- blood\n- web\n---\nBody\n"
+
+    let flat_footer = mf_apply(text, metadata_form_set_field(text, "footer", "plain footer"))
+    assert flat_footer == "---\ntitle: Home\nmenu:\n  main:\n    - label: Home\n      url: /\n    - label: Blog\n      url: /blog/\nfooter: plain footer\n# comment before tags\ntags:\n- blood\n- web\n---\nBody\n"
+
+    let removed_tags = mf_apply(text, metadata_form_remove_field(text, "tags"))
+    assert removed_tags == "---\ntitle: Home\nmenu:\n  main:\n    - label: Home\n      url: /\n    - label: Blog\n      url: /blog/\nfooter: |\n  line one\n  line two\n# comment before tags\n---\nBody\n"
+
+    let changed_tags = mf_apply(text, metadata_form_set_list_field(text, "tags", ["blood", "docs", "a, b"]))
+    assert changed_tags == "---\ntitle: Home\nmenu:\n  main:\n    - label: Home\n      url: /\n    - label: Blog\n      url: /blog/\nfooter: |\n  line one\n  line two\n# comment before tags\ntags: [blood, docs, \"a, b\"]\n---\nBody\n"
+
+    assert mf_unchanged(metadata_form_set_list_field(text, "tags", ["blood", "web"]))
+}
+
+test "metadata form parses flow lists and keeps no-op lists byte identical" {
+    let text = "---\ntags: [blood, \"a, b\", 'c']\n---\nBody\n"
+    let form = metadata_form_parse(text)
+    assert form.fields.len() == 1u64
+    assert form.fields[0u64].kind == .Flow
+    assert form.fields[0u64].raw_value == "[blood, \"a, b\", 'c']"
+
+    let items = mf_items(mf_field(form, "tags"))
+    assert items.len() == 3u64
+    assert items[0u64] == "blood"
+    assert items[1u64] == "a, b"
+    assert items[2u64] == "c"
+
+    assert mf_unchanged(metadata_form_set_list_field(text, "tags", ["blood", "a, b", "c"]))
+    let changed = mf_apply(text, metadata_form_set_list_field(text, "tags", ["x"]))
+    assert changed == "---\ntags: [x]\n---\nBody\n"
+    let none: Vec<str> = []
+    let emptied = mf_apply(text, metadata_form_set_list_field(text, "tags", none))
+    assert emptied == "---\ntags: []\n---\nBody\n"
+}
+
+test "metadata form edits preserve CRLF BOM comments and untouched bytes" {
+    let bom = "﻿"
+    let text = "${bom}---\r\n# c\r\ntitle: Old # note\r\ncustom:\r\n  nested: x\r\n---\r\nBody\r\n"
+
+    let updated = mf_apply(text, metadata_form_set_field(text, "title", "New"))
+    assert updated == "${bom}---\r\n# c\r\ntitle: New # note\r\ncustom:\r\n  nested: x\r\n---\r\nBody\r\n"
+
+    let flat = mf_apply(text, metadata_form_set_field(text, "custom", "flat"))
+    assert flat == "${bom}---\r\n# c\r\ntitle: Old # note\r\ncustom: flat\r\n---\r\nBody\r\n"
+
+    let removed = mf_apply(text, metadata_form_remove_field(text, "title"))
+    assert removed == "${bom}---\r\n# c\r\ncustom:\r\n  nested: x\r\n---\r\nBody\r\n"
+
+    let added = mf_apply(text, metadata_form_set_field(text, "author", "Ada"))
+    assert added == "${bom}---\r\n# c\r\ntitle: Old # note\r\ncustom:\r\n  nested: x\r\nauthor: Ada\r\n---\r\nBody\r\n"
+}
+
+test "metadata form rejects malformed front matter and invalid edits without losing text" {
+    let malformed = "---\ntitle: ok\nbroken line here\n---\nBody\n"
+    let form = metadata_form_parse(malformed)
+    assert form.status == .Malformed
+    assert malformed[form.body_start..malformed.len()].clone() == "Body\n"
+    let original = malformed.clone()
+    assert mf_error(metadata_form_set_field(malformed, "title", "New")) == .MalformedFrontMatter
+    assert mf_error(metadata_form_add_field(malformed, "draft", "true")) == .MalformedFrontMatter
+    assert mf_error(metadata_form_remove_field(malformed, "title")) == .MalformedFrontMatter
+    assert malformed == original
+
+    let unclosed = "---\ntitle: Hi\nBody\n"
+    let unclosed_form = metadata_form_parse(unclosed)
+    assert unclosed_form.status == .Unclosed
+    assert metadata_form_raw_source(unclosed, unclosed_form) is .None
+    assert mf_error(metadata_form_set_field(unclosed, "title", "New")) == .MalformedFrontMatter
+
+    assert metadata_form_parse("---\ntitle: ok\n\tindented: bad\n---\n").status == .Malformed
+    assert metadata_form_parse("---\n  indented: x\n---\n").status == .Malformed
+    assert metadata_form_parse("---\n- orphan\n---\n").status == .Malformed
+    assert metadata_form_parse("---\ntags: [a, b\n---\n").status == .Unsupported
+
+    let dup = "---\ntitle: A\ntitle: B\n---\n"
+    assert metadata_form_parse(dup).status == .Unsupported
+    assert mf_error(metadata_form_set_field(dup, "title", "C")) == .UnsupportedStructure
+    assert mf_error(metadata_form_remove_field(dup, "title")) == .UnsupportedStructure
+
+    let valid = "---\ntitle: Hi\n---\n"
+    assert mf_error(metadata_form_set_field(valid, "", "x")) == .InvalidKey
+    assert mf_error(metadata_form_set_field(valid, "bad key ", "x")) == .InvalidKey
+    assert mf_error(metadata_form_set_field(valid, "title", "line1\nline2")) == .InvalidValue
+    assert mf_error(metadata_form_set_field(valid, "draft", "maybe")) == .InvalidBoolean
+    assert mf_error(metadata_form_set_bool_field(valid, " ", true)) == .InvalidKey
+
+    let quoted_key = mf_apply(valid, metadata_form_set_field(valid, "og:title", "Home"))
+    assert quoted_key == "---\ntitle: Hi\n\"og:title\": Home\n---\n"
+    let quoted_form = metadata_form_parse(quoted_key)
+    assert metadata_form_value(quoted_form, "og:title") == .Some("Home")
+    let quoted_edit = mf_apply(quoted_key, metadata_form_set_field(quoted_key, "og:title", "Landing"))
+    assert quoted_edit == "---\ntitle: Hi\n\"og:title\": Landing\n---\n"
+    let quoted_remove = mf_apply(quoted_key, metadata_form_remove_field(quoted_key, "og:title"))
+    assert quoted_remove == "---\ntitle: Hi\n---\n"
+}
+
+test "metadata form reports TOML front matter as raw only and never edits it through the form" {
+    let toml = "+++\ntitle = \"Hi\"\ntags = [\"a\", \"b\"]\n+++\nBody\n"
+    let form = metadata_form_parse(toml)
+    assert form.status == .TomlRawOnly
+    assert form.fields.len() == 0u64
+    assert form.body_start == markdown_body_start(toml)
+    assert form.newline == "\n"
+    assert metadata_form_status_error(form.status) == .Some(.RawOnly)
+    assert metadata_form_raw_source(toml, form) == .Some("+++\ntitle = \"Hi\"\ntags = [\"a\", \"b\"]\n+++\n")
+    assert mf_error(metadata_form_set_field(toml, "title", "New")) == .RawOnly
+    assert mf_error(metadata_form_add_field(toml, "draft", "true")) == .RawOnly
+    assert mf_error(metadata_form_remove_field(toml, "title")) == .RawOnly
+    assert mf_error(metadata_form_set_list_field(toml, "tags", ["x"])) == .RawOnly
+
+    let bom = "﻿"
+    let bom_toml = "${bom}+++\r\ntitle = \"Hi\"\r\n+++\r\nBody\r\n"
+    let bom_form = metadata_form_parse(bom_toml)
+    assert bom_form.status == .TomlRawOnly
+    assert bom_form.bom_len == 3u64
+    assert bom_form.newline == "\r\n"
+    assert mf_error(metadata_form_set_field(bom_toml, "title", "New")) == .RawOnly
+}
+
+test "metadata form formats booleans dates empty strings and list fields safely" {
+    let text = "---\ntitle: Hi\ndraft: false\ntags: [one]\n---\nBody\n"
+
+    let draft_on = mf_apply(text, metadata_form_set_bool_field(text, "draft", true))
+    assert draft_on == "---\ntitle: Hi\ndraft: true\ntags: [one]\n---\nBody\n"
+
+    let draft_yes = mf_apply(text, metadata_form_set_field(text, "draft", "yes"))
+    assert draft_yes == "---\ntitle: Hi\ndraft: true\ntags: [one]\n---\nBody\n"
+
+    let added_bool = mf_apply(text, metadata_form_add_field(text, "future", "no"))
+    assert added_bool == "---\ntitle: Hi\ndraft: false\ntags: [one]\nfuture: false\n---\nBody\n"
+
+    let tags = mf_apply(text, metadata_form_set_list_field(text, "tags", ["one", "two"]))
+    assert tags == "---\ntitle: Hi\ndraft: false\ntags: [one, two]\n---\nBody\n"
+
+    let new_list = mf_apply(text, metadata_form_set_list_field(text, "categories", ["x", "a, b"]))
+    assert new_list == "---\ntitle: Hi\ndraft: false\ntags: [one]\ncategories: [x, \"a, b\"]\n---\nBody\n"
+
+    let no_list: Vec<str> = []
+    let empty_list = mf_apply(text, metadata_form_set_list_field(text, "tags", no_list))
+    assert empty_list == "---\ntitle: Hi\ndraft: false\ntags: []\n---\nBody\n"
+
+    let dated_text = "---\ntitle: Hi\ndate: 2026-01-01\n---\n"
+    let dated = mf_apply(dated_text, metadata_form_set_field(dated_text, "date", "2026-12-31T10:30:00Z"))
+    assert dated == "---\ntitle: Hi\ndate: 2026-12-31T10:30:00Z\n---\n"
+
+    let titled = mf_apply(dated_text, metadata_form_set_field(dated_text, "title", "true"))
+    assert titled == "---\ntitle: \"true\"\ndate: 2026-01-01\n---\n"
+
+    let empty_title = mf_apply(dated_text, metadata_form_set_field(dated_text, "title", ""))
+    assert empty_title == "---\ntitle: \"\"\ndate: 2026-01-01\n---\n"
+
+    let comment_value = "---\ntitle: # note\n---\n"
+    let filled_comment = mf_apply(comment_value, metadata_form_set_field(comment_value, "title", "Hello"))
+    assert filled_comment == "---\ntitle: Hello # note\n---\n"
+
+    let empty_field = "---\ntitle:\n---\n"
+    let filled_empty = mf_apply(empty_field, metadata_form_set_field(empty_field, "title", "Hello"))
+    assert filled_empty == "---\ntitle: Hello\n---\n"
+}
+
+test "metadata form round-trips quoted scalars escapes unicode and single quotes" {
+    let text = "---\ntitle: Hi\n---\nBody\n"
+    let value = "He said \"hi\": C:\\temp #1"
+    let updated = mf_apply(text, metadata_form_set_field(text, "title", value))
+    let form = metadata_form_parse(updated)
+    assert form.status == .Editable
+    assert metadata_form_value(form, "title") == .Some(value.clone())
+    assert updated.starts_with("---\ntitle: \"")
+    assert updated.ends_with("\n---\nBody\n")
+    assert mf_unchanged(metadata_form_set_field(updated, "title", value))
+
+    let unicode = "Café — 日本語"
+    let updated_unicode = mf_apply(text, metadata_form_set_field(text, "title", unicode))
+    assert updated_unicode == "---\ntitle: Café — 日本語\n---\nBody\n"
+    assert metadata_form_value(metadata_form_parse(updated_unicode), "title") == .Some(unicode)
+
+    let single = "---\ntitle: 'It''s fine'\n---\n"
+    assert metadata_form_value(metadata_form_parse(single), "title") == .Some("It's fine")
+    assert mf_unchanged(metadata_form_set_field(single, "title", "It's fine"))
+    let single_changed = mf_apply(single, metadata_form_set_field(single, "title", "It's better"))
+    assert metadata_form_value(metadata_form_parse(single_changed), "title") == .Some("It's better")
+}
+
+test "metadata form keeps key-line comments when replacing blocks and parses CRLF lists" {
+    let text = "---\r\ncustom: # keep\r\n  a: 1\r\n  b: 2\r\ntags: # list\r\n  - one\r\n  - two\r\n---\r\nBody\r\n"
+    let form = metadata_form_parse(text)
+    assert form.status == .Editable
+    let items = mf_items(mf_field(form, "tags"))
+    assert items.len() == 2u64
+    assert items[0u64] == "one"
+    assert items[1u64] == "two"
+
+    let replaced = mf_apply(text, metadata_form_set_field(text, "custom", "flat"))
+    assert replaced == "---\r\ncustom: flat # keep\r\ntags: # list\r\n  - one\r\n  - two\r\n---\r\nBody\r\n"
+
+    let changed_list = mf_apply(text, metadata_form_set_list_field(text, "tags", ["one", "two", "three"]))
+    assert changed_list == "---\r\ncustom: # keep\r\n  a: 1\r\n  b: 2\r\ntags: [one, two, three] # list\r\n---\r\nBody\r\n"
+
+    assert mf_unchanged(metadata_form_set_list_field(text, "tags", ["one", "two"]))
+}
+
+test "metadata form does not expose nested keys and marks unterminated quotes raw only" {
+    let text = "---\ntitle: Home\nnested:\n  inner: value\n---\nBody\n"
+    let form = metadata_form_parse(text)
+    assert form.status == .Editable
+    assert metadata_form_field(form, "inner") is .None
+    assert mf_unchanged(metadata_form_remove_field(text, "inner"))
+    assert mf_apply(text, metadata_form_set_field(text, "title", "Home")) == text
+
+    let unterminated = "---\ntitle: \"oops\n---\nBody\n"
+    let broken_form = metadata_form_parse(unterminated)
+    assert broken_form.status == .Unsupported
+    assert mf_error(metadata_form_set_field(unterminated, "title", "New")) == .UnsupportedStructure
+}
+
+test "metadata form preserves indented comments around scalar and block fields" {
+    let scalar_text = "---\ntitle: Hi\n  # indented note\nlayout: post\n---\nBody\n"
+    let form = metadata_form_parse(scalar_text)
+    assert form.status == .Editable
+    assert form.fields.len() == 2u64
+    assert metadata_form_value(form, "title") == .Some("Hi")
+    let edited = mf_apply(scalar_text, metadata_form_set_field(scalar_text, "title", "New"))
+    assert edited == "---\ntitle: New\n  # indented note\nlayout: post\n---\nBody\n"
+
+    let block_text = "---\ntags:\n  # keep me\n  - one\n  # and me\n  - two\nnext: x\n---\nBody\n"
+    let block_form = metadata_form_parse(block_text)
+    assert block_form.status == .Editable
+    let items = mf_items(mf_field(block_form, "tags"))
+    assert items.len() == 2u64
+    assert items[0u64] == "one"
+    assert items[1u64] == "two"
+    let changed = mf_apply(block_text, metadata_form_set_list_field(block_text, "tags", ["one", "two", "three"]))
+    assert changed == "---\ntags: [one, two, three]\n  # keep me\n  # and me\nnext: x\n---\nBody\n"
+}
