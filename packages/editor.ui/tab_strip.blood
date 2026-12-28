@@ -1,0 +1,106 @@
+namespace sitecrafter.editor.ui
+
+/// One document tab shown by the headless tab strip.
+@derive(Eq, Show)
+pub struct TabStripItem {
+    pub id: u64
+    pub label: str
+    pub dirty: bool = false
+    pub active: bool = false
+}
+
+/// Messages emitted by a tab button or its close button.
+@derive(Copy, Eq, Show)
+pub enum TabStripMsg {
+    Activate(u64)
+    Close(u64)
+}
+
+/// Stable id for the tab strip row.
+pub fn tab_strip_id() -> ui.Id {
+    ui.key("tab_strip")
+}
+
+/// Stable id for the main button of the tab at index.
+pub fn tab_strip_tab_id(index: u64) -> ui.Id {
+    tab_strip_id().child("tab_${index}")
+}
+
+/// Stable id for the close button of the tab at index.
+pub fn tab_strip_close_id(index: u64) -> ui.Id {
+    tab_strip_id().child("tab_close_${index}")
+}
+
+/// Visible and accessible label for a tab button, with a dirty marker when modified.
+pub fn tab_strip_label(item: TabStripItem) -> str {
+    if item.dirty { "${item.label} *" } else { item.label.clone() }
+}
+
+/// Accessible label for the close button of a tab.
+pub fn tab_strip_close_label(item: TabStripItem) -> str {
+    "Close ${item.label}"
+}
+
+/// Draw a horizontal row of document tabs with an activate button and close button per tab.
+pub fn draw_tab_strip<Msg>(
+    items: Vec<TabStripItem>,
+    wrap: |TabStripMsg| -> Msg from { wrap },
+    mut v: ui.View<Msg>,
+) {
+    let t = ui.Theme.dark()
+    let row_style = v.style(ui.Style {
+        bg: .Some(t.bg)
+        pad: ui.Insets.xy(6.0, 4.0)
+    })
+    let tab_style = v.style(ui.Style {
+        bg: .Some(t.surface)
+        hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.06))
+        pressed_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.12))
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 5.0)
+    })
+    let active_bg = ui.Color.over_srgb(t.surface, t.accent, 0.18)
+    let active_style = v.style(ui.Style {
+        bg: .Some(active_bg)
+        hover_bg: .Some(ui.Color.over_srgb(active_bg, t.text, 0.08))
+        pressed_bg: .Some(ui.Color.over_srgb(active_bg, t.text, 0.14))
+        border_w: 1.0
+        border: .Some(t.accent.with_alpha(0.65))
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 5.0)
+    })
+    let close_style = v.style(ui.Style {
+        bg: .Some(t.surface)
+        hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.06))
+        pressed_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.12))
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 5.0
+        pad: ui.Insets.xy(6.0, 5.0)
+    })
+    let muted_style = v.style(ui.Style { color: .Some(t.muted) })
+    v.row("tab_strip", ui.Box { h: .Hug, w: .Fill, gap: 4.0, align: .Center, style: row_style }) { mut v =>
+        if items.len() == 0u64 {
+            v.text("tab_empty", "No open tabs", muted_style)
+        }
+        for index in 0..items.len() {
+            let item = items[index]
+            let style = if item.active { active_style } else { tab_style }
+            v.button_styled("tab_${index}", tab_strip_label(item), style, wrap(TabStripMsg.Activate(item.id)))
+            if item.active || item.dirty {
+                let flags: u8 = if item.active { ui.SELECTED } else { 0u8 }
+                let value = if item.dirty && item.active {
+                    "modified, active"
+                } else if item.dirty {
+                    "modified"
+                } else {
+                    "active"
+                }
+                v.describe(flags, value)
+            }
+            v.button_styled("tab_close_${index}", tab_strip_close_label(item), close_style, wrap(TabStripMsg.Close(item.id)))
+        }
+    }
+}

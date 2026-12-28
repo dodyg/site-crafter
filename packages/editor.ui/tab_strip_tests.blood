@@ -1,0 +1,133 @@
+namespace sitecrafter.editor.ui
+
+test "tab strip labels expose dirty marker and stable ids" {
+    let clean = TabStripItem { id: 1u64, label: "index.md", dirty: false, active: false }
+    assert tab_strip_label(clean) == "index.md"
+    assert tab_strip_close_label(clean) == "Close index.md"
+    let dirty = TabStripItem { id: 2u64, label: "post.md", dirty: true, active: true }
+    assert tab_strip_label(dirty) == "post.md *"
+    assert tab_strip_close_label(dirty) == "Close post.md"
+    assert tab_strip_id() == ui.key("tab_strip")
+    assert tab_strip_tab_id(1u64) == ui.key("tab_strip").child("tab_1")
+    assert tab_strip_close_id(1u64) == ui.key("tab_strip").child("tab_close_1")
+}
+
+@derive(Copy, Eq)
+priv enum TabStripTestMsg {
+    Strip(TabStripMsg)
+}
+
+priv struct TabStripTestApp {
+    items: Vec<TabStripItem>
+    activations: u64 = 0u64
+    closes: u64 = 0u64
+    last_id: u64 = 0u64
+}
+
+priv fn tab_strip_test_draw(app: TabStripTestApp, mut v: ui.View<TabStripTestMsg>) {
+    draw_tab_strip(app.items, |msg: TabStripMsg| -> TabStripTestMsg { .Strip(msg) }, mut v)
+}
+
+priv fn tab_strip_test_on(
+    mut app: TabStripTestApp,
+    move msg: TabStripTestMsg,
+    move cmds: ui.Cmds<TabStripTestMsg>,
+) -> ui.Cmds<TabStripTestMsg> {
+    match move msg {
+        .Strip(strip_msg) => match strip_msg {
+            TabStripMsg.Activate(id) => {
+                app.activations += 1u64
+                app.last_id = id
+            },
+            TabStripMsg.Close(id) => {
+                app.closes += 1u64
+                app.last_id = id
+            },
+        },
+    }
+    cmds
+}
+
+priv fn tab_strip_test_click(
+    mut w: ui.Scene<TabStripTestMsg>,
+    mut app: TabStripTestApp,
+    id: ui.Id,
+) {
+    let .Some(r) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    w.input_with(mut app, .Move { x, y }, tab_strip_test_draw, tab_strip_test_on)
+    w.input_with(mut app, .Down { x, y }, tab_strip_test_draw, tab_strip_test_on)
+    w.input_with(mut app, .Up { x, y }, tab_strip_test_draw, tab_strip_test_on)
+}
+
+priv struct TabStripA11yShell {
+    spoken: Vec<str> = []
+}
+
+impl ui.engine.Backend for TabStripA11yShell {
+    fn present(mut sh: TabStripA11yShell, decl: ui.engine.Decl, shown: ui.engine.Shown, out: ui.engine.Projected, kind: ui.engine.FrameKind) {}
+    fn access(mut sh: TabStripA11yShell, a: ui.engine.Access) {
+        sh.spoken.push(a.speak(tab_strip_tab_id(0u64)))
+        sh.spoken.push(a.speak(tab_strip_tab_id(1u64)))
+        sh.spoken.push(a.speak(tab_strip_close_id(1u64)))
+    }
+    fn fullscreen(mut sh: TabStripA11yShell) {}
+    fn projects_paint() -> bool { false }
+}
+
+priv fn tab_strip_test_items() -> Vec<TabStripItem> {
+    let items: Vec<TabStripItem> = [
+        TabStripItem { id: 10u64, label: "index.md", dirty: false, active: true },
+        TabStripItem { id: 20u64, label: "post.md", dirty: true, active: false },
+    ]
+    items
+}
+
+test "tab strip renders active and dirty tabs with accessible labels and routes clicks" {
+    let app = TabStripTestApp { items: tab_strip_test_items() }
+    let w = ui.Scene.open<TabStripTestMsg>(128u64, 900.0, 200.0)
+    w.prefer(.Instant)
+    let shell = TabStripA11yShell {}
+    let frame = w.step_with(app, mut shell, ui.OutlineText {}, tab_strip_test_draw)
+    assert frame != .Idle
+
+    assert w.rect_of(tab_strip_id()) is .Some
+    assert w.rect_of(tab_strip_tab_id(0u64)) is .Some
+    assert w.rect_of(tab_strip_tab_id(1u64)) is .Some
+    assert w.rect_of(tab_strip_close_id(0u64)) is .Some
+    assert w.rect_of(tab_strip_close_id(1u64)) is .Some
+    assert w.rect_of(tab_strip_tab_id(2u64)) is .None
+
+    assert shell.spoken.len() == 3u64
+    assert shell.spoken[0u64].contains("index.md")
+    assert shell.spoken[0u64].contains("selected")
+    assert shell.spoken[1u64].contains("post.md *")
+    assert shell.spoken[1u64].contains("modified")
+    assert shell.spoken[2u64].contains("Close post.md")
+
+    tab_strip_test_click(mut w, mut app, tab_strip_tab_id(1u64))
+    assert app.activations == 1u64
+    assert app.closes == 0u64
+    assert app.last_id == 20u64
+
+    tab_strip_test_click(mut w, mut app, tab_strip_close_id(0u64))
+    assert app.closes == 1u64
+    assert app.last_id == 10u64
+}
+
+test "tab strip renders an empty list without tab buttons" {
+    let app = TabStripTestApp { items: [] }
+    let w = ui.Scene.open<TabStripTestMsg>(64u64, 400.0, 100.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let frame = w.step_with(app, mut sh, ui.OutlineText {}, tab_strip_test_draw)
+    assert frame != .Idle
+    assert w.rect_of(tab_strip_id()) is .Some
+    assert w.rect_of(ui.key("tab_strip").child("tab_empty")) is .Some
+    assert w.rect_of(tab_strip_tab_id(0u64)) is .None
+    assert w.rect_of(tab_strip_close_id(0u64)) is .None
+}

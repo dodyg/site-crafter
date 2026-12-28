@@ -1,0 +1,216 @@
+namespace sitecrafter.editor
+
+priv fn ih_test_plan(move option: Option<EditPlan>) -> EditPlan {
+    match move option {
+        .Some(plan) => plan,
+        .None => {
+            assert false
+            EditPlan { edits: [], selection: Span.new(0u64, 0u64) }
+        },
+    }
+}
+
+priv fn ih_test_has_bare_lf(text: str) -> bool {
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == 10u8 && (i == 0u64 || text.byte(i - 1u64) != 13u8) { return true }
+        i += 1u64
+    }
+    false
+}
+
+test "insert_footnote inserts reference and definition in empty and populated documents" {
+    let empty = ih_test_plan(insert_footnote("", Span.new(0u64, 0u64)))
+    let empty_text = apply_edits("", empty.edits) ?? ""
+    assert empty_text == "[^1]\n\n[^1]: \n"
+    assert slice_text(empty_text, empty.selection) == .Some("")
+    assert empty.selection.start == 12u64
+
+    let plain = ih_test_plan(insert_footnote("Note", Span.new(0u64, 0u64)))
+    assert apply_edits("Note", plain.edits) == .Some("[^1]Note\n\n[^1]: \n")
+
+    let selected = ih_test_plan(insert_footnote("word", Span.new(0u64, 4u64)))
+    assert apply_edits("word", selected.edits) == .Some("word[^1]\n\n[^1]: \n")
+
+    let used = ih_test_plan(insert_footnote("A[^1] B[^2]", Span.new(0u64, 0u64)))
+    let used_text = apply_edits("A[^1] B[^2]", used.edits) ?? ""
+    assert used_text == "[^3]A[^1] B[^2]\n\n[^3]: \n"
+}
+
+test "insert_footnote preserves CRLF UTF-8 and surrounding bytes" {
+    let source = "Café\r\nword\r\n"
+    let plan = ih_test_plan(insert_footnote(source, Span.new(7u64, 11u64)))
+    let updated = apply_edits(source, plan.edits) ?? ""
+    assert updated == "Café\r\nword[^1]\r\n\r\n[^1]: \r\n"
+    assert !ih_test_has_bare_lf(updated)
+    assert slice_text(updated, Span.new(19u64, 25u64)) == .Some("[^1]: ")
+    assert slice_text(updated, plan.selection) == .Some("")
+
+    let trailing = "Café\r\nnext\r\n"
+    let at_end = ih_test_plan(insert_footnote(trailing, Span.new(trailing.len(), trailing.len())))
+    let appended = apply_edits(trailing, at_end.edits) ?? ""
+    assert appended == "Café\r\nnext\r\n[^1]\r\n\r\n[^1]: \r\n"
+    assert !ih_test_has_bare_lf(appended)
+}
+
+test "insert_footnote rejects invalid selections and UTF-8 boundaries" {
+    assert insert_footnote("é", Span.new(1u64, 1u64)) is .None
+    assert insert_footnote("é", Span.new(0u64, 1u64)) is .None
+    assert insert_footnote("abc", Span.new(2u64, 1u64)) is .None
+    assert insert_footnote("abc", Span.new(0u64, 9u64)) is .None
+}
+
+test "insert_inline_math wraps selected text and inserts an empty pair at a caret" {
+    let caret = ih_test_plan(insert_inline_math("ab", Span.new(1u64, 1u64)))
+    let caret_text = apply_edits("ab", caret.edits) ?? ""
+    assert caret_text == "a$$$$b"
+    assert caret.selection == Span.new(2u64, 2u64)
+
+    let source = "ab x cd"
+    let plan = ih_test_plan(insert_inline_math(source, Span.new(3u64, 4u64)))
+    let updated = apply_edits(source, plan.edits) ?? ""
+    assert updated == "ab $$x$$ cd"
+    assert slice_text(updated, plan.selection) == .Some("x")
+
+    let unicode = "é x 😀"
+    let utf = ih_test_plan(insert_inline_math(unicode, Span.new(3u64, 4u64)))
+    let wrapped = apply_edits(unicode, utf.edits) ?? ""
+    assert wrapped == "é $$x$$ 😀"
+    assert slice_text(wrapped, utf.selection) == .Some("x")
+
+    let crlf = "a\r\nx\r\n"
+    let win = ih_test_plan(insert_inline_math(crlf, Span.new(3u64, 4u64)))
+    assert apply_edits(crlf, win.edits) == .Some("a\r\n$$x$$\r\n")
+}
+
+test "insert_inline_math avoids double wrapping and rejects unsafe selections" {
+    let wrapped = "ab $$x$$ cd"
+    let same = ih_test_plan(insert_inline_math(wrapped, Span.new(4u64, 5u64)))
+    assert same.edits.len() == 0u64
+    assert apply_edits(wrapped, same.edits) == .Some("ab $$x$$ cd")
+    assert same.selection == Span.new(4u64, 5u64)
+
+    let selected_delims = ih_test_plan(insert_inline_math(wrapped, Span.new(3u64, 6u64)))
+    assert selected_delims.edits.len() == 0u64
+    assert apply_edits(wrapped, selected_delims.edits) == .Some(wrapped)
+
+    let between = ih_test_plan(insert_inline_math("a$$$$b", Span.new(2u64, 2u64)))
+    assert between.edits.len() == 0u64
+
+    assert insert_inline_math("é", Span.new(1u64, 1u64)) is .None
+    assert insert_inline_math("abc", Span.new(0u64, 4u64)) is .None
+}
+
+test "insert_math_block inserts blocks at block boundaries and wraps selected lines" {
+    let empty = ih_test_plan(insert_math_block("", Span.new(0u64, 0u64)))
+    let empty_text = apply_edits("", empty.edits) ?? ""
+    assert empty_text == "$$$$\n\n$$$$\n"
+    assert empty.selection == Span.new(3u64, 3u64)
+    assert slice_text(empty_text, empty.selection) == .Some("")
+
+    let source = "before\r\nafter"
+    let mid = ih_test_plan(insert_math_block(source, Span.new(2u64, 2u64)))
+    let mid_text = apply_edits(source, mid.edits) ?? ""
+    assert mid_text == "$$$$\r\n\r\n$$$$\r\n\r\nbefore\r\nafter"
+    assert !ih_test_has_bare_lf(mid_text)
+    assert slice_text(mid_text, mid.selection) == .Some("")
+
+    let lines = "alpha\nbeta\nomega"
+    let wrapped = ih_test_plan(insert_math_block(lines, Span.new(6u64, 10u64)))
+    let wrapped_text = apply_edits(lines, wrapped.edits) ?? ""
+    assert wrapped_text == "alpha\n$$$$\nbeta\n$$$$\nomega"
+    assert slice_text(wrapped_text, wrapped.selection) == .Some("beta")
+
+    let crlf = "a\r\nb\r\nc"
+    let win = ih_test_plan(insert_math_block(crlf, Span.new(3u64, 4u64)))
+    assert apply_edits(crlf, win.edits) == .Some("a\r\n$$$$\r\nb\r\n$$$$\r\nc")
+
+    assert insert_math_block("é", Span.new(1u64, 1u64)) is .None
+    assert insert_math_block("abc", Span.new(5u64, 5u64)) is .None
+}
+
+test "typed fences insert mermaid graphviz chart and code metadata with bodies" {
+    let mermaid = ih_test_plan(insert_mermaid_fence("", 0u64, "", "flowchart LR\nA-->B"))
+    let mermaid_text = apply_edits("", mermaid.edits) ?? ""
+    assert mermaid_text == "```mermaid\nflowchart LR\nA-->B\n```\n"
+    assert slice_text(mermaid_text, mermaid.selection) == .Some("flowchart LR\nA-->B")
+
+    let titled = ih_test_plan(insert_mermaid_fence("", 0u64, "title=\"Flow\"", "graph TD"))
+    assert apply_edits("", titled.edits) == .Some("```mermaid title=\"Flow\"\ngraph TD\n```\n")
+
+    let graphviz = ih_test_plan(insert_graphviz_fence("", 0u64, "", "digraph { a -> b }"))
+    assert apply_edits("", graphviz.edits) == .Some("```graphviz\ndigraph { a -> b }\n```\n")
+
+    let dot = ih_test_plan(insert_graphviz_fence("", 0u64, "dot", "digraph {}"))
+    assert apply_edits("", dot.edits) == .Some("```dot\ndigraph {}\n```\n")
+
+    let graph_meta = ih_test_plan(insert_graphviz_fence("", 0u64, "rankdir=LR", "digraph {}"))
+    assert apply_edits("", graph_meta.edits) == .Some("```graphviz rankdir=LR\ndigraph {}\n```\n")
+
+    let chart = ih_test_plan(insert_chart_fence("", 0u64, "", "type: bar"))
+    assert apply_edits("", chart.edits) == .Some("```chart\ntype: bar\n```\n")
+
+    let chart_meta = ih_test_plan(insert_chart_fence("", 0u64, "title=\"Sales\"", "type: line"))
+    assert apply_edits("", chart_meta.edits) == .Some("```chart title=\"Sales\"\ntype: line\n```\n")
+
+    let unicode_chart = ih_test_plan(insert_chart_fence("", 0u64, "", "title: Café 😀"))
+    assert apply_edits("", unicode_chart.edits) == .Some("```chart\ntitle: Café 😀\n```\n")
+
+    let empty_body = ih_test_plan(insert_typed_fence("", 0u64, "rust", ""))
+    let rust = apply_edits("", empty_body.edits) ?? ""
+    assert rust == "```rust\n\n```\n"
+    assert slice_text(rust, empty_body.selection) == .Some("")
+
+    let crlf_source = "before\r\nafter"
+    let placed = ih_test_plan(insert_typed_fence(crlf_source, 2u64, "js title=\"x\"", "let a = 1"))
+    let placed_text = apply_edits(crlf_source, placed.edits) ?? ""
+    assert placed_text == "```js title=\"x\"\r\nlet a = 1\r\n```\r\n\r\nbefore\r\nafter"
+    assert !ih_test_has_bare_lf(placed_text)
+    assert slice_text(placed_text, placed.selection) == .Some("let a = 1")
+}
+
+test "insert_code_fence wraps selected lines or inserts an empty fence with metadata" {
+    let lines = "alpha\nbeta\nomega"
+    let wrapped = ih_test_plan(insert_code_fence(lines, Span.new(6u64, 10u64), "js title=\"x\""))
+    let wrapped_text = apply_edits(lines, wrapped.edits) ?? ""
+    assert wrapped_text == "alpha\n```js title=\"x\"\nbeta\n```\nomega"
+    assert slice_text(wrapped_text, wrapped.selection) == .Some("beta")
+
+    let partial = ih_test_plan(insert_code_fence("let x = 1", Span.new(4u64, 5u64), "js"))
+    let partial_text = apply_edits("let x = 1", partial.edits) ?? ""
+    assert partial_text == "```js\nlet x = 1\n```"
+    assert slice_text(partial_text, partial.selection) == .Some("x")
+
+    let crlf = "a\r\nb\r\nc"
+    let win = ih_test_plan(insert_code_fence(crlf, Span.new(3u64, 4u64), "md"))
+    assert apply_edits(crlf, win.edits) == .Some("a\r\n```md\r\nb\r\n```\r\nc")
+
+    let empty = ih_test_plan(insert_code_fence("", Span.new(0u64, 0u64), "md"))
+    let fence = apply_edits("", empty.edits) ?? ""
+    assert fence == "```md\n\n```\n"
+    assert slice_text(fence, empty.selection) == .Some("")
+
+    let mid = ih_test_plan(insert_code_fence("before\r\nafter", Span.new(2u64, 2u64), "md"))
+    let mid_text = apply_edits("before\r\nafter", mid.edits) ?? ""
+    assert mid_text == "```md\r\n\r\n```\r\n\r\nbefore\r\nafter"
+    assert !ih_test_has_bare_lf(mid_text)
+    assert slice_text(mid_text, mid.selection) == .Some("")
+
+    let plain = ih_test_plan(insert_code_fence("", Span.new(0u64, 0u64), ""))
+    assert apply_edits("", plain.edits) == .Some("```\n\n```\n")
+}
+
+test "fence helpers reject unsafe metadata and invalid offsets" {
+    assert insert_typed_fence("abc", 0u64, "js\nx", "body") is .None
+    assert insert_typed_fence("abc", 0u64, "js`x", "body") is .None
+    assert insert_mermaid_fence("abc", 0u64, "title=\"a\nb\"", "body") is .None
+    assert insert_graphviz_fence("abc", 0u64, "dot`", "body") is .None
+    assert insert_chart_fence("abc", 0u64, "", "body") is .Some(_)
+    assert insert_code_fence("abc", Span.new(0u64, 1u64), "js\nx") is .None
+    assert insert_code_fence("abc", Span.new(0u64, 1u64), "js`x") is .None
+    assert insert_typed_fence("é", 1u64, "js", "body") is .None
+    assert insert_mermaid_fence("é", 3u64, "", "body") is .None
+    assert insert_graphviz_fence("é", 1u64, "", "body") is .None
+    assert insert_chart_fence("é", 1u64, "", "body") is .None
+    assert insert_code_fence("é", Span.new(1u64, 1u64), "js") is .None
+}
