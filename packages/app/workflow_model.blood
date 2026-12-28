@@ -1,0 +1,1796 @@
+namespace sitecrafter.app
+
+// Effective workflow model for CFG-02 (view) and CFG-03 (validation/materialization).
+//
+// Everything in this file is pure: it parses text, builds deterministic display/graph
+// models, validates them, and plans a reviewable materialization diff. Nothing here
+// reads, writes, or rewrites project files. `bouze --print-workflow` output is treated
+// as inspection data only: it may omit top-level `site`/`markdown` settings and
+// `enabled: false` flags, so source metadata is merged for display and materialization
+// is conservative.
+
+/// Severity of a workflow parse or validation finding.
+@derive(Copy, Eq, Show)
+pub enum WorkflowModelIssueSeverity {
+    Error
+    Warning
+}
+
+/// Category of a workflow parse or validation finding.
+@derive(Copy, Eq, Show)
+pub enum WorkflowModelIssueKind {
+    ParseError
+    InvalidStepName
+    DuplicateStep
+    MissingUses
+    UnknownUses
+    UnsupportedRunCommand
+    UnknownNeeds
+    SelfDependency
+    DisabledDependency
+    DependencyCycle
+    MissingWrite
+    UnwiredStep
+}
+
+/// One parse or validation finding for an effective workflow model. `line` is 1-based
+/// when the step came from parsed source (or a parse error has a printed/source line).
+@derive(Eq, Show)
+pub struct WorkflowModelIssue {
+    pub severity: WorkflowModelIssueSeverity
+    pub kind: WorkflowModelIssueKind
+    pub step: str
+    pub line: u64
+    pub message: str
+}
+
+/// One step in the effective workflow view. Printed workflow fields are inspection data;
+/// `source_line`, `from_source`, `enabled`, and `enabled_explicit` carry display hints
+/// merged from source YAML.
+@derive(Eq, Show)
+pub struct WorkflowModelStep {
+    pub name: str
+    pub uses: str
+    pub inputs: Vec<str>
+    pub needs: Vec<str>
+    pub match_globs: Vec<str>
+    /// Raw inline `with:` mapping text when present (e.g. `{"scope":"site"}`); block
+    /// mappings in source YAML are intentionally not extracted by the display parser.
+    pub with_raw: str
+    pub run_command: str
+    pub enabled: bool
+    pub enabled_explicit: bool
+    /// 1-based YAML line of the step definition in source, 0 when not source-derived.
+    pub source_line: u64
+    pub from_source: bool
+}
+
+/// Effective workflow model. `explicit == false` marks the inferred default workflow.
+/// `parse_issues` records malformed text encountered while reading printed/source YAML;
+/// `workflow_model_validate` includes them before semantic findings.
+@derive(Eq, Show)
+pub struct WorkflowModel {
+    pub steps: Vec<WorkflowModelStep>
+    pub explicit: bool
+    pub parse_issues: Vec<WorkflowModelIssue>
+}
+
+/// Dependency edge in the workflow DAG, from a needed step to the step that needs it.
+@derive(Eq, Show)
+pub struct WorkflowModelEdge {
+    pub from: str
+    pub to: str
+}
+
+/// Deterministic dependency representation. `nodes` keeps first-occurrence definition
+/// order; `edges` follow step/needs order and are deduplicated; `order` is a stable
+/// topological order (Bouze-style definition-order tie-break). When `has_cycle` is true,
+/// `order` only contains the acyclic prefix and `cycle` is a closed cycle path (the first
+/// name repeats at the end; a self-dependency is `[name, name]`).
+@derive(Eq, Show)
+pub struct WorkflowModelDag {
+    pub nodes: Vec<str>
+    pub edges: Vec<WorkflowModelEdge>
+    pub order: Vec<str>
+    pub has_cycle: bool
+    pub cycle: Vec<str>
+}
+
+/// Accessible list/table alternative row for a workflow step.
+@derive(Eq, Show)
+pub struct WorkflowModelTableRow {
+    pub name: str
+    pub uses: str
+    pub inputs: str
+    pub needs: str
+    pub match_globs: str
+    pub enabled: bool
+    pub enabled_label: str
+    pub source_label: str
+    pub source_line: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorkflowModelDiffKind {
+    Context
+    Added
+}
+
+/// One reviewable diff preview line; materialization planning never writes files.
+@derive(Eq, Show)
+pub struct WorkflowModelDiffLine {
+    pub kind: WorkflowModelDiffKind
+    pub text: str
+}
+
+/// Conservative plan for materializing an inferred default workflow as an explicit
+/// `steps:` block. When `allowed` is false, `reason` explains why and the proposed
+/// fields are empty. When allowed, `proposed_text` is exactly the existing configuration
+/// text followed by the proposed block (existing `site`/`markdown` sections, comments,
+/// and disabled flags are preserved byte-for-byte in the prefix), and `diff_lines` is the
+/// reviewable preview diff. No file is written by this model.
+@derive(Eq, Show)
+pub struct WorkflowModelMaterializationPlan {
+    pub allowed: bool
+    pub reason: str
+    pub proposed_block: str
+    pub proposed_text: str
+    pub diff_lines: Vec<WorkflowModelDiffLine>
+    pub issues: Vec<WorkflowModelIssue>
+}
+
+/// The 19 documented built-in Bouze step IDs from the requirements baseline.
+pub fn workflow_model_documented_uses() -> Vec<str> {
+    let uses: Vec<str> = [
+        "data",
+        "frontmatter",
+        "git",
+        "permalink",
+        "collect",
+        "paginate",
+        "liquid",
+        "check-markdown",
+        "markdown",
+        "headings",
+        "check-code",
+        "highlight",
+        "layout",
+        "links",
+        "redirects",
+        "check-links",
+        "minisearch",
+        "sitemap",
+        "write",
+    ]
+    uses
+}
+
+/// True when `uses` is one of the documented built-in step IDs.
+pub fn workflow_model_is_documented_uses(uses: str) -> bool {
+    for known in workflow_model_documented_uses() {
+        if known == uses { return true }
+    }
+    false
+}
+
+/// Build the version-aware inferred default workflow (mirrors Bouze 0.1.0 defaults) from
+/// the project's normalized site paths plus URL/sitemap settings. `explicit` is false.
+pub fn workflow_model_inferred_default(site: BouzeSitePaths, url: str, sitemap_enabled: bool) -> WorkflowModel {
+    let content_root = wfm_folder_segment(site.content)
+    let data_root = wfm_folder_segment(site.data)
+    let data_trimmed = site.data.trim()
+    let data_is_root = data_trimmed == "/" || data_trimmed.is_empty()
+    let steps: Vec<WorkflowModelStep> = []
+
+    if !data_is_root {
+        let step = wfm_new_step("site-data", "data")
+        step.inputs = [wfm_glob_under(data_root, "/**/*.{yml,yaml,json,xml,toml,csv,tsv}", "")]
+        step.with_raw = "{\"scope\":\"site\"}"
+        steps.push(move step)
+    }
+
+    let folder_data = wfm_new_step("folder-data", "data")
+    folder_data.inputs = [wfm_glob_under(content_root, "/**/*.{yml,yaml,json,xml,toml}", "")]
+    if content_root.is_empty() {
+        folder_data.with_raw = "{\"scope\":\"folder\"}"
+    } else {
+        let root_json = wfm_quote_json(content_root)
+        folder_data.with_raw = "{\"scope\":\"folder\",\"root\":${root_json}}"
+    }
+    steps.push(move folder_data)
+
+    let pages = wfm_new_step("pages", "frontmatter")
+    pages.inputs = [
+        wfm_glob_under(content_root, "/**", ""),
+        wfm_glob_under(content_root, "/**/*.{yml,yaml,json,xml,toml}", "!"),
+    ]
+    if !data_is_root {
+        pages.needs = ["site-data", "folder-data"]
+    } else {
+        pages.needs = ["folder-data"]
+    }
+    steps.push(move pages)
+
+    let permalink = wfm_new_step("permalink", "permalink")
+    permalink.needs = ["pages"]
+    if !content_root.is_empty() {
+        let root_json = wfm_quote_json(content_root)
+        permalink.with_raw = "{\"root\":${root_json}}"
+    }
+    steps.push(move permalink)
+
+    let collections = wfm_new_step("collections", "collect")
+    collections.needs = ["permalink"]
+    steps.push(move collections)
+
+    let paginate = wfm_new_step("paginate", "paginate")
+    paginate.needs = ["permalink", "collections"]
+    steps.push(move paginate)
+
+    let render = wfm_new_step("render", "liquid")
+    render.needs = ["paginate"]
+    steps.push(move render)
+
+    let markdown = wfm_new_step("markdown", "markdown")
+    markdown.needs = ["render"]
+    steps.push(move markdown)
+
+    let layout = wfm_new_step("layout", "layout")
+    layout.needs = ["markdown"]
+    steps.push(move layout)
+
+    let include_sitemap = !url.trim().is_empty() && sitemap_enabled
+    if include_sitemap {
+        let sitemap = wfm_new_step("sitemap", "sitemap")
+        sitemap.needs = ["layout"]
+        steps.push(move sitemap)
+    }
+
+    let write = wfm_new_step("write", "write")
+    if include_sitemap {
+        write.needs = ["layout", "sitemap"]
+    } else {
+        write.needs = ["layout"]
+    }
+    steps.push(move write)
+
+    WorkflowModel { steps, explicit: false, parse_issues: [] }
+}
+
+/// Parse `bouze --print-workflow` output (compact YAML with `steps:`). Printed output is
+/// inspection-only and is never treated as a lossless replacement for configuration.
+/// Malformed lines/values are recorded as `ParseError` issues while keeping any steps and
+/// fields parsed before the error.
+pub fn workflow_model_parse_printed(text: str, explicit: bool) -> WorkflowModel {
+    let parsed = wfm_parse_steps_section(text, false)
+    let issues: Vec<WorkflowModelIssue> = []
+    if !parsed.found {
+        issues.push(wfm_error(
+            .ParseError,
+            "",
+            0u64,
+            "Printed workflow output does not contain a 'steps:' section.",
+        ))
+    }
+    for issue in parsed.issues {
+        issues.push(issue.clone())
+    }
+    WorkflowModel { steps: parsed.steps, explicit, parse_issues: issues }
+}
+
+/// Extract simple `steps:` YAML metadata (step names, `uses`, `inputs`, `needs`, `match`,
+/// `enabled`, line positions) from a source config/workflow file for display and merging.
+/// This is deliberately a forgiving, non-lossless subset parser: it strips comments for
+/// field values, ignores unknown/nested fields (including block `with:` mappings), and is
+/// never used to rewrite the file. Missing `steps:` is a valid inferred-default config
+/// and returns no parse issue; `explicit` is false unless steps were extracted.
+pub fn workflow_model_parse_source_steps(text: str) -> WorkflowModel {
+    let parsed = wfm_parse_steps_section(text, true)
+    let explicit = parsed.found && parsed.steps.len() > 0u64
+    let issues: Vec<WorkflowModelIssue> = []
+    for issue in parsed.issues {
+        issues.push(issue.clone())
+    }
+    WorkflowModel { steps: parsed.steps, explicit, parse_issues: issues }
+}
+
+/// Merge source step metadata into an effective (printed) model for display. The printed
+/// step order and `uses`/`inputs`/`needs`/`match` remain authoritative. Matching source
+/// steps add `source_line`, `from_source`, and explicit `enabled` state (including
+/// `enabled: false`), plus `with_raw` when the printed step omitted it. Source-only steps
+/// are not invented into the effective workflow. Parse issues from both inputs are kept.
+pub fn workflow_model_merge_source(effective: WorkflowModel, source: WorkflowModel) -> WorkflowModel {
+    let steps: Vec<WorkflowModelStep> = []
+    for step in effective.steps {
+        let merged = WorkflowModelStep {
+            name: step.name.clone(),
+            uses: step.uses.clone(),
+            inputs: step.inputs.clone(),
+            needs: step.needs.clone(),
+            match_globs: step.match_globs.clone(),
+            with_raw: step.with_raw.clone(),
+            run_command: step.run_command.clone(),
+            enabled: step.enabled,
+            enabled_explicit: step.enabled_explicit,
+            source_line: step.source_line,
+            from_source: step.from_source,
+        }
+        let source_index = wfm_step_index(source.steps, step.name)
+        if source_index is .Some(found) {
+            let idx = found
+            let source_step = source.steps[idx]
+            merged.with_raw = if merged.with_raw.is_empty() { source_step.with_raw.clone() } else { merged.with_raw }
+            if source_step.enabled_explicit {
+                merged.enabled = source_step.enabled
+                merged.enabled_explicit = true
+            }
+            merged.source_line = source_step.source_line
+            merged.from_source = true
+        }
+        steps.push(move merged)
+    }
+    let parse_issues: Vec<WorkflowModelIssue> = []
+    for issue in effective.parse_issues {
+        parse_issues.push(issue.clone())
+    }
+    for issue in source.parse_issues {
+        parse_issues.push(issue.clone())
+    }
+    WorkflowModel { steps, explicit: effective.explicit, parse_issues }
+}
+
+/// Deterministic table/list rows for all steps in model order (duplicates included, so
+/// validation issues remain visible). Joined fields use ", "; empty lists render as "".
+pub fn workflow_model_table_rows(model: WorkflowModel) -> Vec<WorkflowModelTableRow> {
+    let rows: Vec<WorkflowModelTableRow> = []
+    for step in model.steps {
+        let source_label = if step.source_line > 0u64 {
+            "line ${step.source_line}"
+        } else if model.explicit {
+            "printed"
+        } else {
+            "inferred"
+        }
+        rows.push(WorkflowModelTableRow {
+            name: step.name.clone(),
+            uses: step.uses.clone(),
+            inputs: wfm_join_list(step.inputs, ", "),
+            needs: wfm_join_list(step.needs, ", "),
+            match_globs: wfm_join_list(step.match_globs, ", "),
+            enabled: step.enabled,
+            enabled_label: if step.enabled { "enabled" } else { "disabled" },
+            source_label,
+            source_line: step.source_line,
+        })
+    }
+    rows
+}
+
+/// Build the deterministic dependency graph, stable topological order, and cycle report.
+pub fn workflow_model_dag(model: WorkflowModel) -> WorkflowModelDag {
+    let nodes: Vec<str> = []
+    for step in model.steps {
+        if !wfm_name_in(nodes, step.name) { nodes.push(step.name.clone()) }
+    }
+    let edges: Vec<WorkflowModelEdge> = []
+    for step in model.steps {
+        for need in step.needs {
+            if !wfm_name_in(nodes, need) { continue }
+            if wfm_edge_exists(edges, need, step.name) { continue }
+            edges.push(WorkflowModelEdge { from: need.clone(), to: step.name.clone() })
+        }
+    }
+
+    let n = nodes.len()
+    let indeg: Vec<u64> = Vec.filled(n, 0u64)
+    let dependents: Vec<Vec<u64>> = []
+    let deps: Vec<Vec<u64>> = []
+    for _ in 0..n {
+        dependents.push([])
+        deps.push([])
+    }
+    for edge in edges {
+        let from_index = wfm_name_index(nodes, edge.from)
+        let to_index = wfm_name_index(nodes, edge.to)
+        if from_index is .Some(f) && to_index is .Some(t) {
+            let fi = f
+            let ti = t
+            dependents[fi].push(ti)
+            deps[ti].push(fi)
+            indeg[ti] = indeg[ti] + 1u64
+        }
+    }
+
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let order_indices: Vec<u64> = []
+    while order_indices.len() < n {
+        let picked: Option<u64> = .None
+        for i in 0..n {
+            if !visited[i] && indeg[i] == 0u64 {
+                picked = .Some(i)
+                break
+            }
+        }
+        match picked {
+            .Some(u) => {
+                visited[u] = true
+                order_indices.push(u)
+                for v in dependents[u] {
+                    let next = indeg[v]
+                    if next > 0u64 { indeg[v] = next - 1u64 }
+                }
+            },
+            .None => {
+                break
+            },
+        }
+    }
+
+    let has_cycle = order_indices.len() < n
+    let order: Vec<str> = []
+    for idx in order_indices {
+        order.push(nodes[idx].clone())
+    }
+
+    let cycle: Vec<str> = []
+    if has_cycle {
+        let leftover: Vec<bool> = []
+        let start = wfm_first_leftover(visited)
+        for i in 0..n {
+            leftover.push(!visited[i])
+        }
+        if start is .Some(start_index) {
+            let path: Vec<str> = []
+            let current = start_index
+            let done = false
+            while !done {
+                let name = nodes[current].clone()
+                let found = wfm_name_index(path, name)
+                if found is .Some(at) {
+                    let k = at
+                    while k < path.len() {
+                        cycle.push(path[k].clone())
+                        k += 1u64
+                    }
+                    cycle.push(name.clone())
+                    done = true
+                } else {
+                    path.push(name.clone())
+                    match wfm_next_leftover_dep(deps, current, leftover) {
+                        .Some(next) => { current = next },
+                        .None => { done = true },
+                    }
+                }
+            }
+        }
+    }
+
+    WorkflowModelDag { nodes, edges, order, has_cycle, cycle }
+}
+
+/// Stable topological order, or None when the workflow contains a dependency cycle.
+pub fn workflow_model_topological_order(model: WorkflowModel) -> Option<Vec<str>> {
+    let dag = workflow_model_dag(model)
+    if dag.has_cycle { return .None }
+    .Some(dag.order)
+}
+
+/// Validate against the documented 19-step baseline.
+pub fn workflow_model_validate(model: WorkflowModel) -> Vec<WorkflowModelIssue> {
+    workflow_model_validate_with_uses(model, workflow_model_documented_uses())
+}
+
+/// Validate a workflow model, checking `uses` against a supplied known set. Validation is
+/// advisory for display/editing: errors are structural problems in the model, warnings
+/// are guidance (for example an unwired generated branch). Disabled steps are still
+/// checked for names/needs/cycles because Bouze validates the DAG before skipping them.
+pub fn workflow_model_validate_with_uses(model: WorkflowModel, known_uses: Vec<str>) -> Vec<WorkflowModelIssue> {
+    let issues: Vec<WorkflowModelIssue> = []
+    for issue in model.parse_issues {
+        issues.push(issue.clone())
+    }
+
+    let seen_names: Vec<str> = []
+    for step in model.steps {
+        let line = step.source_line
+        if !wfm_is_valid_step_name(step.name) {
+            issues.push(wfm_error(
+                .InvalidStepName,
+                step.name,
+                line,
+                "Invalid step name '${step.name}'. Step names must start with a lowercase letter, contain only lowercase letters, digits, and hyphens, and be at most 64 characters.",
+            ))
+        }
+        if wfm_name_in(seen_names, step.name) {
+            let first_line = wfm_first_line_for(model.steps, step.name)
+            let message = if first_line > 0u64 && line > 0u64 {
+                "Step name '${step.name}' is defined more than once (lines ${first_line} and ${line}). Rename or remove the duplicate step."
+            } else {
+                "Step name '${step.name}' is defined more than once. Rename or remove the duplicate step."
+            }
+            issues.push(wfm_error(.DuplicateStep, step.name, line, message))
+        } else {
+            seen_names.push(step.name.clone())
+        }
+
+        let has_run = !step.run_command.trim().is_empty()
+        if has_run {
+            let message = if step.uses.is_empty() {
+                "Step '${step.name}' uses a shell 'run:' command without a documented 'uses' value. Shell-command workflow steps are not part of the documented built-in baseline; use one of the documented built-in steps."
+            } else {
+                "Step '${step.name}' specifies both 'uses: ${step.uses}' and a shell 'run:' command. Remove 'run:' and use only the documented built-in step."
+            }
+            issues.push(wfm_error(.UnsupportedRunCommand, step.name, line, message))
+        }
+        if step.uses.is_empty() {
+            if !has_run {
+                issues.push(wfm_error(
+                    .MissingUses,
+                    step.name,
+                    line,
+                    "Step '${step.name}' does not specify a 'uses' step type. Add 'uses:' with one of the documented built-in steps.",
+                ))
+            }
+        } else if !wfm_uses_known(step.uses, known_uses) {
+            let allowed = wfm_join_list(known_uses, ", ")
+            issues.push(wfm_error(
+                .UnknownUses,
+                step.name,
+                line,
+                "Step '${step.name}' uses unknown step type '${step.uses}'. Allowed built-in steps: ${allowed}.",
+            ))
+        }
+
+        for need in step.needs {
+            if need == step.name {
+                issues.push(wfm_error(
+                    .SelfDependency,
+                    step.name,
+                    line,
+                    "Step '${step.name}' cannot need itself. Remove '${step.name}' from its own 'needs' list.",
+                ))
+            } else if !wfm_steps_have_name(model.steps, need) {
+                issues.push(wfm_error(
+                    .UnknownNeeds,
+                    step.name,
+                    line,
+                    "Step '${step.name}' needs unknown step '${need}'. Add a step named '${need}' or change this 'needs' reference.",
+                ))
+            } else if step.enabled && wfm_step_disabled(model.steps, need) {
+                issues.push(wfm_warning(
+                    .DisabledDependency,
+                    step.name,
+                    line,
+                    "Step '${step.name}' needs disabled step '${need}'. Disabled steps are skipped, so this step will not receive files or scopes from '${need}'.",
+                ))
+            }
+        }
+    }
+
+    let dag = workflow_model_dag(model)
+    if dag.has_cycle && !wfm_cycle_is_self(dag.cycle) {
+        let cycle_step = if dag.cycle.len() > 0u64 { dag.cycle[0].clone() } else { "" }
+        let cycle_line = if !cycle_step.is_empty() { wfm_step_line(model.steps, cycle_step) } else { 0u64 }
+        let path_text = if dag.cycle.len() > 0u64 { wfm_join_list(dag.cycle, " -> ") } else { "unknown cycle" }
+        issues.push(wfm_error(
+            .DependencyCycle,
+            cycle_step,
+            cycle_line,
+            "Workflow contains a dependency cycle: ${path_text}. Remove or redirect one of the 'needs' references to break the cycle.",
+        ))
+    }
+
+    let write_names: Vec<str> = []
+    let enabled_write_names: Vec<str> = []
+    for step in model.steps {
+        if step.uses == "write" {
+            if !wfm_name_in(write_names, step.name) { write_names.push(step.name.clone()) }
+            if step.enabled && !wfm_name_in(enabled_write_names, step.name) {
+                enabled_write_names.push(step.name.clone())
+            }
+        }
+    }
+    if write_names.len() == 0u64 {
+        issues.push(wfm_error(
+            .MissingWrite,
+            "",
+            0u64,
+            "Workflow has no 'write' step, so no files are written to the output directory. Add a step with 'uses: write' that needs the final rendered branch (for example needs: layout).",
+        ))
+    } else if enabled_write_names.len() == 0u64 {
+        issues.push(wfm_warning(
+            .UnwiredStep,
+            write_names[0],
+            wfm_step_line(model.steps, write_names[0]),
+            "Step '${write_names[0]}' uses 'write' but is disabled, so no files are written to the output directory. Re-enable it or add an enabled 'uses: write' step.",
+        ))
+    } else {
+        let wired: Vec<str> = []
+        for name in enabled_write_names {
+            if !wfm_name_in(wired, name) { wired.push(name.clone()) }
+        }
+        let changed = true
+        while changed {
+            changed = false
+            for step in model.steps {
+                if !wfm_name_in(wired, step.name) { continue }
+                for need in step.needs {
+                    if wfm_steps_have_name(model.steps, need) && !wfm_name_in(wired, need) {
+                        wired.push(need.clone())
+                        changed = true
+                    }
+                }
+            }
+        }
+        for step in model.steps {
+            if step.uses == "write" { continue }
+            if step.uses.is_empty() { continue }
+            if !step.enabled { continue }
+            if wfm_name_in(wired, step.name) { continue }
+            if wfm_is_validation_uses(step.uses) { continue }
+            let line = step.source_line
+            if wfm_is_scope_uses(step.uses) {
+                issues.push(wfm_warning(
+                    .UnwiredStep,
+                    step.name,
+                    line,
+                    "Step '${step.name}' (uses: ${step.uses}) publishes data or collections but is not connected to a 'write' step. Add '${step.name}' to a downstream step's 'needs' (for example pages needs: [${step.name}]).",
+                ))
+            } else {
+                let target = if enabled_write_names.len() == 1u64 {
+                    "the '${enabled_write_names[0]}' step"
+                } else {
+                    "a 'write' step"
+                }
+                issues.push(wfm_warning(
+                    .UnwiredStep,
+                    step.name,
+                    line,
+                    "Step '${step.name}' (uses: ${step.uses}) is not connected to ${target}, so its output is not written. Add '${step.name}' to that write step's 'needs' (directly or through a downstream step).",
+                ))
+            }
+        }
+    }
+
+    issues
+}
+
+/// Plan materialization of an inferred default workflow as an explicit `steps:` block
+/// without touching the existing text. Refuses when the workflow already has a top-level
+/// `steps:` section (protecting existing steps, comments, and disabled flags), when the
+/// inferred model has validation errors, or when there is nothing to materialize. The
+/// proposed block never emits shell `run:` steps.
+pub fn workflow_model_materialization_plan(config_text: str, inferred: WorkflowModel) -> WorkflowModelMaterializationPlan {
+    let issues = workflow_model_validate(inferred)
+    if inferred.steps.len() == 0u64 {
+        return WorkflowModelMaterializationPlan {
+            allowed: false,
+            reason: "The inferred workflow has no steps to materialize.",
+            proposed_block: "",
+            proposed_text: "",
+            diff_lines: [],
+            issues,
+        }
+    }
+    let has_errors = wfm_has_error_issue(issues)
+    if has_errors {
+        return WorkflowModelMaterializationPlan {
+            allowed: false,
+            reason: "The inferred workflow has validation errors; resolve them before materializing an explicit 'steps:' block.",
+            proposed_block: "",
+            proposed_text: "",
+            diff_lines: [],
+            issues,
+        }
+    }
+    if wfm_has_top_level_steps_section(config_text) {
+        return WorkflowModelMaterializationPlan {
+            allowed: false,
+            reason: "The configuration already defines a 'steps:' section. Materialization only applies to the inferred default workflow and never overwrites existing steps, comments, or disabled flags.",
+            proposed_block: "",
+            proposed_text: "",
+            diff_lines: [],
+            issues,
+        }
+    }
+
+    let newline = if config_text.contains("\r\n") { "\r\n" } else { "\n" }
+    let block = wfm_render_steps_block(inferred.steps, newline)
+    let separator = wfm_append_separator(config_text, newline)
+    let proposed_text = if config_text.is_empty() {
+        block.clone()
+    } else {
+        "${config_text}${separator}${block}"
+    }
+
+    let diff_lines: Vec<WorkflowModelDiffLine> = []
+    if !config_text.is_empty() {
+        for line in config_text.lines() {
+            diff_lines.push(WorkflowModelDiffLine { kind: .Context, text: line.clone() })
+        }
+        if !separator.is_empty() {
+            diff_lines.push(WorkflowModelDiffLine { kind: .Added, text: "" })
+        }
+    }
+    for line in block.lines() {
+        diff_lines.push(WorkflowModelDiffLine { kind: .Added, text: line.clone() })
+    }
+
+    WorkflowModelMaterializationPlan {
+        allowed: true,
+        reason: "",
+        proposed_block: block,
+        proposed_text,
+        diff_lines,
+        issues,
+    }
+}
+
+/// Render the reviewable diff preview for a materialization plan. Context lines start
+/// with a space, added lines with `+`. Refused plans have no diff lines.
+pub fn WorkflowModelMaterializationPlan.diff_preview(plan: WorkflowModelMaterializationPlan) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    for line in plan.diff_lines {
+        match line.kind {
+            .Context => out.push_byte(32u8),
+            .Added => out.push_byte(43u8),
+        }
+        out.push_str(line.text)
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Private implementation (wfm_/Wfm prefix to keep package-wide names distinct)
+// ---------------------------------------------------------------------------
+
+priv struct WfmFlowParse {
+    fields: Vec<(str, str)>
+    error: Option<str>
+}
+
+priv struct WfmSplit {
+    items: Vec<str>
+    error: Option<str>
+}
+
+priv struct WfmStepsParse {
+    steps: Vec<WorkflowModelStep>
+    found: bool
+    issues: Vec<WorkflowModelIssue>
+}
+
+priv fn wfm_new_step(name: str, uses: str) -> WorkflowModelStep {
+    WorkflowModelStep {
+        name: name.clone(),
+        uses: uses.clone(),
+        inputs: [],
+        needs: [],
+        match_globs: [],
+        with_raw: "",
+        run_command: "",
+        enabled: true,
+        enabled_explicit: false,
+        source_line: 0u64,
+        from_source: false,
+    }
+}
+
+priv fn wfm_error(
+    kind: WorkflowModelIssueKind,
+    step: str,
+    line: u64,
+    message: str,
+) -> WorkflowModelIssue {
+    WorkflowModelIssue {
+        severity: .Error,
+        kind,
+        step: step.clone(),
+        line,
+        message: message.clone(),
+    }
+}
+
+priv fn wfm_warning(
+    kind: WorkflowModelIssueKind,
+    step: str,
+    line: u64,
+    message: str,
+) -> WorkflowModelIssue {
+    WorkflowModelIssue {
+        severity: .Warning,
+        kind,
+        step: step.clone(),
+        line,
+        message: message.clone(),
+    }
+}
+
+priv fn wfm_has_error_issue(issues: Vec<WorkflowModelIssue>) -> bool {
+    for issue in issues {
+        if issue.severity is .Error { return true }
+    }
+    false
+}
+
+priv fn wfm_uses_known(uses: str, known: Vec<str>) -> bool {
+    for item in known {
+        if item == uses { return true }
+    }
+    false
+}
+
+priv fn wfm_is_validation_uses(uses: str) -> bool {
+    uses == "check-markdown" || uses == "check-code" || uses == "check-links"
+}
+
+priv fn wfm_is_scope_uses(uses: str) -> bool {
+    uses == "data" || uses == "collect"
+}
+
+priv fn wfm_name_in(items: Vec<str>, name: str) -> bool {
+    for item in items {
+        if item == name { return true }
+    }
+    false
+}
+
+priv fn wfm_name_index(items: Vec<str>, name: str) -> Option<u64> {
+    let i = 0u64
+    for item in items {
+        if item == name { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn wfm_step_index(steps: Vec<WorkflowModelStep>, name: str) -> Option<u64> {
+    let i = 0u64
+    for step in steps {
+        if step.name == name { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn wfm_steps_have_name(steps: Vec<WorkflowModelStep>, name: str) -> bool {
+    wfm_step_index(steps, name) is .Some(_)
+}
+
+priv fn wfm_step_disabled(steps: Vec<WorkflowModelStep>, name: str) -> bool {
+    let found = wfm_step_index(steps, name)
+    if found is .None { return false }
+    let idx = found ?? 0u64
+    !steps[idx].enabled
+}
+
+priv fn wfm_step_line(steps: Vec<WorkflowModelStep>, name: str) -> u64 {
+    let found = wfm_step_index(steps, name)
+    if found is .None { return 0u64 }
+    let idx = found ?? 0u64
+    steps[idx].source_line
+}
+
+priv fn wfm_first_line_for(steps: Vec<WorkflowModelStep>, name: str) -> u64 {
+    for step in steps {
+        if step.name == name && step.source_line > 0u64 { return step.source_line }
+    }
+    0u64
+}
+
+priv fn wfm_edge_exists(edges: Vec<WorkflowModelEdge>, from: str, to: str) -> bool {
+    for edge in edges {
+        if edge.from == from && edge.to == to { return true }
+    }
+    false
+}
+
+priv fn wfm_first_leftover(visited: Vec<bool>) -> Option<u64> {
+    let i = 0u64
+    for item in visited {
+        if !item { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn wfm_next_leftover_dep(deps: Vec<Vec<u64>>, current: u64, leftover: Vec<bool>) -> Option<u64> {
+    for next in deps[current] {
+        if leftover[next] { return .Some(next) }
+    }
+    .None
+}
+
+priv fn wfm_cycle_is_self(cycle: Vec<str>) -> bool {
+    if cycle.len() != 2u64 { return false }
+    cycle[0] == cycle[1]
+}
+
+priv fn wfm_is_valid_step_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 { return false }
+    let first = name.byte(0u64)
+    if first < 97u8 || first > 122u8 { return false }
+    let i = 1u64
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn wfm_join_list(items: Vec<str>, separator: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let i = 0u64
+    for item in items {
+        if i > 0u64 { out.push_str(separator) }
+        out.push_str(item)
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn wfm_glob_under(root: str, suffix: str, prefix: str) -> str {
+    let tail = if suffix.starts_with("/") { suffix[1u64..suffix.len()].clone() } else { suffix.clone() }
+    if root.is_empty() {
+        "${prefix}${tail}"
+    } else {
+        "${prefix}${root}/${tail}"
+    }
+}
+
+priv fn wfm_folder_segment(path: str) -> str {
+    let p = path.trim()
+    let start = 0u64
+    while start < p.len() {
+        let b = p.byte(start)
+        if b == 47u8 || b == 92u8 { start += 1u64 } else { break }
+    }
+    let end = p.len()
+    while end > start {
+        let b = p.byte(end - 1u64)
+        if b == 47u8 || b == 92u8 { end -= 1u64 } else { break }
+    }
+    if end > start { return p[start..end].clone() }
+    ""
+}
+
+priv fn wfm_quote_json(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2u64)
+    out.push_byte(34u8)
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b == 8u8 {
+            out.push_byte(92u8)
+            out.push_byte(98u8)
+        } else if b == 12u8 {
+            out.push_byte(92u8)
+            out.push_byte(102u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte(34u8)
+    out.to_str() ?? ""
+}
+
+priv fn wfm_ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn wfm_line_indent(line: str) -> u64 {
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 32u8 || b == 9u8 { i += 1u64 } else { break }
+    }
+    i
+}
+
+priv fn wfm_strip_yaml_comment(line: str) -> str {
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39u8 { in_single = false }
+        } else if b == 34u8 {
+            in_double = true
+        } else if b == 39u8 {
+            in_single = true
+        } else if b == 35u8 && (i == 0u64 || wfm_space_byte(line.byte(i - 1u64))) {
+            return line[0..i].clone()
+        }
+        i += 1u64
+    }
+    line.clone()
+}
+
+priv fn wfm_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn wfm_find_colon_at_top(text: str) -> Option<u64> {
+    let i = 0u64
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let square = 0u64
+    let curly = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39u8 {
+                if i + 1u64 < text.len() && text.byte(i + 1u64) == 39u8 {
+                    i += 1u64
+                } else {
+                    in_single = false
+                }
+            }
+        } else if b == 34u8 {
+            in_double = true
+        } else if b == 39u8 {
+            in_single = true
+        } else if b == 91u8 {
+            square += 1u64
+        } else if b == 93u8 {
+            if square > 0u64 { square -= 1u64 }
+        } else if b == 123u8 {
+            curly += 1u64
+        } else if b == 125u8 {
+            if curly > 0u64 { curly -= 1u64 }
+        } else if b == 58u8 && square == 0u64 && curly == 0u64 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn wfm_split_key_value(line: str) -> Option<(str, str)> {
+    match wfm_find_colon_at_top(line) {
+        .Some(at) => .Some((line[0..at].trim().clone(), line[at + 1u64..line.len()].trim().clone())),
+        .None => .None,
+    }
+}
+
+priv fn wfm_split_flow_items(text: str) -> WfmSplit {
+    let items: Vec<str> = []
+    let error: Option<str> = .None
+    let start = 0u64
+    let i = 0u64
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let square = 0u64
+    let curly = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39u8 {
+                if i + 1u64 < text.len() && text.byte(i + 1u64) == 39u8 {
+                    i += 1u64
+                } else {
+                    in_single = false
+                }
+            }
+        } else if b == 34u8 {
+            in_double = true
+        } else if b == 39u8 {
+            in_single = true
+        } else if b == 91u8 {
+            square += 1u64
+        } else if b == 93u8 {
+            if square > 0u64 {
+                square -= 1u64
+            } else if error is .None {
+                error = .Some("Unexpected ']' in flow value.")
+            }
+        } else if b == 123u8 {
+            curly += 1u64
+        } else if b == 125u8 {
+            if curly > 0u64 {
+                curly -= 1u64
+            } else if error is .None {
+                error = .Some("Unexpected '}' in flow value.")
+            }
+        } else if b == 44u8 && square == 0u64 && curly == 0u64 {
+            items.push(text[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if in_single || in_double {
+        if error is .None { error = .Some("Unterminated quoted string in flow value.") }
+    } else if square > 0u64 || curly > 0u64 {
+        if error is .None { error = .Some("Unterminated flow collection in value.") }
+    }
+    if start <= text.len() {
+        items.push(text[start..text.len()].clone())
+    }
+    WfmSplit { items, error }
+}
+
+priv fn wfm_unquote_scalar(text: str) -> Option<str> {
+    let t = text.trim()
+    if t.is_empty() { return .Some("") }
+    let first = t.byte(0u64)
+    if first == 34u8 {
+        if t.len() < 2u64 || t.byte(t.len() - 1u64) != 34u8 { return .None }
+        let out = std.bytes.Bytes.with_capacity(t.len())
+        let end = t.len() - 1u64
+        let i = 1u64
+        while i < end {
+            let b = t.byte(i)
+            if b == 34u8 { return .None }
+            if b == 92u8 {
+                i += 1u64
+                if i >= end { return .None }
+                let e = t.byte(i)
+                if e == 34u8 {
+                    out.push_byte(34u8)
+                } else if e == 92u8 {
+                    out.push_byte(92u8)
+                } else if e == 47u8 {
+                    out.push_byte(47u8)
+                } else if e == 98u8 {
+                    out.push_byte(8u8)
+                } else if e == 102u8 {
+                    out.push_byte(12u8)
+                } else if e == 110u8 {
+                    out.push_byte(10u8)
+                } else if e == 114u8 {
+                    out.push_byte(13u8)
+                } else if e == 116u8 {
+                    out.push_byte(9u8)
+                } else {
+                    return .None
+                }
+            } else {
+                out.push_byte(b)
+            }
+            i += 1u64
+        }
+        return .Some(out.to_str() ?? "")
+    }
+    if first == 39u8 {
+        if t.len() < 2u64 || t.byte(t.len() - 1u64) != 39u8 { return .None }
+        let out = std.bytes.Bytes.with_capacity(t.len())
+        let end = t.len() - 1u64
+        let i = 1u64
+        while i < end {
+            let b = t.byte(i)
+            if b == 39u8 {
+                if i + 1u64 < end && t.byte(i + 1u64) == 39u8 {
+                    out.push_byte(39u8)
+                    i += 2u64
+                    continue
+                }
+                return .None
+            }
+            out.push_byte(b)
+            i += 1u64
+        }
+        return .Some(out.to_str() ?? "")
+    }
+    .Some(t.clone())
+}
+
+priv fn wfm_parse_flow_map(text: str) -> WfmFlowParse {
+    let t = text.trim()
+    if !t.starts_with("{") {
+        return WfmFlowParse { fields: [], error: .Some("Expected a flow mapping starting with '{'.") }
+    }
+    let inner_start = 1u64
+    let inner_end = t.len()
+    let has_close = t.len() >= 2u64 && t.byte(t.len() - 1u64) == 125u8
+    let content_end = if has_close { t.len() - 1u64 } else { inner_end }
+    let inner = if content_end > inner_start { t[inner_start..content_end].trim() } else { "" }
+    let split = wfm_split_flow_items(inner)
+    let error = split.error
+    if !has_close {
+        if error is .None { error = .Some("Unterminated flow mapping (missing '}').") }
+    }
+    let fields: Vec<(str, str)> = []
+    for segment in split.items {
+        let s = segment.trim()
+        if s.is_empty() { continue }
+        match wfm_find_colon_at_top(s) {
+            .Some(at) => {
+                let key_raw = s[0..at].trim()
+                let value_raw = s[at + 1u64..s.len()].trim()
+                let key = wfm_unquote_scalar(key_raw)
+                match key {
+                    .Some(k) => {
+                        if k.is_empty() {
+                            if error is .None { error = .Some("Empty field name in flow mapping.") }
+                        } else {
+                            fields.push((k, value_raw.clone()))
+                        }
+                    },
+                    .None => {
+                        if error is .None { error = .Some("Malformed quoted field name in flow mapping.") }
+                    },
+                }
+            },
+            .None => {
+                if error is .None {
+                    error = .Some("Expected 'key: value' in flow mapping.")
+                }
+            },
+        }
+    }
+    WfmFlowParse { fields, error }
+}
+
+priv fn wfm_parse_scalar_or_list(value: str) -> Option<Vec<str>> {
+    let t = value.trim()
+    if t.is_empty() { return .Some([]) }
+    if t.starts_with("[") {
+        if t.len() < 2u64 || !t.ends_with("]") { return .None }
+        let inner = t[1u64..t.len() - 1u64].trim()
+        let out: Vec<str> = []
+        if inner.is_empty() { return .Some(out) }
+        let split = wfm_split_flow_items(inner)
+        if split.error is .Some(_) { return .None }
+        for segment in split.items {
+            let s = segment.trim()
+            if s.is_empty() { continue }
+            match wfm_unquote_scalar(s) {
+                .Some(item) => out.push(item),
+                .None => return .None,
+            }
+        }
+        return .Some(out)
+    }
+    match wfm_unquote_scalar(t) {
+        .Some(item) => .Some([item]),
+        .None => .None,
+    }
+}
+
+priv fn wfm_apply_field(
+    index: u64,
+    key: str,
+    raw_value: str,
+    line: u64,
+    mut steps: Vec<WorkflowModelStep>,
+    mut issues: Vec<WorkflowModelIssue>,
+) {
+    let step_name = steps[index].name.clone()
+    let value = raw_value.trim()
+    if key == "uses" {
+        if value.is_empty() {
+            issues.push(wfm_error(
+                .ParseError,
+                step_name,
+                line,
+                "Missing value for 'uses' in step '${step_name}'.",
+            ))
+            return
+        }
+        if value.starts_with("[") {
+            issues.push(wfm_error(
+                .ParseError,
+                step_name,
+                line,
+                "'uses' of step '${step_name}' must be a single step type, not a list.",
+            ))
+            return
+        }
+        match wfm_unquote_scalar(value) {
+            .Some(parsed) => { steps[index].uses = parsed },
+            .None => issues.push(wfm_error(
+                .ParseError,
+                step_name,
+                line,
+                "Malformed value for 'uses' in step '${step_name}'.",
+            )),
+        }
+        return
+    }
+    if key == "inputs" || key == "needs" || key == "match" {
+        if value.is_empty() { return }
+        match wfm_parse_scalar_or_list(value) {
+            .Some(items) => {
+                if key == "inputs" {
+                    steps[index].inputs = items
+                } else if key == "needs" {
+                    steps[index].needs = items
+                } else {
+                    steps[index].match_globs = items
+                }
+            },
+            .None => issues.push(wfm_error(
+                .ParseError,
+                step_name,
+                line,
+                "Malformed list or value for '${key}' in step '${step_name}'.",
+            )),
+        }
+        return
+    }
+    if key == "enabled" {
+        if value.is_empty() {
+            issues.push(wfm_error(
+                .ParseError,
+                step_name,
+                line,
+                "Missing true or false value for 'enabled' in step '${step_name}'.",
+            ))
+            return
+        }
+        let lower = wfm_ascii_lower(value)
+        if lower == "true" {
+            steps[index].enabled = true
+            steps[index].enabled_explicit = true
+        } else if lower == "false" {
+            steps[index].enabled = false
+            steps[index].enabled_explicit = true
+        } else {
+            issues.push(wfm_error(
+                .ParseError,
+                step_name,
+                line,
+                "Expected true or false for 'enabled' in step '${step_name}'.",
+            ))
+        }
+        return
+    }
+    if key == "with" {
+        if !value.is_empty() { steps[index].with_raw = value.clone() }
+        return
+    }
+    if key == "run" {
+        if value.is_empty() {
+            issues.push(wfm_error(
+                .ParseError,
+                step_name,
+                line,
+                "Missing value for 'run' in step '${step_name}'.",
+            ))
+            return
+        }
+        match wfm_unquote_scalar(value) {
+            .Some(parsed) => { steps[index].run_command = parsed },
+            .None => issues.push(wfm_error(
+                .ParseError,
+                step_name,
+                line,
+                "Malformed value for 'run' in step '${step_name}'.",
+            )),
+        }
+        return
+    }
+    // Other Bouze step schema fields (mode, group-by, outputs, tool, etc.) are ignored
+    // by this display/validation subset model.
+}
+
+priv fn wfm_parse_steps_section(text: str, source_metadata: bool) -> WfmStepsParse {
+    let steps: Vec<WorkflowModelStep> = []
+    let issues: Vec<WorkflowModelIssue> = []
+    let found = false
+    let in_steps = false
+    let steps_indent = 0u64
+    let step_indent: Option<u64> = .None
+    let current: Option<u64> = .None
+    let field_indent: Option<u64> = .None
+    let current_field = ""
+    let field_block_list = false
+    let line_no = 0u64
+
+    for raw in text.lines() {
+        line_no += 1u64
+        let cleaned = wfm_strip_yaml_comment(raw)
+        let trimmed = cleaned.trim()
+        if trimmed.is_empty() { continue }
+        let indent = wfm_line_indent(raw)
+
+        if !in_steps {
+            if indent != 0u64 { continue }
+            let kv = wfm_split_key_value(trimmed)
+            if kv is .Some(pair) {
+                let (key_raw, value_raw) = pair
+                let key_trim = key_raw.trim()
+                let key = wfm_unquote_scalar(key_trim) ?? key_trim.clone()
+                if key == "steps" {
+                    if found {
+                        issues.push(wfm_error(
+                            .ParseError,
+                            "",
+                            line_no,
+                            "Duplicate 'steps:' section in workflow text.",
+                        ))
+                    }
+                    found = true
+                    let value = value_raw.trim()
+                    if value.is_empty() {
+                        in_steps = true
+                        steps_indent = indent
+                        step_indent = .None
+                        current = .None
+                        field_indent = .None
+                        current_field = ""
+                        field_block_list = false
+                    } else if value == "{}" {
+                        in_steps = false
+                    } else {
+                        issues.push(wfm_error(
+                            .ParseError,
+                            "",
+                            line_no,
+                            "'steps:' must be a mapping of step names to step fields.",
+                        ))
+                    }
+                }
+            }
+            continue
+        }
+
+        if indent <= steps_indent {
+            in_steps = false
+            step_indent = .None
+            current = .None
+            field_indent = .None
+            current_field = ""
+            field_block_list = false
+            continue
+        }
+
+        if step_indent is .None {
+            step_indent = .Some(indent)
+        }
+        let base_step_indent = step_indent ?? indent
+        if indent < base_step_indent {
+            issues.push(wfm_error(
+                .ParseError,
+                "",
+                line_no,
+                "Unexpected indentation in the 'steps:' section.",
+            ))
+            continue
+        }
+
+        if indent == base_step_indent {
+            current = .None
+            field_indent = .None
+            current_field = ""
+            field_block_list = false
+            match wfm_split_key_value(trimmed) {
+                .Some(pair) => {
+                    let (raw_name, raw_value) = pair
+                    let name_trim = raw_name.trim()
+                    let name = wfm_unquote_scalar(name_trim) ?? name_trim.clone()
+                    if name.is_empty() {
+                        issues.push(wfm_error(.ParseError, "", line_no, "Step name cannot be empty."))
+                        continue
+                    }
+                    let mut_step = wfm_new_step(name, "")
+                    if source_metadata {
+                        mut_step.source_line = line_no
+                        mut_step.from_source = true
+                    }
+                    let index = steps.len()
+                    steps.push(move mut_step)
+                    current = .Some(index)
+                    let step_value = raw_value.trim()
+                    if step_value.is_empty() {
+                        // Block fields follow on later lines.
+                    } else if step_value.starts_with("{") {
+                        let flow = wfm_parse_flow_map(step_value)
+                        if flow.error is .Some(message) {
+                            issues.push(wfm_error(
+                                .ParseError,
+                                name,
+                                line_no,
+                                "Malformed step '${name}': ${message}",
+                            ))
+                        }
+                        for pair_field in flow.fields {
+                            let (field_key, field_value) = pair_field
+                            wfm_apply_field(index, field_key, field_value, line_no, mut steps, mut issues)
+                        }
+                    } else {
+                        issues.push(wfm_error(
+                            .ParseError,
+                            name,
+                            line_no,
+                            "Step '${name}' must be a mapping of fields.",
+                        ))
+                    }
+                },
+                .None => issues.push(wfm_error(
+                    .ParseError,
+                    "",
+                    line_no,
+                    "Expected a step name followed by ':' in the 'steps:' section.",
+                )),
+            }
+            continue
+        }
+
+        let current_index_opt = current
+        if current_index_opt is .None {
+            issues.push(wfm_error(
+                .ParseError,
+                "",
+                line_no,
+                "Step field appears before any step name.",
+            ))
+            continue
+        }
+        let index = current_index_opt ?? 0u64
+        let step_name = steps[index].name.clone()
+
+        if field_indent is .None {
+            field_indent = .Some(indent)
+        }
+        let base_field_indent = field_indent ?? indent
+
+        if indent > base_field_indent || (indent == base_field_indent && field_block_list && trimmed.starts_with("-")) {
+            if field_block_list && trimmed.starts_with("-") {
+                let after_raw = trimmed[1u64..trimmed.len()].trim()
+                if !after_raw.is_empty() {
+                    match wfm_unquote_scalar(after_raw) {
+                        .Some(item) => {
+                            if current_field == "inputs" {
+                                steps[index].inputs.push(item)
+                            } else if current_field == "needs" {
+                                steps[index].needs.push(item)
+                            } else if current_field == "match" {
+                                steps[index].match_globs.push(item)
+                            }
+                        },
+                        .None => issues.push(wfm_error(
+                            .ParseError,
+                            step_name,
+                            line_no,
+                            "Malformed list item under '${current_field}' of step '${step_name}'.",
+                        )),
+                    }
+                }
+            }
+            // Nested `with:` mappings and other deeper content are intentionally skipped;
+            // this extractor is not a lossless YAML parser.
+            continue
+        }
+
+        if indent < base_field_indent {
+            issues.push(wfm_error(
+                .ParseError,
+                step_name,
+                line_no,
+                "Unexpected indentation in step '${step_name}'.",
+            ))
+            continue
+        }
+
+        match wfm_split_key_value(trimmed) {
+            .Some(pair) => {
+                let (raw_key, raw_value) = pair
+                let key_trim = raw_key.trim()
+                let field_key = wfm_unquote_scalar(key_trim) ?? key_trim.clone()
+                let field_value = raw_value.trim()
+                current_field = field_key.clone()
+                let is_list_field = field_key == "inputs" || field_key == "needs" || field_key == "match"
+                field_block_list = is_list_field && field_value.is_empty()
+                if !field_value.is_empty() {
+                    wfm_apply_field(index, field_key, field_value, line_no, mut steps, mut issues)
+                } else if !is_list_field && field_key != "with" {
+                    wfm_apply_field(index, field_key, "", line_no, mut steps, mut issues)
+                }
+            },
+            .None => issues.push(wfm_error(
+                .ParseError,
+                step_name,
+                line_no,
+                "Expected 'field: value' in step '${step_name}'.",
+            )),
+        }
+    }
+
+    WfmStepsParse { steps, found, issues }
+}
+
+priv fn wfm_has_top_level_steps_section(config_text: str) -> bool {
+    for raw in config_text.lines() {
+        let cleaned = wfm_strip_yaml_comment(raw)
+        let trimmed = cleaned.trim()
+        if trimmed.is_empty() { continue }
+        if wfm_line_indent(raw) != 0u64 { continue }
+        match wfm_split_key_value(trimmed) {
+            .Some(pair) => {
+                let (raw_key, _value) = pair
+                let key_trim = raw_key.trim()
+                let key = wfm_unquote_scalar(key_trim) ?? key_trim.clone()
+                if key == "steps" { return true }
+            },
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn wfm_append_separator(config_text: str, newline: str) -> str {
+    if config_text.is_empty() { return "" }
+    let nl_len = newline.len()
+    if config_text.len() >= nl_len * 2u64 && config_text.ends_with("${newline}${newline}") {
+        return ""
+    }
+    if config_text.ends_with(newline) {
+        return newline.clone()
+    }
+    "${newline}${newline}"
+}
+
+priv fn wfm_yaml_plain_safe(text: str) -> bool {
+    if text.is_empty() { return false }
+    let lower = wfm_ascii_lower(text)
+    if lower == "true" || lower == "false" || lower == "null" || lower == "yes" || lower == "no" || lower == "on" || lower == "off" {
+        return false
+    }
+    let first = text.byte(0u64)
+    let first_ok = (first >= 65u8 && first <= 90u8)
+        || (first >= 97u8 && first <= 122u8)
+        || first == 95u8
+        || first == 46u8
+        || first == 47u8
+    if !first_ok { return false }
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8
+            || b == 46u8
+            || b == 47u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn wfm_yaml_scalar_value(text: str) -> str {
+    if wfm_yaml_plain_safe(text) { return text.clone() }
+    wfm_quote_json(text)
+}
+
+priv fn wfm_render_yaml_list(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte(91u8)
+    let i = 0u64
+    for item in items {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(wfm_yaml_scalar_value(item))
+        i += 1u64
+    }
+    out.push_byte(93u8)
+    out.to_str() ?? ""
+}
+
+priv fn wfm_render_scalar_or_list(items: Vec<str>) -> str {
+    if items.len() == 1u64 {
+        return wfm_yaml_scalar_value(items[0])
+    }
+    wfm_render_yaml_list(items)
+}
+
+priv fn wfm_render_steps_block(steps: Vec<WorkflowModelStep>, newline: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("steps:")
+    out.push_str(newline)
+    for step in steps {
+        out.push_str("  ${step.name}:")
+        out.push_str(newline)
+        if !step.uses.is_empty() {
+            out.push_str("    uses: ${wfm_yaml_scalar_value(step.uses)}")
+            out.push_str(newline)
+        }
+        if !step.inputs.is_empty() {
+            out.push_str("    inputs: ${wfm_render_scalar_or_list(step.inputs)}")
+            out.push_str(newline)
+        }
+        if !step.needs.is_empty() {
+            out.push_str("    needs: ${wfm_render_scalar_or_list(step.needs)}")
+            out.push_str(newline)
+        }
+        if !step.match_globs.is_empty() {
+            out.push_str("    match: ${wfm_render_scalar_or_list(step.match_globs)}")
+            out.push_str(newline)
+        }
+        if !step.with_raw.is_empty() {
+            let flow = wfm_parse_flow_map(step.with_raw)
+            let flat = flow.error is .None && flow.fields.len() > 0u64 && wfm_flow_is_flat(flow.fields)
+            if flat {
+                out.push_str("    with:")
+                out.push_str(newline)
+                for pair in flow.fields {
+                    let (key, raw_value) = pair
+                    let value = wfm_unquote_scalar(raw_value) ?? raw_value.trim().clone()
+                    let key_text = wfm_yaml_scalar_value(key)
+                    out.push_str("      ${key_text}: ${wfm_yaml_scalar_value(value)}")
+                    out.push_str(newline)
+                }
+            } else {
+                out.push_str("    with: ${step.with_raw.trim()}")
+                out.push_str(newline)
+            }
+        }
+        if !step.enabled || step.enabled_explicit {
+            if step.enabled {
+                out.push_str("    enabled: true")
+            } else {
+                out.push_str("    enabled: false")
+            }
+            out.push_str(newline)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn wfm_flow_is_flat(fields: Vec<(str, str)>) -> bool {
+    for pair in fields {
+        let (_key, raw_value) = pair
+        let value = raw_value.trim()
+        if value.starts_with("{") || value.starts_with("[") { return false }
+    }
+    true
+}
