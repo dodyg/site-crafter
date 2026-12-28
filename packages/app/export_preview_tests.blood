@@ -1,0 +1,250 @@
+namespace sitecrafter.app
+
+priv fn export_preview_test_read_all(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let data = std.bytes.Bytes.with_capacity(1024u64)
+    let reading = true
+    while reading {
+        let read_opt: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(fd, mut data, 4096u64)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let n = match read_opt {
+            Option.Some(n) => n,
+            Option.None => 0u64,
+        }
+        if n == 0u64 { reading = false }
+    }
+    data.into_str_lossy()
+}
+
+priv fn export_preview_test_exchange(
+    mut runtime: ExportPreviewRuntime,
+    method: str,
+    target: str,
+    now_ms: u64,
+) -> Option<str> needs { std.sys.Net, std.sys.Fs, std.sys.Poll } {
+    let port = export_preview_port(runtime)
+    let client_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let client = match client_opt {
+        Option.Some(fd) => fd,
+        Option.None => return Option.None,
+    }
+    defer { std.sys.Net.close_quiet(move client) }
+    let request = "${method} ${target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    let sent = try {
+        std.sys.Net.send(client, request)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !sent { return Option.None }
+    let _ = export_preview_pump(mut runtime, now_ms)
+    Option.Some(export_preview_test_read_all(client))
+}
+
+priv fn export_preview_test_can_connect(port: u16) -> bool needs { std.sys.Net } {
+    let connected: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match connected {
+        Option.Some(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        },
+        Option.None => false,
+    }
+}
+
+priv fn export_preview_test_result(destination_root: str) -> ExportHostResult {
+    ExportHostResult {
+        ok: true,
+        output_root: "",
+        destination_root: destination_root.clone(),
+        file_count: 0u64,
+        total_size: 0u64,
+        exported: Vec<str>.new(),
+        overwritten: Vec<str>.new(),
+        preserved_existing: Vec<str>.new(),
+        excluded: Vec<str>.new(),
+        diagnostics: Vec<ExportHostDiagnostic>.new(),
+    }
+}
+
+test "export preview serves static files with redirects 404 head and closes without writes" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live } {
+        std.sys.Fs.make_dir_all("C:/work/export/about")?
+        std.sys.Fs.make_dir_all("C:/work/export/assets")?
+        std.sys.Fs.write("C:/work/export/index.html", std.bytes.of_str("<html><body>Home</body></html>"))?
+        std.sys.Fs.write("C:/work/export/about/index.html", std.bytes.of_str("<html><body>About</body></html>"))?
+        std.sys.Fs.write("C:/work/export/assets/site.css", std.bytes.of_str("body{color:blue}"))?
+        std.sys.Fs.write("C:/work/export/404.html", std.bytes.of_str("<html><body>Custom 404</body></html>"))?
+        let files_before = preview_stage_files("C:/work/export") ?? Vec<str>.new()
+
+        let runtime = match export_preview_start("C:/work/export") {
+            Option.Some(runtime) => runtime,
+            Option.None => {
+                assert false
+                return
+            },
+        }
+        assert export_preview_url(runtime).starts_with("http://127.0.0.1:")
+        assert export_preview_url(runtime).ends_with("/")
+        assert export_preview_port(runtime) > 0u16
+        assert export_preview_base_path(runtime) == ""
+
+        let home = export_preview_test_exchange(mut runtime, "GET", "/", 0u64) ?? ""
+        assert home.starts_with("HTTP/1.1 200 OK\r\n")
+        assert home.contains("Content-Type: text/html; charset=utf-8\r\n")
+        assert home.contains("Home")
+
+        let about_redirect = export_preview_test_exchange(mut runtime, "GET", "/about", 0u64) ?? ""
+        assert about_redirect.starts_with("HTTP/1.1 301 Moved Permanently\r\n")
+        assert about_redirect.contains("Location: /about/\r\n")
+        let about = export_preview_test_exchange(mut runtime, "GET", "/about/", 0u64) ?? ""
+        assert about.starts_with("HTTP/1.1 200 OK\r\n")
+        assert about.contains("About")
+
+        let css = export_preview_test_exchange(mut runtime, "GET", "/assets/site.css", 0u64) ?? ""
+        assert css.starts_with("HTTP/1.1 200 OK\r\n")
+        assert css.contains("Content-Type: text/css; charset=utf-8\r\n")
+        assert css.contains("body{color:blue}")
+        assert !css.contains("fetch(")
+
+        let missing = export_preview_test_exchange(mut runtime, "GET", "/missing", 0u64) ?? ""
+        assert missing.starts_with("HTTP/1.1 404 Not Found\r\n")
+        assert missing.contains("Custom 404")
+
+        let head = export_preview_test_exchange(mut runtime, "HEAD", "/", 0u64) ?? ""
+        assert head.starts_with("HTTP/1.1 200 OK\r\n")
+        assert head.contains("Content-Length:")
+        assert head.ends_with("\r\n\r\n")
+        assert !head.contains("Home")
+
+        let post = export_preview_test_exchange(mut runtime, "POST", "/", 0u64) ?? ""
+        assert post.starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
+        assert post.contains("Allow: GET, HEAD\r\n")
+
+        let files_after = preview_stage_files("C:/work/export") ?? Vec<str>.new()
+        assert files_after == files_before
+        assert read_text_file("C:/work/export/index.html") == .Some("<html><body>Home</body></html>")
+        assert read_text_file("C:/work/export/about/index.html") == .Some("<html><body>About</body></html>")
+
+        let port = export_preview_port(runtime)
+        export_preview_close(move runtime)
+        assert !export_preview_test_can_connect(port)
+    }
+}
+
+test "export preview mounts under a base path from result and plan starts" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live } {
+        std.sys.Fs.make_dir_all("C:/work/export/guide")?
+        std.sys.Fs.make_dir_all("C:/work/export/assets")?
+        std.sys.Fs.write("C:/work/export/index.html", std.bytes.of_str("<html><body>Home</body></html>"))?
+        std.sys.Fs.write("C:/work/export/guide/index.html", std.bytes.of_str("<html><body>Guide</body></html>"))?
+        std.sys.Fs.write("C:/work/export/assets/site.css", std.bytes.of_str("body{color:red}"))?
+
+        let result = export_preview_test_result("C:/work/export")
+        let runtime = match export_preview_start_result(result, "/docs/", 0u16) {
+            Option.Some(runtime) => runtime,
+            Option.None => {
+                assert false
+                return
+            },
+        }
+        assert export_preview_url(runtime).ends_with("/docs/")
+        assert export_preview_base_path(runtime) == "/docs"
+        let home = export_preview_test_exchange(mut runtime, "GET", "/docs/", 1u64) ?? ""
+        assert home.starts_with("HTTP/1.1 200 OK\r\n")
+        assert home.contains("Home")
+        let redirect = export_preview_test_exchange(mut runtime, "GET", "/docs", 1u64) ?? ""
+        assert redirect.starts_with("HTTP/1.1 301 Moved Permanently\r\n")
+        assert redirect.contains("Location: /docs/\r\n")
+        let guide_redirect = export_preview_test_exchange(mut runtime, "GET", "/docs/guide", 1u64) ?? ""
+        assert guide_redirect.starts_with("HTTP/1.1 301 Moved Permanently\r\n")
+        assert guide_redirect.contains("Location: /docs/guide/\r\n")
+        let guide = export_preview_test_exchange(mut runtime, "GET", "/docs/guide/", 1u64) ?? ""
+        assert guide.starts_with("HTTP/1.1 200 OK\r\n")
+        assert guide.contains("Guide")
+        let outside = export_preview_test_exchange(mut runtime, "GET", "/other/", 1u64) ?? ""
+        assert outside.starts_with("HTTP/1.1 404 Not Found\r\n")
+        let head = export_preview_test_exchange(mut runtime, "HEAD", "/docs/", 1u64) ?? ""
+        assert head.starts_with("HTTP/1.1 200 OK\r\n")
+        assert head.ends_with("\r\n\r\n")
+        assert !head.contains("Home")
+        export_preview_close(move runtime)
+
+        let result2 = export_preview_test_result("C:/work/export")
+        let plan = export_host_preview_plan(result2, "/docs")
+        assert plan.ok
+        let runtime2 = match export_preview_start_plan(plan, 0u16) {
+            Option.Some(runtime) => runtime,
+            Option.None => {
+                assert false
+                return
+            },
+        }
+        let page = export_preview_test_exchange(mut runtime2, "GET", "/docs/guide/", 2u64) ?? ""
+        assert page.starts_with("HTTP/1.1 200 OK\r\n")
+        assert page.contains("Guide")
+        export_preview_close(move runtime2)
+    }
+}
+
+test "export preview refuses missing empty invalid and failed export starts" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live } {
+        std.sys.Fs.make_dir_all("C:/work/empty")?
+        std.sys.Fs.make_dir_all("C:/work/export")?
+        std.sys.Fs.write("C:/work/export/index.html", std.bytes.of_str("<html><body>Home</body></html>"))?
+
+        match export_preview_start("C:/work/missing") {
+            Option.Some(runtime) => {
+                export_preview_close(move runtime)
+                assert false
+            },
+            Option.None => (),
+        }
+        match export_preview_start("C:/work/empty") {
+            Option.Some(runtime) => {
+                export_preview_close(move runtime)
+                assert false
+            },
+            Option.None => (),
+        }
+        match export_preview_start("C:/work/export", "/docs/../x", 0u16) {
+            Option.Some(runtime) => {
+                export_preview_close(move runtime)
+                assert false
+            },
+            Option.None => (),
+        }
+        let failed = ExportHostResult {
+            ok: false,
+            output_root: "",
+            destination_root: "C:/work/export",
+            file_count: 0u64,
+            total_size: 0u64,
+            exported: Vec<str>.new(),
+            overwritten: Vec<str>.new(),
+            preserved_existing: Vec<str>.new(),
+            excluded: Vec<str>.new(),
+            diagnostics: Vec<ExportHostDiagnostic>.new(),
+        }
+        let failed_plan = export_host_preview_plan(failed, "")
+        assert !failed_plan.ok
+        match export_preview_start_plan(failed_plan, 0u16) {
+            Option.Some(runtime) => {
+                export_preview_close(move runtime)
+                assert false
+            },
+            Option.None => (),
+        }
+    }
+}
+

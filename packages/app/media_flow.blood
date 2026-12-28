@@ -1,0 +1,1096 @@
+namespace sitecrafter.app
+
+/// Default upper bound for one imported source asset (32 MiB).
+pub const MEDIA_FLOW_DEFAULT_MAX_BYTES: u64 = 33554432u64
+
+const MEDIA_FLOW_SVG_PEEK: u64 = 8192u64
+const MEDIA_FLOW_JPEG_PEEK: u64 = 65536u64
+
+/// Issue category for a host media import.
+@derive(Copy, Eq, Show)
+pub enum MediaFlowIssueKind {
+    EmptyProjectRoot
+    ProjectRootInvalid
+    InvalidPagePath
+    UnsupportedPage
+    ProjectScanFailed
+    InvalidSource
+    SourceMissing
+    SourceNotFile
+    SourceTooLarge
+    SourceReadFailed
+    SourceInspectFailed
+    UnsupportedExtension
+    InvalidAssetFolder
+    InvalidSelection
+    DestinationInspectFailed
+    DestinationExists
+    DestinationOutsideProject
+    DestinationPrepareFailed
+    WriteFailed
+}
+
+/// Structured media-flow diagnostic with actionable guidance.
+@derive(Eq, Show)
+pub struct MediaFlowDiagnostic {
+    pub severity: DiagnosticSeverity
+    pub kind: MediaFlowIssueKind
+    pub path: str
+    pub message: str
+    pub guidance: str
+}
+
+/// Bounded metadata for a detected image preview.
+@derive(Eq, Show)
+pub struct MediaFlowImageInfo {
+    pub format: str
+    pub width: u64
+    pub height: u64
+    pub size_label: str
+    pub dimensions_label: str
+}
+
+/// Input for planning or importing one media asset into an active page.
+pub struct MediaFlowRequest {
+    pub project_root: str
+    pub page_path: str
+    pub page_text: str
+    pub selection: sitecrafter.editor.Span
+    pub source_path: str
+    pub asset_folder: str
+    pub alt: str
+    pub existing_paths: Option<Vec<str>> = .None
+    pub max_bytes: u64 = 33554432u64
+}
+
+/// Non-mutating plan for importing a media asset and editing the active page.
+pub struct MediaFlowPlan {
+    pub ok: bool
+    pub project_root: str
+    pub page_relative: str
+    pub source_path: str
+    pub destination_path: str
+    pub destination_full: str
+    pub file_name: str
+    pub renamed: bool
+    pub reference_path: str
+    pub kind: MediaKind
+    pub alt: str
+    pub byte_size: u64
+    pub image: Option<MediaFlowImageInfo>
+    pub edit_plan: Option<sitecrafter.editor.EditPlan>
+    pub diagnostics: Vec<MediaFlowDiagnostic>
+}
+
+/// Result of importing a media asset and building the active page edit.
+pub struct MediaFlowOutcome {
+    pub ok: bool
+    pub destination_path: str
+    pub destination_full: str
+    pub renamed: bool
+    pub reference_path: str
+    pub byte_size: u64
+    pub kind: MediaKind
+    pub image: Option<MediaFlowImageInfo>
+    pub edit_plan: Option<sitecrafter.editor.EditPlan>
+    pub diagnostics: Vec<MediaFlowDiagnostic>
+}
+
+@derive(Copy, Eq, Show)
+priv enum MediaFlowPageKind {
+    Markdown
+    Html
+    Unsupported
+}
+
+/// Compact human-readable byte size using binary multiples.
+pub fn media_flow_size_label(bytes: u64) -> str {
+    if bytes < 1024u64 { return "${bytes} B" }
+    if bytes < 1048576u64 { return media_flow_scaled_size(bytes, 1024u64, "KB") }
+    if bytes < 1073741824u64 { return media_flow_scaled_size(bytes, 1048576u64, "MB") }
+    media_flow_scaled_size(bytes, 1073741824u64, "GB")
+}
+
+/// Build an editor EditPlan that replaces the selection with a Markdown or safe HTML image.
+pub fn media_flow_edit_plan(
+    page_relative: str,
+    page_text: str,
+    selection: sitecrafter.editor.Span,
+    alt: str,
+    reference_path: str,
+) -> Option<sitecrafter.editor.EditPlan> {
+    match media_flow_page_kind(page_relative) {
+        .Markdown => media_insert_markdown_image(page_text, selection, alt, reference_path),
+        .Html => media_flow_insert_html_image(page_text, selection, alt, reference_path),
+        .Unsupported => .None,
+    }
+}
+
+/// Detect bounded image metadata for PNG, JPEG, GIF, WebP, and SVG bytes.
+pub fn media_flow_image_info(bytes: [u8], kind: MediaKind) -> Option<MediaFlowImageInfo> {
+    if !(kind is .Image) { return Option.None }
+    let size_label = media_flow_size_label(bytes.len())
+    if media_flow_is_png(bytes) {
+        let width = if bytes.len() >= 24u64 { media_flow_u32_be(bytes, 16u64) } else { 0u64 }
+        let height = if bytes.len() >= 24u64 { media_flow_u32_be(bytes, 20u64) } else { 0u64 }
+        return Option.Some(media_flow_image_info_make("PNG", width, height, size_label))
+    }
+    if media_flow_is_gif(bytes) {
+        let width = if bytes.len() >= 10u64 { media_flow_u16_le(bytes, 6u64).to_u64() } else { 0u64 }
+        let height = if bytes.len() >= 10u64 { media_flow_u16_le(bytes, 8u64).to_u64() } else { 0u64 }
+        return Option.Some(media_flow_image_info_make("GIF", width, height, size_label))
+    }
+    if media_flow_is_jpeg(bytes) {
+        let (width, height) = media_flow_jpeg_dimensions(bytes)
+        return Option.Some(media_flow_image_info_make("JPEG", width, height, size_label))
+    }
+    if media_flow_is_webp(bytes) {
+        let (width, height) = media_flow_webp_dimensions(bytes)
+        return Option.Some(media_flow_image_info_make("WebP", width, height, size_label))
+    }
+    if media_flow_looks_like_svg(bytes) {
+        let (width, height) = media_flow_svg_dimensions(bytes)
+        return Option.Some(media_flow_image_info_make("SVG", width, height, size_label))
+    }
+    Option.None
+}
+
+/// Plan a media import without writing any file.
+pub fn media_flow_plan(request: MediaFlowRequest) -> MediaFlowPlan needs { std.sys.Fs } {
+    let (plan, _bytes) = media_flow_prepare(request)
+    plan
+}
+
+/// Import a media asset atomically and return the active-page edit plan.
+pub fn media_flow_import(request: MediaFlowRequest) -> MediaFlowOutcome needs { std.sys.Fs } {
+    let (plan, bytes) = media_flow_prepare(request)
+    if !plan.ok {
+        return media_flow_outcome_from_plan(plan)
+    }
+    let diagnostics = Vec<MediaFlowDiagnostic>.new()
+    let exists_opt: Option<bool> = try {
+        Option.Some(std.sys.Fs.exists(plan.destination_full)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if exists_opt is .None {
+        diagnostics.push(media_flow_diag(
+            .Error,
+            .DestinationInspectFailed,
+            plan.destination_path,
+            "Could not inspect destination '${plan.destination_path}' before writing.",
+            "Check that the asset folder is accessible and try again.",
+        ))
+        return media_flow_outcome_failed(plan, diagnostics)
+    }
+    let exists = exists_opt ?? false
+    if exists {
+        diagnostics.push(media_flow_diag(
+            .Error,
+            .DestinationExists,
+            plan.destination_path,
+            "Refused to overwrite existing file '${plan.destination_path}'.",
+            "Choose another asset name or remove the existing file before importing.",
+        ))
+        return media_flow_outcome_failed(plan, diagnostics)
+    }
+    let parent = media_flow_parent(plan.destination_full)
+    if !parent.is_empty() {
+        let prepared_dir = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !prepared_dir {
+            diagnostics.push(media_flow_diag(
+                .Error,
+                .DestinationPrepareFailed,
+                plan.destination_path,
+                "Could not create the asset folder for '${plan.destination_path}'.",
+                "Check that the project folder is writable and try again.",
+            ))
+            return media_flow_outcome_failed(plan, diagnostics)
+        }
+    }
+    let wrote = try {
+        std.sys.Fs.write_atomic(plan.destination_full, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        diagnostics.push(media_flow_diag(
+            .Error,
+            .WriteFailed,
+            plan.destination_path,
+            "Could not write imported asset '${plan.destination_path}'.",
+            "Check that the project folder is writable and retry the import.",
+        ))
+        return media_flow_outcome_failed(plan, diagnostics)
+    }
+    MediaFlowOutcome {
+        ok: true,
+        destination_path: plan.destination_path.clone(),
+        destination_full: plan.destination_full.clone(),
+        renamed: plan.renamed,
+        reference_path: plan.reference_path.clone(),
+        byte_size: plan.byte_size,
+        kind: plan.kind,
+        image: plan.image.clone(),
+        edit_plan: plan.edit_plan.clone(),
+        diagnostics,
+    }
+}
+
+priv fn media_flow_prepare(request: MediaFlowRequest) -> (MediaFlowPlan, Vec<u8>) needs { std.sys.Fs } {
+    let diagnostics = Vec<MediaFlowDiagnostic>.new()
+    let project = production_normalize_path(request.project_root.trim())
+    if project.is_empty() {
+        diagnostics.push(media_flow_diag(
+            .Error,
+            .EmptyProjectRoot,
+            "",
+            "The project folder is empty.",
+            "Open or create a project before importing media.",
+        ))
+        return media_flow_prepared_failure(request, project, "", "", diagnostics)
+    }
+    if !production_path_is_absolute(project) {
+        diagnostics.push(media_flow_diag(
+            .Error,
+            .ProjectRootInvalid,
+            project,
+            "Project folder '${project}' must be an absolute path.",
+            "Open the project from a folder on disk and retry the import.",
+        ))
+        return media_flow_prepared_failure(request, project, "", "", diagnostics)
+    }
+
+    let page_opt = media_flow_page_relative(project, request.page_path)
+    let page_relative = match page_opt {
+        Option.Some(page) => page,
+        Option.None => {
+            diagnostics.push(media_flow_diag(
+                .Error,
+                .InvalidPagePath,
+                request.page_path,
+                "The active page '${request.page_path}' is not a valid project page path.",
+                "Open a page inside the project before importing media.",
+            ))
+            return media_flow_prepared_failure(request, project, "", "", diagnostics)
+        },
+    }
+    let page_kind = media_flow_page_kind(page_relative)
+    if page_kind is .Unsupported {
+        diagnostics.push(media_flow_diag(
+            .Error,
+            .UnsupportedPage,
+            page_relative,
+            "Media references can be inserted into Markdown and HTML pages only.",
+            "Open a Markdown (.md) or HTML (.html) page for the active editor before importing media.",
+        ))
+        return media_flow_prepared_failure(request, project, page_relative, "", diagnostics)
+    }
+    if !media_flow_selection_valid(request.page_text, request.selection) {
+        diagnostics.push(media_flow_diag(
+            .Error,
+            .InvalidSelection,
+            page_relative,
+            "The current selection is not a valid UTF-8 range in '${page_relative}'.",
+            "Place the cursor or select text inside the page, then import the media again.",
+        ))
+        return media_flow_prepared_failure(request, project, page_relative, "", diagnostics)
+    }
+
+    let source = production_normalize_path(request.source_path.trim())
+    let existing = match request.existing_paths.clone() {
+        Option.Some(paths) => paths,
+        Option.None => {
+            let scanned = production_host_scan_files(project)
+            match scanned {
+                Option.Some(files) => files,
+                Option.None => {
+                    diagnostics.push(media_flow_diag(
+                        .Error,
+                        .ProjectScanFailed,
+                        project,
+                        "Could not scan project files in '${project}'.",
+                        "Check that the project folder is readable and retry the import.",
+                    ))
+                    return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
+                },
+            }
+        },
+    }
+
+    let import_outcome = media_plan_import(
+        request.source_path,
+        request.asset_folder,
+        page_relative,
+        existing,
+    )
+    let planned = match import_outcome {
+        .Planned(plan) => plan,
+        .Rejected(error) => {
+            match error {
+                .EmptySource => diagnostics.push(media_flow_diag(
+                    .Error,
+                    .InvalidSource,
+                    source,
+                    "Choose a source asset file to import.",
+                    "Pick an image or static asset file on disk and retry the import.",
+                )),
+                .InvalidFileName => diagnostics.push(media_flow_diag(
+                    .Error,
+                    .InvalidSource,
+                    source,
+                    "The source file name is not a valid asset file name.",
+                    "Rename the source file and retry the import.",
+                )),
+                .UnsupportedExtension { extension } => diagnostics.push(media_flow_diag(
+                    .Error,
+                    .UnsupportedExtension,
+                    source,
+                    "Asset extension '${extension}' is not a supported media or static asset type.",
+                    "Choose an image, font, audio, video, document, or supported static file.",
+                )),
+                .InvalidAssetFolder => diagnostics.push(media_flow_diag(
+                    .Error,
+                    .InvalidAssetFolder,
+                    request.asset_folder,
+                    "Asset folder '${request.asset_folder}' is not a safe project-relative folder.",
+                    "Use a project-relative folder such as '_content/assets'.",
+                )),
+                .InvalidPagePath => diagnostics.push(media_flow_diag(
+                    .Error,
+                    .InvalidPagePath,
+                    page_relative,
+                    "The active page path is not valid for a media reference.",
+                    "Open a page inside the project before importing media.",
+                )),
+            }
+            return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
+        },
+    }
+
+    if !production_path_is_absolute(source) {
+        diagnostics.push(media_flow_diag(
+            .Error,
+            .InvalidSource,
+            source,
+            "Source asset path '${request.source_path}' must be an absolute path.",
+            "Pick the source asset from the file picker so an absolute path is provided.",
+        ))
+        return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
+    }
+
+    let exists_opt: Option<bool> = try {
+        Option.Some(std.sys.Fs.exists(source)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if exists_opt is .None {
+        diagnostics.push(media_flow_diag(
+            .Error,
+            .SourceInspectFailed,
+            source,
+            "Could not inspect source asset '${source}'.",
+            "Check that the source file is accessible and retry the import.",
+        ))
+        return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
+    }
+    let source_exists = exists_opt ?? false
+    if !source_exists {
+        diagnostics.push(media_flow_diag(
+            .Error,
+            .SourceMissing,
+            source,
+            "Source asset '${source}' does not exist.",
+            "Choose an existing file on disk and retry the import.",
+        ))
+        return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
+    }
+    let stat_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(source)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let stat = match stat_opt {
+        Option.Some(stat) => stat,
+        Option.None => {
+            diagnostics.push(media_flow_diag(
+                .Error,
+                .SourceInspectFailed,
+                source,
+                "Could not inspect source asset '${source}'.",
+                "Check that the source file is accessible and retry the import.",
+            ))
+            return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
+        },
+    }
+    if !(stat.kind is .File) {
+        diagnostics.push(media_flow_diag(
+            .Error,
+            .SourceNotFile,
+            source,
+            "Source asset '${source}' is not a regular file.",
+            "Choose a regular image or static asset file, not a folder.",
+        ))
+        return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
+    }
+    let limit = if request.max_bytes == 0u64 { MEDIA_FLOW_DEFAULT_MAX_BYTES } else { request.max_bytes }
+    if stat.len > limit {
+        diagnostics.push(media_flow_diag(
+            .Error,
+            .SourceTooLarge,
+            source,
+            "Source asset '${source}' is larger than the ${limit} byte import limit.",
+            "Choose a smaller file; asset optimization and resizing are not part of the import.",
+        ))
+        return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
+    }
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        Option.Some(std.sys.Fs.read_regular_bounded_nofollow(source, limit)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let bytes = match bytes_opt {
+        Option.Some(bytes) => bytes,
+        Option.None => {
+            diagnostics.push(media_flow_diag(
+                .Error,
+                .SourceReadFailed,
+                source,
+                "Could not read source asset '${source}' within the ${limit} byte import limit.",
+                "Check that the source file is readable and not larger than the import limit.",
+            ))
+            return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
+        },
+    }
+    let byte_size = bytes.len()
+    let data = bytes.into_vec()
+
+    let destination_full = production_resolve_path(project, planned.destination_path)
+    if !production_path_is_within(destination_full, project) {
+        diagnostics.push(media_flow_diag(
+            .Error,
+            .DestinationOutsideProject,
+            planned.destination_path,
+            "Refused to write asset outside the project folder.",
+            "Use a project-relative asset folder such as '_content/assets'.",
+        ))
+        return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
+    }
+    let dest_exists_opt: Option<bool> = try {
+        Option.Some(std.sys.Fs.exists(destination_full)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if dest_exists_opt is .None {
+        diagnostics.push(media_flow_diag(
+            .Error,
+            .DestinationInspectFailed,
+            planned.destination_path,
+            "Could not inspect destination '${planned.destination_path}' before import.",
+            "Check that the asset folder is accessible and retry the import.",
+        ))
+        return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
+    }
+    let dest_exists = dest_exists_opt ?? false
+    if dest_exists {
+        diagnostics.push(media_flow_diag(
+            .Error,
+            .DestinationExists,
+            planned.destination_path,
+            "Refused to overwrite existing file '${planned.destination_path}'.",
+            "Choose another asset name or remove the existing file before importing.",
+        ))
+        return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
+    }
+
+    let edit_opt = media_flow_edit_plan(
+        page_relative,
+        request.page_text,
+        request.selection,
+        request.alt,
+        planned.reference_path,
+    )
+    let edit_plan = match edit_opt {
+        Option.Some(edit) => edit,
+        Option.None => {
+            diagnostics.push(media_flow_diag(
+                .Error,
+                .InvalidSelection,
+                page_relative,
+                "Could not build an image insertion edit for the current selection.",
+                "Place the cursor or selection inside the page text and retry the import.",
+            ))
+            return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
+        },
+    }
+
+    let image_opt = media_flow_image_info(data.view_of(), planned.kind)
+    let ok = !media_flow_has_error(diagnostics)
+    let plan = MediaFlowPlan {
+        ok,
+        project_root: project.clone(),
+        page_relative: page_relative.clone(),
+        source_path: source.clone(),
+        destination_path: planned.destination_path.clone(),
+        destination_full: destination_full.clone(),
+        file_name: planned.file_name.clone(),
+        renamed: planned.renamed,
+        reference_path: planned.reference_path.clone(),
+        kind: planned.kind,
+        alt: request.alt.clone(),
+        byte_size,
+        image: image_opt,
+        edit_plan: Option.Some(edit_plan),
+        diagnostics,
+    }
+    (plan, data)
+}
+
+priv fn media_flow_insert_html_image(
+    text: str,
+    selection: sitecrafter.editor.Span,
+    alt: str,
+    reference_path: str,
+) -> Option<sitecrafter.editor.EditPlan> {
+    if reference_path.trim().is_empty() { return Option.None }
+    if selection.start > selection.end || selection.end > text.len() { return Option.None }
+    if !sitecrafter.editor.is_utf8_boundary(text, selection.start)
+        || !sitecrafter.editor.is_utf8_boundary(text, selection.end) {
+        return Option.None
+    }
+    let image = media_html_image(alt, reference_path)
+    let image_len = image.len()
+    let edit = sitecrafter.editor.Edit.replace(selection, image)
+    let caret = selection.start + image_len
+    Option.Some(sitecrafter.editor.EditPlan {
+        edits: [edit],
+        selection: sitecrafter.editor.Span.new(caret, caret),
+    })
+}
+
+priv fn media_flow_selection_valid(text: str, selection: sitecrafter.editor.Span) -> bool {
+    if selection.start > selection.end || selection.end > text.len() { return false }
+    sitecrafter.editor.is_utf8_boundary(text, selection.start)
+        && sitecrafter.editor.is_utf8_boundary(text, selection.end)
+}
+
+priv fn media_flow_page_relative(project_root: str, page_path: str) -> Option<str> {
+    let raw = page_path.trim()
+    if raw.is_empty() { return Option.None }
+    let normalized = production_normalize_path(raw)
+    if normalized.is_empty() || normalized == "." { return Option.None }
+    if production_path_is_absolute(normalized) {
+        if !production_path_is_within(normalized, project_root) { return Option.None }
+        let prefix = if project_root.ends_with("/") {
+            project_root.len()
+        } else {
+            project_root.len() + 1u64
+        }
+        if normalized.len() <= prefix { return Option.None }
+        let relative = normalized[prefix..normalized.len()].clone()
+        return media_normalize_relative_path(relative)
+    }
+    media_normalize_relative_path(raw)
+}
+
+priv fn media_flow_page_kind(page_relative: str) -> MediaFlowPageKind {
+    let extension = media_flow_extension(page_relative)
+    if extension == "md" || extension == "markdown" || extension == "mdown" || extension == "mkd" {
+        return .Markdown
+    }
+    if extension == "html" || extension == "htm" { return .Html }
+    .Unsupported
+}
+
+priv fn media_flow_extension(path: str) -> str {
+    let slash = 0u64
+    let i = path.len()
+    let dot = 0u64
+    let has_dot = false
+    while i > 0u64 {
+        i -= 1u64
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            slash = i
+            break
+        }
+        if b == 46u8 && !has_dot {
+            dot = i
+            has_dot = true
+        }
+    }
+    if !has_dot || dot <= slash || dot + 1u64 >= path.len() { return "" }
+    media_flow_lower_ascii(path[dot + 1u64..path.len()].clone())
+}
+
+priv fn media_flow_prepared_failure(
+    request: MediaFlowRequest,
+    project_root: str,
+    page_relative: str,
+    source_path: str,
+    diagnostics: Vec<MediaFlowDiagnostic>,
+) -> (MediaFlowPlan, Vec<u8>) {
+    let plan = MediaFlowPlan {
+        ok: false,
+        project_root: project_root.clone(),
+        page_relative: page_relative.clone(),
+        source_path: source_path.clone(),
+        destination_path: "",
+        destination_full: "",
+        file_name: "",
+        renamed: false,
+        reference_path: "",
+        kind: .Image,
+        alt: request.alt.clone(),
+        byte_size: 0u64,
+        image: Option.None,
+        edit_plan: Option.None,
+        diagnostics: diagnostics.clone(),
+    }
+    (plan, Vec<u8>.new())
+}
+
+priv fn media_flow_outcome_from_plan(plan: MediaFlowPlan) -> MediaFlowOutcome {
+    MediaFlowOutcome {
+        ok: plan.ok,
+        destination_path: plan.destination_path.clone(),
+        destination_full: plan.destination_full.clone(),
+        renamed: plan.renamed,
+        reference_path: plan.reference_path.clone(),
+        byte_size: plan.byte_size,
+        kind: plan.kind,
+        image: plan.image.clone(),
+        edit_plan: plan.edit_plan.clone(),
+        diagnostics: plan.diagnostics.clone(),
+    }
+}
+
+priv fn media_flow_outcome_failed(
+    plan: MediaFlowPlan,
+    extra: Vec<MediaFlowDiagnostic>,
+) -> MediaFlowOutcome {
+    let diagnostics = plan.diagnostics.clone()
+    for i in 0..extra.len() {
+        diagnostics.push(extra[i].clone())
+    }
+    MediaFlowOutcome {
+        ok: false,
+        destination_path: plan.destination_path.clone(),
+        destination_full: plan.destination_full.clone(),
+        renamed: plan.renamed,
+        reference_path: plan.reference_path.clone(),
+        byte_size: plan.byte_size,
+        kind: plan.kind,
+        image: plan.image.clone(),
+        edit_plan: plan.edit_plan.clone(),
+        diagnostics,
+    }
+}
+
+priv fn media_flow_diag(
+    severity: DiagnosticSeverity,
+    kind: MediaFlowIssueKind,
+    path: str,
+    message: str,
+    guidance: str,
+) -> MediaFlowDiagnostic {
+    MediaFlowDiagnostic {
+        severity,
+        kind,
+        path: path.clone(),
+        message: message.clone(),
+        guidance: guidance.clone(),
+    }
+}
+
+priv fn media_flow_has_error(diagnostics: Vec<MediaFlowDiagnostic>) -> bool {
+    for i in 0..diagnostics.len() {
+        match diagnostics[i].severity {
+            .Error => return true,
+            .Warning => (),
+        }
+    }
+    false
+}
+
+priv fn media_flow_parent(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 { return path[0u64..i].clone() }
+    }
+    ""
+}
+
+priv fn media_flow_scaled_size(bytes: u64, unit: u64, suffix: str) -> str {
+    let whole = bytes / unit
+    let remainder = bytes % unit
+    let scaled_tenths = (remainder * 10u64 + unit / 2u64) / unit
+    if scaled_tenths >= 10u64 {
+        whole += 1u64
+        scaled_tenths = 0u64
+    }
+    "${whole}.${scaled_tenths} ${suffix}"
+}
+
+priv fn media_flow_image_info_make(
+    format: str,
+    width: u64,
+    height: u64,
+    size_label: str,
+) -> MediaFlowImageInfo {
+    let dimensions_label = if width > 0u64 && height > 0u64 {
+        "${width}x${height}"
+    } else {
+        ""
+    }
+    MediaFlowImageInfo {
+        format: format.clone(),
+        width,
+        height,
+        size_label: size_label.clone(),
+        dimensions_label,
+    }
+}
+
+priv fn media_flow_is_png(bytes: [u8]) -> bool {
+    if bytes.len() < 8u64 { return false }
+    bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8
+        && bytes[4] == 13u8 && bytes[5] == 10u8 && bytes[6] == 26u8 && bytes[7] == 10u8
+}
+
+priv fn media_flow_is_gif(bytes: [u8]) -> bool {
+    if bytes.len() < 6u64 { return false }
+    bytes[0] == 71u8 && bytes[1] == 73u8 && bytes[2] == 70u8 && bytes[3] == 56u8
+        && (bytes[4] == 55u8 || bytes[4] == 57u8) && bytes[5] == 97u8
+}
+
+priv fn media_flow_is_jpeg(bytes: [u8]) -> bool {
+    bytes.len() >= 2u64 && bytes[0] == 255u8 && bytes[1] == 216u8
+}
+
+priv fn media_flow_is_webp(bytes: [u8]) -> bool {
+    if bytes.len() < 12u64 { return false }
+    media_flow_bytes_eq_ascii(bytes, 0u64, "RIFF") && media_flow_bytes_eq_ascii(bytes, 8u64, "WEBP")
+}
+
+priv fn media_flow_looks_like_svg(bytes: [u8]) -> bool {
+    let limit = if bytes.len() < MEDIA_FLOW_SVG_PEEK { bytes.len() } else { MEDIA_FLOW_SVG_PEEK }
+    let i = 0u64
+    while i + 4u64 <= limit {
+        if bytes[i] == 60u8 && media_flow_lower_byte(bytes[i + 1u64]) == 115u8
+            && media_flow_lower_byte(bytes[i + 2u64]) == 118u8
+            && media_flow_lower_byte(bytes[i + 3u64]) == 103u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn media_flow_svg_dimensions(bytes: [u8]) -> (u64, u64) {
+    let limit = if bytes.len() < MEDIA_FLOW_SVG_PEEK { bytes.len() } else { MEDIA_FLOW_SVG_PEEK }
+    let tag_start = media_flow_find_svg_tag_start(bytes, limit)
+    if tag_start < 0i64 { return (0u64, 0u64) }
+    let attrs_start = tag_start.to_u64() + 4u64
+    let attrs_end = media_flow_find_tag_end(bytes, attrs_start, limit)
+    let width = match media_flow_svg_attr(bytes, attrs_start, attrs_end, "width") {
+        Option.Some(range) => {
+            let (vs, ve) = range
+            media_flow_svg_length(bytes, vs, ve)
+        },
+        Option.None => 0u64,
+    }
+    let height = match media_flow_svg_attr(bytes, attrs_start, attrs_end, "height") {
+        Option.Some(range) => {
+            let (vs, ve) = range
+            media_flow_svg_length(bytes, vs, ve)
+        },
+        Option.None => 0u64,
+    }
+    if width > 0u64 && height > 0u64 { return (width, height) }
+    let viewbox = match media_flow_svg_attr(bytes, attrs_start, attrs_end, "viewbox") {
+        Option.Some(range) => {
+            let (vs, ve) = range
+            media_flow_svg_viewbox(bytes, vs, ve)
+        },
+        Option.None => (0u64, 0u64),
+    }
+    let (vb_w, vb_h) = viewbox
+    if vb_w > 0u64 && vb_h > 0u64 { return (vb_w, vb_h) }
+    (width, height)
+}
+
+priv fn media_flow_find_svg_tag_start(bytes: [u8], limit: u64) -> i64 {
+    let i = 0u64
+    while i + 4u64 <= limit {
+        if bytes[i] == 60u8 && media_flow_lower_byte(bytes[i + 1u64]) == 115u8
+            && media_flow_lower_byte(bytes[i + 2u64]) == 118u8
+            && media_flow_lower_byte(bytes[i + 3u64]) == 103u8 {
+            let after = i + 4u64
+            if after >= limit { return i.to_i64() }
+            let b = bytes[after]
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 62u8 || b == 47u8 {
+                return i.to_i64()
+            }
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn media_flow_find_tag_end(bytes: [u8], start: u64, limit: u64) -> u64 {
+    let i = start
+    let quote = 0u8
+    while i < limit {
+        let b = bytes[i]
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+        } else if b == 34u8 || b == 39u8 {
+            quote = b
+        } else if b == 62u8 {
+            return i
+        }
+        i += 1u64
+    }
+    limit
+}
+
+priv fn media_flow_svg_attr(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    name: str,
+) -> Option<(u64, u64)> {
+    let p = start
+    while p < end {
+        while p < end && (bytes[p] == 32u8 || bytes[p] == 9u8 || bytes[p] == 10u8 || bytes[p] == 13u8) {
+            p += 1u64
+        }
+        if p >= end { break }
+        if bytes[p] == 47u8 || bytes[p] == 62u8 { break }
+        let name_start = p
+        while p < end && media_flow_is_attr_name_byte(bytes[p]) { p += 1u64 }
+        let name_end = p
+        if name_end == name_start {
+            p += 1u64
+            continue
+        }
+        let matches = media_flow_attr_name_eq(bytes, name_start, name_end, name)
+        while p < end && (bytes[p] == 32u8 || bytes[p] == 9u8 || bytes[p] == 10u8 || bytes[p] == 13u8) {
+            p += 1u64
+        }
+        if p >= end || bytes[p] != 61u8 {
+            if matches { return Option.None }
+            continue
+        }
+        p += 1u64
+        while p < end && (bytes[p] == 32u8 || bytes[p] == 9u8 || bytes[p] == 10u8 || bytes[p] == 13u8) {
+            p += 1u64
+        }
+        if p >= end {
+            if matches { return Option.None }
+            break
+        }
+        let value_start = 0u64
+        let value_end = 0u64
+        let b = bytes[p]
+        if b == 34u8 || b == 39u8 {
+            let quote = b
+            p += 1u64
+            value_start = p
+            while p < end && bytes[p] != quote { p += 1u64 }
+            value_end = p
+            if p < end { p += 1u64 }
+        } else {
+            value_start = p
+            while p < end && bytes[p] != 32u8 && bytes[p] != 9u8 && bytes[p] != 10u8
+                && bytes[p] != 13u8 && bytes[p] != 62u8 && bytes[p] != 47u8 {
+                p += 1u64
+            }
+            value_end = p
+        }
+        if matches { return Option.Some((value_start, value_end)) }
+    }
+    Option.None
+}
+
+priv fn media_flow_is_attr_name_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 58u8
+}
+
+priv fn media_flow_attr_name_eq(bytes: [u8], start: u64, end: u64, lower_name: str) -> bool {
+    if end - start != lower_name.len() { return false }
+    for i in 0..lower_name.len() {
+        if media_flow_lower_byte(bytes[start + i]) != lower_name.byte(i) { return false }
+    }
+    true
+}
+
+priv fn media_flow_svg_length(bytes: [u8], start: u64, end: u64) -> u64 {
+    let p = start
+    while p < end && (bytes[p] == 32u8 || bytes[p] == 9u8 || bytes[p] == 10u8 || bytes[p] == 13u8) {
+        p += 1u64
+    }
+    let value = 0u64
+    let digits = 0u64
+    while p < end {
+        let b = bytes[p]
+        if b >= 48u8 && b <= 57u8 {
+            value = value * 10u64 + (b - 48u8).to_u64()
+            digits += 1u64
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    if digits == 0u64 { return 0u64 }
+    value
+}
+
+priv fn media_flow_svg_viewbox(bytes: [u8], start: u64, end: u64) -> (u64, u64) {
+    let values = Vec<u64>.new()
+    let p = start
+    while p < end && values.len() < 4u64 {
+        let b = bytes[p]
+        if (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 43u8 || b == 46u8 {
+            let negative = b == 45u8
+            if b == 45u8 || b == 43u8 { p += 1u64 }
+            let value = 0u64
+            let digits = 0u64
+            while p < end && bytes[p] >= 48u8 && bytes[p] <= 57u8 {
+                value = value * 10u64 + (bytes[p] - 48u8).to_u64()
+                digits += 1u64
+                p += 1u64
+            }
+            if p < end && bytes[p] == 46u8 {
+                p += 1u64
+                while p < end && bytes[p] >= 48u8 && bytes[p] <= 57u8 { p += 1u64 }
+            }
+            if digits > 0u64 {
+                if negative { values.push(0u64) } else { values.push(value) }
+            }
+        } else {
+            p += 1u64
+        }
+    }
+    if values.len() >= 4u64 { return (values[2u64], values[3u64]) }
+    (0u64, 0u64)
+}
+
+priv fn media_flow_jpeg_dimensions(bytes: [u8]) -> (u64, u64) {
+    let limit = if bytes.len() < MEDIA_FLOW_JPEG_PEEK { bytes.len() } else { MEDIA_FLOW_JPEG_PEEK }
+    let pos = 2u64
+    while pos + 1u64 < limit {
+        if bytes[pos] != 255u8 {
+            pos += 1u64
+            continue
+        }
+        let marker_pos = pos
+        while marker_pos < limit && bytes[marker_pos] == 255u8 { marker_pos += 1u64 }
+        if marker_pos >= limit { break }
+        let marker = bytes[marker_pos]
+        let seg_pos = marker_pos + 1u64
+        if marker == 216u8 || marker == 1u8 || (marker >= 208u8 && marker <= 215u8) {
+            pos = seg_pos
+            continue
+        }
+        if marker == 217u8 || marker == 218u8 { break }
+        if seg_pos + 2u64 > limit { break }
+        let seg_len = media_flow_u16_be(bytes, seg_pos).to_u64()
+        if seg_len < 2u64 { break }
+        let is_sof = marker >= 192u8 && marker <= 207u8
+            && marker != 196u8 && marker != 200u8 && marker != 204u8
+        if is_sof {
+            if seg_pos + 7u64 <= bytes.len() {
+                let height = media_flow_u16_be(bytes, seg_pos + 3u64).to_u64()
+                let width = media_flow_u16_be(bytes, seg_pos + 5u64).to_u64()
+                return (width, height)
+            }
+            break
+        }
+        pos = seg_pos + seg_len
+    }
+    (0u64, 0u64)
+}
+
+priv fn media_flow_webp_dimensions(bytes: [u8]) -> (u64, u64) {
+    if bytes.len() < 16u64 { return (0u64, 0u64) }
+    if media_flow_bytes_eq_ascii(bytes, 12u64, "VP8X") {
+        if bytes.len() < 30u64 { return (0u64, 0u64) }
+        let width = media_flow_u24_le(bytes, 24u64) + 1u64
+        let height = media_flow_u24_le(bytes, 27u64) + 1u64
+        return (width, height)
+    }
+    if media_flow_bytes_eq_ascii(bytes, 12u64, "VP8 ") {
+        if bytes.len() < 30u64 { return (0u64, 0u64) }
+        let payload = 20u64
+        if bytes[payload + 3u64] != 157u8 || bytes[payload + 4u64] != 1u8
+            || bytes[payload + 5u64] != 42u8 {
+            return (0u64, 0u64)
+        }
+        let width = (media_flow_u16_le(bytes, payload + 6u64).to_u64()) & 16383u64
+        let height = (media_flow_u16_le(bytes, payload + 8u64).to_u64()) & 16383u64
+        return (width, height)
+    }
+    if media_flow_bytes_eq_ascii(bytes, 12u64, "VP8L") {
+        if bytes.len() < 25u64 { return (0u64, 0u64) }
+        let payload = 20u64
+        if bytes[payload] != 47u8 { return (0u64, 0u64) }
+        let bits = media_flow_u32_le(bytes, payload + 1u64)
+        let width = 1u64 + (bits & 16383u64)
+        let height = 1u64 + ((bits >> 14u64) & 16383u64)
+        return (width, height)
+    }
+    (0u64, 0u64)
+}
+
+priv fn media_flow_bytes_eq_ascii(bytes: [u8], at: u64, text: str) -> bool {
+    if at + text.len() > bytes.len() { return false }
+    for i in 0..text.len() {
+        if bytes[at + i] != text.byte(i) { return false }
+    }
+    true
+}
+
+priv fn media_flow_u16_be(bytes: [u8], at: u64) -> u16 {
+    ((bytes[at].to_u64() << 8u64) | bytes[at + 1u64].to_u64()).to_u16()
+}
+
+priv fn media_flow_u16_le(bytes: [u8], at: u64) -> u16 {
+    (bytes[at].to_u64() | (bytes[at + 1u64].to_u64() << 8u64)).to_u16()
+}
+
+priv fn media_flow_u24_le(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() | (bytes[at + 1u64].to_u64() << 8u64) | (bytes[at + 2u64].to_u64() << 16u64)
+}
+
+priv fn media_flow_u32_be(bytes: [u8], at: u64) -> u64 {
+    (bytes[at].to_u64() << 24u64) | (bytes[at + 1u64].to_u64() << 16u64)
+        | (bytes[at + 2u64].to_u64() << 8u64) | bytes[at + 3u64].to_u64()
+}
+
+priv fn media_flow_u32_le(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() | (bytes[at + 1u64].to_u64() << 8u64)
+        | (bytes[at + 2u64].to_u64() << 16u64) | (bytes[at + 3u64].to_u64() << 24u64)
+}
+
+priv fn media_flow_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn media_flow_lower_ascii(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        out.push_byte(media_flow_lower_byte(value.byte(i)))
+    }
+    out.to_str() ?? ""
+}

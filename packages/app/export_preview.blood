@@ -1,0 +1,170 @@
+namespace sitecrafter.app
+
+/// Non-blocking loopback HTTP runtime that previews an exported static site folder.
+/// The exported folder is read only; serving never writes files or changes the export.
+pub linear struct ExportPreviewRuntime {
+    priv server: PreviewServer
+    priv poller: std.sys.Poller
+    priv snapshot: PreviewSiteSnapshot
+    priv events: Vec<std.sys.PollEvent>
+    priv entry_path: str
+    priv base_path: str
+}
+
+/// Start a loopback preview runtime for an exported site folder.
+/// Scans the folder through export_host_preview_plan and serves only existing files.
+pub fn export_preview_start(
+    export_root: str,
+    base_path: str = "",
+    port: u16 = 0u16,
+) -> Option<ExportPreviewRuntime> needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let result = ExportHostResult {
+        ok: true,
+        output_root: "",
+        destination_root: export_root.clone(),
+        file_count: 0u64,
+        total_size: 0u64,
+        exported: Vec<str>.new(),
+        overwritten: Vec<str>.new(),
+        preserved_existing: Vec<str>.new(),
+        excluded: Vec<str>.new(),
+        diagnostics: Vec<ExportHostDiagnostic>.new(),
+    }
+    export_preview_start_result(result, base_path, port)
+}
+
+/// Start a loopback preview runtime from an export result and URL base path.
+pub fn export_preview_start_result(
+    result: ExportHostResult,
+    base_path: str = "",
+    port: u16 = 0u16,
+) -> Option<ExportPreviewRuntime> needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let plan = export_host_preview_plan(result, base_path)
+    export_preview_start_plan(plan, port)
+}
+
+/// Start a loopback preview runtime from an already validated preview plan.
+pub fn export_preview_start_plan(
+    plan: ExportHostPreviewPlan,
+    port: u16 = 0u16,
+) -> Option<ExportPreviewRuntime> needs { std.sys.Net, std.sys.Poll } {
+    if !plan.ok || plan.destination_root.trim().is_empty() || plan.files.len() == 0u64 {
+        return Option.None
+    }
+    let server = match preview_listen(port) {
+        Option.Some(server) => server,
+        Option.None => return Option.None,
+    }
+    let poller_opt: Option<std.sys.Poller> = try {
+        Option.Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let poller = match poller_opt {
+        Option.Some(poller) => poller,
+        Option.None => {
+            PreviewServer.close(move server)
+            return Option.None
+        },
+    }
+    let registered = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            server.listener.borrow(),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poller) ?? ()
+        PreviewServer.close(move server)
+        return Option.None
+    }
+    let entry_path = if plan.entry_path.is_empty() { "/" } else { plan.entry_path.clone() }
+    let base_path = plan.base_path.clone()
+    let snapshot = export_host_preview_snapshot(plan, 1u64)
+    Option.Some(ExportPreviewRuntime {
+        server,
+        poller,
+        snapshot,
+        events: Vec.with_capacity(8u64),
+        entry_path,
+        base_path,
+    })
+}
+
+/// Loopback URL of the running exported-site preview.
+pub fn export_preview_url(runtime: ExportPreviewRuntime) -> str {
+    let entry = if runtime.entry_path.is_empty() { "/" } else { runtime.entry_path.clone() }
+    "http://127.0.0.1:${runtime.server.port}${entry}"
+}
+
+/// Bound loopback port of a running exported-site preview.
+pub fn export_preview_port(runtime: ExportPreviewRuntime) -> u16 {
+    runtime.server.port
+}
+
+/// Base URL path mounted by a running exported-site preview.
+pub fn export_preview_base_path(runtime: ExportPreviewRuntime) -> str {
+    runtime.base_path.clone()
+}
+
+/// Serve ready loopback connections without blocking, returning how many were served.
+/// `now_ms` is accepted for host-loop parity and is not used by this static runtime.
+pub fn export_preview_pump(
+    mut runtime: ExportPreviewRuntime,
+    _now_ms: u64,
+) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Poll } {
+    let served = 0u64
+    while served < 16u64 {
+        let wait_opt: Option<u64> = try {
+            Option.Some(std.sys.Poll.wait(mut runtime.poller, mut runtime.events, Option.Some(0u64))?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let ready = match wait_opt {
+            Option.Some(count) => count,
+            Option.None => return served,
+        }
+        if ready == 0u64 { return served }
+        let accepted: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.accept(runtime.server.listener)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let conn = match accepted {
+            Option.Some(fd) => fd,
+            Option.None => return served,
+        }
+        let snapshot = export_preview_snapshot_copy(runtime.snapshot)
+        let _ = preview_serve_connection(move conn, snapshot)
+        served += 1u64
+    }
+    served
+}
+
+/// Close the loopback listener and poller. The exported folder is left untouched.
+pub fn export_preview_close(move runtime: ExportPreviewRuntime) needs { std.sys.Net, std.sys.Poll } {
+    let ExportPreviewRuntime {
+        server,
+        poller,
+        snapshot: _,
+        events: _,
+        entry_path: _,
+        base_path: _,
+    } = move runtime
+    std.sys.Poll.close(mut poller) ?? ()
+    PreviewServer.close(move server)
+}
+
+priv fn export_preview_snapshot_copy(snapshot: PreviewSiteSnapshot) -> PreviewSiteSnapshot {
+    PreviewSiteSnapshot {
+        staging_root: snapshot.staging_root.clone(),
+        files: snapshot.files.clone(),
+        base_path: snapshot.base_path.clone(),
+        generation: snapshot.generation,
+    }
+}

@@ -1,0 +1,741 @@
+namespace sitecrafter.app
+
+/// One starter template offered when creating a new Site Crafter project.
+@derive(Eq, Show)
+pub struct StarterDescriptor {
+    pub id: str
+    pub label: str
+    pub description: str
+}
+
+/// Problem detected while validating a new-project destination folder.
+@derive(Copy, Eq, Show)
+pub enum StarterDestinationProblem {
+    Empty
+    NotAbsolute
+    FilesystemRoot
+    NotADirectory
+    NotEmpty
+    InspectFailed
+}
+
+/// Non-mutating validation result for a candidate project destination.
+@derive(Eq, Show)
+pub struct StarterDestinationCheck {
+    pub ok: bool
+    pub destination: str
+    pub problem: Option<StarterDestinationProblem>
+    pub message: str
+    pub guidance: str
+}
+
+/// Issue category for starter project creation.
+@derive(Copy, Eq, Show)
+pub enum StarterIssueKind {
+    TemplateMissing
+    TemplateNotDirectory
+    TemplateEmpty
+    TemplateScanFailed
+    UnsafeTemplatePath
+    DestinationInvalid
+    DestinationNotDirectory
+    DestinationNotEmpty
+    DestinationInspectFailed
+    DestinationOverlapsTemplate
+    DestinationPrepareFailed
+    SourceReadFailed
+    WriteFailed
+}
+
+/// Structured starter-create diagnostic with actionable guidance.
+@derive(Eq, Show)
+pub struct StarterDiagnostic {
+    pub severity: DiagnosticSeverity
+    pub kind: StarterIssueKind
+    pub path: str
+    pub message: str
+    pub guidance: str
+}
+
+/// One regular template file included in the copy plan.
+@derive(Eq, Show)
+pub struct StarterFile {
+    pub path: str
+    pub size: u64
+}
+
+/// Non-mutating plan for copying a starter template into a new project folder.
+@derive(Eq, Show)
+pub struct StarterCreatePlan {
+    pub ok: bool
+    pub template_root: str
+    pub destination_root: str
+    pub files: Vec<StarterFile>
+    pub file_count: u64
+    pub total_size: u64
+    pub destination_exists: bool
+    pub diagnostics: Vec<StarterDiagnostic>
+}
+
+/// Result of copying a starter template into a new project folder.
+@derive(Eq, Show)
+pub struct StarterCreateResult {
+    pub ok: bool
+    pub template_root: str
+    pub destination_root: str
+    pub created: Vec<str>
+    pub file_count: u64
+    pub total_size: u64
+    pub diagnostics: Vec<StarterDiagnostic>
+}
+
+/// Built-in starter catalog: landing page, blog, and documentation.
+pub fn starter_catalog() -> Vec<StarterDescriptor> {
+    [
+        StarterDescriptor {
+            id: "landing",
+            label: "Landing page",
+            description: "A small business or studio site with services, an about page, and contact details.",
+        },
+        StarterDescriptor {
+            id: "blog",
+            label: "Blog / personal site",
+            description: "A Markdown blog with posts, an archive, tags, and an RSS feed.",
+        },
+        StarterDescriptor {
+            id: "docs",
+            label: "Documentation",
+            description: "A documentation site with a sidebar, breadcrumbs, previous/next links, a table of contents, and search.",
+        },
+    ]
+}
+
+/// Find one starter descriptor by id ("landing", "blog", or "docs"), case-insensitively.
+pub fn starter_descriptor(id: str) -> Option<StarterDescriptor> {
+    let wanted = starter_lower_ascii(id.trim())
+    let catalog = starter_catalog()
+    for i in 0..catalog.len() {
+        if catalog[i].id == wanted { return .Some(catalog[i].clone()) }
+    }
+    .None
+}
+
+/// Resolve the template folder for a starter id under a templates root.
+pub fn starter_resolve_template_root(templates_root: str, id: str) -> Option<str> {
+    let descriptor = match starter_descriptor(id) {
+        .Some(descriptor) => descriptor,
+        .None => return .None,
+    }
+    let root = production_normalize_path(templates_root.trim())
+    if root.is_empty() { return .None }
+    let joined = if root.ends_with("/") {
+        "${root}${descriptor.id}"
+    } else {
+        "${root}/${descriptor.id}"
+    }
+    .Some(production_normalize_path(joined))
+}
+
+/// Validate a candidate destination for a new project.
+/// The destination must be an absolute, non-root folder; it may not exist yet or
+/// it may be an existing empty folder. Existing files and non-empty folders are refused.
+pub fn starter_validate_destination(destination_root: str) -> StarterDestinationCheck needs { std.sys.Fs } {
+    let trimmed = destination_root.trim()
+    if trimmed.is_empty() {
+        return starter_destination_check(
+            false,
+            "",
+            Option.Some(.Empty),
+            "Choose a folder for the new project.",
+            "Select an absolute folder on disk.",
+        )
+    }
+    let normalized = production_normalize_path(trimmed)
+    if normalized.is_empty() {
+        return starter_destination_check(
+            false,
+            "",
+            Option.Some(.Empty),
+            "Choose a folder for the new project.",
+            "Select an absolute folder on disk.",
+        )
+    }
+    if !production_path_is_absolute(normalized) {
+        return starter_destination_check(
+            false,
+            normalized,
+            Option.Some(.NotAbsolute),
+            "Project folder '${normalized}' must be an absolute path.",
+            "Choose a folder with the folder picker.",
+        )
+    }
+    if starter_is_filesystem_root(normalized) {
+        return starter_destination_check(
+            false,
+            normalized,
+            Option.Some(.FilesystemRoot),
+            "Project folder '${normalized}' is a filesystem root.",
+            "Choose a dedicated folder for the new project.",
+        )
+    }
+    let exists_opt: Option<bool> = try {
+        Option.Some(std.sys.Fs.exists(normalized)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if exists_opt is .None {
+        return starter_destination_check(
+            false,
+            normalized,
+            Option.Some(.InspectFailed),
+            "Could not inspect project folder '${normalized}'.",
+            "Check that the destination path is accessible and try again.",
+        )
+    }
+    let exists = exists_opt ?? false
+    if !exists {
+        return starter_destination_check(
+            true,
+            normalized,
+            Option.None,
+            "Project folder '${normalized}' is ready.",
+            "",
+        )
+    }
+    let stat_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(normalized)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let stat = match stat_opt {
+        Option.Some(stat) => stat,
+        Option.None => {
+            return starter_destination_check(
+                false,
+                normalized,
+                Option.Some(.InspectFailed),
+                "Could not inspect project folder '${normalized}'.",
+                "Check that the destination path is accessible and try again.",
+            )
+        },
+    }
+    if !(stat.kind is .Dir) {
+        return starter_destination_check(
+            false,
+            normalized,
+            Option.Some(.NotADirectory),
+            "Project destination '${normalized}' exists and is not a folder.",
+            "Choose a different folder or move the existing entry.",
+        )
+    }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        Option.Some(std.sys.Fs.list(normalized)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match entries_opt {
+        Option.None => starter_destination_check(
+            false,
+            normalized,
+            Option.Some(.InspectFailed),
+            "Could not scan project folder '${normalized}'.",
+            "Check that the destination folder is readable and try again.",
+        ),
+        Option.Some(entries) => {
+            if entries.len() > 0u64 {
+                starter_destination_check(
+                    false,
+                    normalized,
+                    Option.Some(.NotEmpty),
+                    "Project folder '${normalized}' is not empty.",
+                    "Choose a new folder or an empty folder for the new project.",
+                )
+            } else {
+                starter_destination_check(
+                    true,
+                    normalized,
+                    Option.None,
+                    "Project folder '${normalized}' is ready.",
+                    "",
+                )
+            }
+        },
+    }
+}
+
+/// Plan copying every regular file from template_root into destination_root without writing.
+pub fn starter_plan_create(template_root: str, destination_root: str) -> StarterCreatePlan needs { std.sys.Fs } {
+    let diagnostics = Vec<StarterDiagnostic>.new()
+    let template = production_normalize_path(template_root.trim())
+    let destination_check = starter_validate_destination(destination_root)
+    let destination = destination_check.destination.clone()
+
+    if !destination_check.ok {
+        let problem = destination_check.problem ?? .InspectFailed
+        diagnostics.push(starter_diagnostic(
+            .Error,
+            starter_issue_for_problem(problem),
+            destination,
+            destination_check.message,
+            destination_check.guidance,
+        ))
+    }
+
+    if template.is_empty() {
+        diagnostics.push(starter_diagnostic(
+            .Error,
+            .TemplateMissing,
+            "",
+            "The starter template folder is empty.",
+            "Select a starter template folder that contains a Bouze project.",
+        ))
+        return StarterCreatePlan {
+            ok: false,
+            template_root: template,
+            destination_root: destination,
+            files: Vec<StarterFile>.new(),
+            file_count: 0u64,
+            total_size: 0u64,
+            destination_exists: false,
+            diagnostics,
+        }
+    }
+
+    let template_stat_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(template)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let template_stat = match template_stat_opt {
+        Option.Some(stat) => stat,
+        Option.None => {
+            diagnostics.push(starter_diagnostic(
+                .Error,
+                .TemplateMissing,
+                template,
+                "The starter template folder '${template}' is missing.",
+                "Check that the starter templates are installed and try again.",
+            ))
+            return StarterCreatePlan {
+                ok: false,
+                template_root: template,
+                destination_root: destination,
+                files: Vec<StarterFile>.new(),
+                file_count: 0u64,
+                total_size: 0u64,
+                destination_exists: false,
+                diagnostics,
+            }
+        },
+    }
+    if !(template_stat.kind is .Dir) {
+        diagnostics.push(starter_diagnostic(
+            .Error,
+            .TemplateNotDirectory,
+            template,
+            "Starter template path '${template}' is not a folder.",
+            "Select a starter template folder that contains a Bouze project.",
+        ))
+        return StarterCreatePlan {
+            ok: false,
+            template_root: template,
+            destination_root: destination,
+            files: Vec<StarterFile>.new(),
+            file_count: 0u64,
+            total_size: 0u64,
+            destination_exists: false,
+            diagnostics,
+        }
+    }
+
+    if !destination.is_empty() && production_path_is_absolute(template) {
+        if production_path_is_within(destination, template) || production_path_is_within(template, destination) {
+            diagnostics.push(starter_diagnostic(
+                .Error,
+                .DestinationOverlapsTemplate,
+                destination,
+                "Project folder '${destination}' overlaps the template folder '${template}'.",
+                "Choose a new project folder outside the installed starter templates.",
+            ))
+        }
+    }
+
+    let paths = Vec<str>.new()
+    let scanned = starter_collect_paths(template, "", mut paths)
+    if !scanned {
+        diagnostics.push(starter_diagnostic(
+            .Error,
+            .TemplateScanFailed,
+            template,
+            "Could not scan the starter template folder '${template}'.",
+            "Check that the template folder is readable and try again.",
+        ))
+        return StarterCreatePlan {
+            ok: false,
+            template_root: template,
+            destination_root: destination,
+            files: Vec<StarterFile>.new(),
+            file_count: 0u64,
+            total_size: 0u64,
+            destination_exists: false,
+            diagnostics,
+        }
+    }
+    paths.sort()
+    let files = Vec<StarterFile>.new()
+    let total_size = 0u64
+    let failed_scan = false
+    for i in 0..paths.len() {
+        if failed_scan { break }
+        let relative = paths[i].clone()
+        if !export_host_is_safe_relative_path(relative) {
+            diagnostics.push(starter_diagnostic(
+                .Error,
+                .UnsafeTemplatePath,
+                relative,
+                "Template file path '${relative}' is not a safe relative path.",
+                "Remove unusual entries from the starter template folder and try again.",
+            ))
+            failed_scan = true
+            continue
+        }
+        let full = starter_join(template, relative)
+        let stat_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.lstat(full)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let stat = match stat_opt {
+            Option.Some(stat) => stat,
+            Option.None => {
+                diagnostics.push(starter_diagnostic(
+                    .Error,
+                    .TemplateScanFailed,
+                    relative,
+                    "Could not inspect template file '${relative}'.",
+                    "Check that the template folder is readable and try again.",
+                ))
+                failed_scan = true
+                continue
+            },
+        }
+        if !(stat.kind is .File) { continue }
+        files.push(StarterFile { path: relative.clone(), size: stat.len })
+        total_size += stat.len
+    }
+    if files.len() == 0u64 && !failed_scan {
+        diagnostics.push(starter_diagnostic(
+            .Error,
+            .TemplateEmpty,
+            template,
+            "The starter template folder '${template}' contains no files.",
+            "Check that the starter templates are installed correctly and try again.",
+        ))
+    }
+    let ok = !starter_has_error(diagnostics) && files.len() > 0u64
+    StarterCreatePlan {
+        ok,
+        template_root: template,
+        destination_root: destination,
+        files,
+        file_count: files.len(),
+        total_size,
+        destination_exists: starter_destination_exists_check(destination),
+        diagnostics,
+    }
+}
+
+/// Copy a starter template into a new project folder.
+pub fn starter_create(template_root: str, destination_root: str) -> StarterCreateResult needs { std.sys.Fs } {
+    let plan = starter_plan_create(template_root, destination_root)
+    starter_execute_plan(plan)
+}
+
+/// Execute a previously built starter plan, rechecking the destination before writing.
+pub fn starter_execute_plan(plan: StarterCreatePlan) -> StarterCreateResult needs { std.sys.Fs } {
+    if !plan.ok {
+        return starter_failure_result(plan)
+    }
+    let diagnostics = Vec<StarterDiagnostic>.new()
+    let recheck = starter_validate_destination(plan.destination_root)
+    if !recheck.ok {
+        let problem = recheck.problem ?? .InspectFailed
+        diagnostics.push(starter_diagnostic(
+            .Error,
+            starter_issue_for_problem(problem),
+            recheck.destination,
+            recheck.message,
+            recheck.guidance,
+        ))
+        return StarterCreateResult {
+            ok: false,
+            template_root: plan.template_root.clone(),
+            destination_root: plan.destination_root.clone(),
+            created: Vec<str>.new(),
+            file_count: 0u64,
+            total_size: 0u64,
+            diagnostics,
+        }
+    }
+    let prepared = try {
+        std.sys.Fs.make_dir_all(plan.destination_root)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !prepared {
+        diagnostics.push(starter_diagnostic(
+            .Error,
+            .DestinationPrepareFailed,
+            plan.destination_root,
+            "Could not create the project folder '${plan.destination_root}'.",
+            "Check that the destination is writable and try again.",
+        ))
+        return StarterCreateResult {
+            ok: false,
+            template_root: plan.template_root.clone(),
+            destination_root: plan.destination_root.clone(),
+            created: Vec<str>.new(),
+            file_count: 0u64,
+            total_size: 0u64,
+            diagnostics,
+        }
+    }
+
+    let created = Vec<str>.new()
+    let total_size = 0u64
+    let failed = false
+    for i in 0..plan.files.len() {
+        if failed { break }
+        let relative = plan.files[i].path.clone()
+        if !export_host_is_safe_relative_path(relative) {
+            diagnostics.push(starter_diagnostic(
+                .Error,
+                .UnsafeTemplatePath,
+                relative,
+                "Refused to copy unsafe template path '${relative}'.",
+                "Remove unusual entries from the starter template folder and try again.",
+            ))
+            failed = true
+            continue
+        }
+        let src = starter_join(plan.template_root, relative)
+        let dest = starter_join(plan.destination_root, relative)
+        if !production_path_is_within(dest, plan.destination_root) {
+            diagnostics.push(starter_diagnostic(
+                .Error,
+                .UnsafeTemplatePath,
+                relative,
+                "Refused to copy '${relative}' outside the project folder.",
+                "Use a clean starter template folder and try again.",
+            ))
+            failed = true
+            continue
+        }
+        let bytes_opt: Option<Vec<u8>> = try {
+            Option.Some(std.sys.Fs.read(src)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        if bytes_opt is .None {
+            diagnostics.push(starter_diagnostic(
+                .Error,
+                .SourceReadFailed,
+                relative,
+                "Could not read template file '${relative}'.",
+                "Check that the template folder is readable and try again.",
+            ))
+            failed = true
+            continue
+        }
+        let bytes = bytes_opt ?? Vec<u8>.new()
+        let parent = starter_parent(dest)
+        let dir_ok = true
+        if !parent.is_empty() {
+            dir_ok = try {
+                std.sys.Fs.make_dir_all(parent)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+        if !dir_ok {
+            diagnostics.push(starter_diagnostic(
+                .Error,
+                .DestinationPrepareFailed,
+                relative,
+                "Could not create the project folder for '${relative}'.",
+                "Check that the project folder is writable and try again.",
+            ))
+            failed = true
+            continue
+        }
+        let wrote = try {
+            std.sys.Fs.write_atomic(dest, bytes)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            diagnostics.push(starter_diagnostic(
+                .Error,
+                .WriteFailed,
+                relative,
+                "Could not write project file '${relative}'.",
+                "Check that the project folder is writable; files written before the failure may remain.",
+            ))
+            failed = true
+            continue
+        }
+        total_size += bytes.len()
+        created.push(relative)
+    }
+    let ok = !failed && !starter_has_error(diagnostics)
+    StarterCreateResult {
+        ok,
+        template_root: plan.template_root.clone(),
+        destination_root: plan.destination_root.clone(),
+        created,
+        file_count: created.len(),
+        total_size,
+        diagnostics,
+    }
+}
+
+/// Recursively list regular template files as forward-slash relative paths.
+priv fn starter_collect_paths(root: str, prefix: str, mut out: Vec<str>) -> bool needs { std.sys.Fs } {
+    let dir = if prefix.is_empty() { root.clone() } else { starter_join(root, prefix) }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        Option.Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let entries = match entries_opt {
+        Option.Some(entries) => entries,
+        Option.None => return false,
+    }
+    let ok = true
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let relative = if prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            "${prefix}/${entry.name}"
+        }
+        match entry.kind {
+            .Dir => {
+                if !starter_collect_paths(root, relative, mut out) { ok = false }
+            },
+            .File => out.push(relative),
+            .Symlink | .Other => (),
+        }
+    }
+    ok
+}
+
+priv fn starter_destination_check(
+    ok: bool,
+    destination: str,
+    problem: Option<StarterDestinationProblem>,
+    message: str,
+    guidance: str,
+) -> StarterDestinationCheck {
+    StarterDestinationCheck {
+        ok,
+        destination: destination.clone(),
+        problem,
+        message: message.clone(),
+        guidance: guidance.clone(),
+    }
+}
+
+priv fn starter_diagnostic(
+    severity: DiagnosticSeverity,
+    kind: StarterIssueKind,
+    path: str,
+    message: str,
+    guidance: str,
+) -> StarterDiagnostic {
+    StarterDiagnostic {
+        severity,
+        kind,
+        path: path.clone(),
+        message: message.clone(),
+        guidance: guidance.clone(),
+    }
+}
+
+priv fn starter_issue_for_problem(problem: StarterDestinationProblem) -> StarterIssueKind {
+    match problem {
+        .Empty | .NotAbsolute | .FilesystemRoot => .DestinationInvalid,
+        .NotADirectory => .DestinationNotDirectory,
+        .NotEmpty => .DestinationNotEmpty,
+        .InspectFailed => .DestinationInspectFailed,
+    }
+}
+
+priv fn starter_has_error(diagnostics: Vec<StarterDiagnostic>) -> bool {
+    for i in 0..diagnostics.len() {
+        match diagnostics[i].severity {
+            .Error => return true,
+            .Warning => (),
+        }
+    }
+    false
+}
+
+priv fn starter_failure_result(plan: StarterCreatePlan) -> StarterCreateResult {
+    StarterCreateResult {
+        ok: false,
+        template_root: plan.template_root.clone(),
+        destination_root: plan.destination_root.clone(),
+        created: Vec<str>.new(),
+        file_count: 0u64,
+        total_size: 0u64,
+        diagnostics: plan.diagnostics.clone(),
+    }
+}
+
+priv fn starter_destination_exists_check(destination: str) -> bool needs { std.sys.Fs } {
+    if destination.is_empty() { return false }
+    let exists_opt: Option<bool> = try {
+        Option.Some(std.sys.Fs.exists(destination)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    exists_opt ?? false
+}
+
+priv fn starter_is_filesystem_root(path: str) -> bool {
+    if path == "/" || path == "//" { return true }
+    path.len() == 3u64 && path.byte(1u64) == 58u8 && path.byte(2u64) == 47u8
+}
+
+priv fn starter_join(root: str, relative: str) -> str {
+    if root.is_empty() { return relative.clone() }
+    if root.ends_with("/") || root.ends_with("\\") { return "${root}${relative}" }
+    "${root}/${relative}"
+}
+
+priv fn starter_parent(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 { return path[0u64..i].clone() }
+    }
+    ""
+}
+
+priv fn starter_lower_ascii(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}

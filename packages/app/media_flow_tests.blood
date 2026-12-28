@@ -1,0 +1,441 @@
+namespace sitecrafter.app
+
+priv fn media_flow_test_has_issue(diagnostics: Vec<MediaFlowDiagnostic>, kind: MediaFlowIssueKind) -> bool {
+    for i in 0..diagnostics.len() {
+        if diagnostics[i].kind == kind { return true }
+    }
+    false
+}
+
+priv fn media_flow_test_request(
+    project_root: str,
+    page_path: str,
+    page_text: str,
+    selection: sitecrafter.editor.Span,
+    source_path: str,
+    asset_folder: str,
+    alt: str,
+    existing_paths: Option<Vec<str>>,
+) -> MediaFlowRequest {
+    MediaFlowRequest {
+        project_root: project_root.clone(),
+        page_path: page_path.clone(),
+        page_text: page_text.clone(),
+        selection,
+        source_path: source_path.clone(),
+        asset_folder: asset_folder.clone(),
+        alt: alt.clone(),
+        existing_paths: existing_paths.clone(),
+        max_bytes: MEDIA_FLOW_DEFAULT_MAX_BYTES,
+    }
+}
+
+priv fn media_flow_test_apply(plan: sitecrafter.editor.EditPlan, text: str) -> str {
+    sitecrafter.editor.apply_edits(text, plan.edits) ?? ""
+}
+
+priv fn media_flow_test_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let bytes_opt: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    bytes_opt ?? Vec<u8>.new()
+}
+
+priv fn media_flow_test_png_bytes() -> Vec<u8> {
+    [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8,
+     0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+     0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 3u8,
+     8u8, 6u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+
+priv fn media_flow_test_bad_info() -> MediaFlowImageInfo {
+    MediaFlowImageInfo { format: "", width: 0u64, height: 0u64, size_label: "", dimensions_label: "" }
+}
+
+priv fn media_flow_test_bad_edit() -> sitecrafter.editor.EditPlan {
+    sitecrafter.editor.EditPlan { edits: [], selection: sitecrafter.editor.Span.new(0u64, 0u64) }
+}
+
+test "media flow detects bounded image info for common formats" {
+    let png = media_flow_test_png_bytes()
+    let png_info = media_flow_image_info(png.view_of(), .Image) ?? media_flow_test_bad_info()
+    assert png_info.format == "PNG"
+    assert png_info.width == 2u64
+    assert png_info.height == 3u64
+    assert png_info.size_label == "32 B"
+    assert png_info.dimensions_label == "2x3"
+    assert media_flow_image_info(png.view_of(), .Static) is .None
+
+    let gif: Vec<u8> = [71u8, 73u8, 70u8, 56u8, 57u8, 97u8, 4u8, 0u8, 5u8, 0u8]
+    let gif_info = media_flow_image_info(gif.view_of(), .Image) ?? media_flow_test_bad_info()
+    assert gif_info.format == "GIF"
+    assert gif_info.width == 4u64
+    assert gif_info.height == 5u64
+    assert gif_info.dimensions_label == "4x5"
+
+    let jpeg: Vec<u8> = [255u8, 216u8, 255u8, 192u8, 0u8, 17u8, 8u8, 0u8, 2u8, 0u8, 3u8]
+    let jpeg_info = media_flow_image_info(jpeg.view_of(), .Image) ?? media_flow_test_bad_info()
+    assert jpeg_info.format == "JPEG"
+    assert jpeg_info.width == 3u64
+    assert jpeg_info.height == 2u64
+
+    let webp = std.bytes.Bytes.with_capacity(30u64)
+    webp.push_str("RIFF")
+    webp.push_u32_le(22u32)
+    webp.push_str("WEBP")
+    webp.push_str("VP8X")
+    webp.push_u32_le(10u32)
+    webp.push_u32_le(0u32)
+    webp.push_byte(9u8)
+    webp.push_byte(0u8)
+    webp.push_byte(0u8)
+    webp.push_byte(19u8)
+    webp.push_byte(0u8)
+    webp.push_byte(0u8)
+    let webp_info = media_flow_image_info(webp.view_of(), .Image) ?? media_flow_test_bad_info()
+    assert webp_info.format == "WebP"
+    assert webp_info.width == 10u64
+    assert webp_info.height == 20u64
+
+    let svg = std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 640 480\"></svg>")
+    let svg_info = media_flow_image_info(svg.view_of(), .Image) ?? media_flow_test_bad_info()
+    assert svg_info.format == "SVG"
+    assert svg_info.width == 640u64
+    assert svg_info.height == 480u64
+    let svg_sized = std.bytes.of_str("<svg width=\"120px\" height=\"80\" viewBox=\"0 0 640 480\"></svg>")
+    let svg_sized_info = media_flow_image_info(svg_sized.view_of(), .Image) ?? media_flow_test_bad_info()
+    assert svg_sized_info.width == 120u64
+    assert svg_sized_info.height == 80u64
+    let garbage: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    assert media_flow_image_info(garbage.view_of(), .Image) is .None
+    assert media_flow_size_label(0u64) == "0 B"
+    assert media_flow_size_label(1023u64) == "1023 B"
+    assert media_flow_size_label(1024u64) == "1.0 KB"
+    assert media_flow_size_label(1536u64) == "1.5 KB"
+    assert media_flow_size_label(1048576u64) == "1.0 MB"
+}
+
+test "media flow imports markdown image with nested relative reference and escaped alt" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work/site/_content/guide")?
+        std.sys.Fs.make_dir_all("C:/work/site/_content/assets")?
+        std.sys.Fs.make_dir_all("C:/incoming")?
+        let png = media_flow_test_png_bytes()
+        std.sys.Fs.write("C:/incoming/photo.png", png)?
+        let page_text = "Intro\nold image here\nOutro"
+        let selection = sitecrafter.editor.Span.new(6u64, 20u64)
+        let request = media_flow_test_request(
+            "C:/work/site",
+            "_content/guide/intro.md",
+            page_text,
+            selection,
+            "C:/incoming/photo.png",
+            "_content/assets",
+            "A [photo] *x*\nline",
+            Option.Some(["intro.md"]),
+        )
+        let plan = media_flow_plan(request)
+        assert plan.ok
+        assert plan.destination_path == "_content/assets/photo.png"
+        assert plan.reference_path == "../assets/photo.png"
+        assert plan.kind is .Image
+        assert plan.byte_size == png.len()
+        assert !plan.renamed
+        assert plan.image is .Some(_)
+        let exists_before = std.sys.Fs.exists("C:/work/site/_content/assets/photo.png")?
+        assert !exists_before
+
+        let outcome = media_flow_import(media_flow_test_request(
+            "C:/work/site",
+            "C:/work/site/_content/guide/intro.md",
+            page_text,
+            selection,
+            "C:/incoming/photo.png",
+            "_content/assets",
+            "A [photo] *x*\nline",
+            Option.Some(["intro.md"]),
+        ))
+        assert outcome.ok
+        assert outcome.destination_path == "_content/assets/photo.png"
+        assert outcome.destination_full == "C:/work/site/_content/assets/photo.png"
+        assert !outcome.renamed
+        assert outcome.reference_path == "../assets/photo.png"
+        assert outcome.byte_size == png.len()
+        assert outcome.kind is .Image
+        let copied = media_flow_test_read_bytes("C:/work/site/_content/assets/photo.png")
+        assert std.bytes.eq(copied.view_of(), png.view_of())
+        let source_after = media_flow_test_read_bytes("C:/incoming/photo.png")
+        assert std.bytes.eq(source_after.view_of(), png.view_of())
+        let info = outcome.image.clone() ?? media_flow_test_bad_info()
+        assert info.format == "PNG"
+        assert info.width == 2u64
+        assert info.height == 3u64
+        assert info.dimensions_label == "2x3"
+
+        let expected_image = "![A \\[photo\\] \\*x\\* line](../assets/photo.png)"
+        let edit = outcome.edit_plan.clone() ?? media_flow_test_bad_edit()
+        assert edit.selection == sitecrafter.editor.Span.new(6u64 + expected_image.len(), 6u64 + expected_image.len())
+        let updated = media_flow_test_apply(edit, page_text)
+        assert updated == "Intro\n![A \\[photo\\] \\*x\\* line](../assets/photo.png)\nOutro"
+    }
+}
+
+test "media flow inserts safe html image and supports collapsed selections" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work/site/_content/assets")?
+        std.sys.Fs.make_dir_all("C:/incoming")?
+        let png = media_flow_test_png_bytes()
+        std.sys.Fs.write("C:/incoming/pic.png", png)?
+        let html = "<p>Hello</p>"
+        let outcome = media_flow_import(media_flow_test_request(
+            "C:/work/site",
+            "_content/index.html",
+            html,
+            sitecrafter.editor.Span.new(3u64, 8u64),
+            "C:/incoming/pic.png",
+            "_content/assets",
+            "A \"quote\" <x> & y\nline",
+            Option.Some([]),
+        ))
+        assert outcome.ok
+        assert outcome.reference_path == "assets/pic.png"
+        let edit = outcome.edit_plan.clone() ?? media_flow_test_bad_edit()
+        let updated = media_flow_test_apply(edit, html)
+        assert updated == "<p><img src=\"assets/pic.png\" alt=\"A &quot;quote&quot; &lt;x&gt; &amp; y line\"></p>"
+
+        let existing_before = std.sys.Fs.exists("C:/work/site/_content/assets/pic.png")?
+        assert existing_before
+        let markdown = "Start\n"
+        let inserted = media_flow_import(media_flow_test_request(
+            "C:/work/site",
+            "_content/index.md",
+            markdown,
+            sitecrafter.editor.Span.new(6u64, 6u64),
+            "C:/incoming/pic.png",
+            "_content/assets",
+            "Collapsed",
+            Option.Some(["_content/assets/pic.png"]),
+        ))
+        assert inserted.ok
+        assert inserted.destination_path == "_content/assets/pic-1.png"
+        assert inserted.renamed
+        assert inserted.reference_path == "assets/pic-1.png"
+        let edit2 = inserted.edit_plan.clone() ?? media_flow_test_bad_edit()
+        let updated2 = media_flow_test_apply(edit2, markdown)
+        assert updated2 == "Start\n![Collapsed](assets/pic-1.png)"
+    }
+}
+
+test "media flow renames collisions and refuses to overwrite existing files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work/site/_content/posts")?
+        std.sys.Fs.make_dir_all("C:/work/site/_content/assets")?
+        std.sys.Fs.make_dir_all("C:/incoming")?
+        let png = media_flow_test_png_bytes()
+        std.sys.Fs.write("C:/incoming/photo.png", png)?
+        std.sys.Fs.write("C:/work/site/_content/assets/photo.png", std.bytes.of_str("existing"))?
+        let scanned = production_host_scan_files("C:/work/site")
+        assert scanned is .Some(_)
+        let outcome = media_flow_import(media_flow_test_request(
+            "C:/work/site",
+            "_content/posts/a.md",
+            "body",
+            sitecrafter.editor.Span.new(4u64, 4u64),
+            "C:/incoming/photo.png",
+            "_content/assets",
+            "Photo",
+            Option.None,
+        ))
+        assert outcome.ok
+        assert outcome.destination_path == "_content/assets/photo-1.png"
+        assert outcome.renamed
+        assert outcome.reference_path == "../assets/photo-1.png"
+        let copied = media_flow_test_read_bytes("C:/work/site/_content/assets/photo-1.png")
+        assert std.bytes.eq(copied.view_of(), png.view_of())
+        assert read_text_file("C:/work/site/_content/assets/photo.png") == .Some("existing")
+
+        std.sys.Fs.write("C:/work/site/_content/assets/taken.png", std.bytes.of_str("keep me"))?
+        std.sys.Fs.write("C:/incoming/taken.png", png)?
+        let refused = media_flow_import(media_flow_test_request(
+            "C:/work/site",
+            "_content/posts/a.md",
+            "body",
+            sitecrafter.editor.Span.new(4u64, 4u64),
+            "C:/incoming/taken.png",
+            "_content/assets",
+            "Taken",
+            Option.Some([]),
+        ))
+        assert !refused.ok
+        assert media_flow_test_has_issue(refused.diagnostics, .DestinationExists)
+        assert read_text_file("C:/work/site/_content/assets/taken.png") == .Some("keep me")
+    }
+}
+
+test "media flow rejects missing directory too-large unsupported and invalid inputs without writing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work/site/_content/assets")?
+        std.sys.Fs.make_dir_all("C:/incoming/folder.png")?
+        let png = media_flow_test_png_bytes()
+        std.sys.Fs.write("C:/incoming/small.png", png)?
+        std.sys.Fs.write("C:/incoming/script.exe", std.bytes.of_str("MZ"))?
+
+        let missing = media_flow_import(media_flow_test_request(
+            "C:/work/site",
+            "_content/post.md",
+            "body",
+            sitecrafter.editor.Span.new(4u64, 4u64),
+            "C:/incoming/missing.png",
+            "_content/assets",
+            "Missing",
+            Option.Some([]),
+        ))
+        assert !missing.ok
+        assert media_flow_test_has_issue(missing.diagnostics, .SourceMissing)
+        let missing_exists = std.sys.Fs.exists("C:/work/site/_content/assets/missing.png")?
+        assert !missing_exists
+
+        let directory = media_flow_import(media_flow_test_request(
+            "C:/work/site",
+            "_content/post.md",
+            "body",
+            sitecrafter.editor.Span.new(4u64, 4u64),
+            "C:/incoming/folder.png",
+            "_content/assets",
+            "Folder",
+            Option.Some([]),
+        ))
+        assert !directory.ok
+        assert media_flow_test_has_issue(directory.diagnostics, .SourceNotFile)
+
+        let unsupported = media_flow_import(media_flow_test_request(
+            "C:/work/site",
+            "_content/post.md",
+            "body",
+            sitecrafter.editor.Span.new(4u64, 4u64),
+            "C:/incoming/script.exe",
+            "_content/assets",
+            "Script",
+            Option.Some([]),
+        ))
+        assert !unsupported.ok
+        assert media_flow_test_has_issue(unsupported.diagnostics, .UnsupportedExtension)
+
+        let too_large_request = media_flow_test_request(
+            "C:/work/site",
+            "_content/post.md",
+            "body",
+            sitecrafter.editor.Span.new(4u64, 4u64),
+            "C:/incoming/small.png",
+            "_content/assets",
+            "Big",
+            Option.Some([]),
+        )
+        too_large_request.max_bytes = 10u64
+        let too_large = media_flow_import(too_large_request)
+        assert !too_large.ok
+        assert media_flow_test_has_issue(too_large.diagnostics, .SourceTooLarge)
+
+        let relative_source = media_flow_import(media_flow_test_request(
+            "C:/work/site",
+            "_content/post.md",
+            "body",
+            sitecrafter.editor.Span.new(4u64, 4u64),
+            "incoming/small.png",
+            "_content/assets",
+            "Relative",
+            Option.Some([]),
+        ))
+        assert !relative_source.ok
+        assert media_flow_test_has_issue(relative_source.diagnostics, .InvalidSource)
+
+        let bad_selection = media_flow_import(media_flow_test_request(
+            "C:/work/site",
+            "_content/post.md",
+            "body",
+            sitecrafter.editor.Span.new(8u64, 4u64),
+            "C:/incoming/small.png",
+            "_content/assets",
+            "Bad",
+            Option.Some([]),
+        ))
+        assert !bad_selection.ok
+        assert media_flow_test_has_issue(bad_selection.diagnostics, .InvalidSelection)
+
+        let bad_folder = media_flow_import(media_flow_test_request(
+            "C:/work/site",
+            "_content/post.md",
+            "body",
+            sitecrafter.editor.Span.new(4u64, 4u64),
+            "C:/incoming/small.png",
+            "../outside",
+            "Outside",
+            Option.Some([]),
+        ))
+        assert !bad_folder.ok
+        assert media_flow_test_has_issue(bad_folder.diagnostics, .InvalidAssetFolder)
+
+        let bad_page = media_flow_import(media_flow_test_request(
+            "C:/work/site",
+            "_content/data.yml",
+            "body: yes",
+            sitecrafter.editor.Span.new(0u64, 0u64),
+            "C:/incoming/small.png",
+            "_content/assets",
+            "Yaml",
+            Option.Some([]),
+        ))
+        assert !bad_page.ok
+        assert media_flow_test_has_issue(bad_page.diagnostics, .UnsupportedPage)
+
+        let outside_page = media_flow_import(media_flow_test_request(
+            "C:/work/site",
+            "C:/other/site/_content/post.md",
+            "body",
+            sitecrafter.editor.Span.new(0u64, 0u64),
+            "C:/incoming/small.png",
+            "_content/assets",
+            "Outside",
+            Option.Some([]),
+        ))
+        assert !outside_page.ok
+        assert media_flow_test_has_issue(outside_page.diagnostics, .InvalidPagePath)
+
+        let nothing_written = std.sys.Fs.exists("C:/work/site/_content/assets/small.png")?
+        assert !nothing_written
+    }
+}
+
+test "media flow copies binary static bytes without changing the source" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work/site/_content/assets")?
+        std.sys.Fs.make_dir_all("C:/incoming")?
+        let source_bytes: Vec<u8> = [0u8, 1u8, 255u8, 254u8, 13u8, 10u8, 137u8, 80u8, 78u8, 71u8]
+        std.sys.Fs.write("C:/incoming/blob.txt", source_bytes)?
+        let page_text = "A page"
+        let outcome = media_flow_import(media_flow_test_request(
+            "C:/work/site",
+            "_content/page.md",
+            page_text,
+            sitecrafter.editor.Span.new(0u64, 0u64),
+            "C:/incoming/blob.txt",
+            "_content/assets",
+            "Blob",
+            Option.Some([]),
+        ))
+        assert outcome.ok
+        assert outcome.destination_path == "_content/assets/blob.txt"
+        assert outcome.destination_full == "C:/work/site/_content/assets/blob.txt"
+        assert outcome.byte_size == source_bytes.len()
+        assert outcome.kind is .Static
+        let copied = media_flow_test_read_bytes("C:/work/site/_content/assets/blob.txt")
+        assert std.bytes.eq(copied.view_of(), source_bytes.view_of())
+        let original = media_flow_test_read_bytes("C:/incoming/blob.txt")
+        assert std.bytes.eq(original.view_of(), source_bytes.view_of())
+        let edit = outcome.edit_plan.clone() ?? media_flow_test_bad_edit()
+        let updated = media_flow_test_apply(edit, page_text)
+        assert updated == "![Blob](assets/blob.txt)A page"
+    }
+}
