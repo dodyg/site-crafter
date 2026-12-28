@@ -247,10 +247,19 @@ Known platform constraints: Blood `windows-arm64` is experimental/cross-compile 
   - `ui.SharedDocument` has no public text or revision accessors outside the `ui` package. The host cannot yet read edited text for saving/preview without an upstream API or an application-owned document projection.
   - Interactive rich-surface behavior (IME, selection, hit testing, accessibility, scrolling) is not yet verified; the M0 rendering gate is only partially passed.
 
+### 8.2 M1 execution log (2026-12-28)
+
+- **Scope:** Pure-Blood `sitecrafter.editor` package with no UI or FFI dependency; added `md` and `syntax` Blood package dependencies only.
+- **Model and parser:** UTF-8 spans/line index, front matter detection, layered protected ranges, `pkg/md.EventStream` GFM block model, source-span inline scanner, and Bouze extension scanning (alerts, containers/tabs, footnotes, typed diagram/chart/math fences, protected unsupported syntax).
+- **Languages and highlighting:** Liquid, CSS, HTML, XML lexers; `pkg/syntax` bridge for JS/YAML/TOML/JSON and HTML `<script>`; language specs with comment, bracket, fold, visual-mode, and Liquid overlay metadata; line-oriented lexers and revision-cached lazy line-state highlighting.
+- **Editing:** Revision-checked UTF-8-safe edit transactions, inline wrap/unwrap/toggles, comments, list/task continuation, block/container/alert insertion, fence toggle, table cell/row commands, and table formatting preserving line endings and untouched bytes.
+- **Verification:** `blood check` passes, `blood lint` reports 0 findings, and `blood test` passes 89 tests. A workspace `blood-lint.json` allows `large_copy_struct` for explicit per-line syntax state snapshots.
+- **Next gate:** M2 source mode and the remaining M0 rich-surface/IME/accessibility validation on Windows ARM64.
+
 ## 9. Milestones
 
 - **M0 — Platform + TextSurface spike.** Minimal Blood `pkg/ui` app on Windows ARM64; `v.editor`/SharedDocument, DirectWrite, IME, `RichLayout`/`paint_text`, and headless lexer smoke test. Go/no-go for rich UI architecture.
-- **M1 — Editor core.** Pure Blood model, `pkg/md` + Bouze extension parser, language registry, HTML/CSS/Liquid/XML lexers, edit operations, source-span tests.
+- **M1 — Editor core (complete).** Pure Blood model, `pkg/md` + Bouze extension parser, language registry, HTML/CSS/Liquid/XML lexers, edit operations, line-state highlighting, source-span tests.
 - **M2 — Source control.** `v.editor` baseline, language-aware toolbar/commands, find/replace, fold/outline data, host save/reload, Bouze preview integration.
 - **M3 — Markdown Visual, block-first.** Block rendering, protected source cards, tables/tasks/code blocks, Source↔Visual mapping.
 - **M4 — Rich Source and inline Visual.** `TextSurface` highlighted Source for all languages and inline rich Markdown Visual, only if M0 passes IME/accessibility gates.
