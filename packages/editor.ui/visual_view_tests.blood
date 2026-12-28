@@ -1,0 +1,114 @@
+namespace sitecrafter.editor.ui
+
+priv struct VisualTestState {
+    text: str
+    blocks: Vec<sitecrafter.editor.VisualBlock>
+    received: Vec<VisualMsg> = []
+}
+
+priv fn visual_test_draw(s: VisualTestState, mut v: ui.View<VisualMsg>) {
+    draw_visual(
+        s.text,
+        s.blocks.clone(),
+        |msg: VisualMsg| -> VisualMsg { msg },
+        mut v,
+    )
+}
+
+priv fn visual_test_on(mut s: VisualTestState, move msg: VisualMsg, move cmds: ui.Cmds<VisualMsg>) -> ui.Cmds<VisualMsg> {
+    s.received.push(msg)
+    cmds
+}
+
+test "visual view renders markdown blocks headlessly" {
+    let w = ui.Scene.open_in<VisualMsg>(1u64, 64u64, 800.0, 600.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = "---\ntitle: X\n---\n# Heading\n\n- [x] Task\n- [ ] Open\n\n> [!NOTE]\n> Alert\n\n```rust\nfn x() {}\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\n{{ keep }}\n"
+    let doc = sitecrafter.editor.parse_visual(text)
+    let state = VisualTestState { text: text.clone(), blocks: doc.blocks.clone(), received: [] }
+    let frame = w.step_with(state, mut sh, ui.OutlineText {}, visual_test_draw)
+    assert frame != .Idle
+}
+
+test "visual view click targets work after front matter and headings" {
+    let w = ui.Scene.open<VisualMsg>(64u64, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = "---\ntitle: X\n---\n# Head\n\n- [ ] Task\n"
+    let doc = sitecrafter.editor.parse_visual(text)
+    let app = VisualTestState { text: text.clone(), blocks: doc.blocks.clone(), received: [] }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, visual_test_draw)
+    let heading_id = ui.key("visual_root").child("visual_scroll").child("visual_block_1")
+    let rect_opt = ui.Scene.rect_of(w, heading_id)
+    assert rect_opt is .Some
+    if rect_opt is .Some(rect) {
+        w.input_with(mut app, .Down { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+        w.input_with(mut app, .Up { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+    }
+    assert app.received.len() == 1u64
+    if app.received.len() > 0u64 {
+        assert app.received[0u64] == .ActivateBlock { index: 1u64 }
+    }
+    let task_id = ui.key("visual_root").child("visual_scroll").child("visual_block_2").child("block_task_2").child("block_task_toggle_2")
+    let task_rect_opt = ui.Scene.rect_of(w, task_id)
+    assert task_rect_opt is .Some
+    if task_rect_opt is .Some(rect) {
+        w.input_with(mut app, .Down { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+        w.input_with(mut app, .Up { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+    }
+    assert app.received.len() == 2u64
+    if app.received.len() > 1u64 {
+        assert app.received[1u64] == .ToggleTask { index: 2u64 }
+    }
+}
+
+test "visual view click targets emit block activation and task toggle messages" {
+    let w = ui.Scene.open<VisualMsg>(64u64, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = "# Head\n\n- [ ] Task\n"
+    let doc = sitecrafter.editor.parse_visual(text)
+    let app = VisualTestState { text: text.clone(), blocks: doc.blocks.clone(), received: [] }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, visual_test_draw)
+
+    let heading_id = ui.key("visual_root").child("visual_scroll").child("visual_block_0")
+    let heading_rect_opt = ui.Scene.rect_of(w, heading_id)
+    assert heading_rect_opt is .Some
+    if heading_rect_opt is .Some(rect) {
+        w.input_with(mut app, .Down { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+        w.input_with(mut app, .Up { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+    }
+    assert app.received.len() == 1u64
+    if app.received.len() > 0u64 {
+        assert app.received[0u64] == .ActivateBlock { index: 0u64 }
+    }
+
+    let task_block_id = ui.key("visual_root").child("visual_scroll").child("visual_block_1")
+    let task_block_rect_opt = ui.Scene.rect_of(w, task_block_id)
+    assert task_block_rect_opt is .Some
+    if task_block_rect_opt is .Some(rect) {
+        w.input_with(mut app, .Down { x: rect.x + rect.w - 10.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+        w.input_with(mut app, .Up { x: rect.x + rect.w - 10.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+    }
+    assert app.received.len() == 2u64
+    if app.received.len() > 1u64 {
+        assert app.received[1u64] == .ActivateBlock { index: 1u64 }
+    }
+
+    let task_id = ui.key("visual_root").child("visual_scroll").child("visual_block_1").child("block_task_1").child("block_task_toggle_1")
+    let task_rect_opt = ui.Scene.rect_of(w, task_id)
+    assert task_rect_opt is .Some
+    if task_rect_opt is .Some(rect) {
+        w.input_with(mut app, .Down { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+        w.input_with(mut app, .Up { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+    }
+    assert app.received.len() == 3u64
+    if app.received.len() > 2u64 {
+        assert app.received[2u64] == .ToggleTask { index: 1u64 }
+    }
+    w.input_with(mut app, .Key { key: .Char { ch: 115u32 }, mods: ui.Mods { ctrl: true } }, visual_test_draw, visual_test_on)
+    assert app.received.len() == 4u64
+    if app.received.len() > 3u64 {
+        assert app.received[3u64] == .Save
+    }
+}

@@ -2,10 +2,19 @@ namespace sitecrafter.desktop
 
 const TICK_MS: i64 = 50i64
 
+@derive(Copy, Eq, Show)
+enum EditorMode {
+    Source
+    Visual
+}
+
 enum Msg {
     Tick
     Quit
     Save
+    ToggleMode
+    ActivateBlock { index: u64 }
+    ToggleTask { index: u64 }
     Command(sitecrafter.editor.EditorCommand)
     Text { text: str }
     Key(sitecrafter.app.DocumentInputKey)
@@ -35,6 +44,8 @@ struct ShellState {
     path: str
     outline: Vec<sitecrafter.editor.OutlineItem>
     dirty: bool
+    mode: EditorMode
+    visual_doc: sitecrafter.editor.VisualDocument
     editor_note: str
     editor_generation: u64
     selection_anchor: u64
@@ -63,8 +74,14 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
 
     v.col("shell_root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+        let active_lang = sitecrafter.editor.language_for_path(s.path)
+        let visual_supported = sitecrafter.editor.supports_visual_mode(active_lang)
         v.row("shell_header", ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v =>
             v.text("shell_title", "Site Crafter", title)
+            if visual_supported {
+                let mode_label = if s.mode == .Visual { "Source view" } else { "Visual view" }
+                v.button("shell_mode_toggle", mode_label, Msg.ToggleMode)
+            }
             v.space()
             if s.dirty {
                 v.button("shell_save", "Save *", Msg.Save)
@@ -101,27 +118,43 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
             }
         }
         v.col("editor_host", ui.Box { h: .Fill, w: .Fill }) { mut v =>
-            sitecrafter.editor.ui.draw_source_editable(
-                s.book,
-                s.pane,
-                s.path,
-                s.outline,
-                editor_text,
-                s.composition_text,
-                |msg: sitecrafter.editor.ui.SourceMsg| -> Msg {
-                    match msg {
-                        .Command(command) => .Command(command),
-                    }
-                },
-                |move input: sitecrafter.editor.ui.SourceInput| -> ui.Reply<Msg> {
-                    shell_source_input_reply(move input)
-                },
-                mut v,
-            )
+            if s.mode == .Visual && visual_supported {
+                sitecrafter.editor.ui.draw_visual(
+                    editor_text,
+                    s.visual_doc.blocks.clone(),
+                    |msg: sitecrafter.editor.ui.VisualMsg| -> Msg {
+                        match msg {
+                            .ActivateBlock { index } => .ActivateBlock { index },
+                            .ToggleTask { index } => .ToggleTask { index },
+                            .Save => .Save,
+                        }
+                    },
+                    mut v,
+                )
+            } else {
+                sitecrafter.editor.ui.draw_source_editable(
+                    s.book,
+                    s.pane,
+                    s.path,
+                    s.outline,
+                    editor_text,
+                    s.composition_text,
+                    |msg: sitecrafter.editor.ui.SourceMsg| -> Msg {
+                        match msg {
+                            .Command(command) => .Command(command),
+                        }
+                    },
+                    |move input: sitecrafter.editor.ui.SourceInput| -> ui.Reply<Msg> {
+                        shell_source_input_reply(move input)
+                    },
+                    mut v,
+                )
+            }
         }
         v.row("editor_footer", ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v =>
             v.text("editor_path", "Editing ${s.path}", muted)
             v.text("editor_dirty", if s.dirty { "Modified" } else { "Saved" }, muted)
+            v.text("editor_mode", if s.mode == .Visual { "Visual mode" } else { "Source mode" }, muted)
             v.text("editor_note", s.editor_note, muted)
             if !s.composition_text.is_empty() {
                 v.text("editor_composition", "IME: ${s.composition_text}", muted)
@@ -230,6 +263,7 @@ priv fn shell_reload_editor(mut s: ShellState, next_generation: u64) -> bool {
     let path_opt = sitecrafter.app.TabSession.tab_path(s.session, s.active_id)
     let path = path_opt ?? s.path.clone()
     let outline = sitecrafter.editor.outline_for(text, sitecrafter.editor.language_for_path(path))
+    let next_visual = sitecrafter.editor.parse_visual(text)
     let book_key = "editor_book_${next_generation}"
     let book_opt = ui.SharedDocument.new(ui.key(book_key), text, ui.doc.HistoryLimit {}, 1u64)
     let book = match book_opt {
@@ -246,6 +280,7 @@ priv fn shell_reload_editor(mut s: ShellState, next_generation: u64) -> bool {
     s.pane = pane
     s.path = path
     s.outline = outline
+    s.visual_doc = next_visual
     s.editor_generation = next_generation
     let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: s.selection_anchor, caret: s.selection_caret }, 0.0)
     match s.book.session(s.pane) {
@@ -257,6 +292,83 @@ priv fn shell_reload_editor(mut s: ShellState, next_generation: u64) -> bool {
     }
     s.dirty = sitecrafter.app.TabSession.tab_is_dirty(s.session, s.active_id) ?? false
     true
+}
+
+priv fn shell_toggle_mode(mut s: ShellState, mut cmds: ui.Cmds<Msg>) {
+    let lang = sitecrafter.editor.language_for_path(s.path)
+    if !sitecrafter.editor.supports_visual_mode(lang) {
+        s.mode = .Source
+        s.editor_note = "Visual mode is available for Markdown files only."
+        return
+    }
+    s.dragging = false
+    s.composition_text = ""
+    s.composition_caret = 0u64
+    if s.mode == .Visual {
+        s.mode = .Source
+        cmds.focus(shell_editor_field_key())
+        s.editor_note = "Source mode."
+    } else {
+        let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+        s.visual_doc = sitecrafter.editor.parse_visual(text_opt ?? "")
+        s.mode = .Visual
+        s.editor_note = "Visual mode. Click a block to edit its source."
+    }
+}
+
+priv fn shell_activate_block(mut s: ShellState, index: u64, mut cmds: ui.Cmds<Msg>) {
+    if index >= s.visual_doc.blocks.len() {
+        s.editor_note = "Block is no longer available."
+        return
+    }
+    let span = s.visual_doc.blocks[index].span
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    let offset = if span.start > text.len() { text.len() } else { span.start }
+    s.selection_anchor = offset
+    s.selection_caret = offset
+    s.mode = .Source
+    s.dragging = false
+    s.composition_text = ""
+    s.composition_caret = 0u64
+    if shell_reload_editor(mut s, s.editor_generation + 1u64) {
+        cmds.focus(shell_editor_field_key())
+        s.editor_note = "Editing block in Source mode."
+    } else {
+        s.mode = .Visual
+        s.editor_note = "Could not open block in Source mode."
+    }
+}
+
+priv fn shell_toggle_visual_task(mut s: ShellState, index: u64, mut cmds: ui.Cmds<Msg>) {
+    if index >= s.visual_doc.blocks.len() {
+        s.editor_note = "Task is no longer available."
+        return
+    }
+    let block = s.visual_doc.blocks[index]
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    let edit_opt = sitecrafter.editor.visual_toggle_task(text, block)
+    match edit_opt {
+        Option.Some(edit) => {
+            let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+            let offset = if block.span.start > text.len() { text.len() } else { block.span.start }
+            s.selection_anchor = offset
+            s.selection_caret = offset
+            match sitecrafter.app.TabSession.apply_edits(mut s.session, s.active_id, revision, [edit]) {
+                .Applied { .. } => {
+                    if shell_reload_editor(mut s, s.editor_generation + 1u64) {
+                        s.editor_note = "Task toggled in source; Save writes the file and triggers preview."
+                    } else {
+                        s.editor_note = "Task toggled, but Visual mode could not refresh."
+                    }
+                },
+                .Rejected(_) => s.editor_note = "Task toggle was rejected because the document changed.",
+                .MissingTab => s.editor_note = "No active source tab.",
+            }
+        },
+        Option.None => s.editor_note = "Could not locate the task checkbox in source.",
+    }
 }
 
 priv fn shell_apply_command(mut s: ShellState, command: sitecrafter.editor.EditorCommand) {
@@ -558,6 +670,7 @@ pub fn main() -> u8 {
             },
         }
         let initial_text = sitecrafter.app.TabSession.tab_text(session, active_id) ?? ""
+        let initial_visual = sitecrafter.editor.parse_visual(initial_text)
         let file_path = sitecrafter.app.TabSession.tab_path(session, active_id) ?? initial_file
         let outline = sitecrafter.editor.outline_for(initial_text, sitecrafter.editor.language_for_path(file_path))
         let book_opt = ui.SharedDocument.new(ui.key("editor_book_0"), initial_text, ui.doc.HistoryLimit {}, 1u64)
@@ -571,6 +684,8 @@ pub fn main() -> u8 {
             Option.None => return 2u8,
         }
         let initial_dirty = sitecrafter.app.TabSession.tab_is_dirty(session, active_id) ?? false
+        let initial_language = sitecrafter.editor.language_for_path(file_path)
+        let initial_mode = if sitecrafter.editor.supports_visual_mode(initial_language) { EditorMode.Visual } else { EditorMode.Source }
 
         let runtime_opt = sitecrafter.app.PreviewRuntime.start(sitecrafter.app.PreviewRuntimeConfig {
             project_root: project_root.clone(),
@@ -600,7 +715,9 @@ pub fn main() -> u8 {
             path: file_path,
             outline,
             dirty: initial_dirty,
-            editor_note: "Host-side projection active: typing and toolbar edits update the session; Save writes the file.",
+            mode: initial_mode,
+            visual_doc: initial_visual,
+            editor_note: if initial_mode == .Visual { "Visual mode. Click a block to edit its source; Save writes the file." } else { "Host-side projection active: typing and toolbar edits update the session; Save writes the file." },
             editor_generation: 0u64,
             selection_anchor: 0u64,
             selection_caret: 0u64,
@@ -645,6 +762,9 @@ pub fn main() -> u8 {
                         shell_refresh_view(mut s, runtime)
                     }
                     .Quit => cmds.quit(),
+                    .ToggleMode => shell_toggle_mode(mut s, mut cmds),
+                    .ActivateBlock { index } => shell_activate_block(mut s, index, mut cmds),
+                    .ToggleTask { index } => shell_toggle_visual_task(mut s, index, mut cmds),
                     .Command(command) => shell_apply_command(mut s, command),
                     .Save => shell_save_active(mut s),
                     .Text { text } => {

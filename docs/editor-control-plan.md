@@ -276,13 +276,21 @@ Known platform constraints: Blood `windows-arm64` is experimental/cross-compile 
 - **Verification:** `blood check` passes, `blood lint` reports 0 findings, `blood test` passes 140 tests, and the Windows ARM64 spike and desktop shell builds succeed; Windows ARM64 desktop smoke tests passed against both the fake executable and the real Bouze build.
 - **Next gate:** M3 Markdown Visual (block-first) and the MVP-0 vertical slice (project/runtime selection, production build/export); rich-surface IME/selection/accessibility remains an M4 gate.
 
+### 8.4 M3 progress log (2026-12-28)
+
+- **Block Visual model:** Added `packages/editor/visual.blood` with source-spanned Visual blocks for YAML/TOML front matter, headings, paragraphs, list items, GFM tasks, quotes, GitHub alert callouts, known Bouze containers, typed code fences with info strings, tables, rules, and protected source cards for Liquid/HTML/Bouze syntax. Blocks are sorted into a non-overlapping source order; `visual_content_text`, `visual_detail_text`, `visual_source_text`, `visual_block_at`, and the exact one-byte `visual_toggle_task` edit are covered by tests including CRLF preservation and container/alert handling.
+- **Block Visual view:** Added `packages/editor.ui/visual_view.blood` rendering block cards with heading hierarchy, list/task controls, callout/container/source cards, and clickable block activation. Dedicated task buttons emit `VisualMsg.ToggleTask`, block activation emits `VisualMsg.ActivateBlock`, and Save is exposed through `VisualMsg.Save`. Headless scene tests cover rendering and pointer routing for block activation, task toggling, and the Save key binding.
+- **Desktop shell integration:** Markdown files open in Visual mode by default with a Source/Visual toggle in the shell header; non-Markdown files remain Source-only. Activating a block switches to Source mode with the caret placed at the block's canonical source start. Task checkboxes toggle the source marker through the session's revision-checked edit path and mark the tab dirty; the header Save action saves the exact source change, while the Visual Save key binding is covered by the headless key-routing test. Windows ARM64 smoke against real Bouze verified the Visual view rendered front matter, heading, and task blocks, toggling the first task persisted `- [x]`, activating the heading opened Source at `# Visual Mode`, and returning to Visual after save showed the updated block with preview generation 2.
+- **Still open for M3:** richer block display (inline marker stripping/rendering, nested containers and tables), dedicated table cell controls, inline editing inside blocks beyond source activation, and broader Visual-mode typing/task coverage. Inline rich Visual mode remains gated for M4.
+- **Verification:** `blood check` passes, `blood lint` reports 0 findings, `blood test` passes 147 tests, and the Windows ARM64 desktop and spike builds succeed.
+
 
 ## 9. Milestones
 
 - **M0 — Platform + TextSurface spike.** Minimal Blood `pkg/ui` app on Windows ARM64; `v.editor`/SharedDocument, DirectWrite, IME, `RichLayout`/`paint_text`, and headless lexer smoke test. Go/no-go for rich UI architecture.
 - **M1 — Editor core (complete).** Pure Blood model, `pkg/md` + Bouze extension parser, language registry, HTML/CSS/Liquid/XML lexers, edit operations, line-state highlighting, source-span tests.
 - **M2 — Source control (complete).** `v.editor` baseline, language-aware toolbar/commands, find/replace, fold/outline data, host save/reload, Bouze preview integration.
-- **M3 — Markdown Visual, block-first.** Block rendering, protected source cards, tables/tasks/code blocks, Source↔Visual mapping.
+- **M3 — Markdown Visual, block-first (in progress).** Block rendering, protected source cards, tables/tasks/code blocks, Source↔Visual mapping.
 - **M4 — Rich Source and inline Visual.** `TextSurface` highlighted Source for all languages and inline rich Markdown Visual, only if M0 passes IME/accessibility gates.
 - **M5 — Hardening.** Performance, external edits, accessibility, Windows ARM64 smoke tests, documentation.
 

@@ -1,0 +1,141 @@
+namespace sitecrafter.editor.ui
+
+/// Messages emitted by the block-first Markdown Visual view.
+@derive(Copy, Eq)
+pub enum VisualMsg {
+    ActivateBlock { index: u64 }
+    ToggleTask { index: u64 }
+    Save
+}
+
+/// Draw Markdown blocks as non-destructive Visual cards; clicking a block opens its source span.
+pub fn draw_visual<Msg>(
+    text: str,
+    blocks: Vec<sitecrafter.editor.VisualBlock>,
+    wrap: |VisualMsg| -> Msg from { wrap },
+    mut v: ui.View<Msg>,
+) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(8.0) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let title = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) })
+    let card = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 8.0
+        pad: ui.Insets.all(10.0)
+    })
+    let protected_card = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.accent)
+        radius: 8.0
+        pad: ui.Insets.all(10.0)
+    })
+    v.col("visual_root", ui.Box { h: .Fill, w: .Fill, gap: 8.0, style: root }) { mut v =>
+        v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { ctrl: true }, wrap(VisualMsg.Save))
+        v.row("visual_header", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("visual_title", "Visual", title)
+            v.text("visual_hint", "${blocks.len()} block(s) · click a block to edit source", muted)
+        }
+        if blocks.len() == 0u64 {
+            v.text("visual_empty", "This Markdown file has no blocks yet. Switch to Source to start writing.", muted)
+        } else {
+            v.scroll("visual_scroll", ui.Box { h: .Fill, w: .Fill, gap: 8.0 }) { mut v =>
+                for i in 0..blocks.len() {
+                    let block = blocks[i]
+                    let is_source_card = block.kind is .Protected { .. } || block.kind is .Callout { .. } || block.kind is .Container { .. }
+                    let style = if is_source_card { protected_card } else { card }
+                    v.col("visual_block_${i}", ui.Box { h: .Hug, w: .Fill, gap: 4.0, style }) { mut v =>
+                        visual_render_block(text, block, i, wrap, mut v)
+                    }
+                    v.on_click(wrap(VisualMsg.ActivateBlock { index: i }))
+                }
+            }
+        }
+    }
+}
+
+priv fn visual_render_block<Msg>(
+    text: str,
+    block: sitecrafter.editor.VisualBlock,
+    index: u64,
+    wrap: |VisualMsg| -> Msg from { wrap },
+    mut v: ui.View<Msg>,
+) {
+    let t = ui.Theme.dark()
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let label = sitecrafter.editor.visual_block_label(block)
+    let body = sitecrafter.editor.visual_content_text(text, block)
+    let detail = sitecrafter.editor.visual_detail_text(text, block)
+    match block.kind {
+        .FrontMatter { .. } => {
+            v.text("block_label_${index}", label, muted)
+            v.text("block_body_${index}", body, ui.StyleId.none())
+        },
+        .Heading { level } => {
+            let size = visual_heading_size(level)
+            let heading_style = v.style(ui.Style {
+                font: ui.Font.sized(size, ui.FACE_SEMIBOLD)
+                color: .Some(t.text)
+            })
+            v.text("block_body_${index}", body, heading_style)
+        },
+        .Paragraph => {
+            v.text("block_body_${index}", body, ui.StyleId.none())
+        },
+        .ListItem { kind } => {
+            let prefix = match kind {
+                .Bullet => "•"
+                .Ordered { start } => "${start}."
+            }
+            v.row("block_item_${index}", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.text("block_marker_${index}", prefix, muted)
+                v.text("block_body_${index}", body, ui.StyleId.none())
+            }
+        },
+        .Task { state, .. } => {
+            let mark = if state == .Checked { "[x]" } else { "[ ]" }
+            v.row("block_task_${index}", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.button_box("block_task_toggle_${index}", mark, ui.Sizing.Fixed { pt: 36.0 }, ui.Sizing.Fixed { pt: 26.0 }, ui.StyleId.none(), wrap(VisualMsg.ToggleTask { index }))
+                v.text("block_body_${index}", body, ui.StyleId.none())
+            }
+        },
+        .Quote { .. } => {
+            v.text("block_label_${index}", label, muted)
+            v.text("block_body_${index}", body, ui.StyleId.none())
+        },
+        .Callout { .. } => {
+            v.text("block_label_${index}", label, muted)
+            v.text("block_body_${index}", body.trim(), ui.StyleId.none())
+        },
+        .Container { .. } => {
+            v.text("block_label_${index}", label, muted)
+            if !detail.is_empty() {
+                v.text("block_detail_${index}", detail, ui.StyleId.none())
+            }
+            v.text("block_body_${index}", body.trim(), ui.StyleId.none())
+        },
+        .Code { .. } => {
+            let code_label = if detail.is_empty() { label } else { "${label} · ${detail}" }
+            v.text("block_label_${index}", code_label, muted)
+            v.text("block_body_${index}", body, ui.StyleId.none())
+        },
+        .Table => {
+            v.text("block_label_${index}", label, muted)
+            v.text("block_body_${index}", body, ui.StyleId.none())
+        },
+        .Rule => {
+            v.text("block_body_${index}", "────────", muted)
+        },
+        .Protected { .. } => {
+            v.text("block_label_${index}", label, muted)
+            v.text("block_body_${index}", body, ui.StyleId.none())
+        },
+    }
+}
+
+priv fn visual_heading_size(level: u64) -> f32 {
+    if level <= 1u64 { 22.0 } else if level == 2u64 { 19.0 } else if level == 3u64 { 17.0 } else { 15.0 }
+}

@@ -1,0 +1,363 @@
+namespace sitecrafter.editor
+
+/// Block-level Visual mode elements derived from the source Markdown model.
+@derive(Copy, Eq, Show)
+pub enum VisualBlockKind {
+    FrontMatter { kind: FrontMatterKind }
+    Heading { level: u64 }
+    Paragraph
+    ListItem { kind: MdListKind }
+    Task { kind: MdListKind, state: MdTaskState }
+    Quote { depth: u64 }
+    Callout { kind: AlertKind }
+    Container { kind: ContainerKind }
+    Code { role: FenceRole }
+    Table
+    Rule
+    Protected { kind: ProtectedKind }
+}
+
+/// One Visual-mode block with exact source spans.
+/// span is the canonical editable region, content_span is the displayed body,
+/// detail_span holds fence info/title/marker text, and marker_span holds a list item marker.
+@derive(Copy, Eq, Show)
+pub struct VisualBlock {
+    pub kind: VisualBlockKind
+    pub span: Span
+    pub content_span: Span
+    pub detail_span: Span
+    pub marker_span: Span
+}
+
+/// Block-first Visual model for a Markdown document.
+pub struct VisualDocument {
+    pub source_len: u64
+    pub blocks: Vec<VisualBlock>
+}
+
+@derive(Copy)
+priv struct VisualItemContext {
+    kind: MdListKind
+    task: MdTaskState
+    marker_span: Span
+    has_block: bool
+}
+
+/// Parse Markdown into non-overlapping Visual blocks with source spans.
+pub fn parse_visual(text: str) -> VisualDocument {
+    let md = parse_markdown(text)
+    let empty = Span.new(0u64, 0u64)
+    let blocks: Vec<VisualBlock> = []
+    if md.front_matter is .Some(fm) {
+        blocks.push(VisualBlock {
+            kind: .FrontMatter { kind: fm.kind }
+            span: fm.span
+            content_span: fm.content
+            detail_span: fm.span
+            marker_span: empty
+        })
+    }
+    let specials = vis_collect_special(md)
+    for i in 0..specials.len() { blocks.push(specials[i]) }
+
+    let items: Vec<VisualItemContext> = []
+    let quote_depth = 0u64
+    for i in 0..md.blocks.len() {
+        let block = md.blocks[i].clone()
+        match block.kind {
+            .Quote { count } => {
+                quote_depth += count
+                continue
+            },
+            .EndQuote { count } => {
+                quote_depth = if quote_depth > count { quote_depth - count } else { 0u64 }
+                continue
+            },
+            .Item { kind, task } => {
+                items.push(VisualItemContext { kind, task, marker_span: block.span, has_block: false })
+                continue
+            },
+            .EndItem => {
+                if items.len() > 0u64 { let _ = items.pop() ?? VisualItemContext { kind: .Bullet, task: .None, marker_span: empty, has_block: false } }
+                continue
+            },
+            .ListEnd { .. } => {
+                if items.len() > 0u64 { let _ = items.pop() ?? VisualItemContext { kind: .Bullet, task: .None, marker_span: empty, has_block: false } }
+                continue
+            },
+            _ => (),
+        }
+        let leaf = block.kind is .Heading { .. } || block.kind is .Paragraph { .. }
+            || block.kind is .Rule || block.kind is .Code { .. }
+            || block.kind is .Html || block.kind is .Table
+        if !leaf { continue }
+        if vis_in_special(specials, block.span) { continue }
+
+        let kind: VisualBlockKind = .Paragraph
+        let span = block.span
+        let content_span = block.text_span
+        let detail_span = block.info_span
+        let marker_span = empty
+        match block.kind {
+            .Heading { level } => { kind = .Heading { level } },
+            .Rule => {
+                kind = .Rule
+            },
+            .Code { role } => {
+                kind = .Code { role }
+            },
+            .Table => {
+                kind = .Table
+            },
+            .Html => {
+                kind = .Protected { kind: .Html }
+                content_span = block.span
+            },
+            .Paragraph { .. } => {
+                if items.len() > 0u64 {
+                    let index = items.len() - 1u64
+                    let context = items[index]
+                    let task_kind: VisualBlockKind = if context.task == .None { .ListItem { kind: context.kind } } else { .Task { kind: context.kind, state: context.task } }
+                    kind = task_kind
+                    marker_span = context.marker_span
+                    if !context.has_block {
+                        span = Span.new(if context.marker_span.start < block.span.start { context.marker_span.start } else { block.span.start }, block.span.end)
+                        items[index].has_block = true
+                    }
+                } else if quote_depth > 0u64 {
+                    kind = .Quote { depth: quote_depth }
+                }
+            },
+            _ => (),
+        }
+        let protected_opt = vis_protected_kind(md.protected, block.span)
+        if protected_opt is .Some(protected) {
+            if !(kind is .Protected { .. }) && !(kind is .Code { .. }) {
+                kind = .Protected { kind: protected }
+                content_span = span
+            }
+        }
+        blocks.push(VisualBlock { kind, span, content_span, detail_span, marker_span })
+    }
+
+    for i in 0..md.protected.len() {
+        let range = md.protected[i]
+        if range.kind == .CodeFence { continue }
+        if vis_any_overlaps(blocks, range.span) || vis_any_overlaps(specials, range.span) { continue }
+        blocks.push(VisualBlock {
+            kind: .Protected { kind: range.kind }
+            span: range.span
+            content_span: range.span
+            detail_span: empty
+            marker_span: empty
+        })
+    }
+
+    let oi = 1u64
+    while oi < blocks.len() {
+        let current = blocks[oi]
+        let j = oi
+        while j > 0u64 && vis_before(current, blocks[j - 1u64]) {
+            blocks[j] = blocks[j - 1u64]
+            j -= 1u64
+        }
+        blocks[j] = current
+        oi += 1u64
+    }
+    VisualDocument { source_len: text.len(), blocks }
+}
+
+/// Displayable body text for a block. Protected/callout/container/front-matter blocks return source verbatim;
+/// other blocks trim surrounding blank lines and strip a leading task checkbox when present.
+pub fn visual_content_text(text: str, block: VisualBlock) -> str {
+    let content = slice_text(text, block.content_span) ?? ""
+    match block.kind {
+        .FrontMatter { .. } | .Protected { .. } | .Callout { .. } | .Container { .. } | .Quote { .. } => content,
+        .Task { .. } => {
+            let trimmed = content.trim()
+            if trimmed.starts_with("[ ]") || trimmed.starts_with("[x]") || trimmed.starts_with("[X]") {
+                return trimmed[3u64..].trim()
+            }
+            trimmed
+        },
+        _ => content.trim(),
+    }
+}
+
+pub fn visual_source_text(text: str, block: VisualBlock) -> str {
+    slice_text(text, block.span) ?? ""
+}
+
+pub fn visual_detail_text(text: str, block: VisualBlock) -> str {
+    slice_text(text, block.detail_span) ?? ""
+}
+
+pub fn visual_block_label(block: VisualBlock) -> str {
+    match block.kind {
+        .FrontMatter { kind } => if kind == .Yaml { "Front matter · YAML" } else { "Front matter · TOML" },
+        .Heading { level } => "Heading ${level}",
+        .Paragraph => "Paragraph",
+        .ListItem { kind } => if kind is .Ordered { .. } { "Ordered list item" } else { "List item" },
+        .Task { .. } => "Task",
+        .Quote { .. } => "Quote",
+        .Callout { kind } => "Callout · ${vis_alert_label(kind)}",
+        .Container { kind } => "Container · ${vis_container_label(kind)}",
+        .Code { role } => if role == .Code { "Code" } else { "Code · ${vis_role_label(role)}" },
+        .Table => "Table",
+        .Rule => "Divider",
+        .Protected { kind } => "Protected source · ${vis_protected_label(kind)}",
+    }
+}
+
+/// Toggle a GFM task marker inside the block, returning a single-character source edit.
+pub fn visual_toggle_task(text: str, block: VisualBlock) -> Option<Edit> {
+    match block.kind {
+        .Task { .. } => {
+            let search_start = if block.marker_span.start < block.span.start { block.marker_span.start } else { block.span.start }
+            let search_end = if block.marker_span.end > block.span.end { block.marker_span.end } else { block.span.end }
+            if search_end > text.len() { return Option.None }
+            let i = search_start
+            while i + 2u64 < search_end {
+                if text.byte(i) == 91u8 && text.byte(i + 2u64) == 93u8 {
+                    let mark = text.byte(i + 1u64)
+                    if mark == 32u8 {
+                        return .Some(Edit.replace(Span.new(i + 1u64, i + 2u64), "x"))
+                    }
+                    if mark == 120u8 || mark == 88u8 {
+                        return .Some(Edit.replace(Span.new(i + 1u64, i + 2u64), " "))
+                    }
+                }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+/// Index of the first block whose source span contains offset.
+pub fn visual_block_at(doc: VisualDocument, offset: u64) -> Option<u64> {
+    for i in 0..doc.blocks.len() {
+        if doc.blocks[i].span.contains(offset) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn vis_collect_special(md: MarkdownDocument) -> Vec<VisualBlock> {
+    let empty = Span.new(0u64, 0u64)
+    let candidates: Vec<VisualBlock> = []
+    for i in 0..md.extensions.alerts.len() {
+        let alert = md.extensions.alerts[i]
+        candidates.push(VisualBlock {
+            kind: .Callout { kind: alert.kind }
+            span: alert.span
+            content_span: Span.new(alert.marker_span.end, alert.span.end)
+            detail_span: alert.marker_span
+            marker_span: empty
+        })
+    }
+    for i in 0..md.extensions.containers.len() {
+        let container = md.extensions.containers[i]
+        if container.kind == .Unknown || !container.closed { continue }
+        candidates.push(VisualBlock {
+            kind: .Container { kind: container.kind }
+            span: container.span
+            content_span: container.span
+            detail_span: container.title_span
+            marker_span: empty
+        })
+    }
+    let oi = 1u64
+    while oi < candidates.len() {
+        let current = candidates[oi]
+        let j = oi
+        while j > 0u64 && vis_before(current, candidates[j - 1u64]) {
+            candidates[j] = candidates[j - 1u64]
+            j -= 1u64
+        }
+        candidates[j] = current
+        oi += 1u64
+    }
+    let out: Vec<VisualBlock> = []
+    for i in 0..candidates.len() {
+        let candidate = candidates[i]
+        let contained = false
+        for j in 0..out.len() {
+            if candidate.span.start >= out[j].span.start && candidate.span.end <= out[j].span.end {
+                contained = true
+            }
+        }
+        if !contained { out.push(candidate) }
+    }
+    out
+}
+
+priv fn vis_before(a: VisualBlock, b: VisualBlock) -> bool {
+    if a.span.start != b.span.start { a.span.start < b.span.start } else { a.span.end > b.span.end }
+}
+
+priv fn vis_in_special(specials: Vec<VisualBlock>, span: Span) -> bool {
+    for i in 0..specials.len() {
+        if span.start >= specials[i].span.start && span.end <= specials[i].span.end { return true }
+    }
+    false
+}
+
+priv fn vis_any_overlaps(blocks: Vec<VisualBlock>, span: Span) -> bool {
+    for i in 0..blocks.len() {
+        if span.start < blocks[i].span.end && span.end > blocks[i].span.start { return true }
+    }
+    false
+}
+
+priv fn vis_protected_kind(ranges: Vec<ProtectedRange>, span: Span) -> Option<ProtectedKind> {
+    for i in 0..ranges.len() {
+        let range = ranges[i]
+        if range.kind == .CodeFence { continue }
+        if span.start < range.span.end && span.end > range.span.start { return .Some(range.kind) }
+    }
+    .None
+}
+
+priv fn vis_alert_label(kind: AlertKind) -> str {
+    match kind {
+        .Note => "Note"
+        .Tip => "Tip"
+        .Important => "Important"
+        .Warning => "Warning"
+        .Caution => "Caution"
+    }
+}
+
+priv fn vis_container_label(kind: ContainerKind) -> str {
+    match kind {
+        .Note => "Note"
+        .Tip => "Tip"
+        .Caution => "Caution"
+        .Danger => "Danger"
+        .Tabs => "Tabs"
+        .Tab => "Tab"
+        .Unknown => "Unknown"
+    }
+}
+
+priv fn vis_role_label(role: FenceRole) -> str {
+    match role {
+        .Code => "Code"
+        .Mermaid => "Mermaid"
+        .Graphviz => "Graphviz"
+        .Chart => "Chart"
+        .Math => "Math"
+    }
+}
+
+priv fn vis_protected_label(kind: ProtectedKind) -> str {
+    match kind {
+        .LiquidOutput => "Liquid output"
+        .LiquidTag => "Liquid tag"
+        .LiquidRaw => "Liquid raw"
+        .Html => "HTML"
+        .CodeFence => "Code fence"
+        .BouzeSyntax => "Bouze syntax"
+    }
+}

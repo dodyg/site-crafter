@@ -1,0 +1,114 @@
+namespace sitecrafter.editor
+
+priv fn vis_has_kind(blocks: Vec<VisualBlock>, want: VisualBlockKind) -> bool {
+    for i in 0..blocks.len() {
+        if blocks[i].kind == want { return true }
+    }
+    false
+}
+
+priv fn vis_first_kind(blocks: Vec<VisualBlock>, want: VisualBlockKind) -> Option<VisualBlock> {
+    for i in 0..blocks.len() {
+        if blocks[i].kind == want { return .Some(blocks[i]) }
+    }
+    .None
+}
+
+test "visual model maps front matter headings tasks code tables protected source and rules" {
+    let text = "---\ntitle: X\n---\n# Heading\n\nHello {{ name }}.\n\n- [x] Done\n- [ ] Todo\n\n```rust\nfn x() {}\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\n<div>raw</div>\n\n---\n"
+    let doc = parse_visual(text)
+    assert doc.source_len == text.len()
+    assert doc.blocks.len() >= 9u64
+    let fm = vis_first_kind(doc.blocks, .FrontMatter { kind: .Yaml })
+    assert fm is .Some
+    if fm is .Some(block) {
+        assert visual_source_text(text, block).starts_with("---\ntitle: X")
+        assert visual_content_text(text, block).contains("title: X")
+    }
+    let heading = vis_first_kind(doc.blocks, .Heading { level: 1u64 })
+    assert heading is .Some
+    if heading is .Some(block) {
+        assert visual_content_text(text, block) == "Heading"
+        assert visual_source_text(text, block) == "# Heading"
+    }
+    let protected = vis_first_kind(doc.blocks, .Protected { kind: .LiquidOutput })
+    assert protected is .Some
+    if protected is .Some(block) {
+        assert visual_content_text(text, block).contains("Hello {{ name }}.")
+    }
+    assert vis_has_kind(doc.blocks, .Task { kind: .Bullet, state: .Checked })
+    assert vis_has_kind(doc.blocks, .Task { kind: .Bullet, state: .Unchecked })
+    let code = vis_first_kind(doc.blocks, .Code { role: .Code })
+    assert code is .Some
+    if code is .Some(block) {
+        assert visual_detail_text(text, block) == "rust"
+        assert visual_content_text(text, block) == "fn x() {}"
+    }
+    assert vis_has_kind(doc.blocks, .Table)
+    assert vis_has_kind(doc.blocks, .Rule)
+    assert vis_has_kind(doc.blocks, .Protected { kind: .Html })
+}
+
+test "visual task toggle edits only one checkbox byte and preserves everything else" {
+    let text = "- [x] Done\r\n- [ ] Todo\r\n"
+    let doc = parse_visual(text)
+    let checked = vis_first_kind(doc.blocks, .Task { kind: .Bullet, state: .Checked })
+    let unchecked = vis_first_kind(doc.blocks, .Task { kind: .Bullet, state: .Unchecked })
+    assert checked is .Some && unchecked is .Some
+    if checked is .Some(block) {
+        let edit_opt = visual_toggle_task(text, block)
+        assert edit_opt is .Some
+        if edit_opt is .Some(edit) {
+            assert text[edit.span.start..edit.span.end] == "x"
+            assert edit.text == " "
+            let updated = apply_edits(text, [edit]) ?? ""
+            assert updated == "- [ ] Done\r\n- [ ] Todo\r\n"
+        }
+    }
+    if unchecked is .Some(block) {
+        let edit_opt = visual_toggle_task(text, block)
+        assert edit_opt is .Some
+        if edit_opt is .Some(edit) {
+            assert text[edit.span.start..edit.span.end] == " "
+            assert edit.text == "x"
+            let updated = apply_edits(text, [edit]) ?? ""
+            assert updated == "- [x] Done\r\n- [x] Todo\r\n"
+        }
+    }
+}
+
+test "visual model renders alerts containers and generic quotes as blocks" {
+    let text = "> [!NOTE]\n> Alert body\n\n:::note[Title]\nContainer body\n:::\n\n> Plain quote\n"
+    let doc = parse_visual(text)
+    let callout = vis_first_kind(doc.blocks, .Callout { kind: .Note })
+    assert callout is .Some
+    if callout is .Some(block) {
+        assert visual_detail_text(text, block) == "[!NOTE]"
+        assert visual_content_text(text, block).contains("Alert body")
+        assert visual_source_text(text, block).contains("> [!NOTE]")
+    }
+    let container = vis_first_kind(doc.blocks, .Container { kind: .Note })
+    assert container is .Some
+    if container is .Some(block) {
+        assert visual_detail_text(text, block) == "Title"
+        assert visual_source_text(text, block).contains(":::note[Title]")
+    }
+    assert vis_has_kind(doc.blocks, .Quote { depth: 1u64 })
+}
+
+test "visual blocks are ordered non-overlapping and map offsets back to source" {
+    let text = "# One\n\nTwo\n\n```\ncode\n```\n"
+    let doc = parse_visual(text)
+    assert doc.blocks.len() == 3u64
+    for i in 0..doc.blocks.len() {
+        let block = doc.blocks[i]
+        assert block.span.start < block.span.end
+        assert block.span.end <= text.len()
+        if i > 0u64 {
+            assert doc.blocks[i - 1u64].span.end <= block.span.start
+        }
+        let found = visual_block_at(doc, block.span.start)
+        assert found is .Some(_)
+    }
+    assert visual_block_at(doc, doc.blocks[2u64].span.end - 1u64) is .Some(2u64)
+}
