@@ -1,0 +1,302 @@
+namespace sitecrafter.editor.ui
+
+priv struct ContentBrowserTestApp {
+    state: ContentBrowserState
+    last_path: str = ""
+    last_kind: Option<sitecrafter.editor.ContentPathKind> = .None
+    last_dir: bool = false
+    selections: u64 = 0u64
+    refresh_requests: u64 = 0u64
+}
+
+priv fn content_browser_test_entries() -> Vec<sitecrafter.editor.ContentEntry> {
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        sitecrafter.editor.ContentFileInput.new("bouze.yml", "site:\n  title: Test\n"),
+        sitecrafter.editor.ContentFileInput.new("_includes/base.html", "<html></html>\n"),
+        sitecrafter.editor.ContentFileInput.new("_data/site.yml", "title: Site\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/index.md", "---\ntitle: Home\n---\nBody\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/blog/post.md", "---\ntitle: Draft Post\ndraft: true\n---\nBody\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/blog/future.md", "---\ntitle: Future Post\ndate: 2027-01-01\n---\nBody\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/blog/both.md", "---\ntitle: Both Post\ndraft: true\ndate: 2027-01-01\n---\nBody\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/blog/plain.md", "# Plain\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/blog/blog.yml", "layout: post.html\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/assets/site.css", "body {}\n"),
+        sitecrafter.editor.ContentFileInput.new("README.md", "# readme\n"),
+    ]
+    let tree = sitecrafter.editor.content_tree_build("D:/site", files, "2026-12-28")
+    tree.entries
+}
+
+priv fn content_browser_test_state() -> ContentBrowserState {
+    ContentBrowserState { entries: content_browser_test_entries() }
+}
+
+priv fn content_browser_test_index(state: ContentBrowserState, path: str) -> u64 {
+    let i = 0u64
+    while i < state.entries.len() {
+        if state.entries[i].path == path { return i }
+        i += 1u64
+    }
+    assert false
+    0u64
+}
+
+priv fn content_browser_test_draw(app: ContentBrowserTestApp, mut v: ui.View<ContentBrowserMsg>) {
+    draw_content_browser(app.state, mut v)
+}
+
+priv fn content_browser_test_on(
+    mut app: ContentBrowserTestApp,
+    move msg: ContentBrowserMsg,
+    move cmds: ui.Cmds<ContentBrowserMsg>,
+) -> ui.Cmds<ContentBrowserMsg> {
+    let needs_refresh = content_browser_update(mut app.state, msg.clone())
+    match move msg {
+        ContentBrowserMsg.Select { path, kind, is_dir } => {
+            app.last_path = path
+            app.last_kind = .Some(kind)
+            app.last_dir = is_dir
+            app.selections += 1u64
+        }
+        ContentBrowserMsg.Refresh => {
+            if needs_refresh { app.refresh_requests += 1u64 }
+        }
+    }
+    cmds
+}
+
+priv fn content_browser_test_click(mut w: ui.Scene<ContentBrowserMsg>, mut app: ContentBrowserTestApp, id: ui.Id) {
+    let .Some(r) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    w.input_with(mut app, .Move { x, y }, content_browser_test_draw, content_browser_test_on)
+    w.input_with(mut app, .Down { x, y }, content_browser_test_draw, content_browser_test_on)
+    w.input_with(mut app, .Up { x, y }, content_browser_test_draw, content_browser_test_on)
+}
+
+test "content browser maps groups titles markers and selection helpers" {
+    let state = content_browser_test_state()
+    assert content_browser_group_for(.Section) == .Sections
+    assert content_browser_group_for(.Page) == .Pages
+    assert content_browser_group_for(.Asset) == .Assets
+    assert content_browser_group_for(.FolderData) == .FolderData
+    assert content_browser_group_for(.SiteData) == .Data
+    assert content_browser_group_for(.IncludeLayout) == .Includes
+    assert content_browser_group_for(.ConfigWorkflow) == .Config
+    assert content_browser_group_for(.Other) == .Other
+    assert content_browser_group_label(.Sections) == "Sections"
+    assert content_browser_group_label(.Pages) == "Pages"
+    assert content_browser_group_label(.FolderData) == "Folder data"
+    assert content_browser_group_label(.Data) == "Site data"
+    assert content_browser_group_key(.Pages) == "group_pages"
+    assert content_browser_group_key(.Config) == "group_config"
+    assert CONTENT_BROWSER_GROUP_ORDER[0u64] == .Sections
+    assert CONTENT_BROWSER_GROUP_ORDER[1u64] == .Pages
+    assert CONTENT_BROWSER_GROUP_ORDER[6u64] == .Config
+
+    let post = content_browser_test_index(state, "_content/blog/post.md")
+    assert content_browser_entry_title(state.entries[post]) == "Draft Post"
+    assert content_browser_entry_subtitle(state.entries[post]) == "_content/blog/post.md -> /blog/post/"
+    assert content_browser_markers(state.entries[post].status) == (true, false)
+
+    let future = content_browser_test_index(state, "_content/blog/future.md")
+    assert content_browser_markers(state.entries[future].status) == (false, true)
+    let both = content_browser_test_index(state, "_content/blog/both.md")
+    assert content_browser_markers(state.entries[both].status) == (true, true)
+    let home = content_browser_test_index(state, "_content/index.md")
+    assert content_browser_markers(state.entries[home].status) == (false, false)
+
+    let section = content_browser_test_index(state, "_content/blog")
+    assert content_browser_entry_title(state.entries[section]) == "blog"
+    assert content_browser_entry_subtitle(state.entries[section]) == "_content/blog"
+    let config = content_browser_test_index(state, "bouze.yml")
+    assert content_browser_entry_title(state.entries[config]) == "bouze.yml"
+    assert content_browser_entry_subtitle(state.entries[config]) == ""
+
+    let blank_meta = sitecrafter.editor.content_parse_metadata("", "2026-12-28")
+    let blank = sitecrafter.editor.ContentEntry {
+        path: "_content/blank.md"
+        name: "blank.md"
+        kind: .Page
+        is_dir: false
+        parent: .Some("_content")
+        title: ""
+        metadata: blank_meta
+        metadata_known: false
+        url: .Some("/blank/")
+        status: .Some(.Published)
+    }
+    assert content_browser_entry_title(blank) == "_content/blank.md"
+    assert content_browser_entry_subtitle(blank) == "/blank/"
+
+    let reversed: Vec<sitecrafter.editor.ContentEntry> = []
+    let n = state.entries.len()
+    let ri = 0u64
+    while ri < n {
+        reversed.push(state.entries[n - 1u64 - ri].clone())
+        ri += 1u64
+    }
+    let forward = content_browser_indices_for_group(state.entries, .Pages)
+    let backward = content_browser_indices_for_group(reversed, .Pages)
+    assert forward.len() == backward.len()
+    let pi = 0u64
+    while pi < forward.len() {
+        assert state.entries[forward[pi]].path == reversed[backward[pi]].path
+        pi += 1u64
+    }
+
+    let selected_state = ContentBrowserState {
+        entries: state.entries.clone()
+        selected: .Some("_content/index.md")
+    }
+    assert content_browser_is_selected(selected_state, "_content/index.md")
+    assert !content_browser_is_selected(selected_state, "bouze.yml")
+    let updated = ContentBrowserState { entries: state.entries.clone() }
+    assert !content_browser_update(mut updated, ContentBrowserMsg.Select {
+        path: "_content/blog/post.md"
+        kind: .Page
+        is_dir: false
+    })
+    assert updated.selected == .Some("_content/blog/post.md")
+    assert content_browser_update(mut updated, ContentBrowserMsg.Refresh)
+    assert updated.selected == .Some("_content/blog/post.md")
+}
+
+test "content browser renders sections pages assets data includes config headlessly" {
+    let app = ContentBrowserTestApp { state: content_browser_test_state() }
+    let w = ui.Scene.open<ContentBrowserMsg>(512u64, 420.0, 1200.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, content_browser_test_draw)
+
+    assert w.rect_of(ui.key("content_browser")) is .Some
+    assert w.rect_of(ui.key("content_browser").child("header")) is .Some
+    assert w.rect_of(ui.key("content_browser").child("header").child("refresh")) is .Some
+    assert w.rect_of(ui.key("content_browser").child("groups")) is .Some
+    assert w.rect_of(ui.key("content_browser").child("empty")) is .None
+
+    assert w.rect_of(content_browser_group_id(.Sections)) is .Some
+    assert w.rect_of(content_browser_group_id(.Pages)) is .Some
+    assert w.rect_of(content_browser_group_id(.Assets)) is .Some
+    assert w.rect_of(content_browser_group_id(.FolderData)) is .Some
+    assert w.rect_of(content_browser_group_id(.Data)) is .Some
+    assert w.rect_of(content_browser_group_id(.Includes)) is .Some
+    assert w.rect_of(content_browser_group_id(.Config)) is .Some
+    assert w.rect_of(content_browser_group_id(.Other)) is .Some
+
+    let post_id = match content_browser_entry_id(app.state, "_content/blog/post.md") {
+        .Some(id) => id,
+        .None => { assert false; return }
+    }
+    assert w.rect_of(post_id) is .Some
+    let section_id = match content_browser_entry_id(app.state, "_content/blog") {
+        .Some(id) => id,
+        .None => { assert false; return }
+    }
+    assert w.rect_of(section_id) is .Some
+    let data_id = match content_browser_entry_id(app.state, "_data/site.yml") {
+        .Some(id) => id,
+        .None => { assert false; return }
+    }
+    assert w.rect_of(data_id) is .Some
+    let config_id = match content_browser_entry_id(app.state, "bouze.yml") {
+        .Some(id) => id,
+        .None => { assert false; return }
+    }
+    assert w.rect_of(config_id) is .Some
+    assert content_browser_entry_id(app.state, "missing.md") is .None
+}
+
+test "content browser renders visible draft and future markers" {
+    let app = ContentBrowserTestApp { state: content_browser_test_state() }
+    let w = ui.Scene.open<ContentBrowserMsg>(512u64, 420.0, 1200.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, content_browser_test_draw)
+
+    let post_id = match content_browser_entry_id(app.state, "_content/blog/post.md") {
+        .Some(id) => id,
+        .None => { assert false; return }
+    }
+    let future_id = match content_browser_entry_id(app.state, "_content/blog/future.md") {
+        .Some(id) => id,
+        .None => { assert false; return }
+    }
+    let both_id = match content_browser_entry_id(app.state, "_content/blog/both.md") {
+        .Some(id) => id,
+        .None => { assert false; return }
+    }
+    let home_id = match content_browser_entry_id(app.state, "_content/index.md") {
+        .Some(id) => id,
+        .None => { assert false; return }
+    }
+
+    assert w.rect_of(post_id.child("headline").child("draft")) is .Some
+    assert w.rect_of(post_id.child("headline").child("future")) is .None
+    assert w.rect_of(future_id.child("headline").child("draft")) is .None
+    assert w.rect_of(future_id.child("headline").child("future")) is .Some
+    assert w.rect_of(both_id.child("headline").child("draft")) is .Some
+    assert w.rect_of(both_id.child("headline").child("future")) is .Some
+    assert w.rect_of(home_id.child("headline").child("draft")) is .None
+    assert w.rect_of(home_id.child("headline").child("future")) is .None
+}
+
+test "content browser renders empty state with refresh available" {
+    let app = ContentBrowserTestApp {
+        state: ContentBrowserState { entries: [] }
+    }
+    let w = ui.Scene.open<ContentBrowserMsg>(128u64, 320.0, 240.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, content_browser_test_draw)
+
+    assert w.rect_of(ui.key("content_browser")) is .Some
+    assert w.rect_of(ui.key("content_browser").child("header").child("refresh")) is .Some
+    assert w.rect_of(ui.key("content_browser").child("empty")) is .Some
+    assert w.rect_of(ui.key("content_browser").child("empty").child("title")) is .Some
+    assert w.rect_of(ui.key("content_browser").child("empty").child("hint")) is .Some
+    assert w.rect_of(ui.key("content_browser").child("groups")) is .None
+}
+
+test "content browser emits select and refresh messages on pointer activation" {
+    let state = content_browser_test_state()
+    let post_id = match content_browser_entry_id(state, "_content/blog/post.md") {
+        .Some(id) => id,
+        .None => { assert false; return }
+    }
+    let section_id = match content_browser_entry_id(state, "_content/blog") {
+        .Some(id) => id,
+        .None => { assert false; return }
+    }
+    let refresh_id = ui.key("content_browser").child("header").child("refresh")
+    let app = ContentBrowserTestApp { state }
+    let w = ui.Scene.open<ContentBrowserMsg>(512u64, 420.0, 1200.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, content_browser_test_draw)
+
+    assert w.rect_of(post_id) is .Some
+    content_browser_test_click(mut w, mut app, post_id)
+    assert app.selections == 1u64
+    assert app.last_path == "_content/blog/post.md"
+    assert app.last_kind == .Some(.Page)
+    assert !app.last_dir
+    assert app.state.selected == .Some("_content/blog/post.md")
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, content_browser_test_draw)
+
+    content_browser_test_click(mut w, mut app, section_id)
+    assert app.selections == 2u64
+    assert app.last_path == "_content/blog"
+    assert app.last_kind == .Some(.Section)
+    assert app.last_dir
+    assert app.state.selected == .Some("_content/blog")
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, content_browser_test_draw)
+
+    content_browser_test_click(mut w, mut app, refresh_id)
+    assert app.refresh_requests == 1u64
+    assert app.selections == 2u64
+    assert app.state.selected == .Some("_content/blog")
+}

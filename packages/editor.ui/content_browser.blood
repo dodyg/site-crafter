@@ -1,0 +1,301 @@
+namespace sitecrafter.editor.ui
+
+/// Deterministic display groups shown by the content browser.
+@derive(Copy, Eq, Show)
+pub enum ContentBrowserGroup {
+    Sections
+    Pages
+    Assets
+    FolderData
+    Data
+    Includes
+    Config
+    Other
+}
+
+/// State supplied by the host to the content browser panel.
+pub struct ContentBrowserState {
+    pub entries: Vec<sitecrafter.editor.ContentEntry>
+    pub selected: Option<str> = .None
+    pub theme: ui.tokens.Theme = .Dark
+}
+
+/// Messages emitted by the content browser.
+@derive(Eq, Show)
+pub enum ContentBrowserMsg {
+    /// Select a rendered entry; hosts can resolve page URL/status from the entry in state.
+    Select { path: str, kind: sitecrafter.editor.ContentPathKind, is_dir: bool }
+    /// Ask the host to rebuild the content tree from the project on disk.
+    Refresh
+}
+
+priv const CONTENT_BROWSER_GROUP_ORDER: [ContentBrowserGroup; 8] = [
+    ContentBrowserGroup.Sections,
+    ContentBrowserGroup.Pages,
+    ContentBrowserGroup.Assets,
+    ContentBrowserGroup.FolderData,
+    ContentBrowserGroup.Data,
+    ContentBrowserGroup.Includes,
+    ContentBrowserGroup.Config,
+    ContentBrowserGroup.Other,
+]
+
+/// Map a content entry kind to its fixed display group.
+pub fn content_browser_group_for(kind: sitecrafter.editor.ContentPathKind) -> ContentBrowserGroup {
+    match kind {
+        .Section => .Sections,
+        .Page => .Pages,
+        .Asset => .Assets,
+        .FolderData => .FolderData,
+        .SiteData => .Data,
+        .IncludeLayout => .Includes,
+        .ConfigWorkflow => .Config,
+        .Other => .Other,
+    }
+}
+
+/// Human-readable heading for a content browser group.
+pub fn content_browser_group_label(group: ContentBrowserGroup) -> str {
+    match group {
+        ContentBrowserGroup.Sections => "Sections",
+        ContentBrowserGroup.Pages => "Pages",
+        ContentBrowserGroup.Assets => "Assets",
+        ContentBrowserGroup.FolderData => "Folder data",
+        ContentBrowserGroup.Data => "Site data",
+        ContentBrowserGroup.Includes => "Includes",
+        ContentBrowserGroup.Config => "Config",
+        ContentBrowserGroup.Other => "Other",
+    }
+}
+
+/// Stable key used for a group card under the browser's scroll column.
+pub fn content_browser_group_key(group: ContentBrowserGroup) -> str {
+    match group {
+        ContentBrowserGroup.Sections => "group_sections",
+        ContentBrowserGroup.Pages => "group_pages",
+        ContentBrowserGroup.Assets => "group_assets",
+        ContentBrowserGroup.FolderData => "group_folder_data",
+        ContentBrowserGroup.Data => "group_data",
+        ContentBrowserGroup.Includes => "group_includes",
+        ContentBrowserGroup.Config => "group_config",
+        ContentBrowserGroup.Other => "group_other",
+    }
+}
+
+/// Stable id for a group card, useful to hosts that focus or scroll to a section.
+pub fn content_browser_group_id(group: ContentBrowserGroup) -> ui.Id {
+    ui.key("content_browser").child("groups").child(content_browser_group_key(group))
+}
+
+/// Display title for an entry, falling back to its path when the title is empty.
+pub fn content_browser_entry_title(entry: sitecrafter.editor.ContentEntry) -> str {
+    let trimmed = entry.title.trim()
+    if !trimmed.is_empty() { return trimmed }
+    if !entry.path.is_empty() { return entry.path.clone() }
+    entry.name.clone()
+}
+
+/// Secondary line under an entry title: its path when different from the title,
+/// plus the output URL hint for pages when one is determinable.
+pub fn content_browser_entry_subtitle(entry: sitecrafter.editor.ContentEntry) -> str {
+    let title = content_browser_entry_title(entry)
+    let base = if entry.path != title { entry.path.clone() } else { "" }
+    if entry.kind == .Page {
+        if entry.url is .Some(url) {
+            if base.is_empty() { return url.clone() }
+            return "${base} -> ${url}"
+        }
+    }
+    base
+}
+
+/// Draft/future marker flags for an entry's page status.
+pub fn content_browser_markers(status: Option<sitecrafter.editor.ContentPageStatus>) -> (bool, bool) {
+    match status {
+        .Some(.Draft) => (true, false),
+        .Some(.Future) => (false, true),
+        .Some(.DraftFuture) => (true, true),
+        .Some(.Published) => (false, false),
+        .None => (false, false),
+    }
+}
+
+/// Whether an entry path matches the selected path in `s`.
+pub fn content_browser_is_selected(s: ContentBrowserState, path: str) -> bool {
+    if s.selected is .Some(selected) { selected == path } else { false }
+}
+
+/// Stable id for a rendered entry row, or `.None` when `path` is not in the state's entries.
+pub fn content_browser_entry_id(s: ContentBrowserState, path: str) -> Option<ui.Id> {
+    let i = 0u64
+    while i < s.entries.len() {
+        if s.entries[i].path == path {
+            let group = content_browser_group_for(s.entries[i].kind)
+            return .Some(content_browser_group_id(group).child(content_browser_row_key(path)))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Apply a browser message to the local state. Returns `true` when the host
+/// should refresh the content tree (for `Refresh`); selection updates return `false`.
+pub fn content_browser_update(mut s: ContentBrowserState, move msg: ContentBrowserMsg) -> bool {
+    match move msg {
+        ContentBrowserMsg.Select { path, kind: _, is_dir: _ } => {
+            s.selected = .Some(path)
+            false
+        }
+        ContentBrowserMsg.Refresh => true,
+    }
+}
+
+/// Draw the content browser with its own message type.
+pub fn draw_content_browser(s: ContentBrowserState, mut v: ui.View<ContentBrowserMsg>) {
+    draw_content_browser_mapped(s, |msg: ContentBrowserMsg| -> ContentBrowserMsg { msg.clone() }, mut v)
+}
+
+/// Draw the content browser into a host message type, mapping messages through `wrap`.
+pub fn draw_content_browser_mapped<Msg>(
+    s: ContentBrowserState,
+    wrap: |ContentBrowserMsg| -> Msg from { wrap },
+    mut v: ui.View<Msg>,
+) {
+    let t = content_browser_theme(s.theme)
+    let root_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(8.0) })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        color: .Some(t.text)
+    })
+    let muted_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+    })
+    let row_normal_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.06))
+        pressed_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.12))
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 5.0)
+    })
+    let selected_bg = ui.Color.over_srgb(t.surface, t.accent, 0.18)
+    let row_selected_st = v.style(ui.Style {
+        bg: .Some(selected_bg)
+        hover_bg: .Some(ui.Color.over_srgb(selected_bg, t.text, 0.08))
+        pressed_bg: .Some(ui.Color.over_srgb(selected_bg, t.text, 0.14))
+        border_w: 1.0
+        border: .Some(t.accent.with_alpha(0.65))
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 5.0)
+    })
+    v.col("content_browser", ui.Box { h: .Fill, w: .Fill, gap: 8.0, style: root_st }, |mut v| {
+        v.row("header", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            v.text("title", "Content", title_st)
+            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            ui.kit.button(
+                mut v,
+                "refresh",
+                "Refresh",
+                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+                s.theme,
+                wrap(ContentBrowserMsg.Refresh),
+            )
+        })
+        if s.entries.len() == 0u64 {
+            ui.kit.card_toned(mut v, "empty", .Outlined, s.theme, |mut v| {
+                v.text("title", "No content yet", title_st)
+                v.text("hint", "Add files under _content or refresh.", muted_st)
+            })
+        } else {
+            v.scroll("groups", ui.Box { h: .Fill, w: .Fill, gap: 6.0 }, |mut v| {
+                for gi in 0..8u64 {
+                    let group = CONTENT_BROWSER_GROUP_ORDER[gi]
+                    let indices = content_browser_indices_for_group(s.entries, group)
+                    if indices.len() == 0u64 { continue }
+                    ui.kit.card(mut v, content_browser_group_key(group), 10.0, 6.0, 6.0, s.theme, |mut v| {
+                        ui.kit.section_heading(mut v, "heading", content_browser_group_label(group), s.theme)
+                        for i in 0..indices.len() {
+                            let index = indices[i]
+                            let path = s.entries[index].path.clone()
+                            let kind = s.entries[index].kind
+                            let is_dir = s.entries[index].is_dir
+                            let status = s.entries[index].status
+                            let is_selected = content_browser_is_selected(s, path)
+                            let title = content_browser_entry_title(s.entries[index])
+                            let subtitle = content_browser_entry_subtitle(s.entries[index])
+                            let (has_draft, has_future) = content_browser_markers(status)
+                            let row_st = if is_selected { row_selected_st } else { row_normal_st }
+                            let flags: u8 = if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+                            let select_msg = ContentBrowserMsg.Select { path: path.clone(), kind, is_dir }
+                            v.col(content_browser_row_key(path), ui.Box { h: .Hug, gap: 2.0, style: row_st }, |mut v| {
+                                v.on_click(wrap(select_msg))
+                                v.describe(flags, "")
+                                v.row("headline", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                    v.text("title", title, title_st)
+                                    if has_draft || has_future {
+                                        v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+                                        if has_draft { ui.kit.badge(mut v, "draft", "Draft", .Warn, s.theme) }
+                                        if has_future { ui.kit.badge(mut v, "future", "Future", .Accent, s.theme) }
+                                    }
+                                })
+                                if !subtitle.is_empty() {
+                                    v.text("meta", subtitle, muted_st)
+                                }
+                            })
+                        }
+                    })
+                }
+            })
+        }
+    })
+}
+
+priv fn content_browser_theme(theme: ui.tokens.Theme) -> ui.Theme {
+    match theme {
+        ui.tokens.Theme.Dark => ui.Theme.dark(),
+        ui.tokens.Theme.Light => ui.Theme.light(),
+    }
+}
+
+priv fn content_browser_row_key(path: str) -> str {
+    "entry_${path}"
+}
+
+priv fn content_browser_path_less(a: str, b: str) -> bool {
+    let len = if a.len() < b.len() { a.len() } else { b.len() }
+    let i = 0u64
+    while i < len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb { return ab < bb }
+        i += 1u64
+    }
+    a.len() < b.len()
+}
+
+priv fn content_browser_indices_for_group(
+    entries: Vec<sitecrafter.editor.ContentEntry>,
+    group: ContentBrowserGroup,
+) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    let i = 0u64
+    while i < entries.len() {
+        if content_browser_group_for(entries[i].kind) == group { indices.push(i) }
+        i += 1u64
+    }
+    let k = 1u64
+    while k < indices.len() {
+        let item = indices[k]
+        let item_path = entries[item].path.clone()
+        let j = k
+        while j > 0u64 {
+            let prev = indices[j - 1u64]
+            if !content_browser_path_less(item_path, entries[prev].path) { break }
+            indices[j] = prev
+            j -= 1u64
+        }
+        indices[j] = item
+        k += 1u64
+    }
+    indices
+}
