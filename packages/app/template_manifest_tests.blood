@@ -171,7 +171,7 @@ test "template manifest default manifests validate and expose versioned state pa
     assert landing.format_version == 1u64
     assert landing.template_id == "sitecrafter.landing"
     assert landing.kind == .Landing
-    assert template_manifest_validate(landing.clone()).is_empty()
+    assert template_manifest_validate(landing).is_empty()
     assert template_manifest_validate(template_manifest_default(.Blog)).is_empty()
     assert template_manifest_validate(template_manifest_default(.Docs)).is_empty()
     assert template_manifest_validate(template_manifest_default(.Custom)).is_empty()
@@ -185,11 +185,11 @@ test "template manifest default manifests validate and expose versioned state pa
 
 test "template manifest JSON round-trips deterministically with settings pages and section schemas" {
     let manifest = template_manifest_test_page_manifest()
-    let first = match template_manifest_serialize(manifest.clone()) {
+    let first = match template_manifest_serialize(manifest) {
         .Serialized { text } => text,
         .Invalid { errors: _ } => { assert false; "" }
     }
-    let second = match template_manifest_serialize(manifest.clone()) {
+    let second = match template_manifest_serialize(manifest) {
         .Serialized { text } => text,
         .Invalid { errors: _ } => { assert false; "" }
     }
@@ -460,19 +460,19 @@ test "template manifest setting value validation accepts safe values and rejects
 
 test "template manifest detects managed observed and incompatible projects with raw-source fallback" {
     let manifest = template_manifest_default(.Landing)
-    let serialized = match template_manifest_serialize(manifest.clone()) {
+    let serialized = match template_manifest_serialize(manifest) {
         .Serialized { text } => text,
         .Invalid { errors: _ } => { assert false; "" }
     }
     let sources: Vec<str> = ["_data/site.yml", "_data/nav.yml", "_content/assets/styles.css"]
-    let managed = template_manifest_detect_project(.Some(serialized.clone()), sources.clone())
+    let managed = template_manifest_detect_project(.Some(serialized.clone()), sources)
     assert managed.status == .Managed
     assert managed.structured_available
     assert managed.edit_source_available
     assert managed.manifest is .Some
     assert managed.reasons.is_empty()
 
-    let observed = template_manifest_detect_project(.None, sources.clone())
+    let observed = template_manifest_detect_project(.None, sources)
     assert observed.status == .Observed
     assert !observed.structured_available
     assert observed.edit_source_available
@@ -493,7 +493,7 @@ test "template manifest detects managed observed and incompatible projects with 
     }
     assert found_missing
 
-    let invalid = template_manifest_detect_project(.Some("{bad"), sources.clone())
+    let invalid = template_manifest_detect_project(.Some("{bad"), sources)
     assert invalid.status == .Incompatible
     assert !invalid.structured_available
     assert invalid.edit_source_available
@@ -627,7 +627,7 @@ test "navigation update preserves comments unknown keys and order while adding r
         TemplateManifestNavEntry { label: "About", url: "/about/" },
         TemplateManifestNavEntry { label: "Contact", url: "/contact/" },
     ]
-    let unchanged = template_manifest_update_nav_yml(original, nav.clone(), same_entries)
+    let unchanged = template_manifest_update_nav_yml(original, nav, same_entries)
     assert !template_manifest_test_changed(unchanged)
     assert template_manifest_test_updated(unchanged) == original
 
@@ -637,7 +637,7 @@ test "navigation update preserves comments unknown keys and order while adding r
         TemplateManifestNavEntry { label: "About", url: "/about/" },
     ]
     let updated = template_manifest_test_updated(
-        template_manifest_update_nav_yml(original, nav.clone(), renamed_and_reordered),
+        template_manifest_update_nav_yml(original, nav, renamed_and_reordered),
     )
     assert updated.starts_with("# Primary navigation\n")
     assert updated.contains("- label: Contact us\n  url: /contact/\n")
@@ -651,7 +651,7 @@ test "navigation update preserves comments unknown keys and order while adding r
         TemplateManifestNavEntry { label: "Home", url: "/" },
     ]
     let removed_text = template_manifest_test_updated(
-        template_manifest_update_nav_yml(original, nav.clone(), removed),
+        template_manifest_update_nav_yml(original, nav, removed),
     )
     assert removed_text == "# Primary navigation\n- label: Home # start\n  url: /\n  icon: home\n"
 
@@ -662,7 +662,7 @@ test "navigation update preserves comments unknown keys and order while adding r
         TemplateManifestNavEntry { label: "Blog", url: "https://example.com/blog/" },
     ]
     let added_text = template_manifest_test_updated(
-        template_manifest_update_nav_yml(original, nav.clone(), added),
+        template_manifest_update_nav_yml(original, nav, added),
     )
     assert added_text.ends_with("- label: Blog\n  url: https://example.com/blog/\n")
 
@@ -672,7 +672,7 @@ test "navigation update preserves comments unknown keys and order while adding r
         TemplateManifestNavEntry { label: "New", url: "/new/" },
     ]
     let crlf_text = template_manifest_test_updated(
-        template_manifest_update_nav_yml(crlf, nav.clone(), crlf_entries),
+        template_manifest_update_nav_yml(crlf, nav, crlf_entries),
     )
     assert crlf_text == "# Nav\r\n- label: Start\r\n  url: /\r\n- label: New\r\n  url: /new/\r\n"
 
@@ -681,7 +681,7 @@ test "navigation update preserves comments unknown keys and order while adding r
         TemplateManifestNavEntry { label: "Old", url: "/old/" },
     ]
     let fixed = template_manifest_test_updated(
-        template_manifest_update_nav_yml(missing_field_nav, nav.clone(), fixed_entries),
+        template_manifest_update_nav_yml(missing_field_nav, nav, fixed_entries),
     )
     assert fixed.contains("- url: /old/\n")
     assert fixed.contains("  label: Old\n")
@@ -690,12 +690,12 @@ test "navigation update preserves comments unknown keys and order while adding r
         TemplateManifestNavEntry { label: "Home", url: "/" },
     ]
     let empty_nav = template_manifest_test_updated(
-        template_manifest_update_nav_yml("", nav.clone(), one_entry.clone()),
+        template_manifest_update_nav_yml("", nav, one_entry),
     )
     assert empty_nav == "- label: Home\n  url: /\n"
 
     let not_list = "primary:\n  - label: Home\n    url: /\n"
-    let fallback = template_manifest_update_nav_yml(not_list, nav.clone(), one_entry)
+    let fallback = template_manifest_update_nav_yml(not_list, nav, one_entry)
     assert fallback is .Fallback
     assert template_manifest_test_fallback_text(fallback) == not_list
 
@@ -721,10 +721,10 @@ test "settings plan updates ordinary data and css files preserving untouched sou
         TemplateManifestSettingValue { id: "background_color", value: "#fdf6ec" },
     ]
     let planned = template_manifest_test_plan_files(
-        template_manifest_plan_settings(manifest.clone(), files.clone(), values),
+        template_manifest_plan_settings(manifest, files, values),
     )
     assert planned.len() == 2u64
-    let site_file = template_manifest_test_find_file(planned.clone(), "_data/site.yml")
+    let site_file = template_manifest_test_find_file(planned, "_data/site.yml")
     assert site_file.changed
     assert site_file.planned_text.contains("# Header comment\n")
     assert site_file.planned_text.contains("title: New Studio\n")
@@ -747,9 +747,9 @@ test "settings plan updates ordinary data and css files preserving untouched sou
     ]
     // accent_color updates all scopes, so the dark scope still changes.
     let same_plan = template_manifest_test_plan_files(
-        template_manifest_plan_settings(manifest.clone(), files.clone(), same_values),
+        template_manifest_plan_settings(manifest, files, same_values),
     )
-    let css_same = template_manifest_test_find_file(same_plan.clone(), "_content/assets/styles.css")
+    let css_same = template_manifest_test_find_file(same_plan, "_content/assets/styles.css")
     assert css_same.changed
     let site_same = template_manifest_test_find_file(same_plan, "_data/site.yml")
     assert !site_same.changed
@@ -760,7 +760,7 @@ test "settings plan updates ordinary data and css files preserving untouched sou
         TemplateManifestSettingValue { id: "site_title", value: "Updated" },
         TemplateManifestSettingValue { id: "accent_color", value: "not-a-color; }" },
     ]
-    let fallback = template_manifest_plan_settings(manifest.clone(), files.clone(), bad_values)
+    let fallback = template_manifest_plan_settings(manifest, files, bad_values)
     assert fallback is .Fallback
     match fallback {
         .Fallback { reason: _, files: originals } => {
@@ -775,7 +775,7 @@ test "settings plan updates ordinary data and css files preserving untouched sou
     let unknown_values: Vec<TemplateManifestSettingValue> = [
         TemplateManifestSettingValue { id: "not_a_setting", value: "x" },
     ]
-    let unknown_plan = template_manifest_plan_settings(manifest.clone(), files.clone(), unknown_values)
+    let unknown_plan = template_manifest_plan_settings(manifest, files, unknown_values)
     assert unknown_plan is .Fallback
     match unknown_plan {
         .Fallback { reason: _, files: originals } => {
@@ -790,7 +790,7 @@ test "settings plan updates ordinary data and css files preserving untouched sou
     let css_values: Vec<TemplateManifestSettingValue> = [
         TemplateManifestSettingValue { id: "accent_color", value: "#b42318" },
     ]
-    let missing_plan = template_manifest_plan_settings(manifest.clone(), only_site, css_values)
+    let missing_plan = template_manifest_plan_settings(manifest, only_site, css_values)
     assert missing_plan is .Fallback
 
     let bad_site_files: Vec<TemplateManifestSourceFile> = [
@@ -814,8 +814,8 @@ test "page sections serialize to ordinary front matter and round-trip without to
     let manifest = template_manifest_test_page_manifest()
     let page = "---\ntitle: Home\nlayout: home.html\ncustom_key: keep\n# note before closing\n---\n# Body heading\n\nCustom <div class=\"widget\">HTML</div> and {{ site.title }}.\n"
     let sections = template_manifest_test_full_sections()
-    let planned = template_manifest_plan_page_sections(page, "_content/index.md", manifest.clone(), sections.clone())
-    assert template_manifest_test_changed(planned.clone())
+    let planned = template_manifest_plan_page_sections(page, "_content/index.md", manifest, sections)
+    assert template_manifest_test_changed(planned)
     let updated = template_manifest_test_updated(planned)
     assert !updated.contains("<script")
     assert updated.contains("title: Home\n")
@@ -837,7 +837,7 @@ test "page sections serialize to ordinary front matter and round-trip without to
     assert updated.contains("Some **Markdown** with a [link](/about/).")
     assert updated.ends_with("---\n# Body heading\n\nCustom <div class=\"widget\">HTML</div> and {{ site.title }}.\n")
 
-    let read = template_manifest_read_page_sections(updated.clone(), "_content/index.md", manifest.clone())
+    let read = template_manifest_read_page_sections(updated, "_content/index.md", manifest)
     match read {
         .Structured { sections: parsed, has_sections_key, section_slot } => {
             assert has_sections_key
@@ -848,15 +848,15 @@ test "page sections serialize to ordinary front matter and round-trip without to
     }
 
     // Replanning the same sections is byte-identical and reports no change.
-    let again = template_manifest_plan_page_sections(updated.clone(), "_content/index.md", manifest.clone(), sections)
-    assert !template_manifest_test_changed(again.clone())
+    let again = template_manifest_plan_page_sections(updated, "_content/index.md", manifest, sections)
+    assert !template_manifest_test_changed(again)
     assert template_manifest_test_updated(again) == updated
 }
 
 test "page sections support add remove reorder and empty structured lists" {
     let manifest = template_manifest_test_page_manifest()
     let page = "---\ntitle: Home\nlayout: home.html\n---\nBody with [link](/about/) and <aside>raw</aside>.\n"
-    let empty_read = template_manifest_read_page_sections(page, "_content/index.md", manifest.clone())
+    let empty_read = template_manifest_read_page_sections(page, "_content/index.md", manifest)
     match empty_read {
         .Structured { sections, has_sections_key, section_slot } => {
             assert sections.is_empty()
@@ -871,37 +871,37 @@ test "page sections support add remove reorder and empty structured lists" {
     let rich = base_sections[4u64].clone()
     let reordered: Vec<TemplateManifestSectionValue> = [rich, hero.clone()]
     let updated = template_manifest_test_updated(
-        template_manifest_plan_page_sections(page, "_content/index.md", manifest.clone(), reordered.clone()),
+        template_manifest_plan_page_sections(page, "_content/index.md", manifest, reordered),
     )
     assert updated.contains("  - type: rich_text\n")
     let rich_pos = updated.find("  - type: rich_text") ?? 0u64
     let hero_pos = updated.find("  - type: hero") ?? 0u64
     assert rich_pos < hero_pos
     assert updated.ends_with("---\nBody with [link](/about/) and <aside>raw</aside>.\n")
-    match template_manifest_read_page_sections(updated.clone(), "_content/index.md", manifest.clone()) {
+    match template_manifest_read_page_sections(updated, "_content/index.md", manifest) {
         .Structured { sections, has_sections_key: _, section_slot: _ } => assert sections == reordered,
         .CodeOnly { reason: _ } => { assert false }
     }
 
     // Removing every section writes an ordinary empty YAML list, not a proprietary store.
     let cleared = template_manifest_test_updated(
-        template_manifest_plan_page_sections(updated.clone(), "_content/index.md", manifest.clone(), Vec.new<TemplateManifestSectionValue>()),
+        template_manifest_plan_page_sections(updated, "_content/index.md", manifest, Vec.new<TemplateManifestSectionValue>()),
     )
     assert cleared.contains("sections: []\n")
-    match template_manifest_read_page_sections(cleared.clone(), "_content/index.md", manifest.clone()) {
+    match template_manifest_read_page_sections(cleared, "_content/index.md", manifest) {
         .Structured { sections, has_sections_key, section_slot: _ } => {
             assert has_sections_key
             assert sections.is_empty()
         }
         .CodeOnly { reason: _ } => { assert false }
     }
-    let cleared_again = template_manifest_plan_page_sections(cleared.clone(), "_content/index.md", manifest.clone(), Vec.new<TemplateManifestSectionValue>())
-    assert !template_manifest_test_changed(cleared_again.clone())
+    let cleared_again = template_manifest_plan_page_sections(cleared, "_content/index.md", manifest, Vec.new<TemplateManifestSectionValue>())
+    assert !template_manifest_test_changed(cleared_again)
     assert template_manifest_test_updated(cleared_again) == cleared
 
     // Adding a section to an empty list restores the list block.
     let added = template_manifest_test_updated(
-        template_manifest_plan_page_sections(cleared, "_content/index.md", manifest.clone(), [hero.clone()]),
+        template_manifest_plan_page_sections(cleared, "_content/index.md", manifest, [hero.clone()]),
     )
     assert added.contains("sections:\n  - type: hero\n")
     assert added.contains("layout: home.html\n")
@@ -920,10 +920,10 @@ test "page sections support add remove reorder and empty structured lists" {
         lists: feature_lists,
     }]
     let list_page = template_manifest_test_updated(
-        template_manifest_plan_page_sections(page, "_content/index.md", manifest.clone(), empty_features.clone()),
+        template_manifest_plan_page_sections(page, "_content/index.md", manifest, empty_features),
     )
     assert list_page.contains("    items: []\n")
-    match template_manifest_read_page_sections(list_page.clone(), "_content/index.md", manifest.clone()) {
+    match template_manifest_read_page_sections(list_page, "_content/index.md", manifest) {
         .Structured { sections, has_sections_key: _, section_slot: _ } => {
             assert sections == empty_features
         }
@@ -933,7 +933,7 @@ test "page sections support add remove reorder and empty structured lists" {
     // CRLF pages keep their line endings and other front matter untouched.
     let crlf_page = "---\r\ntitle: Home\r\nlayout: home.html\r\n---\r\nBody\r\n"
     let crlf_page_new = template_manifest_test_updated(
-        template_manifest_plan_page_sections(crlf_page, "_content/index.md", manifest.clone(), [hero.clone()]),
+        template_manifest_plan_page_sections(crlf_page, "_content/index.md", manifest, [hero.clone()]),
     )
     assert crlf_page_new.starts_with("---\r\ntitle: Home\r\nlayout: home.html\r\nsections:\r\n")
     assert crlf_page_new.ends_with("---\r\nBody\r\n")
@@ -947,18 +947,18 @@ test "page sections mark custom incompatible content code-only and never overwri
     let manifest = template_manifest_test_page_manifest()
 
     let about = "---\ntitle: About\nlayout: page.html\n---\nAbout body.\n"
-    match template_manifest_read_page_sections(about, "_content/about.md", manifest.clone()) {
+    match template_manifest_read_page_sections(about, "_content/about.md", manifest) {
         .Structured { sections: _, has_sections_key: _, section_slot: _ } => { assert false }
         .CodeOnly { reason } => {
             assert reason == (.PageNotInManifest { page_path: "_content/about.md" })
         }
     }
-    let about_plan = template_manifest_plan_page_sections(about, "_content/about.md", manifest.clone(), Vec.new<TemplateManifestSectionValue>())
+    let about_plan = template_manifest_plan_page_sections(about, "_content/about.md", manifest, Vec.new<TemplateManifestSectionValue>())
     assert about_plan is .Fallback
     assert template_manifest_test_fallback_text(about_plan) == about
 
     let wrong_layout = "---\ntitle: Home\nlayout: page.html\n---\nBody.\n"
-    match template_manifest_read_page_sections(wrong_layout, "_content/index.md", manifest.clone()) {
+    match template_manifest_read_page_sections(wrong_layout, "_content/index.md", manifest) {
         .CodeOnly { reason } => {
             assert reason == (.PageLayoutMismatch {
                 page_path: "_content/index.md",
@@ -968,19 +968,19 @@ test "page sections mark custom incompatible content code-only and never overwri
         }
         .Structured { .. } => { assert false }
     }
-    let layout_plan = template_manifest_plan_page_sections(wrong_layout, "_content/index.md", manifest.clone(), Vec.new<TemplateManifestSectionValue>())
+    let layout_plan = template_manifest_plan_page_sections(wrong_layout, "_content/index.md", manifest, Vec.new<TemplateManifestSectionValue>())
     assert layout_plan is .Fallback
     assert template_manifest_test_fallback_text(layout_plan) == wrong_layout
 
     let toml_page = "+++\ntitle = \"Home\"\nlayout = \"home.html\"\n+++\nBody.\n"
-    let toml_read = template_manifest_read_page_sections(toml_page, "_content/index.md", manifest.clone())
+    let toml_read = template_manifest_read_page_sections(toml_page, "_content/index.md", manifest)
     assert toml_read is .CodeOnly
     let no_fm = "# Just Markdown\n"
-    let no_fm_read = template_manifest_read_page_sections(no_fm, "_content/index.md", manifest.clone())
+    let no_fm_read = template_manifest_read_page_sections(no_fm, "_content/index.md", manifest)
     assert no_fm_read is .CodeOnly
 
     let scalar_sections = "---\ntitle: Home\nlayout: home.html\nsections: custom text\n---\nBody.\n"
-    match template_manifest_read_page_sections(scalar_sections, "_content/index.md", manifest.clone()) {
+    match template_manifest_read_page_sections(scalar_sections, "_content/index.md", manifest) {
         .CodeOnly { reason } => {
             assert reason == (.PageSectionsUnrecognized { page_path: "_content/index.md" })
         }
@@ -989,14 +989,14 @@ test "page sections mark custom incompatible content code-only and never overwri
     let scalar_plan = template_manifest_plan_page_sections(
         scalar_sections,
         "_content/index.md",
-        manifest.clone(),
+        manifest,
         template_manifest_test_full_sections(),
     )
     assert scalar_plan is .Fallback
     assert template_manifest_test_fallback_text(scalar_plan) == scalar_sections
 
     let comment_sections = "---\ntitle: Home\nlayout: home.html\nsections:\n  # external editor note\n  - type: hero\n    title: Hi\n---\nBody.\n"
-    match template_manifest_read_page_sections(comment_sections, "_content/index.md", manifest.clone()) {
+    match template_manifest_read_page_sections(comment_sections, "_content/index.md", manifest) {
         .CodeOnly { reason } => {
             assert reason == (.PageSectionsComments { page_path: "_content/index.md" })
         }
@@ -1005,7 +1005,7 @@ test "page sections mark custom incompatible content code-only and never overwri
     let comment_plan = template_manifest_plan_page_sections(
         comment_sections,
         "_content/index.md",
-        manifest.clone(),
+        manifest,
         template_manifest_test_full_sections(),
     )
     assert comment_plan is .Fallback
@@ -1015,32 +1015,32 @@ test "page sections mark custom incompatible content code-only and never overwri
     let custom_field_read = template_manifest_read_page_sections(
         custom_field_sections,
         "_content/index.md",
-        manifest.clone(),
+        manifest,
     )
     assert custom_field_read is .CodeOnly
     let custom_field_plan = template_manifest_plan_page_sections(
         custom_field_sections,
         "_content/index.md",
-        manifest.clone(),
+        manifest,
         template_manifest_test_full_sections(),
     )
     assert custom_field_plan is .Fallback
     assert template_manifest_test_fallback_text(custom_field_plan) == custom_field_sections
 
     let unknown_type = "---\ntitle: Home\nlayout: home.html\nsections:\n  - type: marketing_custom\n    title: Hi\n---\nBody.\n"
-    let unknown_read = template_manifest_read_page_sections(unknown_type, "_content/index.md", manifest.clone())
+    let unknown_read = template_manifest_read_page_sections(unknown_type, "_content/index.md", manifest)
     assert unknown_read is .CodeOnly
     let unknown_plan = template_manifest_plan_page_sections(
         unknown_type,
         "_content/index.md",
-        manifest.clone(),
+        manifest,
         template_manifest_test_full_sections(),
     )
     assert unknown_plan is .Fallback
     assert template_manifest_test_fallback_text(unknown_plan) == unknown_type
 
     let invalid_existing = "---\ntitle: Home\nlayout: home.html\nsections:\n  - type: hero\n    lede: Missing title\n---\nBody.\n"
-    match template_manifest_read_page_sections(invalid_existing, "_content/index.md", manifest.clone()) {
+    match template_manifest_read_page_sections(invalid_existing, "_content/index.md", manifest) {
         .CodeOnly { reason } => {
             match reason {
                 .PageSectionsInvalid { errors, .. } => {
@@ -1066,7 +1066,7 @@ test "page sections mark custom incompatible content code-only and never overwri
     let bad_plan = template_manifest_plan_page_sections(
         base_page,
         "_content/index.md",
-        manifest.clone(),
+        manifest,
         bad_hero,
     )
     assert bad_plan is .Fallback
