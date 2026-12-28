@@ -1,0 +1,75 @@
+namespace sitecrafter.editor
+
+priv fn sb_has(tokens: Vec<Token>, style: TokenStyle) -> bool {
+    for i in 0..tokens.len() {
+        if tokens[i].style == style { return true }
+    }
+    false
+}
+
+priv fn sb_disjoint(tokens: Vec<Token>) -> bool {
+    for i in 1..tokens.len() {
+        if tokens[i - 1u64].span.end > tokens[i].span.start { return false }
+    }
+    true
+}
+
+test "syntax bridge highlights javascript yaml toml and json" {
+    let js = tokenize_path("app.js", "const x = 42; // note")
+    assert sb_has(js, .Keyword)
+    assert sb_has(js, .Number)
+    assert sb_has(js, .Comment)
+    assert sb_disjoint(js)
+
+    let yaml = tokenize_path("config.yml", "title: Hello\ncount: 3\n")
+    assert sb_has(yaml, .Number)
+    assert yaml.len() > 0u64
+
+    let toml = tokenize_path("config.toml", "title = \"Hello\"\ncount = 3\n")
+    assert sb_has(toml, .String)
+    assert sb_has(toml, .Number)
+
+    let json = tokenize_path("data.json", "{\"name\": \"Site\", \"n\": 3}")
+    assert sb_has(json, .String)
+    assert sb_has(json, .Number)
+    assert json.len() > 0u64
+}
+
+test "syntax bridge preserves cross-line lexer state" {
+    let text = "/* comment\nstill comment */ const x = 1"
+    let tokens = syntax_tokens(text, "js")
+    let found = false
+    for i in 0..tokens.len() {
+        if tokens[i].style == .Comment && tokens[i].span.start >= 11u64 { found = true }
+    }
+    assert found
+    assert sb_disjoint(tokens)
+}
+
+test "syntax bridge overlays liquid without overlap on js and json" {
+    let js = tokenize_path("app.js.liquid", "const x = {{ value | escape }};")
+    assert sb_has(js, .Keyword)
+    assert sb_has(js, .Variable)
+    assert sb_has(js, .Filter)
+    assert sb_has(js, .Delimiter)
+    assert sb_disjoint(js)
+
+    let json = tokenize_path("data.json.liquid", "{\"name\": {{ name | json }}}")
+    assert sb_has(json, .Variable)
+    assert sb_has(json, .Filter)
+    assert sb_disjoint(json)
+}
+
+test "html script blocks delegate to javascript with liquid overlay" {
+    let plain = tokenize_html("<script>const x = 1; // note</script>", false)
+    assert sb_has(plain, .Tag)
+    assert sb_has(plain, .Keyword)
+    assert sb_has(plain, .Number)
+    assert sb_has(plain, .Comment)
+    assert sb_disjoint(plain)
+
+    let template = tokenize_html("<script>const x = {{ value }};</script>", true)
+    assert sb_has(template, .Keyword)
+    assert sb_has(template, .Variable)
+    assert sb_disjoint(template)
+}
