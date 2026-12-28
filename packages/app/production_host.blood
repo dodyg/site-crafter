@@ -1,0 +1,1650 @@
+namespace sitecrafter.app
+
+const PRODUCTION_HOST_RECORD_HEADER: str = "sitecrafter-production-record-v1\n"
+
+/// Issue category for a production host operation.
+@derive(Copy, Eq, Show)
+pub enum ProductionHostIssueKind {
+    OutputTargetInvalid
+    StagingTargetInvalid
+    TargetOverlap
+    InputOverlap
+    RecordPathInvalid
+    StagingPrepareFailed
+    ProcessStartFailed
+    BuildFailed
+    StagingScanFailed
+    OutputScanFailed
+    UnsafeStagedPath
+    StagedFileMissing
+    PathConflict
+    UnmanagedCollision
+    PublishFailed
+    RecordWriteFailed
+    CleanupNoRecord
+    CleanupConfirmationRequired
+    CleanupFailed
+}
+
+/// Structured production host diagnostic with actionable guidance.
+@derive(Eq, Show)
+pub struct ProductionHostDiagnostic {
+    pub severity: DiagnosticSeverity
+    pub kind: ProductionHostIssueKind
+    pub path: str
+    pub message: str
+    pub guidance: str
+}
+
+/// Machine-local record of the most recent successful production publish.
+@derive(Eq, Show)
+pub struct ProductionHostBuildRecord {
+    pub output_root: str
+    pub current: Vec<str>
+    pub generated: Vec<str>
+}
+
+/// Host configuration for a production export or cleanup operation.
+@derive(Eq, Show)
+pub struct ProductionHostConfig {
+    pub project_root: str
+    pub source_root: str
+    pub output_root: str
+    pub staging_root: str
+    pub inputs: Vec<str> = []
+    pub tracked: Option<Vec<str>> = .None
+    pub record_path: str = ""
+    pub confirm_unmanaged_overwrite: bool = false
+}
+
+/// Result of preparing a fresh staging directory.
+@derive(Eq, Show)
+pub struct ProductionHostStage {
+    pub ok: bool
+    pub output_root: str
+    pub staging_root: str
+    pub diagnostics: Vec<ProductionHostDiagnostic>
+}
+
+/// Result of a production build process invocation.
+pub struct ProductionHostBuildOutcome {
+    pub ok: bool
+    pub started: bool
+    pub command: str
+    pub exit_code: i64
+    pub output: Option<BuildOutput>
+    pub diagnostics: Vec<ProductionHostDiagnostic>
+}
+
+/// Structured result of a production export or publish.
+pub struct ProductionHostResult {
+    pub ok: bool
+    pub output_root: str
+    pub staging_root: str
+    pub staged: Vec<str>
+    pub published: Vec<str>
+    pub created: Vec<str>
+    pub overwritten_generated: Vec<str>
+    pub overwritten_unmanaged: Vec<str>
+    pub preserved_unmanaged: Vec<str>
+    pub preserved_stale_generated: Vec<str>
+    pub publish_plan: Option<ProductionPublishPlan>
+    pub cleanup_plan: Option<ProductionCleanupPlan>
+    pub record: Option<ProductionHostBuildRecord>
+    pub record_written: bool
+    pub command: str
+    pub exit_code: i64
+    pub elapsed_ms: u64
+    pub build_output: Option<BuildOutput>
+    pub diagnostics: Vec<ProductionHostDiagnostic>
+}
+
+/// Non-mutating preview of publishing staged files to the output directory.
+@derive(Eq, Show)
+pub struct ProductionHostPublishPreview {
+    pub ok: bool
+    pub output_root: str
+    pub staging_root: str
+    pub existing: Vec<str>
+    pub publish_plan: ProductionPublishPlan
+    pub cleanup_plan: ProductionCleanupPlan
+    pub diagnostics: Vec<ProductionHostDiagnostic>
+}
+
+/// Non-mutating preview of stale generated output cleanup.
+@derive(Eq, Show)
+pub struct ProductionHostCleanupPreview {
+    pub ok: bool
+    pub output_root: str
+    pub existing: Vec<str>
+    pub cleanup_plan: ProductionCleanupPlan
+    pub diagnostics: Vec<ProductionHostDiagnostic>
+}
+
+/// Result of applying a production cleanup plan.
+@derive(Eq, Show)
+pub struct ProductionHostCleanupResult {
+    pub ok: bool
+    pub output_root: str
+    pub removed: Vec<str>
+    pub cleanup_plan: ProductionCleanupPlan
+    pub record_written: bool
+    pub diagnostics: Vec<ProductionHostDiagnostic>
+}
+
+priv struct ProductionHostResolution {
+    ok: bool
+    output_root: str
+    staging_root: str
+    diagnostics: Vec<ProductionHostDiagnostic>
+}
+
+priv struct ProductionHostOutputResolution {
+    ok: bool
+    output_root: str
+    diagnostics: Vec<ProductionHostDiagnostic>
+}
+
+priv struct ProductionHostPublishState {
+    ok: bool
+    output_root: str
+    staging_root: str
+    existing: Vec<str>
+    publish_plan: ProductionPublishPlan
+    cleanup_plan: ProductionCleanupPlan
+    record: ProductionHostBuildRecord
+    diagnostics: Vec<ProductionHostDiagnostic>
+}
+
+/// Human-readable label for a rejected output or staging target problem.
+pub fn production_host_target_problem_label(problem: ProductionTargetProblem) -> str {
+    match problem {
+        .Empty => "is empty"
+        .ProjectRoot => "is the project root"
+        .SourceRoot => "is the source root"
+        .AncestorOfProject => "is an ancestor of the project root"
+        .AncestorOfSource => "is an ancestor of the source root"
+        .InsideSource => "is inside the project or source tree"
+        .ParentEscape => "escapes through a parent directory"
+    }
+}
+
+/// Validate production output and staging targets plus workflow input overlap.
+pub fn production_host_validate_config(config: ProductionHostConfig) -> Vec<ProductionHostDiagnostic> {
+    let resolution = production_host_resolve_config(config)
+    resolution.diagnostics.clone()
+}
+
+/// Encode a build record deterministically for machine-local app state.
+pub fn production_host_encode_record(record: ProductionHostBuildRecord) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str(PRODUCTION_HOST_RECORD_HEADER)
+    let output_root = production_normalize_path(record.output_root)
+    let current = production_host_normalize_list(record.current)
+    let generated = production_host_normalize_list(record.generated)
+    production_host_push_str(mut out, output_root)
+    out.push_u64(current.len())
+    out.push_byte(10u8)
+    for i in 0..current.len() {
+        production_host_push_str(mut out, current[i].clone())
+    }
+    out.push_u64(generated.len())
+    out.push_byte(10u8)
+    for i in 0..generated.len() {
+        production_host_push_str(mut out, generated[i].clone())
+    }
+    out.to_str() ?? ""
+}
+
+/// Decode a build record, returning None for malformed or trailing data.
+pub fn production_host_decode_record(encoded: str) -> Option<ProductionHostBuildRecord> {
+    if !production_host_starts_with(encoded, PRODUCTION_HOST_RECORD_HEADER) { return .None }
+    let pos = PRODUCTION_HOST_RECORD_HEADER.len()
+    let output_opt = production_host_parse_str(encoded, pos)
+    if output_opt is .None { return .None }
+    let (output_root, after_output) = output_opt ?? ("", 0u64)
+    pos = after_output
+    let current_opt = production_host_parse_list(encoded, pos)
+    if current_opt is .None { return .None }
+    let (current, after_current) = current_opt ?? (Vec<str>.new(), 0u64)
+    pos = after_current
+    let generated_opt = production_host_parse_list(encoded, pos)
+    if generated_opt is .None { return .None }
+    let (generated, after_generated) = generated_opt ?? (Vec<str>.new(), 0u64)
+    if after_generated != encoded.len() { return .None }
+    .Some(ProductionHostBuildRecord {
+        output_root: output_root.clone(),
+        current: production_host_normalize_list(current),
+        generated: production_host_normalize_list(generated),
+    })
+}
+
+/// Read a build record from disk app state; malformed records are treated as missing.
+pub fn production_host_record_read(path: str) -> Option<ProductionHostBuildRecord> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let text_opt = read_text_file(path)
+    if text_opt is .None { return .None }
+    production_host_decode_record(text_opt ?? "")
+}
+
+/// Atomically write a build record to machine-local app state.
+pub fn production_host_record_write(path: str, record: ProductionHostBuildRecord) -> bool needs { std.sys.Fs } {
+    if path.trim().is_empty() { return false }
+    let parent = production_host_parent(path)
+    if !parent.is_empty() {
+        let exists_opt: Option<bool> = try {
+            Option.Some(std.sys.Fs.exists(parent)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        if exists_opt is .None { return false }
+        let exists = exists_opt ?? false
+        if !exists {
+            let created = try {
+                std.sys.Fs.make_dir_all(parent)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !created { return false }
+        }
+    }
+    write_text_atomic(path, production_host_encode_record(record))
+}
+
+/// True when a stored record belongs to the given output directory.
+pub fn production_host_record_matches_output(record: ProductionHostBuildRecord, output_root: str) -> bool {
+    let a = production_normalize_path(record.output_root)
+    let b = production_normalize_path(output_root)
+    if a.is_empty() || b.is_empty() { return false }
+    production_path_is_within(a, b) && production_path_is_within(b, a)
+}
+
+/// Previously generated paths tracked by a record for the given output directory.
+pub fn production_host_record_tracked(record: ProductionHostBuildRecord, output_root: str) -> Option<Vec<str>> {
+    if !production_host_record_matches_output(record, output_root) { return .None }
+    Option.Some(production_host_normalize_list(record.generated))
+}
+
+/// Paths published by the most recent successful build for the given output directory.
+pub fn production_host_record_current(record: ProductionHostBuildRecord, output_root: str) -> Option<Vec<str>> {
+    if !production_host_record_matches_output(record, output_root) { return .None }
+    Option.Some(production_host_normalize_list(record.current))
+}
+
+/// Normalize, deduplicate, and sort production relative paths.
+pub fn production_host_normalize_list(paths: Vec<str>) -> Vec<str> {
+    let out = Vec<str>.new()
+    for i in 0..paths.len() {
+        let normalized = production_normalize_path(paths[i])
+        if normalized.is_empty() { continue }
+        if !out.contains(normalized) { out.push(normalized) }
+    }
+    out.sort()
+    out
+}
+
+/// Recursively list regular files under a root as sorted forward-slash relative paths.
+pub fn production_host_scan_files(root: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let normalized = production_normalize_path(root)
+    if normalized.is_empty() { return Option.None }
+    let out = Vec<str>.new()
+    if production_host_collect_entries(normalized, "", false, mut out) {
+        out.sort()
+        Option.Some(out)
+    } else {
+        Option.None
+    }
+}
+
+/// Recursively list existing output entries (files, symlinks, and other non-directories).
+/// Returns Some(empty) when the output directory does not exist yet.
+pub fn production_host_scan_output(root: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let normalized = production_normalize_path(root)
+    if normalized.is_empty() { return Option.None }
+    let exists_opt: Option<bool> = try {
+        Option.Some(std.sys.Fs.exists(normalized)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if exists_opt is .None { return Option.None }
+    let exists = exists_opt ?? false
+    if !exists { return Option.Some(Vec<str>.new()) }
+    let stat_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(normalized)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match stat_opt {
+        Option.Some(stat) => match stat.kind {
+            .Dir => {
+                let out = Vec<str>.new()
+                if production_host_collect_entries(normalized, "", true, mut out) {
+                    out.sort()
+                    Option.Some(out)
+                } else {
+                    Option.None
+                }
+            },
+            _ => Option.None,
+        },
+        Option.None => Option.None,
+    }
+}
+
+/// Validate targets and create a fresh empty staging directory outside the project and source tree.
+pub fn production_host_prepare_staging(config: ProductionHostConfig) -> ProductionHostStage needs { std.sys.Fs } {
+    let resolution = production_host_resolve_config(config)
+    if !resolution.ok {
+        return ProductionHostStage {
+            ok: false,
+            output_root: resolution.output_root.clone(),
+            staging_root: resolution.staging_root.clone(),
+            diagnostics: resolution.diagnostics.clone(),
+        }
+    }
+    let output_root = resolution.output_root.clone()
+    let staging_root = resolution.staging_root.clone()
+    let diagnostics = Vec<ProductionHostDiagnostic>.new()
+    let exists_opt: Option<bool> = try {
+        Option.Some(std.sys.Fs.exists(staging_root)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if exists_opt is .None {
+        diagnostics.push(production_host_diag(
+            .Error,
+            .StagingPrepareFailed,
+            staging_root,
+            "Could not inspect the production staging directory '${staging_root}'.",
+            "Choose an absolute staging directory outside the project and source tree.",
+        ))
+        return ProductionHostStage { ok: false, output_root, staging_root, diagnostics }
+    }
+    let exists = exists_opt ?? false
+    if exists {
+        let removed = try {
+            std.sys.Fs.remove_tree(staging_root)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !removed {
+            diagnostics.push(production_host_diag(
+                .Error,
+                .StagingPrepareFailed,
+                staging_root,
+                "Could not clear the previous production staging directory '${staging_root}'.",
+                "Check that the staging directory is writable and not in use, then retry.",
+            ))
+            return ProductionHostStage { ok: false, output_root, staging_root, diagnostics }
+        }
+    }
+    let created = try {
+        std.sys.Fs.make_dir_all(staging_root)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !created {
+        diagnostics.push(production_host_diag(
+            .Error,
+            .StagingPrepareFailed,
+            staging_root,
+            "Could not create the fresh production staging directory '${staging_root}'.",
+            "Check that the staging path is writable, then retry.",
+        ))
+        return ProductionHostStage { ok: false, output_root, staging_root, diagnostics }
+    }
+    let files_opt = production_host_scan_files(staging_root)
+    if files_opt is .None {
+        diagnostics.push(production_host_diag(
+            .Error,
+            .StagingPrepareFailed,
+            staging_root,
+            "Could not verify that the production staging directory '${staging_root}' is empty.",
+            "Check that the staging directory is readable, then retry.",
+        ))
+        return ProductionHostStage { ok: false, output_root, staging_root, diagnostics }
+    }
+    let files = files_opt ?? Vec<str>.new()
+    if files.len() > 0u64 {
+        diagnostics.push(production_host_diag(
+            .Error,
+            .StagingPrepareFailed,
+            staging_root,
+            "The production staging directory '${staging_root}' was not empty after preparation.",
+            "Remove leftover staged files or choose a fresh staging directory, then retry.",
+        ))
+        return ProductionHostStage { ok: false, output_root, staging_root, diagnostics }
+    }
+    ProductionHostStage { ok: true, output_root, staging_root, diagnostics }
+}
+
+/// Run Bouze for production into a fresh staged directory and publish only on success.
+pub fn production_host_run_export(
+    program: str,
+    config: ProductionHostConfig,
+    options: PreviewOptions,
+) -> ProductionHostResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let stage = production_host_prepare_staging(config)
+    if !stage.ok {
+        let result = production_host_empty_result(stage.output_root, stage.staging_root)
+        result.ok = false
+        result.diagnostics = stage.diagnostics
+        result.elapsed_ms = std.time.Timer.elapsed_ms(timer)
+        return result
+    }
+    let outcome = production_host_run_build(program, config.project_root, stage.staging_root, options)
+    let result = production_host_finish_export(config, move outcome)
+    result.elapsed_ms = std.time.Timer.elapsed_ms(timer)
+    result
+}
+
+/// Invoke the configured Bouze production command and capture its structured outcome.
+pub fn production_host_run_build(
+    program: str,
+    project_root: str,
+    staging_root: str,
+    options: PreviewOptions,
+) -> ProductionHostBuildOutcome needs { std.sys.Process } {
+    match run_production_command(program, project_root, staging_root, options) {
+        Option.Some(output) => {
+            let ok = !output.failed
+            let command = output.command.clone()
+            let exit_code = output.exit_code
+            let diagnostics = Vec<ProductionHostDiagnostic>.new()
+            if !ok {
+                diagnostics.push(production_host_diag(
+                    .Error,
+                    .BuildFailed,
+                    "",
+                    "The production build failed with exit code ${exit_code}.",
+                    "Previous output was left unchanged. Review the build log and fix the reported errors, then build again.",
+                ))
+            }
+            ProductionHostBuildOutcome {
+                ok,
+                started: true,
+                command,
+                exit_code,
+                output: Option.Some(output),
+                diagnostics,
+            }
+        },
+        Option.None => {
+            let diagnostics = Vec<ProductionHostDiagnostic>.new()
+            diagnostics.push(production_host_diag(
+                .Error,
+                .ProcessStartFailed,
+                "",
+                "Could not start the Bouze executable '${program}' for the production build.",
+                "Check the Bouze executable path or choose another Bouze runtime, then build again.",
+            ))
+            ProductionHostBuildOutcome {
+                ok: false,
+                started: false,
+                command: "",
+                exit_code: -1i64,
+                output: Option.None,
+                diagnostics,
+            }
+        },
+    }
+}
+
+/// Apply a completed build outcome: failed builds leave previous published output untouched.
+pub fn production_host_finish_export(
+    config: ProductionHostConfig,
+    move outcome: ProductionHostBuildOutcome,
+) -> ProductionHostResult needs { std.sys.Fs } {
+    let resolution = production_host_resolve_config(config)
+    if !resolution.ok {
+        let result = production_host_empty_result(resolution.output_root, resolution.staging_root)
+        result.ok = false
+        result.command = outcome.command.clone()
+        result.exit_code = outcome.exit_code
+        result.build_output = outcome.output
+        result.diagnostics = resolution.diagnostics.clone()
+        return result
+    }
+    if !outcome.ok {
+        let result = production_host_empty_result(resolution.output_root, resolution.staging_root)
+        result.ok = false
+        result.command = outcome.command.clone()
+        result.exit_code = outcome.exit_code
+        let diagnostics = outcome.diagnostics.clone()
+        if diagnostics.len() == 0u64 {
+            if outcome.started {
+                diagnostics.push(production_host_diag(
+                    .Error,
+                    .BuildFailed,
+                    "",
+                    "The production build failed with exit code ${outcome.exit_code}.",
+                    "Previous output was left unchanged. Review the build log and fix the reported errors, then build again.",
+                ))
+            } else {
+                diagnostics.push(production_host_diag(
+                    .Error,
+                    .ProcessStartFailed,
+                    "",
+                    "Could not start the Bouze executable for the production build.",
+                    "Check the Bouze executable path or choose another Bouze runtime, then build again.",
+                ))
+            }
+        }
+        result.diagnostics = diagnostics
+        result.build_output = outcome.output
+        return result
+    }
+    let staging_opt = production_host_scan_files(resolution.staging_root)
+    if staging_opt is .None {
+        let result = production_host_empty_result(resolution.output_root, resolution.staging_root)
+        result.ok = false
+        result.command = outcome.command.clone()
+        result.exit_code = outcome.exit_code
+        result.build_output = outcome.output
+        result.diagnostics.push(production_host_diag(
+            .Error,
+            .StagingScanFailed,
+            resolution.staging_root,
+            "The production build succeeded but the staging directory '${resolution.staging_root}' could not be scanned.",
+            "Check that the staging directory is readable and retry the build.",
+        ))
+        return result
+    }
+    let staged = staging_opt ?? Vec<str>.new()
+    let state = production_host_build_publish_state(config, staged, resolution)
+    let result = production_host_apply_publish_state(config, state)
+    result.command = outcome.command.clone()
+    result.exit_code = outcome.exit_code
+    result.build_output = outcome.output
+    result
+}
+
+/// Preview how staged files would be published without modifying the output directory.
+pub fn production_host_publish_preview(
+    config: ProductionHostConfig,
+    staged: Vec<str>,
+) -> ProductionHostPublishPreview needs { std.sys.Fs } {
+    let resolution = production_host_resolve_config(config)
+    let state = production_host_build_publish_state(config, staged, resolution)
+    ProductionHostPublishPreview {
+        ok: state.ok,
+        output_root: state.output_root,
+        staging_root: state.staging_root,
+        existing: state.existing,
+        publish_plan: state.publish_plan,
+        cleanup_plan: state.cleanup_plan,
+        diagnostics: state.diagnostics,
+    }
+}
+
+/// Publish staged files to the output directory, preserving unmanaged files and collisions.
+pub fn production_host_publish(
+    config: ProductionHostConfig,
+    staged: Vec<str>,
+) -> ProductionHostResult needs { std.sys.Fs } {
+    let resolution = production_host_resolve_config(config)
+    let state = production_host_build_publish_state(config, staged, resolution)
+    production_host_apply_publish_state(config, state)
+}
+
+/// Preview stale generated file cleanup for explicit build paths and a prior tracked list.
+pub fn production_host_cleanup_preview_plan(
+    project_root: str,
+    source_root: str,
+    output_root: str,
+    current: Vec<str>,
+    tracked: Option<Vec<str>>,
+) -> ProductionHostCleanupPreview needs { std.sys.Fs } {
+    let resolution = production_host_resolve_output(project_root, source_root, output_root)
+    if !resolution.ok {
+        return ProductionHostCleanupPreview {
+            ok: false,
+            output_root: resolution.output_root.clone(),
+            existing: Vec<str>.new(),
+            cleanup_plan: production_host_empty_cleanup_plan(),
+            diagnostics: resolution.diagnostics.clone(),
+        }
+    }
+    production_host_cleanup_preview_resolved(resolution.output_root, current, tracked)
+}
+
+/// Preview cleanup using the stored build record for the configured output.
+pub fn production_host_cleanup_preview_record(config: ProductionHostConfig) -> ProductionHostCleanupPreview needs { std.sys.Fs } {
+    let resolution = production_host_resolve_output(config.project_root, config.source_root, config.output_root)
+    if !resolution.ok {
+        return ProductionHostCleanupPreview {
+            ok: false,
+            output_root: resolution.output_root.clone(),
+            existing: Vec<str>.new(),
+            cleanup_plan: production_host_empty_cleanup_plan(),
+            diagnostics: resolution.diagnostics.clone(),
+        }
+    }
+    let record_opt = production_host_record_for_config(config, resolution.output_root)
+    match record_opt {
+        Option.Some(record) => production_host_cleanup_preview_resolved(
+            resolution.output_root,
+            record.current,
+            Option.Some(record.generated.clone()),
+        ),
+        Option.None => production_host_cleanup_preview_resolved(
+            resolution.output_root,
+            Vec<str>.new(),
+            Option.None,
+        ),
+    }
+}
+
+/// Apply cleanup for explicit build paths and a prior tracked list, removing only confirmed stale generated files.
+pub fn production_host_cleanup_apply(
+    project_root: str,
+    source_root: str,
+    output_root: str,
+    current: Vec<str>,
+    tracked: Option<Vec<str>>,
+    confirm: bool,
+) -> ProductionHostCleanupResult needs { std.sys.Fs } {
+    let resolution = production_host_resolve_output(project_root, source_root, output_root)
+    if !resolution.ok {
+        return ProductionHostCleanupResult {
+            ok: false,
+            output_root: resolution.output_root.clone(),
+            removed: Vec<str>.new(),
+            cleanup_plan: production_host_empty_cleanup_plan(),
+            record_written: false,
+            diagnostics: resolution.diagnostics.clone(),
+        }
+    }
+    let preview = production_host_cleanup_preview_resolved(resolution.output_root, current, tracked)
+    if !preview.ok {
+        return ProductionHostCleanupResult {
+            ok: false,
+            output_root: resolution.output_root.clone(),
+            removed: Vec<str>.new(),
+            cleanup_plan: production_host_empty_cleanup_plan(),
+            record_written: false,
+            diagnostics: preview.diagnostics,
+        }
+    }
+    let plan = preview.cleanup_plan.clone()
+    if !plan.has_record {
+        let diagnostics = Vec<ProductionHostDiagnostic>.new()
+        diagnostics.push(production_host_diag(
+            .Warning,
+            .CleanupNoRecord,
+            resolution.output_root,
+            "No production build record exists for '${resolution.output_root}'; existing files are reported as unmanaged and were not changed.",
+            "Run a production build first; cleanup never infers stale files without a build record.",
+        ))
+        return ProductionHostCleanupResult {
+            ok: true,
+            output_root: resolution.output_root,
+            removed: Vec<str>.new(),
+            cleanup_plan: plan,
+            record_written: false,
+            diagnostics,
+        }
+    }
+    if plan.removable.len() == 0u64 {
+        return ProductionHostCleanupResult {
+            ok: true,
+            output_root: resolution.output_root,
+            removed: Vec<str>.new(),
+            cleanup_plan: plan,
+            record_written: false,
+            diagnostics: Vec<ProductionHostDiagnostic>.new(),
+        }
+    }
+    if !confirm {
+        let diagnostics = Vec<ProductionHostDiagnostic>.new()
+        let list = std.text.join(plan.removable, ", ")
+        diagnostics.push(production_host_diag(
+            .Error,
+            .CleanupConfirmationRequired,
+            plan.removable[0u64].clone(),
+            "Cleaning stale generated file(s) requires confirmation: ${list}.",
+            "Review the cleanup preview and confirm before removing stale files.",
+        ))
+        return ProductionHostCleanupResult {
+            ok: false,
+            output_root: resolution.output_root,
+            removed: Vec<str>.new(),
+            cleanup_plan: plan,
+            record_written: false,
+            diagnostics,
+        }
+    }
+    let removed = Vec<str>.new()
+    let diagnostics = Vec<ProductionHostDiagnostic>.new()
+    for i in 0..plan.removable.len() {
+        let path = plan.removable[i].clone()
+        if !production_host_is_safe_relative(path) {
+            diagnostics.push(production_host_diag(
+                .Error,
+                .CleanupFailed,
+                path,
+                "Refused to remove unsafe stale path '${path}'.",
+                "Review the build record and output directory.",
+            ))
+            continue
+        }
+        let dest = production_host_join(resolution.output_root, path)
+        if !production_path_is_within(dest, resolution.output_root) {
+            diagnostics.push(production_host_diag(
+                .Error,
+                .CleanupFailed,
+                path,
+                "Refused to remove path outside the output directory: '${path}'.",
+                "Review the build record and output directory.",
+            ))
+            continue
+        }
+        let removed_ok = try {
+            std.sys.Fs.remove(dest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if removed_ok {
+            removed.push(path)
+        } else {
+            diagnostics.push(production_host_diag(
+                .Error,
+                .CleanupFailed,
+                path,
+                "Could not remove stale generated file '${path}'.",
+                "Check that the file is writable and retry cleanup.",
+            ))
+        }
+    }
+    let ok = diagnostics.len() == 0u64
+    ProductionHostCleanupResult {
+        ok,
+        output_root: resolution.output_root,
+        removed,
+        cleanup_plan: plan,
+        record_written: false,
+        diagnostics,
+    }
+}
+
+/// Apply cleanup using the stored build record and update the record after removal.
+pub fn production_host_cleanup_record(config: ProductionHostConfig, confirm: bool) -> ProductionHostCleanupResult needs { std.sys.Fs } {
+    let resolution = production_host_resolve_output(config.project_root, config.source_root, config.output_root)
+    if !resolution.ok {
+        return ProductionHostCleanupResult {
+            ok: false,
+            output_root: resolution.output_root.clone(),
+            removed: Vec<str>.new(),
+            cleanup_plan: production_host_empty_cleanup_plan(),
+            record_written: false,
+            diagnostics: resolution.diagnostics.clone(),
+        }
+    }
+    let record_opt = production_host_record_for_config(config, resolution.output_root)
+    if record_opt is .None {
+        return production_host_cleanup_apply(
+            config.project_root,
+            config.source_root,
+            resolution.output_root,
+            Vec<str>.new(),
+            Option.None,
+            confirm,
+        )
+    }
+    let record = record_opt ?? ProductionHostBuildRecord {
+        output_root: "",
+        current: Vec<str>.new(),
+        generated: Vec<str>.new(),
+    }
+    let result = production_host_cleanup_apply(
+        config.project_root,
+        config.source_root,
+        resolution.output_root,
+        record.current,
+        Option.Some(record.generated.clone()),
+        confirm,
+    )
+    if result.ok && confirm && result.removed.len() > 0u64 && !config.record_path.trim().is_empty() {
+        let updated = ProductionHostBuildRecord {
+            output_root: resolution.output_root.clone(),
+            current: record.current.clone(),
+            generated: production_host_normalize_list(record.current),
+        }
+        let wrote = production_host_record_write(config.record_path, updated)
+        result.record_written = wrote
+        if !wrote {
+            result.diagnostics.push(production_host_diag(
+                .Warning,
+                .RecordWriteFailed,
+                config.record_path,
+                "Removed stale files, but could not update the production build record at '${config.record_path}'.",
+                "The next cleanup preview may still list missing tracked files.",
+            ))
+        }
+    }
+    result
+}
+
+priv fn production_host_resolve_config(config: ProductionHostConfig) -> ProductionHostResolution {
+    let diagnostics = Vec<ProductionHostDiagnostic>.new()
+    let output_root = ""
+    let staging_root = ""
+    let output_ok = false
+    let staging_ok = false
+    match production_validate_output_target(config.output_root, config.project_root, config.source_root) {
+        .Valid { path } => {
+            output_root = path
+            output_ok = true
+        },
+        .Invalid { path, problem } => {
+            diagnostics.push(production_host_diag(
+                .Error,
+                .OutputTargetInvalid,
+                path,
+                "Output directory '${path}' ${production_host_target_problem_label(problem)} and cannot be used for production publishing.",
+                "Choose an output directory that is not the project root, the source root, or an ancestor of either.",
+            ))
+        },
+    }
+    match production_validate_staging_target(config.staging_root, config.project_root, config.source_root) {
+        .Valid { path } => {
+            staging_root = path
+            staging_ok = true
+        },
+        .Invalid { path, problem } => {
+            diagnostics.push(production_host_diag(
+                .Error,
+                .StagingTargetInvalid,
+                path,
+                "Staging directory '${path}' ${production_host_target_problem_label(problem)} and cannot be used for a production build.",
+                "Choose an absolute staging directory outside the project root and source tree.",
+            ))
+        },
+    }
+    if staging_ok {
+        if !production_staging_outside_source(staging_root, config.project_root, config.source_root) {
+            diagnostics.push(production_host_diag(
+                .Error,
+                .StagingTargetInvalid,
+                staging_root,
+                "Staging directory '${staging_root}' must be an absolute path outside the project root and source tree.",
+                "Choose an absolute staging directory outside the project and source tree.",
+            ))
+        }
+    }
+    if output_ok && staging_ok && production_targets_overlap(output_root, staging_root, config.project_root) {
+        diagnostics.push(production_host_diag(
+            .Error,
+            .TargetOverlap,
+            output_root,
+            "Production output '${output_root}' and staging '${staging_root}' overlap.",
+            "Use a separate staging directory outside the output directory.",
+        ))
+    }
+    if output_ok {
+        match production_check_output_overlap(output_root, config.project_root, config.source_root, config.inputs) {
+            .Blocked { path, pattern, guidance } => {
+                diagnostics.push(production_host_diag(
+                    .Error,
+                    .InputOverlap,
+                    path,
+                    "Output directory '${path}' is inside the source tree and workflow input pattern '${pattern}' scans it.",
+                    guidance,
+                ))
+            },
+            .Clear => (),
+        }
+    }
+    if !config.record_path.is_empty() && output_ok {
+        let record_resolved = production_resolve_path(config.project_root, config.record_path)
+        let in_output = production_path_is_within(record_resolved, output_root)
+        let in_staging = staging_ok && production_path_is_within(record_resolved, staging_root)
+        if in_output || in_staging {
+            diagnostics.push(production_host_diag(
+                .Error,
+                .RecordPathInvalid,
+                config.record_path,
+                "Build record path '${config.record_path}' is inside the production output or staging tree.",
+                "Store the production build record in machine-local app state outside the output and staging directories.",
+            ))
+        }
+    }
+    ProductionHostResolution {
+        ok: diagnostics.len() == 0u64,
+        output_root,
+        staging_root,
+        diagnostics,
+    }
+}
+
+priv fn production_host_resolve_output(
+    project_root: str,
+    source_root: str,
+    output_root: str,
+) -> ProductionHostOutputResolution {
+    match production_validate_output_target(output_root, project_root, source_root) {
+        .Valid { path } => ProductionHostOutputResolution {
+            ok: true,
+            output_root: path,
+            diagnostics: Vec<ProductionHostDiagnostic>.new(),
+        },
+        .Invalid { path, problem } => {
+            let diagnostics = Vec<ProductionHostDiagnostic>.new()
+            diagnostics.push(production_host_diag(
+                .Error,
+                .OutputTargetInvalid,
+                path,
+                "Output directory '${path}' ${production_host_target_problem_label(problem)} and cannot be used for production publishing.",
+                "Choose an output directory that is not the project root, the source root, or an ancestor of either.",
+            ))
+            ProductionHostOutputResolution {
+                ok: false,
+                output_root: path,
+                diagnostics,
+            }
+        },
+    }
+}
+
+priv fn production_host_collect_entries(
+    root: str,
+    prefix: str,
+    include_non_files: bool,
+    mut out: Vec<str>,
+) -> bool needs { std.sys.Fs } {
+    let dir = if prefix.is_empty() {
+        root.clone()
+    } else {
+        production_host_join(root, prefix)
+    }
+    let list_opt: Option<Vec<std.sys.DirEntry>> = try {
+        Option.Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let entries = match list_opt {
+        Option.Some(entries) => entries,
+        Option.None => return false,
+    }
+    let ok = true
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let relative = if prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            "${prefix}/${entry.name}"
+        }
+        match entry.kind {
+            .Dir => {
+                if !production_host_collect_entries(root, relative, include_non_files, mut out) {
+                    ok = false
+                }
+            },
+            .File => out.push(relative),
+            .Symlink | .Other => {
+                if include_non_files { out.push(relative) }
+            },
+        }
+    }
+    ok
+}
+
+priv fn production_host_build_publish_state(
+    config: ProductionHostConfig,
+    staged: Vec<str>,
+    resolution: ProductionHostResolution,
+) -> ProductionHostPublishState needs { std.sys.Fs } {
+    if !resolution.ok {
+        return ProductionHostPublishState {
+            ok: false,
+            output_root: resolution.output_root.clone(),
+            staging_root: resolution.staging_root.clone(),
+            existing: Vec<str>.new(),
+            publish_plan: production_host_empty_publish_plan(),
+            cleanup_plan: production_host_empty_cleanup_plan(),
+            record: production_host_empty_record(resolution.output_root),
+            diagnostics: resolution.diagnostics.clone(),
+        }
+    }
+    let output_root = resolution.output_root.clone()
+    let staging_root = resolution.staging_root.clone()
+    let diagnostics = Vec<ProductionHostDiagnostic>.new()
+    let existing_opt = production_host_scan_output(output_root)
+    if existing_opt is .None {
+        diagnostics.push(production_host_diag(
+            .Error,
+            .OutputScanFailed,
+            output_root,
+            "Could not scan the production output directory '${output_root}'.",
+            "Check that the output path is a readable directory.",
+        ))
+        return production_host_publish_state_failure(output_root, staging_root, Vec<str>.new(), diagnostics)
+    }
+    let existing = existing_opt ?? Vec<str>.new()
+    let safe = Vec<str>.new()
+    let unsafe_found = false
+    for i in 0..staged.len() {
+        let normalized = production_normalize_path(staged[i])
+        if !production_host_is_safe_relative(normalized) {
+            diagnostics.push(production_host_diag(
+                .Error,
+                .UnsafeStagedPath,
+                staged[i].clone(),
+                "Staged path '${staged[i]}' is not a safe relative output path.",
+                "Only relative paths inside the staging directory can be published.",
+            ))
+            unsafe_found = true
+        } else {
+            safe.push(normalized)
+        }
+    }
+    if unsafe_found {
+        return production_host_publish_state_failure(output_root, staging_root, existing, diagnostics)
+    }
+    let normalized = production_host_normalize_list(safe)
+    let conflict = production_host_find_path_conflict(normalized)
+    if conflict is .Some(_) {
+        let (first, second) = conflict ?? ("", "")
+        diagnostics.push(production_host_diag(
+            .Error,
+            .PathConflict,
+            first,
+            "Staged output paths '${first}' and '${second}' conflict: a file path cannot also be a directory.",
+            "Rebuild the production site after removing the conflicting staged path.",
+        ))
+        return production_host_publish_state_failure(output_root, staging_root, existing, diagnostics)
+    }
+    let missing_found = false
+    for i in 0..normalized.len() {
+        let src = production_host_join(staging_root, normalized[i].clone())
+        let stat_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.stat(src)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let is_file = match stat_opt {
+            Option.Some(stat) => match stat.kind {
+                .File => true,
+                _ => false,
+            },
+            Option.None => false,
+        }
+        if !is_file {
+            diagnostics.push(production_host_diag(
+                .Error,
+                .StagedFileMissing,
+                normalized[i].clone(),
+                "Staged file '${normalized[i]}' is missing or is not a regular file.",
+                "Rebuild the production site and retry the publish.",
+            ))
+            missing_found = true
+        }
+    }
+    if missing_found {
+        return production_host_publish_state_failure(output_root, staging_root, existing, diagnostics)
+    }
+    let tracked_opt = production_host_resolve_tracked(config, output_root)
+    let plan = production_publish_plan(normalized, tracked_opt, existing)
+    let existing_after = production_host_union(existing, plan.current)
+    let cleanup_plan = production_cleanup_plan(plan.current, tracked_opt, existing_after)
+    let generated = production_host_union(plan.current, plan.preserved_stale_generated)
+    let record = ProductionHostBuildRecord {
+        output_root: output_root.clone(),
+        current: production_host_normalize_list(plan.current),
+        generated: production_host_normalize_list(generated),
+    }
+    ProductionHostPublishState {
+        ok: true,
+        output_root,
+        staging_root,
+        existing,
+        publish_plan: plan,
+        cleanup_plan,
+        record,
+        diagnostics,
+    }
+}
+
+priv fn production_host_publish_state_failure(
+    output_root: str,
+    staging_root: str,
+    existing: Vec<str>,
+    diagnostics: Vec<ProductionHostDiagnostic>,
+) -> ProductionHostPublishState {
+    ProductionHostPublishState {
+        ok: false,
+        output_root: output_root.clone(),
+        staging_root: staging_root.clone(),
+        existing: existing.clone(),
+        publish_plan: production_host_empty_publish_plan(),
+        cleanup_plan: production_host_empty_cleanup_plan(),
+        record: production_host_empty_record(output_root),
+        diagnostics: diagnostics.clone(),
+    }
+}
+
+priv fn production_host_apply_publish_state(
+    config: ProductionHostConfig,
+    state: ProductionHostPublishState,
+) -> ProductionHostResult needs { std.sys.Fs } {
+    let result = production_host_empty_result(state.output_root, state.staging_root)
+    if !state.ok {
+        result.ok = false
+        result.diagnostics = state.diagnostics.clone()
+        return result
+    }
+    let plan = state.publish_plan.clone()
+    result.staged = plan.current.clone()
+    result.created = plan.create.clone()
+    result.overwritten_generated = plan.overwrite_generated.clone()
+    result.preserved_unmanaged = plan.preserved_unmanaged.clone()
+    result.preserved_stale_generated = plan.preserved_stale_generated.clone()
+    result.publish_plan = Option.Some(plan.clone())
+    result.cleanup_plan = Option.Some(state.cleanup_plan.clone())
+    if plan.unmanaged_collisions.len() > 0u64 && !config.confirm_unmanaged_overwrite {
+        result.ok = false
+        let list = std.text.join(plan.unmanaged_collisions, ", ")
+        result.diagnostics.push(production_host_diag(
+            .Error,
+            .UnmanagedCollision,
+            plan.unmanaged_collisions[0u64].clone(),
+            "Publishing would overwrite unmanaged output file(s): ${list}.",
+            "Confirm overwriting the existing files or move them before publishing.",
+        ))
+        return result
+    }
+    let preflight_ok = true
+    let preflight_diagnostics = Vec<ProductionHostDiagnostic>.new()
+    for i in 0..plan.current.len() {
+        let path = plan.current[i].clone()
+        let src = production_host_join(state.staging_root, path)
+        let src_stat_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.stat(src)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let src_ok = match src_stat_opt {
+            Option.Some(stat) => match stat.kind {
+                .File => true,
+                _ => false,
+            },
+            Option.None => false,
+        }
+        let dest = production_host_join(state.output_root, path)
+        let dest_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.lstat(dest)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let dest_ok = match dest_opt {
+            Option.Some(stat) => match stat.kind {
+                .File => true,
+                _ => false,
+            },
+            Option.None => true,
+        }
+        let ancestor_conflict = production_host_conflicting_ancestor(state.output_root, path)
+        if ancestor_conflict is .Some(_) {
+            let bad = ancestor_conflict ?? ""
+            preflight_diagnostics.push(production_host_diag(
+                .Error,
+                .PublishFailed,
+                path,
+                "Output path '${path}' conflicts with existing non-directory '${bad}'.",
+                "Remove or move the conflicting file before publishing.",
+            ))
+            preflight_ok = false
+        }
+        if !src_ok {
+            preflight_diagnostics.push(production_host_diag(
+                .Error,
+                .StagedFileMissing,
+                path,
+                "Staged file '${path}' is missing or is not a regular file.",
+                "Rebuild the production site and retry the publish.",
+            ))
+            preflight_ok = false
+        } else if !dest_ok {
+            preflight_diagnostics.push(production_host_diag(
+                .Error,
+                .PublishFailed,
+                path,
+                "Output path '${path}' exists and is not a regular file.",
+                "Remove or move the conflicting directory or special file before publishing.",
+            ))
+            preflight_ok = false
+        }
+    }
+    if !preflight_ok {
+        result.ok = false
+        result.diagnostics = preflight_diagnostics
+        return result
+    }
+    let written = Vec<str>.new()
+    let failed = false
+    let index = 0u64
+    while index < plan.current.len() && !failed {
+        let path = plan.current[index].clone()
+        let src = production_host_join(state.staging_root, path)
+        let dest = production_host_join(state.output_root, path)
+        let bytes_opt: Option<Vec<u8>> = try {
+            Option.Some(std.sys.Fs.read(src)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        if bytes_opt is .None {
+            result.diagnostics.push(production_host_diag(
+                .Error,
+                .PublishFailed,
+                path,
+                "Could not read staged file '${path}'.",
+                "Rebuild the production site and retry the publish.",
+            ))
+            failed = true
+        } else {
+            let bytes = bytes_opt ?? Vec<u8>.new()
+            let parent = production_host_parent(dest)
+            let dir_ok = true
+            if !parent.is_empty() {
+                dir_ok = try {
+                    std.sys.Fs.make_dir_all(parent)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            if !dir_ok {
+                result.diagnostics.push(production_host_diag(
+                    .Error,
+                    .PublishFailed,
+                    path,
+                    "Could not create the output directory for '${path}'.",
+                    "Check that the output directory is writable and retry the publish.",
+                ))
+                failed = true
+            } else {
+                let wrote = try {
+                    std.sys.Fs.write_atomic(dest, bytes)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if wrote {
+                    written.push(path)
+                } else {
+                    result.diagnostics.push(production_host_diag(
+                        .Error,
+                        .PublishFailed,
+                        path,
+                        "Could not write output file '${path}'.",
+                        "Check that the output directory is writable; previous files may be partially updated.",
+                    ))
+                    failed = true
+                }
+            }
+        }
+        index += 1u64
+    }
+    if failed {
+        result.ok = false
+        result.published = written
+        return result
+    }
+    result.ok = true
+    result.published = written
+    if config.confirm_unmanaged_overwrite {
+        result.overwritten_unmanaged = plan.unmanaged_collisions.clone()
+    }
+    let record_written = false
+    if !config.record_path.trim().is_empty() {
+        record_written = production_host_record_write(config.record_path, state.record)
+        if !record_written {
+            result.diagnostics.push(production_host_diag(
+                .Warning,
+                .RecordWriteFailed,
+                config.record_path,
+                "Published files, but could not update the production build record at '${config.record_path}'.",
+                "Stale cleanup will remain unavailable until a build record can be written.",
+            ))
+        }
+    }
+    result.record_written = record_written
+    result.record = Option.Some(state.record.clone())
+    result
+}
+
+priv fn production_host_resolve_tracked(
+    config: ProductionHostConfig,
+    resolved_output: str,
+) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let explicit = config.tracked.clone()
+    match explicit {
+        Option.Some(paths) => Option.Some(production_host_normalize_list(paths)),
+        Option.None => {
+            if config.record_path.is_empty() { return Option.None }
+            let record_opt = production_host_record_read_for(config.record_path, resolved_output)
+            match record_opt {
+                Option.Some(record) => Option.Some(production_host_normalize_list(record.generated)),
+                Option.None => Option.None,
+            }
+        },
+    }
+}
+
+priv fn production_host_record_for_config(
+    config: ProductionHostConfig,
+    resolved_output: str,
+) -> Option<ProductionHostBuildRecord> needs { std.sys.Fs } {
+    if config.record_path.is_empty() { return Option.None }
+    production_host_record_read_for(config.record_path, resolved_output)
+}
+
+priv fn production_host_record_read_for(path: str, output_root: str) -> Option<ProductionHostBuildRecord> needs { std.sys.Fs } {
+    let record_opt = production_host_record_read(path)
+    match record_opt {
+        Option.Some(record) => {
+            if production_host_record_matches_output(record, output_root) {
+                Option.Some(record)
+            } else {
+                Option.None
+            }
+        },
+        Option.None => Option.None,
+    }
+}
+
+priv fn production_host_cleanup_preview_resolved(
+    output_root: str,
+    current: Vec<str>,
+    tracked: Option<Vec<str>>,
+) -> ProductionHostCleanupPreview needs { std.sys.Fs } {
+    let existing_opt = production_host_scan_output(output_root)
+    if existing_opt is .None {
+        let diagnostics = Vec<ProductionHostDiagnostic>.new()
+        diagnostics.push(production_host_diag(
+            .Error,
+            .OutputScanFailed,
+            output_root,
+            "Could not scan the production output directory '${output_root}'.",
+            "Check that the output path is a readable directory.",
+        ))
+        return ProductionHostCleanupPreview {
+            ok: false,
+            output_root: output_root.clone(),
+            existing: Vec<str>.new(),
+            cleanup_plan: production_host_empty_cleanup_plan(),
+            diagnostics,
+        }
+    }
+    let existing = existing_opt ?? Vec<str>.new()
+    let plan = production_cleanup_plan(current, tracked, existing)
+    ProductionHostCleanupPreview {
+        ok: true,
+        output_root: output_root.clone(),
+        existing,
+        cleanup_plan: plan,
+        diagnostics: Vec<ProductionHostDiagnostic>.new(),
+    }
+}
+
+priv fn production_host_conflicting_ancestor(output_root: str, relative: str) -> Option<str> needs { std.sys.Fs } {
+    let prefix = ""
+    let start = 0u64
+    let index = 0u64
+    while index <= relative.len() {
+        if index == relative.len() || relative.byte(index) == 47u8 {
+            let segment = relative[start..index]
+            if segment.is_empty() { return Option.None }
+            if index == relative.len() { return Option.None }
+            prefix = if prefix.is_empty() {
+                segment.clone()
+            } else {
+                "${prefix}/${segment}"
+            }
+            let full = production_host_join(output_root, prefix)
+            let stat_opt: Option<std.sys.Stat> = try {
+                Option.Some(std.sys.Fs.lstat(full)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            match stat_opt {
+                Option.Some(stat) => match stat.kind {
+                    .Dir => (),
+                    _ => return Option.Some(prefix.clone()),
+                },
+                Option.None => return Option.None,
+            }
+            start = index + 1u64
+        }
+        index += 1u64
+    }
+    Option.None
+}
+
+priv fn production_host_find_path_conflict(paths: Vec<str>) -> Option<(str, str)> {
+    let found: Option<(str, str)> = Option.None
+    let i = 0u64
+    while i < paths.len() && found is .None {
+        let j = i + 1u64
+        while j < paths.len() && found is .None {
+            let a = paths[i].clone()
+            let b = paths[j].clone()
+            if production_host_is_prefix_dir(a, b) {
+                found = Option.Some((a, b))
+            } else if production_host_is_prefix_dir(b, a) {
+                found = Option.Some((b, a))
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn production_host_is_prefix_dir(prefix: str, path: str) -> bool {
+    if path.len() <= prefix.len() + 1u64 { return false }
+    path.starts_with("${prefix}/")
+}
+
+priv fn production_host_is_safe_relative(path: str) -> bool {
+    if path.is_empty() { return false }
+    if production_path_is_absolute(path) { return false }
+    if path.starts_with("/") || path.starts_with("\\") { return false }
+    let start = 0u64
+    let index = 0u64
+    while index <= path.len() {
+        if index == path.len() || path.byte(index) == 47u8 || path.byte(index) == 92u8 {
+            let segment = path[start..index]
+            if segment.is_empty() { return false }
+            if segment.len() == 1u64 && segment.byte(0u64) == 46u8 { return false }
+            if segment.len() == 2u64 && segment.byte(0u64) == 46u8 && segment.byte(1u64) == 46u8 { return false }
+            for i in start..index {
+                let b = path.byte(i)
+                if b < 32u8 || b == 127u8 || b == 58u8 { return false }
+            }
+            start = index + 1u64
+        }
+        index += 1u64
+    }
+    true
+}
+
+priv fn production_host_join(root: str, relative: str) -> str {
+    if root.is_empty() { return relative.clone() }
+    if root.ends_with("/") || root.ends_with("\\") {
+        "${root}${relative}"
+    } else {
+        "${root}/${relative}"
+    }
+}
+
+priv fn production_host_parent(path: str) -> str {
+    let index = path.len()
+    while index > 0u64 {
+        let b = path.byte(index - 1u64)
+        if b == 47u8 || b == 92u8 {
+            let slash = index - 1u64
+            if slash == 0u64 { return "/" }
+            if slash == 2u64 && path.len() >= 2u64 && path.byte(1u64) == 58u8 {
+                return path[0u64..3u64].clone()
+            }
+            return path[0u64..slash].clone()
+        }
+        index -= 1u64
+    }
+    ""
+}
+
+priv fn production_host_union(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out = Vec<str>.new()
+    for i in 0..a.len() {
+        let path = production_normalize_path(a[i])
+        if path.is_empty() { continue }
+        if !out.contains(path) { out.push(path) }
+    }
+    for i in 0..b.len() {
+        let path = production_normalize_path(b[i])
+        if path.is_empty() { continue }
+        if !out.contains(path) { out.push(path) }
+    }
+    out.sort()
+    out
+}
+
+priv fn production_host_push_str(mut out: std.bytes.Bytes, text: str) {
+    out.push_u64(text.len())
+    out.push_byte(10u8)
+    out.push_str(text)
+}
+
+priv fn production_host_starts_with(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if text.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn production_host_parse_u64(text: str, at: u64, limit: u64) -> Option<(u64, u64)> {
+    let i = at
+    let digits = 0u64
+    let value = 0u64
+    while i < limit && production_host_is_digit(text.byte(i)) {
+        if digits >= 19u64 { return .None }
+        value = value * 10u64 + (text.byte(i) - 48u8).to_u64()
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 || i >= limit || text.byte(i) != 10u8 { return .None }
+    .Some((value, i + 1u64))
+}
+
+priv fn production_host_parse_str(text: str, at: u64) -> Option<(str, u64)> {
+    let len_opt = production_host_parse_u64(text, at, text.len())
+    if len_opt is .None { return .None }
+    let (length, pos) = len_opt ?? (0u64, 0u64)
+    if pos > text.len() || length > text.len() - pos { return .None }
+    if !sitecrafter.editor.is_utf8_boundary(text, pos)
+        || !sitecrafter.editor.is_utf8_boundary(text, pos + length) {
+        return .None
+    }
+    .Some((text[pos..pos + length].clone(), pos + length))
+}
+
+priv fn production_host_parse_list(text: str, at: u64) -> Option<(Vec<str>, u64)> {
+    let count_opt = production_host_parse_u64(text, at, text.len())
+    if count_opt is .None { return .None }
+    let (count, pos) = count_opt ?? (0u64, 0u64)
+    if count > 1000000u64 { return .None }
+    let out = Vec<str>.new()
+    let p = pos
+    for _ in 0..count {
+        let item_opt = production_host_parse_str(text, p)
+        if item_opt is .None { return .None }
+        let (item, next) = item_opt ?? ("", 0u64)
+        out.push(item)
+        p = next
+    }
+    .Some((out, p))
+}
+
+priv fn production_host_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn production_host_diag(
+    severity: DiagnosticSeverity,
+    kind: ProductionHostIssueKind,
+    path: str,
+    message: str,
+    guidance: str,
+) -> ProductionHostDiagnostic {
+    ProductionHostDiagnostic {
+        severity,
+        kind,
+        path: path.clone(),
+        message: message.clone(),
+        guidance: guidance.clone(),
+    }
+}
+
+priv fn production_host_empty_publish_plan() -> ProductionPublishPlan {
+    ProductionPublishPlan {
+        current: Vec<str>.new(),
+        create: Vec<str>.new(),
+        overwrite_generated: Vec<str>.new(),
+        unmanaged_collisions: Vec<str>.new(),
+        preserved_unmanaged: Vec<str>.new(),
+        preserved_stale_generated: Vec<str>.new(),
+        requires_confirmation: false,
+    }
+}
+
+priv fn production_host_empty_cleanup_plan() -> ProductionCleanupPlan {
+    ProductionCleanupPlan {
+        removable: Vec<str>.new(),
+        missing_tracked: Vec<str>.new(),
+        kept_current: Vec<str>.new(),
+        preserved_unmanaged: Vec<str>.new(),
+        has_record: false,
+        requires_confirmation: false,
+    }
+}
+
+priv fn production_host_empty_record(output_root: str) -> ProductionHostBuildRecord {
+    ProductionHostBuildRecord {
+        output_root: output_root.clone(),
+        current: Vec<str>.new(),
+        generated: Vec<str>.new(),
+    }
+}
+
+priv fn production_host_empty_result(output_root: str, staging_root: str) -> ProductionHostResult {
+    let diagnostics = Vec<ProductionHostDiagnostic>.new()
+    ProductionHostResult {
+        ok: false,
+        output_root: output_root.clone(),
+        staging_root: staging_root.clone(),
+        staged: Vec<str>.new(),
+        published: Vec<str>.new(),
+        created: Vec<str>.new(),
+        overwritten_generated: Vec<str>.new(),
+        overwritten_unmanaged: Vec<str>.new(),
+        preserved_unmanaged: Vec<str>.new(),
+        preserved_stale_generated: Vec<str>.new(),
+        publish_plan: Option.None,
+        cleanup_plan: Option.None,
+        record: Option.None,
+        record_written: false,
+        command: "",
+        exit_code: 0i64,
+        elapsed_ms: 0u64,
+        build_output: Option.None,
+        diagnostics,
+    }
+}

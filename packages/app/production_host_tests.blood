@@ -1,0 +1,603 @@
+namespace sitecrafter.app
+
+priv fn ph_test_config(project: str, output: str, staging: str) -> ProductionHostConfig {
+    ProductionHostConfig {
+        project_root: project.clone(),
+        source_root: project.clone(),
+        output_root: output.clone(),
+        staging_root: staging.clone(),
+        inputs: Vec<str>.new(),
+        tracked: Option.None,
+        record_path: "",
+        confirm_unmanaged_overwrite: false,
+    }
+}
+
+priv fn ph_test_empty_record() -> ProductionHostBuildRecord {
+    ProductionHostBuildRecord {
+        output_root: "",
+        current: Vec<str>.new(),
+        generated: Vec<str>.new(),
+    }
+}
+
+priv fn ph_test_has_issue(diagnostics: Vec<ProductionHostDiagnostic>, kind: ProductionHostIssueKind) -> bool {
+    for i in 0..diagnostics.len() {
+        if diagnostics[i].kind == kind { return true }
+    }
+    false
+}
+
+test "production host validates output staging targets overlap and record paths" {
+    let base = ph_test_config("C:/work/site", "C:/work/site/_site", "C:/work/staging")
+    assert production_host_validate_config(base).len() == 0u64
+
+    let project_root_output = ph_test_config("C:/work/site", "C:/work/site", "C:/work/staging")
+    assert ph_test_has_issue(production_host_validate_config(project_root_output), .OutputTargetInvalid)
+
+    let ancestor_output = ph_test_config("C:/work/site", "C:/work", "C:/work/staging")
+    assert ph_test_has_issue(production_host_validate_config(ancestor_output), .OutputTargetInvalid)
+
+    let source_root_output = ph_test_config("C:/work/site", "C:/work/site", "C:/work/staging")
+    assert ph_test_has_issue(production_host_validate_config(source_root_output), .OutputTargetInvalid)
+
+    let inside_staging = ph_test_config("C:/work/site", "C:/work/site/_site", "C:/work/site/.staging")
+    assert ph_test_has_issue(production_host_validate_config(inside_staging), .StagingTargetInvalid)
+
+    let relative_staging = ph_test_config("C:/work/site", "C:/work/site/_site", "staging")
+    assert ph_test_has_issue(production_host_validate_config(relative_staging), .StagingTargetInvalid)
+
+    let empty_staging = ph_test_config("C:/work/site", "C:/work/site/_site", "")
+    assert ph_test_has_issue(production_host_validate_config(empty_staging), .StagingTargetInvalid)
+
+    let overlapping = ph_test_config("C:/work/site", "C:/work/out", "C:/work/out")
+    assert ph_test_has_issue(production_host_validate_config(overlapping), .TargetOverlap)
+
+    let nested_overlap = ph_test_config("C:/work/site", "C:/work/out", "C:/work/out/staging")
+    assert ph_test_has_issue(production_host_validate_config(nested_overlap), .TargetOverlap)
+
+    let overlap_inputs = ProductionHostConfig {
+        project_root: "C:/work/site",
+        source_root: "C:/work/site",
+        output_root: "C:/work/site/_site",
+        staging_root: "C:/work/staging",
+        inputs: ["**/*"],
+        tracked: Option.None,
+        record_path: "",
+        confirm_unmanaged_overwrite: false,
+    }
+    let overlap_diagnostics = production_host_validate_config(overlap_inputs)
+    assert ph_test_has_issue(overlap_diagnostics, .InputOverlap)
+    let guidance = ""
+    for i in 0..overlap_diagnostics.len() {
+        if overlap_diagnostics[i].kind == .InputOverlap {
+            guidance = overlap_diagnostics[i].guidance.clone()
+        }
+    }
+    assert guidance.contains("Exclude '_site/**'")
+
+    let excluded_inputs = ProductionHostConfig {
+        project_root: "C:/work/site",
+        source_root: "C:/work/site",
+        output_root: "C:/work/site/_site",
+        staging_root: "C:/work/staging",
+        inputs: ["**/*", "!_site/**"],
+        tracked: Option.None,
+        record_path: "",
+        confirm_unmanaged_overwrite: false,
+    }
+    assert production_host_validate_config(excluded_inputs).len() == 0u64
+
+    let record_inside_output = ProductionHostConfig {
+        project_root: "C:/work/site",
+        source_root: "C:/work/site",
+        output_root: "C:/work/site/_site",
+        staging_root: "C:/work/staging",
+        inputs: Vec<str>.new(),
+        tracked: Option.None,
+        record_path: "C:/work/site/_site/record.txt",
+        confirm_unmanaged_overwrite: false,
+    }
+    assert ph_test_has_issue(production_host_validate_config(record_inside_output), .RecordPathInvalid)
+
+    let record_inside_staging = ProductionHostConfig {
+        project_root: "C:/work/site",
+        source_root: "C:/work/site",
+        output_root: "C:/work/site/_site",
+        staging_root: "C:/work/staging",
+        inputs: Vec<str>.new(),
+        tracked: Option.None,
+        record_path: "C:/work/staging/record.txt",
+        confirm_unmanaged_overwrite: false,
+    }
+    assert ph_test_has_issue(production_host_validate_config(record_inside_staging), .RecordPathInvalid)
+
+    assert production_host_target_problem_label(.ProjectRoot) == "is the project root"
+    assert production_host_target_problem_label(.InsideSource) == "is inside the project or source tree"
+}
+
+test "production host prepares fresh staging and scans nested files deterministically" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work/site/_site")?
+        std.sys.Fs.make_dir_all("C:/work/staging/old-dir")?
+        assert write_text_atomic("C:/work/staging/leftover.html", "old")
+        assert write_text_atomic("C:/work/staging/old-dir/old.css", "old-css")
+        let config = ph_test_config("C:/work/site", "C:/work/site/_site", "C:/work/staging")
+        let stage = production_host_prepare_staging(config)
+        assert stage.ok
+        assert stage.output_root == "C:/work/site/_site"
+        assert stage.staging_root == "C:/work/staging"
+        assert stage.diagnostics.len() == 0u64
+        let leftover = production_host_scan_files("C:/work/staging") ?? Vec<str>.new()
+        assert leftover.len() == 0u64
+        let again = production_host_prepare_staging(config)
+        assert again.ok
+
+        std.sys.Fs.make_dir_all("C:/work/staging/about")?
+        std.sys.Fs.make_dir_all("C:/work/staging/assets")?
+        assert write_text_atomic("C:/work/staging/index.html", "home")
+        assert write_text_atomic("C:/work/staging/about/index.html", "about")
+        assert write_text_atomic("C:/work/staging/assets/site.css", "css")
+        let files = production_host_scan_files("C:/work/staging") ?? Vec<str>.new()
+        assert files == ["about/index.html", "assets/site.css", "index.html"]
+        assert production_host_scan_files("C:/work/missing") is .None
+
+        let missing_output = production_host_scan_output("C:/work/site/_site") ?? Vec<str>.new()
+        assert missing_output.len() == 0u64
+        assert write_text_atomic("C:/work/site/not-a-dir", "file")
+        assert production_host_scan_output("C:/work/site/not-a-dir") is .None
+
+        let bad = ph_test_config("C:/work/site", "C:/work/site", "C:/work/staging")
+        let bad_stage = production_host_prepare_staging(bad)
+        assert !bad_stage.ok
+        assert ph_test_has_issue(bad_stage.diagnostics, .OutputTargetInvalid)
+    }
+}
+
+test "production host record encoding round trips and rejects malformed payloads" {
+    let record = ProductionHostBuildRecord {
+        output_root: "C:/work/site/_site",
+        current: ["index.html", "about\\index.html", "index.html"],
+        generated: ["index.html", "old.html", "about/index.html", "old.html"],
+    }
+    let encoded = production_host_encode_record(record)
+    let decoded_opt = production_host_decode_record(encoded)
+    assert decoded_opt is .Some(_)
+    let decoded = decoded_opt ?? ph_test_empty_record()
+    assert decoded.output_root == "C:/work/site/_site"
+    assert decoded.current == ["about/index.html", "index.html"]
+    assert decoded.generated == ["about/index.html", "index.html", "old.html"]
+    assert production_host_decode_record("not-a-record") is .None
+    assert production_host_decode_record("${encoded}trailing") is .None
+    assert production_host_decode_record("sitecrafter-production-record-v1\n") is .None
+
+    assert production_host_record_matches_output(record, "c:/WORK/site/_site")
+    assert !production_host_record_matches_output(record, "C:/work/other")
+    let tracked = production_host_record_tracked(record, "C:/work/site/_site") ?? Vec<str>.new()
+    assert tracked == ["about/index.html", "index.html", "old.html"]
+    let current = production_host_record_current(record, "c:/work/SITE/_site") ?? Vec<str>.new()
+    assert current == ["about/index.html", "index.html"]
+    assert production_host_record_tracked(record, "C:/work/other") is .None
+}
+
+test "production host publishes staged files preserves unmanaged files and writes record" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work/staging/about")?
+        std.sys.Fs.make_dir_all("C:/work/staging/assets")?
+        std.sys.Fs.make_dir_all("C:/work/site/_site")?
+        assert write_text_atomic("C:/work/staging/index.html", "<h1>Home</h1>")
+        assert write_text_atomic("C:/work/staging/about/index.html", "<h1>About</h1>")
+        assert write_text_atomic("C:/work/staging/assets/site.css", "body{}")
+        assert write_text_atomic("C:/work/site/_site/CNAME", "example.com")
+        let staged = production_host_scan_files("C:/work/staging") ?? Vec<str>.new()
+        assert staged.len() == 3u64
+        let config = ProductionHostConfig {
+            project_root: "C:/work/site",
+            source_root: "C:/work/site",
+            output_root: "C:/work/site/_site",
+            staging_root: "C:/work/staging",
+            inputs: Vec<str>.new(),
+            tracked: Option.None,
+            record_path: "C:/work/state/production-record.txt",
+            confirm_unmanaged_overwrite: false,
+        }
+        let preview = production_host_publish_preview(config, staged)
+        assert preview.ok
+        assert preview.publish_plan.create == ["about/index.html", "assets/site.css", "index.html"]
+        assert preview.publish_plan.unmanaged_collisions.len() == 0u64
+        assert !preview.publish_plan.requires_confirmation
+        assert preview.publish_plan.preserved_unmanaged == ["CNAME"]
+        assert preview.diagnostics.len() == 0u64
+
+        let result = production_host_publish(config, staged)
+        assert result.ok
+        assert result.published == ["about/index.html", "assets/site.css", "index.html"]
+        assert result.created == result.published
+        assert result.overwritten_generated.len() == 0u64
+        assert result.overwritten_unmanaged.len() == 0u64
+        assert result.preserved_unmanaged == ["CNAME"]
+        assert result.preserved_stale_generated.len() == 0u64
+        assert result.record_written
+        assert result.record is .Some(_)
+        match result.cleanup_plan {
+            Option.Some(plan) => {
+                assert !plan.has_record
+                assert plan.removable.len() == 0u64
+                assert plan.preserved_unmanaged == ["CNAME"]
+            },
+            Option.None => assert false,
+        }
+        assert read_text_file("C:/work/site/_site/index.html") == .Some("<h1>Home</h1>")
+        assert read_text_file("C:/work/site/_site/about/index.html") == .Some("<h1>About</h1>")
+        assert read_text_file("C:/work/site/_site/assets/site.css") == .Some("body{}")
+        assert read_text_file("C:/work/site/_site/CNAME") == .Some("example.com")
+
+        let record_opt = production_host_record_read("C:/work/state/production-record.txt")
+        assert record_opt is .Some(_)
+        let record = record_opt ?? ph_test_empty_record()
+        assert record.output_root == "C:/work/site/_site"
+        assert record.current == ["about/index.html", "assets/site.css", "index.html"]
+        assert record.generated == record.current
+    }
+}
+
+test "production host blocks unmanaged collisions until confirmation and preserves unmanaged files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work/staging/about")?
+        std.sys.Fs.make_dir_all("C:/work/site/_site")?
+        assert write_text_atomic("C:/work/staging/index.html", "built-home")
+        assert write_text_atomic("C:/work/staging/about/index.html", "built-about")
+        assert write_text_atomic("C:/work/site/_site/index.html", "user-home")
+        assert write_text_atomic("C:/work/site/_site/CNAME", "example.com")
+        let staged = production_host_scan_files("C:/work/staging") ?? Vec<str>.new()
+        let config = ph_test_config("C:/work/site", "C:/work/site/_site", "C:/work/staging")
+        let preview = production_host_publish_preview(config, staged)
+        assert preview.ok
+        assert preview.publish_plan.unmanaged_collisions == ["index.html"]
+        assert preview.publish_plan.create == ["about/index.html"]
+        assert preview.publish_plan.requires_confirmation
+
+        let blocked = production_host_publish(config, staged)
+        assert !blocked.ok
+        assert ph_test_has_issue(blocked.diagnostics, .UnmanagedCollision)
+        assert blocked.published.len() == 0u64
+        assert read_text_file("C:/work/site/_site/index.html") == .Some("user-home")
+        assert read_text_file("C:/work/site/_site/about/index.html") is .None
+        assert read_text_file("C:/work/site/_site/CNAME") == .Some("example.com")
+
+        let confirm_config = ProductionHostConfig {
+            project_root: "C:/work/site",
+            source_root: "C:/work/site",
+            output_root: "C:/work/site/_site",
+            staging_root: "C:/work/staging",
+            inputs: Vec<str>.new(),
+            tracked: Option.None,
+            record_path: "",
+            confirm_unmanaged_overwrite: true,
+        }
+        let confirmed = production_host_publish(confirm_config, staged)
+        assert confirmed.ok
+        assert confirmed.overwritten_unmanaged == ["index.html"]
+        assert confirmed.created == ["about/index.html"]
+        assert confirmed.preserved_unmanaged == ["CNAME"]
+        assert read_text_file("C:/work/site/_site/index.html") == .Some("built-home")
+        assert read_text_file("C:/work/site/_site/about/index.html") == .Some("built-about")
+        assert read_text_file("C:/work/site/_site/CNAME") == .Some("example.com")
+    }
+}
+
+test "production host preserves unmanaged files and removes only tracked stale files after confirmation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work/staging")?
+        std.sys.Fs.make_dir_all("C:/work/site/_site")?
+        std.sys.Fs.make_dir_all("C:/work/state")?
+        let record_path = "C:/work/state/production-record.txt"
+        assert write_text_atomic("C:/work/staging/index.html", "v1-home")
+        assert write_text_atomic("C:/work/staging/old.html", "v1-old")
+        let staged1 = production_host_scan_files("C:/work/staging") ?? Vec<str>.new()
+        let config1 = ProductionHostConfig {
+            project_root: "C:/work/site",
+            source_root: "C:/work/site",
+            output_root: "C:/work/site/_site",
+            staging_root: "C:/work/staging",
+            inputs: Vec<str>.new(),
+            tracked: Option.None,
+            record_path: record_path.clone(),
+            confirm_unmanaged_overwrite: false,
+        }
+        let first = production_host_publish(config1, staged1)
+        assert first.ok
+        assert first.record_written
+        assert read_text_file("C:/work/site/_site/old.html") == .Some("v1-old")
+        assert write_text_atomic("C:/work/site/_site/user-notes.txt", "mine")
+
+        std.sys.Fs.remove_tree("C:/work/staging")?
+        std.sys.Fs.make_dir_all("C:/work/staging/assets")?
+        assert write_text_atomic("C:/work/staging/index.html", "v2-home")
+        assert write_text_atomic("C:/work/staging/assets/site.css", "css")
+        let staged2 = production_host_scan_files("C:/work/staging") ?? Vec<str>.new()
+        let config2 = ProductionHostConfig {
+            project_root: "C:/work/site",
+            source_root: "C:/work/site",
+            output_root: "C:/work/site/_site",
+            staging_root: "C:/work/staging",
+            inputs: Vec<str>.new(),
+            tracked: Option.None,
+            record_path: record_path.clone(),
+            confirm_unmanaged_overwrite: false,
+        }
+        let second = production_host_publish(config2, staged2)
+        assert second.ok
+        assert second.overwritten_generated == ["index.html"]
+        assert second.preserved_stale_generated == ["old.html"]
+        assert second.preserved_unmanaged == ["user-notes.txt"]
+        assert read_text_file("C:/work/site/_site/index.html") == .Some("v2-home")
+        assert read_text_file("C:/work/site/_site/old.html") == .Some("v1-old")
+        assert read_text_file("C:/work/site/_site/user-notes.txt") == .Some("mine")
+        match second.cleanup_plan {
+            Option.Some(plan) => {
+                assert plan.has_record
+                assert plan.removable == ["old.html"]
+                assert plan.preserved_unmanaged == ["user-notes.txt"]
+                assert plan.requires_confirmation
+            },
+            Option.None => assert false,
+        }
+
+        let record2 = production_host_record_read(record_path) ?? ph_test_empty_record()
+        assert record2.current == ["assets/site.css", "index.html"]
+        assert record2.generated == ["assets/site.css", "index.html", "old.html"]
+
+        let preview = production_host_cleanup_preview_record(config2)
+        assert preview.ok
+        assert preview.cleanup_plan.removable == ["old.html"]
+        assert preview.cleanup_plan.preserved_unmanaged == ["user-notes.txt"]
+        assert preview.cleanup_plan.requires_confirmation
+
+        let refused = production_host_cleanup_record(config2, false)
+        assert !refused.ok
+        assert refused.removed.len() == 0u64
+        assert ph_test_has_issue(refused.diagnostics, .CleanupConfirmationRequired)
+        assert read_text_file("C:/work/site/_site/old.html") == .Some("v1-old")
+
+        let cleaned = production_host_cleanup_record(config2, true)
+        assert cleaned.ok
+        assert cleaned.removed == ["old.html"]
+        assert cleaned.record_written
+        assert read_text_file("C:/work/site/_site/old.html") is .None
+        assert read_text_file("C:/work/site/_site/index.html") == .Some("v2-home")
+        assert read_text_file("C:/work/site/_site/user-notes.txt") == .Some("mine")
+        let record3 = production_host_record_read(record_path) ?? ph_test_empty_record()
+        assert record3.current == ["assets/site.css", "index.html"]
+        assert record3.generated == ["assets/site.css", "index.html"]
+
+        let again = production_host_cleanup_record(config2, true)
+        assert again.ok
+        assert again.removed.len() == 0u64
+
+        let no_record = production_host_cleanup_apply(
+            "C:/work/site",
+            "C:/work/site",
+            "C:/work/site/_site",
+            Vec<str>.new(),
+            Option.None,
+            true,
+        )
+        assert no_record.ok
+        assert no_record.removed.len() == 0u64
+        assert !no_record.cleanup_plan.has_record
+        assert no_record.cleanup_plan.preserved_unmanaged.contains("user-notes.txt")
+        assert ph_test_has_issue(no_record.diagnostics, .CleanupNoRecord)
+        assert read_text_file("C:/work/site/_site/index.html") == .Some("v2-home")
+        assert read_text_file("C:/work/site/_site/user-notes.txt") == .Some("mine")
+    }
+}
+
+test "production host explicit tracked list gates stale cleanup and preserves unmanaged files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work/site/_site")?
+        assert write_text_atomic("C:/work/site/_site/index.html", "user-index")
+        assert write_text_atomic("C:/work/site/_site/old.html", "generated-old")
+        assert write_text_atomic("C:/work/site/_site/user-notes.txt", "mine")
+        let tracked: Option<Vec<str>> = Option.Some(["index.html", "old.html"])
+        let preview = production_host_cleanup_preview_plan(
+            "C:/work/site",
+            "C:/work/site",
+            "C:/work/site/_site",
+            ["index.html"],
+            tracked,
+        )
+        assert preview.ok
+        assert preview.cleanup_plan.has_record
+        assert preview.cleanup_plan.removable == ["old.html"]
+        assert preview.cleanup_plan.preserved_unmanaged == ["user-notes.txt"]
+        assert preview.cleanup_plan.kept_current == ["index.html"]
+
+        let applied = production_host_cleanup_apply(
+            "C:/work/site",
+            "C:/work/site",
+            "C:/work/site/_site",
+            ["index.html"],
+            tracked,
+            true,
+        )
+        assert applied.ok
+        assert applied.removed == ["old.html"]
+        assert read_text_file("C:/work/site/_site/old.html") is .None
+        assert read_text_file("C:/work/site/_site/index.html") == .Some("user-index")
+        assert read_text_file("C:/work/site/_site/user-notes.txt") == .Some("mine")
+
+        let fresh_preview = production_host_cleanup_preview_plan(
+            "C:/work/site",
+            "C:/work/site",
+            "C:/work/site/_site",
+            Vec<str>.new(),
+            Option.None,
+        )
+        assert fresh_preview.ok
+        assert !fresh_preview.cleanup_plan.has_record
+        assert fresh_preview.cleanup_plan.removable.len() == 0u64
+        assert fresh_preview.cleanup_plan.preserved_unmanaged.contains("index.html")
+        assert fresh_preview.cleanup_plan.preserved_unmanaged.contains("user-notes.txt")
+    }
+}
+
+test "production host failed build preserves previous output and record" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work/site/_site")?
+        std.sys.Fs.make_dir_all("C:/work/staging")?
+        std.sys.Fs.make_dir_all("C:/work/state")?
+        let record_path = "C:/work/state/production-record.txt"
+        assert write_text_atomic("C:/work/site/_site/index.html", "published-v1")
+        let old_record = ProductionHostBuildRecord {
+            output_root: "C:/work/site/_site",
+            current: ["index.html"],
+            generated: ["index.html"],
+        }
+        assert production_host_record_write(record_path, old_record)
+        assert write_text_atomic("C:/work/staging/index.html", "partial-v2")
+        assert write_text_atomic("C:/work/staging/partial.html", "partial")
+        let config = ProductionHostConfig {
+            project_root: "C:/work/site",
+            source_root: "C:/work/site",
+            output_root: "C:/work/site/_site",
+            staging_root: "C:/work/staging",
+            inputs: Vec<str>.new(),
+            tracked: Option.None,
+            record_path: record_path.clone(),
+            confirm_unmanaged_overwrite: false,
+        }
+        let failed_output = parse_build_output(
+            "bouze -s C:\\work\\site -o C:\\work\\staging --no-drafts",
+            1i64,
+            "",
+            "error: _content/page.md:2: broken\n",
+            "C:/work/site",
+        )
+        let failed_outcome = ProductionHostBuildOutcome {
+            ok: false,
+            started: true,
+            command: "bouze -s C:\\work\\site -o C:\\work\\staging --no-drafts",
+            exit_code: 1i64,
+            output: Option.Some(failed_output),
+            diagnostics: Vec<ProductionHostDiagnostic>.new(),
+        }
+        let result = production_host_finish_export(config, move failed_outcome)
+        assert !result.ok
+        assert result.exit_code == 1i64
+        assert result.command.contains("bouze")
+        assert result.build_output is .Some(_)
+        assert ph_test_has_issue(result.diagnostics, .BuildFailed)
+        assert result.published.len() == 0u64
+        assert read_text_file("C:/work/site/_site/index.html") == .Some("published-v1")
+        assert read_text_file("C:/work/site/_site/partial.html") is .None
+        let record_after = production_host_record_read(record_path) ?? ph_test_empty_record()
+        assert record_after.current == ["index.html"]
+        assert record_after.generated == ["index.html"]
+
+        let not_started = ProductionHostBuildOutcome {
+            ok: false,
+            started: false,
+            command: "",
+            exit_code: -1i64,
+            output: Option.None,
+            diagnostics: Vec<ProductionHostDiagnostic>.new(),
+        }
+        let not_started_result = production_host_finish_export(config, move not_started)
+        assert !not_started_result.ok
+        assert ph_test_has_issue(not_started_result.diagnostics, .ProcessStartFailed)
+        assert read_text_file("C:/work/site/_site/index.html") == .Some("published-v1")
+
+        let success_output = parse_build_output("bouze", 0i64, "built", "", "C:/work/site")
+        let success_outcome = ProductionHostBuildOutcome {
+            ok: true,
+            started: true,
+            command: "bouze",
+            exit_code: 0i64,
+            output: Option.Some(success_output),
+            diagnostics: Vec<ProductionHostDiagnostic>.new(),
+        }
+        let applied = production_host_finish_export(config, move success_outcome)
+        assert applied.ok
+        assert applied.command == "bouze"
+        assert applied.exit_code == 0i64
+        assert applied.build_output is .Some(_)
+        assert applied.published == ["index.html", "partial.html"]
+        assert read_text_file("C:/work/site/_site/index.html") == .Some("partial-v2")
+        assert read_text_file("C:/work/site/_site/partial.html") == .Some("partial")
+        let record_final = production_host_record_read(record_path) ?? ph_test_empty_record()
+        assert record_final.current == ["index.html", "partial.html"]
+        assert record_final.generated == ["index.html", "partial.html"]
+    }
+}
+
+test "production host rejects unsafe staged paths conflicts missing files and non-directory output" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work/staging")?
+        std.sys.Fs.make_dir_all("C:/work/site/_site")?
+        assert write_text_atomic("C:/work/site/_site/keep.txt", "keep")
+        let config = ph_test_config("C:/work/site", "C:/work/site/_site", "C:/work/staging")
+        let parent_escape = production_host_publish(config, ["../escape.html"])
+        assert !parent_escape.ok
+        assert ph_test_has_issue(parent_escape.diagnostics, .UnsafeStagedPath)
+        let absolute = production_host_publish(config, ["C:/evil.html"])
+        assert !absolute.ok
+        assert ph_test_has_issue(absolute.diagnostics, .UnsafeStagedPath)
+        let missing = production_host_publish(config, ["missing.html"])
+        assert !missing.ok
+        assert ph_test_has_issue(missing.diagnostics, .StagedFileMissing)
+        let conflict = production_host_publish(config, ["a", "a/b"])
+        assert !conflict.ok
+        assert ph_test_has_issue(conflict.diagnostics, .PathConflict)
+        assert read_text_file("C:/work/site/_site/keep.txt") == .Some("keep")
+        assert read_text_file("C:/work/site/_site/escape.html") is .None
+        assert read_text_file("C:/work/site/_site/evil.html") is .None
+
+        assert write_text_atomic("C:/work/site/not-a-dir", "file")
+        let bad_output = ph_test_config("C:/work/site", "C:/work/site/not-a-dir", "C:/work/staging")
+        let scanned = production_host_publish(bad_output, Vec<str>.new())
+        assert !scanned.ok
+        assert ph_test_has_issue(scanned.diagnostics, .OutputScanFailed)
+
+        std.sys.Fs.make_dir_all("C:/work/staging/assets")?
+        assert write_text_atomic("C:/work/staging/assets/site.css", "css")
+        assert write_text_atomic("C:/work/staging/index.html", "home")
+        assert write_text_atomic("C:/work/site/_site/assets", "user-file")
+        let staged = production_host_scan_files("C:/work/staging") ?? Vec<str>.new()
+        let ancestor_conflict = production_host_publish(config, staged)
+        assert !ancestor_conflict.ok
+        assert ph_test_has_issue(ancestor_conflict.diagnostics, .PublishFailed)
+        assert read_text_file("C:/work/site/_site/assets") == .Some("user-file")
+        assert read_text_file("C:/work/site/_site/index.html") is .None
+        assert read_text_file("C:/work/site/_site/keep.txt") == .Some("keep")
+    }
+}
+
+test "production host run export prepares fresh staging and wraps production command" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("C:/work/site/_site")?
+        std.sys.Fs.make_dir_all("C:/work/staging")?
+        assert write_text_atomic("C:/work/staging/leftover.html", "stale")
+        assert write_text_atomic("C:/work/site/_site/CNAME", "keep.me")
+        let config = ph_test_config("C:/work/site", "C:/work/site/_site", "C:/work/staging")
+        let result = production_host_run_export(
+            "bouze",
+            config,
+            PreviewOptions { include_drafts: true, parallelism: 2u64, workflow_path: "" },
+        )
+        assert result.ok
+        assert result.output_root == "C:/work/site/_site"
+        assert result.staging_root == "C:/work/staging"
+        assert result.exit_code == 0i64
+        assert result.command.contains("bouze")
+        assert result.command.contains("-s")
+        assert result.command.contains("-o")
+        assert result.command.contains("--no-drafts")
+        assert result.command.contains("--parallelism")
+        assert result.build_output is .Some(_)
+        assert result.published.len() == 0u64
+        let staged_after = production_host_scan_files("C:/work/staging") ?? Vec<str>.new()
+        assert staged_after.len() == 0u64
+        assert read_text_file("C:/work/site/_site/CNAME") == .Some("keep.me")
+    }
+}
