@@ -1,0 +1,104 @@
+namespace sitecrafter.app
+
+test "preview file watcher detects watched adds changes deletes and ignores generated paths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("site")?
+        std.sys.Fs.create_dir("site/_content")?
+        std.sys.Fs.create_dir("site/_content/nested")?
+        std.sys.Fs.create_dir("site/public")?
+        std.sys.Fs.create_dir("site/.git")?
+        assert write_text_atomic("site/bouze.yml", "site: one")
+        assert write_text_atomic("site/custom.yml", "workflow: one")
+        assert write_text_atomic("site/_content/a.md", "one")
+        assert write_text_atomic("site/public/out.html", "generated")
+        assert write_text_atomic("site/.git/index", "git")
+
+        let rules = preview_watch_rules(PreviewWatchPaths {
+            project_root: "site",
+            source_root: "_content",
+            staging_root: "site/.bouze/preview",
+            output_root: "site/public",
+            workflow_path: "custom.yml",
+        })
+        let watcher = PreviewFileWatcher.new(rules)
+        assert PreviewFileWatcher.poll(mut watcher).len() == 0u64
+
+        assert write_text_atomic("site/_content/new.md", "new")
+        let added = PreviewFileWatcher.poll(mut watcher)
+        assert added.len() == 1u64
+        assert added.contains("site/_content/new.md")
+
+        assert write_text_atomic("site/_content/a.md", "two changed")
+        let modified = PreviewFileWatcher.poll(mut watcher)
+        assert modified.contains("site/_content/a.md")
+
+        std.sys.Fs.remove_tree("site/_content/new.md")?
+        let deleted = PreviewFileWatcher.poll(mut watcher)
+        assert deleted.contains("site/_content/new.md")
+
+        assert write_text_atomic("site/custom.yml", "workflow: two changed")
+        let workflow = PreviewFileWatcher.poll(mut watcher)
+        assert workflow.contains("site/custom.yml")
+
+        assert write_text_atomic("site/bouze.yml", "site: two changed")
+        let config = PreviewFileWatcher.poll(mut watcher)
+        assert config.contains("site/bouze.yml")
+
+        assert write_text_atomic("site/_content/nested/deep.md", "deep")
+        let nested = PreviewFileWatcher.poll(mut watcher)
+        assert nested.contains("site/_content/nested/deep.md")
+
+        assert write_text_atomic("site/public/other.html", "generated again")
+        assert write_text_atomic("site/.git/HEAD", "ref")
+        let ignored = PreviewFileWatcher.poll(mut watcher)
+        assert ignored.len() == 0u64
+    }
+}
+
+test "preview runtime pumps watched file changes into debounced builds" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live } {
+        std.sys.Fs.create_dir("site")?
+        std.sys.Fs.create_dir("site/stage")?
+        std.sys.Fs.create_dir("site/_content")?
+        assert write_text_atomic("site/_content/page.md", "one")
+
+        let started = PreviewRuntime.start(PreviewRuntimeConfig {
+            project_root: "site",
+            source_root: "_content",
+            staging_root: "site/stage",
+            output_root: "site/public",
+            workflow_path: "bouze.yml",
+            base_path: "",
+            port: 0u16,
+            debounce_ms: 300u64,
+            watch_interval_ms: 200u64,
+        })
+        let runtime = match started {
+            Option.Some(runtime) => runtime,
+            Option.None => {
+                assert false
+                return
+            },
+        }
+        assert PreviewRuntime.pump(mut runtime, 0u64) is .None
+
+        assert write_text_atomic("site/_content/page.md", "two changed")
+        assert PreviewRuntime.pump(mut runtime, 200u64) is .None
+        assert PreviewRuntime.pump(mut runtime, 400u64) is .None
+        let finish1 = PreviewRuntime.tick(mut runtime, 500u64, |_generation: u64, generation_root: str| -> bool {
+            write_text_atomic("${generation_root}/index.html", "<html><body>Watched</body></html>")
+        }) ?? .Stale
+        assert finish1 is .Published { generation: 1u64 }
+        assert PreviewRuntime.reload_generation(runtime) == 1u64
+
+        assert write_text_atomic("site/_content/page.md", "three changed")
+        assert PreviewRuntime.pump(mut runtime, 700u64) is .None
+        let finish2 = PreviewRuntime.tick(mut runtime, 1000u64, |_generation: u64, generation_root: str| -> bool {
+            write_text_atomic("${generation_root}/index.html", "<html><body>Watched again</body></html>")
+        }) ?? .Stale
+        assert finish2 is .Published { generation: 2u64 }
+        assert PreviewRuntime.reload_generation(runtime) == 2u64
+
+        PreviewRuntime.stop(move runtime)
+    }
+}

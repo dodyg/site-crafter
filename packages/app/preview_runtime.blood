@@ -10,6 +10,7 @@ pub struct PreviewRuntimeConfig {
     pub base_path: str
     pub port: u16 = 0u16
     pub debounce_ms: u64 = 300u64
+    pub watch_interval_ms: u64 = 500u64
 }
 
 /// Host-loop preview service: pumps loopback HTTP requests, tracks debounced edits,
@@ -19,6 +20,9 @@ pub linear struct PreviewRuntime {
     priv poller: std.sys.Poller
     priv store: PreviewSiteStore
     priv host: PreviewHostState
+    priv watcher: PreviewFileWatcher
+    priv watch_interval_ms: u64
+    priv last_watch_ms: Option<u64>
     priv staging_base: str
     priv base_path: str
     priv events: Vec<std.sys.PollEvent>
@@ -65,6 +69,7 @@ pub fn PreviewRuntime.start(move config: PreviewRuntimeConfig) -> Option<Preview
         output_root: config.output_root,
         workflow_path: config.workflow_path,
     })
+    let watcher = PreviewFileWatcher.new(PreviewWatchRules.duplicate(rules))
     let host = PreviewHostState.new(rules, config.debounce_ms)
     let staging_base = config.staging_root.clone()
     let store = PreviewSiteStore.new(PreviewSiteSnapshot {
@@ -78,15 +83,38 @@ pub fn PreviewRuntime.start(move config: PreviewRuntimeConfig) -> Option<Preview
         poller,
         store,
         host,
+        watcher,
+        watch_interval_ms: config.watch_interval_ms,
+        last_watch_ms: Option.None,
         staging_base,
         base_path: config.base_path,
         events: Vec.with_capacity(8u64),
     })
 }
 
-/// Call from the host application loop: serves ready loopback requests, then returns
-/// the next due build generation for the host's off-UI-process Bouze runner.
+/// Poll the filesystem watcher and feed changed watched paths into the debounce tracker.
+pub fn PreviewRuntime.poll_file_changes(mut runtime: PreviewRuntime, now_ms: u64) -> u64 needs { std.sys.Fs } {
+    let changes = PreviewFileWatcher.poll(mut runtime.watcher)
+    let count = 0u64
+    for i in 0..changes.len() {
+        if PreviewHostState.on_file_change(mut runtime.host, changes[i], now_ms) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Call from the host application loop: polls watched files, serves ready loopback requests,
+/// then returns the next due build generation for the host's off-UI-process Bouze runner.
 pub fn PreviewRuntime.pump(mut runtime: PreviewRuntime, now_ms: u64) -> Option<u64> needs { std.sys.Net, std.sys.Fs, std.sys.Poll } {
+    let poll_watch = match runtime.last_watch_ms {
+        Option.Some(last) => now_ms >= last.saturating_add(runtime.watch_interval_ms),
+        Option.None => true,
+    }
+    if poll_watch {
+        let _ = PreviewRuntime.poll_file_changes(mut runtime, now_ms)
+        runtime.last_watch_ms = Option.Some(now_ms)
+    }
     PreviewRuntime.pump_connections(mut runtime)
     PreviewHostState.poll_build(mut runtime.host, now_ms)
 }
@@ -212,6 +240,9 @@ pub fn PreviewRuntime.stop(move runtime: PreviewRuntime) needs { std.sys.Net, st
         poller,
         store,
         host: _,
+        watcher: _,
+        watch_interval_ms: _,
+        last_watch_ms: _,
         staging_base: _,
         base_path: _,
         events: _,
