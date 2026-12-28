@@ -1,0 +1,271 @@
+# Site Crafter — Editor Control Plan
+
+| Field | Value |
+| --- | --- |
+| Status | Draft for review |
+| Version | 1.0 |
+| Date | 2026-12-28 |
+| Scope | Blood-native text editor control for Site Crafter |
+| First platform | Windows ARM64 |
+| Related requirements | AUT-04, AUT-05, AUT-08, BLD-01, NFR-01, NFR-02, NFR-04 |
+
+This plan defines the editor control without using FullBleed as a dependency, code source, or required compatibility target. The control is built from Blood packages and Site Crafter's own requirements. FullBleed's interaction ideas may be compared informally, but no FullBleed module, macOS bridge, parser, or license obligation is part of this plan.
+
+## 1. Goal and boundaries
+
+Build a reusable Blood editor control for Site Crafter that supports:
+
+- Source editing for every supported text file;
+- Markdown authoring with Source and Visual modes;
+- Bouze-specific Markdown extensions and protected Liquid/HTML regions;
+- Syntax highlighting, find/replace, folding, and outline navigation where supported;
+- Lossless source-span edits with explicit save/host ownership;
+- Windows ARM64 first, with a portable core suitable for later macOS/Linux targets.
+
+The control does **not** own:
+
+- Project/site configuration, page creation, tabs, or file dialogs;
+- Filesystem writes, external-edit conflict detection, or project history;
+- Bouze invocation, preview HTTP serving, or WebView2/browser hosting;
+- Markdown-to-HTML rendering used for final output;
+- Structured theme sections (AUT-08), which live in a separate template/section form layer;
+- Evaluation of Liquid, CSS, JavaScript, or HTML templates.
+
+The Bouze build is always the output authority. The editor only edits and presents source.
+
+## 2. Platform and language context
+
+- Main implementation language: **Blood**, pinned to a known version in the workspace/package lock. Blood is pre-alpha with no backward-compatibility guarantee.
+- Target: **Windows ARM64 first**, using Blood `pkg/ui` (Win32, Direct3D 12, DirectWrite) and Blood text/document packages.
+- Blood `windows-arm64` and the Windows UI backend are experimental and not covered by the same CI/runtime validation as the documented platforms. A platform spike is the first milestone.
+- The control core is pure Blood with no UI or FFI dependency; platform-specific behavior belongs only to the `pkg/ui` view layer.
+- Bouze's published Windows binary is x64 today. The Bouze runtime strategy (emulated x64 or a validated native Windows ARM64 build) is a separate platform dependency for preview/build work.
+
+## 3. Package architecture
+
+```text
+sitecrafter.editor        # pure Blood core, no UI or FFI
+  model                     UTF-8 spans, blocks, inlines, protected ranges
+  language                  language registry and line-lexer contracts
+  parse_md                  pkg/md.EventStream + Bouze extension layer
+  lexers                    HTML, CSS, Liquid, XML, CSV/TSV, plain-text adapters
+  ops                       source-preserving edit operations
+  selection                 source spans ↔ display runs, line/column helpers
+  tests
+
+sitecrafter.editor.ui     # Blood pkg/ui views and messages
+  source_view
+  visual_view
+  text_surface              rich layout, paint, hit testing, selection, IME
+  commands                  slash menu, toolbar, find bar, outline
+  tests                     ui.FakeShell / headless tests
+
+sitecrafter.app           # host integration
+  open/save, document tabs, preview debounce, diagnostics mapping
+```
+
+Dependencies are Blood packages only: `ui`, `ui.app`, `ui.tokens`, `ui.doc`, `md`, `syntax` where useful, and small pure parsers such as `yaml`/`toml` for metadata validation. No JavaScript runtime is introduced into the product.
+
+## 4. Core document model
+
+- Every document is UTF-8 text in a `ui.doc.Document` / `ui.SharedDocument`. Byte offsets are the common currency between the editor, lexers, and host.
+- Every parsed block, inline, and protected range carries a half-open source span `{ start, end }`.
+- A line index maps byte offsets to line/column positions for selection, diagnostics, and language lexers. All edit boundaries use `ui.doc` grapheme boundaries so Unicode and emoji cannot be split.
+- Front matter is detected before Markdown parsing:
+  - YAML between `---` lines;
+  - TOML between `+++` lines;
+  - stored as a distinct region and preserved verbatim.
+- The Markdown layer uses Blood `pkg/md` `EventStream` as its CommonMark/GFM base because it provides block and inline events with source spans.
+- A Bouze extension layer adds:
+  - Liquid tags (`{{ }}`, `{% %}`), including whitespace-trim forms and `{% raw %}`;
+  - GitHub alerts and `:::note` / `::::tabs` containers;
+  - footnotes and definitions;
+  - Mermaid, Graphviz, and chart fences as typed code blocks with their raw info strings;
+  - unknown, unmatched, or structurally ambiguous syntax as protected source blocks.
+- Liquid inside Markdown is protected first and never rewritten as Markdown. Liquid inside fenced code follows Bouze's default fence protection. If a page contains structural Liquid control flow that cannot be represented safely, that block falls back to Source editing.
+- The Markdown parser produces an **editing model**, not HTML. Output parity is verified through the real Bouze build and preview.
+
+## 5. Language support plan
+
+All text files use one document/editor control and one language registry. Markdown is the only language with a rich Visual mode; every other language is Source-only.
+
+### 5.1 File-type matrix
+
+| File type | Extensions / examples | Mode | Highlighter behavior |
+| --- | --- | --- | --- |
+| Markdown | `.md`, `.markdown`, `.mdown`, `.mkd` | Source + Visual | `pkg/md` structure, front matter, Bouze extensions, protected Liquid/HTML; optional code-fence delegation |
+| HTML template | `.html`, `.htm`, includes/layouts | Source only | HTML lexer; embedded `<style>` delegates to CSS; `<script>` delegates to JavaScript; Liquid overlay where evaluated |
+| Liquid template | `.liquid`, `.html.liquid`, `.xml.liquid`, `.json.liquid`, `.txt.liquid` | Source only | Base language from the extension before `.liquid`; bare `.liquid` defaults to HTML; Liquid overlay |
+| CSS | `.css` | Source only | CSS lexer: comments, strings, selectors, at-rules, properties, values, units, nesting, embedded Liquid if the workflow evaluates it |
+| JavaScript | `.js`, `.mjs` | Source only | Blood `pkg/syntax` JavaScript lexer |
+| YAML / TOML | `.yml`, `.yaml`, `.toml`, `bouze.yml`, `douze.yml` | Source only | Blood `pkg/syntax` YAML/TOML lexer; known-schema forms live in the app layer |
+| JSON | `.json` | Source only | Blood `pkg/syntax` JSON lexer |
+| XML / feed templates | `.xml`, `.rss`, `.atom`, `.xml.liquid` | Source only | XML lexer plus Liquid overlay; no visual DOM |
+| CSV / TSV | `.csv`, `.tsv` | Source only | Plain or CSV/TSV tokenizer; no visual grid editing in the editor MVP |
+| Plain text | `.txt`, `robots.txt`, unknown text files | Source only | Plain text; exact-byte preservation |
+| Binary files | Images, fonts, archives, etc. | Not opened as text | Host delegates to media viewer or OS |
+
+### 5.2 Language registry and `LanguageSpec`
+
+The host selects a language from the filename, extension, and known project roles. The registry entry carries:
+
+- language identifier and list of matched extensions/names;
+- lexer provider and line state type;
+- line-comment and block-comment tokens;
+- bracket pairs and auto-indent rules;
+- fold-range provider;
+- whether Liquid overlay applies;
+- whether the language supports Markdown Visual mode (only Markdown);
+- optional snippet set.
+
+Unknown text extensions open as plain text unless the user explicitly selects another language for that document. Language selection never changes file contents.
+
+### 5.3 Highlighter contract
+
+Lexers are pure Blood, line-oriented, and incremental:
+
+```text
+LanguageSpec {
+    id, matches, comment_tokens, brackets, fold_rules,
+    liquid_overlay, visual_mode, lexer
+}
+
+Token { start, end, style }          // UTF-8 byte offsets within the document
+LexState                              // carried from one line to the next
+tokenize_line(spec, line, state) -> (tokens, next_state)
+```
+
+- Only visible and recently edited lines are tokenized on demand; state is cached by document revision and line.
+- Style names are semantic (keyword, string, comment, tag, attribute, number, selector, property, operator, invalid, etc.) and map to the active UI theme through `ui.tokens` / `ui.Style`.
+- Lexers never reformat text, insert markup, or alter line endings.
+
+### 5.4 Composite languages
+
+- **HTML + Liquid:** the lexer recognizes HTML comments, tags, attributes, and raw-text blocks. Inside `<style>` it hands off to CSS; inside `<script>` it hands off to JavaScript. Liquid spans are detected at the HTML layer and highlighted with higher priority than HTML text.
+- **Liquid + base:** the host resolves the base language first (for example `.xml.liquid` → XML), then overlays Liquid tokenization. Liquid is enabled for file types that Bouze evaluates as templates (including Markdown, HTML, Liquid, JSON, XML, and text templates) and for layouts evaluated by the layout step.
+- **Markdown + extensions:** Markdown handles its block/inline grammar; Liquid and raw HTML remain protected ranges; fenced blocks with known languages may delegate syntax coloring to the corresponding lexer while preserving the raw fence text.
+- **CSS/JS + Liquid:** Liquid overlay is enabled only when the active workflow evaluates that file type; otherwise the file is highlighted as plain CSS/JS.
+
+### 5.5 Lexer coverage and strategy
+
+Blood `pkg/syntax` currently covers Blood, Rust, Swift, Kotlin, TypeScript/JS, Python, Shell, JSON, C, SQL, YAML/TOML, Diff, and plain text. It does not cover HTML, CSS, Liquid, XML, or CSV/TSV.
+
+The initial site-authoring set therefore adds local pure-Blood lexers for:
+
+1. **HTML:** comments, tags, attributes, quoted/unquoted values, entities, script/style regions, Liquid spans.
+2. **CSS:** comments, strings, at-rules, selectors, declarations, values, functions, numbers/units, custom properties, nesting.
+3. **Liquid:** output tags, tag blocks, whitespace-trim delimiters, tag names, filters, strings, numbers, operators, comments/raw blocks.
+4. **XML and CSV/TSV:** lightweight lexical support for template/data files; plain fallback is acceptable initially.
+
+For broader future language coverage, evaluate sharing or extracting Bouze's pure-Blood TextMate highlighting pipeline. Do not import FullBleed's Apple-only grammar loader or its C compression bridge.
+
+### 5.6 Editing behavior by language
+
+- Markdown gets toolbar formatting, slash commands, visual mode, table/task/fence helpers, and protected-region handling.
+- HTML, CSS, Liquid, JavaScript, XML, and data files get Source editing only: syntax highlighting, find/replace, comment toggle, bracket matching, auto-indent, and fold ranges. They do not get Markdown Visual mode or DOM editing.
+- Liquid expressions, template tags, CSS calculations, and JavaScript are never evaluated in the editor. Bouze builds and the preview are the authority.
+- HTML/Liquid layout and template edits are saved as source; the host triggers a site rebuild and updates the preview.
+- HTML pages can be opened in Source mode and previewed like Markdown pages. CSS/JS edits trigger the same preview rebuild without a page-local Visual view.
+- CSV/TSV and XML open in text Source mode in the editor MVP; specialized table editors are outside this control.
+- Diagnostics: Bouze build errors are mapped back to file and line/byte span by the host when possible. Lightweight bracket/tag imbalance checks may appear as advisory markers, but full language servers and validators are not part of the editor MVP.
+
+### 5.7 Rendering, find/replace, and navigation
+
+- Syntax-highlighted text uses the shared `TextSurface` rich-run representation. Until that surface is validated, files remain editable in the plain `v.editor` fallback, but finished Source mode must render the lexer tokens.
+- Find/replace is language-independent and operates on the shared document with case-sensitive and regex options. Replacement preserves surrounding bytes.
+- Outline/fold support is language-specific:
+  - Markdown: headings, front matter, fenced blocks;
+  - HTML/XML: element nesting;
+  - CSS: rule blocks;
+  - Liquid: tag blocks;
+  - JSON/YAML/TOML: indentation or delimiter regions.
+- Comment toggling uses each `LanguageSpec`'s comment tokens and never applies Markdown rules to HTML/CSS/Liquid or vice versa.
+
+## 6. Editing model and modes
+
+### 6.1 Source mode
+
+- Initial implementation uses `ui.SharedDocument` + `ui.View.editor` for reliable focus, selection, clipboard, undo/redo, and IME.
+- Toolbar and slash commands operate on UTF-8 byte spans through revision-checked `ui.doc` edits.
+- Find/replace, file reload, external-edit conflict detection, and atomic saving are owned by the host or shared document session.
+- Syntax-highlighted Source mode uses `TextSurface` once its input/IME/accessibility gate passes.
+
+### 6.2 Visual mode (Markdown only)
+
+1. **Block-level Visual mode first:** render front matter, headings, paragraphs, lists, tasks, callouts, code fences, tables, and protected source cards as Blood `ui` blocks. Clicking a block edits its canonical source span. Tables/tasks use dedicated controls that emit exact source edits.
+2. **Inline rich Visual mode (gated):** if `TextSurface` passes the spike, hide safe Markdown markers, map display runs to source spans, and support inline editing/style changes. Liquid, raw HTML, complex tables, and unsupported constructs remain protected source cards.
+3. If the rich surface cannot meet IME, selection, and accessibility requirements on Blood `pkg/ui`, keep Visual mode block-level and Source-editable rather than shipping an unreliable inline editor.
+
+### 6.3 Source-preserving edit operations
+
+- Insert/replace/delete at byte spans; wrap/unwrap emphasis, strong, strike, highlight, inline code, and links.
+- List/task continuation, fence entry/exit, table-cell return, explicit table formatting, callout/container insertion, and slash-command block insertion.
+- All commands group their splices as one undo transaction.
+- No command reflows unrelated lines, rewrites Liquid, changes fences, or normalizes untouched front matter.
+
+### 6.4 Host contract
+
+The editor exposes messages such as `Open`, `Changed { revision }`, `SaveRequested`, `ExternalReload`, `PreviewResult`, and `SelectDiagnostic`. The host owns files, tabs, saving, rebuild debouncing, preview serving, and diagnostics. A stale revision cannot apply an edit; an external file change reloads only inside a revision-checked session.
+
+## 7. Rich text surface (TextSurface)
+
+`TextSurface` is the high-risk shared UI primitive for styled runs, syntax highlighting, selection, caret placement, and inline Visual mode.
+
+Inputs: a `ui.doc`/shared document, a display model of styled runs with source spans, theme, and viewport.
+
+Responsibilities to validate in the spike:
+
+- layout through `ui.tokens.RichDoc` / `RichLayout` and painting through `View.paint_text`/canvas primitives;
+- hit testing between pointer/selection and source byte spans;
+- caret, selection, copy/cut/paste, scrolling, and cursor visibility;
+- keyboard and IME composition through public Blood UI/document APIs;
+- accessibility exposure for screen readers and keyboard focus;
+- performance on large documents and incremental relayout.
+
+If public `pkg/ui` APIs cannot support IME and accessibility cleanly, stop and decide whether to extend `pkg/ui` upstream or limit visual/highlighted modes. Do not build a custom IME stack in application code.
+
+## 8. Windows ARM64 platform gate
+
+M0 must run on native Windows ARM64 hardware before the editor UI is committed:
+
+1. Build and run a minimal `pkg/ui` app with `--target windows-arm64`.
+2. Verify `ui.SharedDocument`/`v.editor`, DirectWrite text measurement, D3D12 rendering, keyboard, clipboard, undo, and IME.
+3. Verify `View.paint_text` + `ui.tokens.RichLayout` rendering, selection painting, and hit testing.
+4. Verify compile/run of the pure-Blood lexer package headlessly.
+5. Record go/no-go and any required upstream Blood fixes.
+
+Known platform constraints: Blood `windows-arm64` is experimental/cross-compile only in current docs, Windows `pkg/ui` is experimental, and the installed Blood compiler is an x64 binary running under emulation on Windows ARM64. The Bouze runtime for preview/build also needs an explicit x64-emulation or validated native ARM64 decision.
+
+## 9. Milestones
+
+- **M0 — Platform + TextSurface spike.** Minimal Blood `pkg/ui` app on Windows ARM64; `v.editor`/SharedDocument, DirectWrite, IME, `RichLayout`/`paint_text`, and headless lexer smoke test. Go/no-go for rich UI architecture.
+- **M1 — Editor core.** Pure Blood model, `pkg/md` + Bouze extension parser, language registry, HTML/CSS/Liquid/XML lexers, edit operations, source-span tests.
+- **M2 — Source control.** `v.editor` baseline, language-aware toolbar/commands, find/replace, fold/outline data, host save/reload, Bouze preview integration.
+- **M3 — Markdown Visual, block-first.** Block rendering, protected source cards, tables/tasks/code blocks, Source↔Visual mapping.
+- **M4 — Rich Source and inline Visual.** `TextSurface` highlighted Source for all languages and inline rich Markdown Visual, only if M0 passes IME/accessibility gates.
+- **M5 — Hardening.** Performance, external edits, accessibility, Windows ARM64 smoke tests, documentation.
+
+## 10. Testing and verification
+
+- Unit tests for spans, front matter, Markdown extensions, protected Liquid/HTML, lexers, line state, and every edit operation.
+- Property/round-trip tests: no-op open/save is byte-identical; a command changes only its declared source ranges; protected blocks are never modified; Unicode/emoji/CRLF/LF/BOM survive.
+- Lexer tests for HTML/CSS/Liquid composites and comment/bracket/fold metadata.
+- UI controller tests with `ui.FakeShell` / headless scene; Windows ARM64 real-device smoke test for editor input, IME, clipboard, and rendering.
+- Performance tests on large Markdown/HTML/CSS files for visible-line lexing, relayout, and typing latency.
+- Finish gate: `blood test`, then `blood check`, `blood lint`, and `blood build` for binaries; test the native `windows-arm64` artifact.
+
+## 11. Risks and decision points
+
+| Risk / decision | Mitigation |
+| --- | --- |
+| Blood Windows ARM64 target and `pkg/ui` are experimental | M0 spike; fallback to Windows x64 emulation or upstream fixes; keep core pure and portable |
+| No ready rich inline editor in `pkg/ui` | Validate `TextSurface`; stage block Visual mode; gate inline Visual on IME/accessibility |
+| Bouze extension rules can drift from editor parsing | Use Bouze fixtures; keep real Bouze build authoritative; protect uncertain syntax |
+| `pkg/syntax` lacks HTML/CSS/Liquid | Add local pure-Blood lexers; consider Bouze's pure-Blood TextMate engine for future breadth |
+| Large-file syntax/relayout cost | Incremental line lexers, visible-window layout, caching by revision, benchmarks |
+| Preview rendering and Bouze runtime on Windows ARM64 | Separate platform decision: WebView2/system browser and emulated x64 vs native ARM64 Bouze |
+| Blood pre-alpha API churn | Pin toolchain/package lock; isolate `pkg/ui` behind editor view interfaces; run contract fixtures |
+
+## 12. Immediate next step
+
+Run M0 on this Windows ARM64 machine. Do not begin the editor UI beyond prototypes until the platform/text-surface gate produces a pass/fail result and the Bouze runtime strategy is chosen.
