@@ -3,7 +3,7 @@
 | Field | Value |
 | --- | --- |
 | Status | Draft for review |
-| Version | 1.0 |
+| Version | 1.1 |
 | Date | 2026-12-28 |
 | Scope | Blood-native text editor control for Site Crafter |
 | First platform | Windows ARM64 |
@@ -235,6 +235,17 @@ M0 must run on native Windows ARM64 hardware before the editor UI is committed:
 5. Record go/no-go and any required upstream Blood fixes.
 
 Known platform constraints: Blood `windows-arm64` is experimental/cross-compile only in current docs, Windows `pkg/ui` is experimental, and the installed Blood compiler is an x64 binary running under emulation on Windows ARM64. The Bouze runtime for preview/build also needs an explicit x64-emulation or validated native ARM64 decision.
+
+### 8.1 M0 execution log (2026-12-28)
+
+- **Environment:** Windows ARM64 host, Blood 0.0.25 (x64 compiler under Windows emulation), Clang 23.1.7, Windows SDK 10.0.26100, Git for Windows 2.50.1.
+- **Spike:** `apps/spike` (`sitecrafter.spike`) opens a native window, renders a `ui.SharedDocument` editor with a sample Markdown document, and paints a `View.paint_text` banner. The pure `ui.tokens.RichDoc`/`RichLayout` test passes.
+- **Build:** `blood build sitecrafter.spike.main --target windows-arm64 -o .build/spike.exe` produced an ARM64 PE executable that launches and renders on this host.
+- **Platform findings:**
+  - Blood 0.0.25 package fetch sets `GIT_CONFIG_GLOBAL=NUL`, which Git for Windows 2.50.1 rejects. A local Git wrapper was needed to fetch packages; this needs an upstream Blood fix.
+  - Blood passes `-fno-gnu-inline-asm` to external-package C sources. Clang 23's ARM64 `intrin.h` uses GNU inline assembly, so the `ui` Windows C host failed to compile until a local Clang wrapper restored `-fgnu-inline-asm`. This also needs an upstream fix or an explicit Windows ARM64 C policy.
+  - `ui.SharedDocument` has no public text or revision accessors outside the `ui` package. The host cannot yet read edited text for saving/preview without an upstream API or an application-owned document projection.
+  - Interactive rich-surface behavior (IME, selection, hit testing, accessibility, scrolling) is not yet verified; the M0 rendering gate is only partially passed.
 
 ## 9. Milestones
 
