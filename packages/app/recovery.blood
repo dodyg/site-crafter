@@ -1,0 +1,111 @@
+namespace sitecrafter.app
+
+const RECOVERY_HEADER: str = "sitecrafter-recovery-v1\n"
+
+/// An unsaved source buffer persisted for crash recovery.
+@derive(Eq, Show)
+pub struct RecoveryTab {
+    pub path: str
+    pub text: str
+    pub revision: u64
+}
+
+/// Encode unsaved buffers into a length-prefixed lossless recovery payload.
+pub fn encode_recovery(tabs: Vec<RecoveryTab>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str(RECOVERY_HEADER)
+    out.push_u64(tabs.len())
+    out.push_byte(10u8)
+    for i in 0..tabs.len() {
+        let tab = tabs[i]
+        out.push_u64(tab.path.len())
+        out.push_byte(10u8)
+        out.push_str(tab.path)
+        out.push_u64(tab.text.len())
+        out.push_byte(10u8)
+        out.push_u64(tab.revision)
+        out.push_byte(10u8)
+        out.push_str(tab.text)
+    }
+    out.to_str() ?? ""
+}
+
+/// Decode and validate a recovery payload. Returns None for malformed or trailing data.
+pub fn decode_recovery(encoded: str) -> Option<Vec<RecoveryTab>> {
+    if !rec_starts_with(encoded, RECOVERY_HEADER) { return .None }
+    let pos = RECOVERY_HEADER.len()
+    let count_opt = rec_parse_u64(encoded, pos, encoded.len())
+    if count_opt is .None { return .None }
+    let (count, after_count) = count_opt ?? (0u64, 0u64)
+    if count > 10000u64 { return .None }
+    pos = after_count
+    let tabs: Vec<RecoveryTab> = []
+    for _ in 0..count {
+        let path_len_opt = rec_parse_u64(encoded, pos, encoded.len())
+        if path_len_opt is .None { return .None }
+        let (path_len, after_path_len) = path_len_opt ?? (0u64, 0u64)
+        pos = after_path_len
+        if pos > encoded.len() || path_len > encoded.len() - pos { return .None }
+        if !sitecrafter.editor.is_utf8_boundary(encoded, pos)
+            || !sitecrafter.editor.is_utf8_boundary(encoded, pos + path_len) { return .None }
+        let path = encoded[pos..pos + path_len].clone()
+        pos += path_len
+
+        let text_len_opt = rec_parse_u64(encoded, pos, encoded.len())
+        if text_len_opt is .None { return .None }
+        let (text_len, after_text_len) = text_len_opt ?? (0u64, 0u64)
+        pos = after_text_len
+
+        let revision_opt = rec_parse_u64(encoded, pos, encoded.len())
+        if revision_opt is .None { return .None }
+        let (revision, after_revision) = revision_opt ?? (0u64, 0u64)
+        pos = after_revision
+
+        if pos > encoded.len() || text_len > encoded.len() - pos { return .None }
+        if !sitecrafter.editor.is_utf8_boundary(encoded, pos)
+            || !sitecrafter.editor.is_utf8_boundary(encoded, pos + text_len) { return .None }
+        let text = encoded[pos..pos + text_len].clone()
+        pos += text_len
+        tabs.push(RecoveryTab { path, text, revision })
+    }
+    if pos != encoded.len() { return .None }
+    .Some(tabs)
+}
+
+/// Atomically persist recovery payloads to the host-selected app data path.
+pub fn save_recovery(path: str, tabs: Vec<RecoveryTab>) -> bool needs { std.sys.Fs } {
+    write_text_atomic(path, encode_recovery(tabs))
+}
+
+/// Load recovery payloads from an app data file.
+pub fn load_recovery(path: str) -> Option<Vec<RecoveryTab>> needs { std.sys.Fs } {
+    let text_opt = read_text_file(path)
+    if text_opt is .None { return .None }
+    decode_recovery(text_opt ?? "")
+}
+
+priv fn rec_parse_u64(text: str, at: u64, limit: u64) -> Option<(u64, u64)> {
+    let i = at
+    let digits = 0u64
+    let value = 0u64
+    while i < limit && rec_digit(text.byte(i)) {
+        if digits >= 19u64 { return .None }
+        value = value * 10u64 + (text.byte(i) - 48u8).to_u64()
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 || i >= limit || text.byte(i) != 10u8 { return .None }
+    .Some((value, i + 1u64))
+}
+
+priv fn rec_starts_with(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if text.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn rec_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
