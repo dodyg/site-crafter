@@ -201,3 +201,250 @@ test "visual container exposes body and cycles simple aside kinds exactly" {
     assert visual_cycle_container_kind(tabs, tabs_block) is .None
     assert visual_container_body(tabs, tabs_block).contains(":::tab[One]")
 }
+
+test "visctl table cell plans use exact CRLF-preserving edits and reject invalid targets" {
+    let text = "| Name | Age |\r\n|---|---:|\r\n| Alice | 5 |\r\n| Bob | 30 |\r\n"
+    let doc = parse_visual(text)
+    let block = match vis_first_kind(doc.blocks, .Table) {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let plan = match visctl_table_cell_plan(text, block, 2u64, 1u64, "50") {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert plan.edits.len() == 1u64
+    assert plan.selection.start < plan.selection.end
+    let updated = apply_edits(text, plan.edits) ?? ""
+    assert updated == "| Name | Age |\r\n|---|---:|\r\n| Alice | 50 |\r\n| Bob | 30 |\r\n"
+    match EditPlan.apply(plan, TextDocument.new(text), 0u64) {
+        .Applied(next) => assert TextDocument.text(next) == updated
+        .Rejected(_) => assert false
+    }
+
+    let noop = match visctl_table_cell_plan(text, block, 2u64, 1u64, "5") {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert noop.edits.len() == 0u64
+    assert visctl_table_cell_plan(text, block, 1u64, 0u64, "x") is .None
+    assert visctl_table_cell_plan(text, block, 9u64, 0u64, "x") is .None
+
+    let escaped = match visctl_table_cell_plan(text, block, 0u64, 0u64, "a|b\nc") {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let escaped_text = apply_edits(text, escaped.edits) ?? ""
+    assert escaped_text.starts_with("| a\\|b c | Age |\r\n")
+}
+
+test "visctl container title plans replace add clear and normalize titles without touching CRLF" {
+    let text = ":::note[Title]\r\nBody\r\n:::\r\n"
+    let doc = parse_visual(text)
+    let block = match vis_first_kind(doc.blocks, .Container { kind: .Note }) {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let replace = match visctl_container_title_plan(text, block, "Fresh") {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert (apply_edits(text, replace.edits) ?? "") == ":::note[Fresh]\r\nBody\r\n:::\r\n"
+
+    let clear = match visctl_container_title_plan(text, block, "   ") {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert (apply_edits(text, clear.edits) ?? "") == ":::note\r\nBody\r\n:::\r\n"
+
+    let noop = match visctl_container_title_plan(text, block, "Title") {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert noop.edits.len() == 0u64
+    assert visctl_container_title_plan(text, block, "Bad]Title") is .None
+
+    let normalize = match visctl_container_title_plan(text, block, "  New\r\nTitle\t") {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert (apply_edits(text, normalize.edits) ?? "") == ":::note[New Title]\r\nBody\r\n:::\r\n"
+
+    let untitled = ":::tip  \r\nBody\r\n:::\r\n"
+    let untitled_doc = parse_visual(untitled)
+    let untitled_block = match vis_first_kind(untitled_doc.blocks, .Container { kind: .Tip }) {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let add = match visctl_container_title_plan(untitled, untitled_block, "Hint") {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert (apply_edits(untitled, add.edits) ?? "") == ":::tip[Hint]  \r\nBody\r\n:::\r\n"
+
+    let empty_brackets = ":::tip[]\r\nBody\r\n:::\r\n"
+    let empty_doc = parse_visual(empty_brackets)
+    let empty_block = match vis_first_kind(empty_doc.blocks, .Container { kind: .Tip }) {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let filled = match visctl_container_title_plan(empty_brackets, empty_block, "X") {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert (apply_edits(empty_brackets, filled.edits) ?? "") == ":::tip[X]\r\nBody\r\n:::\r\n"
+    let still_empty = match visctl_container_title_plan(empty_brackets, empty_block, "") {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert still_empty.edits.len() == 0u64
+}
+
+test "visctl nested containers expose depths loose text title plans and kind cycling" {
+    let text = "::::tabs[Group]\r\n:::tab[One]\r\nIntro\r\n:::note[Deep]\r\nDeep body\r\n:::\r\n:::\r\nOutro\r\n::::\r\n"
+    let doc = parse_visual(text)
+    let outer = match vis_first_kind(doc.blocks, .Container { kind: .Tabs }) {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let nested = visctl_nested_containers(text, outer)
+    assert nested.len() == 2u64
+    assert nested[0u64].depth == 1u64
+    assert nested[0u64].block.kind == .Container { kind: .Tab }
+    assert visual_detail_text(text, nested[0u64].block) == "One"
+    assert nested[1u64].depth == 2u64
+    assert nested[1u64].block.kind == .Container { kind: .Note }
+    assert visual_detail_text(text, nested[1u64].block) == "Deep"
+
+    assert visual_container_body(text, nested[0u64].block).contains(":::note[Deep]")
+    assert visctl_container_loose_text(text, nested[0u64].block) == "Intro"
+    assert visual_container_body(text, nested[1u64].block) == "Deep body"
+    assert visctl_container_loose_text(text, nested[1u64].block) == "Deep body"
+    assert visctl_container_loose_text(text, outer) == "Outro"
+
+    let tab_opt = visctl_nested_container(text, outer, 0u64)
+    assert tab_opt is .Some
+    if tab_opt is .Some(tab) {
+        let title_plan = match visctl_container_title_plan(text, tab, "Renamed") {
+            .Some(found) => found,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let renamed = apply_edits(text, title_plan.edits) ?? ""
+        assert renamed.contains(":::tab[Renamed]\r\n")
+        assert renamed.contains(":::note[Deep]\r\n")
+        assert renamed.contains("::::tabs[Group]\r\n")
+    }
+    assert visctl_nested_container(text, outer, 5u64) is .None
+    assert visctl_nested_containers(text, tab_opt ?? outer).len() == 1u64
+    assert visctl_nested_containers(text, nested[1u64].block).len() == 0u64
+
+    let cycle = match visual_cycle_container_kind(text, nested[1u64].block) {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let cycled = apply_edits(text, [cycle]) ?? ""
+    assert cycled.contains(":::tip[Deep]\r\nDeep body\r\n:::\r\n")
+    assert cycled.contains("::::tabs[Group]\r\n:::tab[One]\r\nIntro\r\n")
+}
+
+test "visctl task table and container plans preserve CRLF together" {
+    let text = "- [ ] Todo\r\n\r\n| H |\r\n| - |\r\n| 1 |\r\n\r\n:::note[Old]\r\nBody\r\n:::\r\n"
+    let doc = parse_visual(text)
+    let task = match vis_first_kind(doc.blocks, .Task { kind: .Bullet, state: .Unchecked }) {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let table_block = match vis_first_kind(doc.blocks, .Table) {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let container = match vis_first_kind(doc.blocks, .Container { kind: .Note }) {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let task_edit = match visual_toggle_task(text, task) {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let cell_plan = match visctl_table_cell_plan(text, table_block, 2u64, 0u64, "2") {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let title_plan = match visctl_container_title_plan(text, container, "New") {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert cell_plan.edits.len() == 1u64
+    assert title_plan.edits.len() == 1u64
+    let combined = apply_edits(text, [task_edit, cell_plan.edits[0u64].clone(), title_plan.edits[0u64].clone()]) ?? ""
+    assert combined == "- [x] Todo\r\n\r\n| H |\r\n| - |\r\n| 2 |\r\n\r\n:::note[New]\r\nBody\r\n:::\r\n"
+}

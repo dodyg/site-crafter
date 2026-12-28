@@ -449,15 +449,266 @@ pub fn visual_table_format(text: str, block: VisualBlock) -> Option<EditPlan> {
 
 /// Container body excluding the opening/closing colon lines, trimmed for display.
 pub fn visual_container_body(text: str, block: VisualBlock) -> str {
-    if !(block.kind is .Container { .. }) { return "" }
+    let body_opt = visctl_container_body_span(text, block)
+    let body = match body_opt {
+        .Some(found) => found,
+        .None => return "",
+    }
+    text[body.start..body.end].trim().clone()
+}
+
+/// Apply an inline table-cell value as a complete EditPlan through the shared edit model.
+/// The delimiter row stays read-only, pipes are escaped, newlines become spaces, and an
+/// unchanged value yields no edits so applying the plan does not advance the revision.
+pub fn visctl_table_cell_plan(text: str, block: VisualBlock, row: u64, column: u64, value: str) -> Option<EditPlan> {
+    if row == 1u64 { return .None }
+    let table = match visual_table(text, block) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let cell = match visual_table_cell(table, row, column) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let edit = match visual_table_set_cell(text, block, row, column, value) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let current = slice_text(text, cell.span) ?? ""
+    let new_end = cell.span.start + edit.text.len()
+    if current == edit.text {
+        return .Some(EditPlan { edits: [], selection: Span.new(cell.span.start, cell.span.end) })
+    }
+    .Some(EditPlan { edits: [edit], selection: Span.new(cell.span.start, new_end) })
+}
+
+/// Apply an inline container title value as a complete EditPlan.
+/// Existing titles are replaced in place, clearing a title removes its brackets, and an
+/// untitled container gains a bracketed title after its kind token. Titles stay single-line;
+/// line breaks/tabs become spaces and a closing bracket is rejected because Bouze's container
+/// grammar has no escape for it. Line endings outside the title are never touched.
+pub fn visctl_container_title_plan(text: str, block: VisualBlock, value: str) -> Option<EditPlan> {
+    let geometry = match visctl_title_geometry(text, block) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let clean_opt = visctl_clean_title(value)
+    if clean_opt is .None { return .None }
+    let clean = clean_opt ?? ""
+    if geometry.has_brackets {
+        let existing = slice_text(text, geometry.title_span) ?? ""
+        if clean.is_empty() {
+            if existing.is_empty() {
+                return .Some(EditPlan { edits: [], selection: Span.new(geometry.open_bracket, geometry.open_bracket) })
+            }
+            let brackets = Span.new(geometry.open_bracket, geometry.close_bracket + 1u64)
+            return .Some(EditPlan { edits: [Edit.delete(brackets)], selection: Span.new(geometry.open_bracket, geometry.open_bracket) })
+        }
+        if existing == clean {
+            return .Some(EditPlan { edits: [], selection: Span.new(geometry.title_span.start, geometry.title_span.end) })
+        }
+        let end = geometry.title_span.start + clean.len()
+        return .Some(EditPlan {
+            edits: [Edit.replace(geometry.title_span, clean)]
+            selection: Span.new(geometry.title_span.start, end)
+        })
+    }
+    if clean.is_empty() {
+        return .Some(EditPlan { edits: [], selection: Span.new(geometry.kind_end, geometry.kind_end) })
+    }
+    let inserted = "[${clean}]"
+    let end = geometry.kind_end + inserted.len()
+    .Some(EditPlan {
+        edits: [Edit.insert(geometry.kind_end, inserted)]
+        selection: Span.new(end, end)
+    })
+}
+
+/// Known, closed Bouze containers nested strictly inside a container block, in source order.
+/// The outer block remains a single non-overlapping VisualBlock; nested cards are exposed here
+/// with their depth so views and hosts can render and edit them without changing block spans.
+@derive(Copy, Eq, Show)
+pub struct VisctlNestedContainer {
+    pub block: VisualBlock
+    pub depth: u64
+}
+
+/// Resolve nested containers inside a container block using the existing Bouze extension scan.
+pub fn visctl_nested_containers(text: str, block: VisualBlock) -> Vec<VisctlNestedContainer> {
+    let out: Vec<VisctlNestedContainer> = []
+    if !(block.kind is .Container { .. }) { return out }
+    let md = parse_markdown(text)
+    let empty = Span.new(0u64, 0u64)
+    let candidates: Vec<BouzeContainer> = []
+    for i in 0..md.extensions.containers.len() {
+        let container = md.extensions.containers[i]
+        if container.kind == .Unknown || !container.closed { continue }
+        if container.span.start <= block.span.start || container.span.end > block.span.end { continue }
+        candidates.push(container)
+    }
+    let oi = 1u64
+    while oi < candidates.len() {
+        let current = candidates[oi]
+        let j = oi
+        while j > 0u64 && candidates[j - 1u64].span.start > current.span.start {
+            candidates[j] = candidates[j - 1u64]
+            j -= 1u64
+        }
+        candidates[j] = current
+        oi += 1u64
+    }
+    for i in 0..candidates.len() {
+        let container = candidates[i]
+        let depth = 1u64
+        for j in 0..candidates.len() {
+            if i == j { continue }
+            let other = candidates[j]
+            if other.span.start < container.span.start && container.span.end <= other.span.end {
+                depth += 1u64
+            }
+        }
+        out.push(VisctlNestedContainer {
+            block: VisualBlock {
+                kind: .Container { kind: container.kind }
+                span: container.span
+                content_span: container.span
+                detail_span: container.title_span
+                marker_span: empty
+            }
+            depth
+        })
+    }
+    out
+}
+
+/// Resolve one nested container by its source-order index inside a container block.
+pub fn visctl_nested_container(text: str, block: VisualBlock, child: u64) -> Option<VisualBlock> {
+    let nested = visctl_nested_containers(text, block)
+    if child >= nested.len() { return .None }
+    .Some(nested[child].block)
+}
+
+/// Outer container body text with nested container regions removed, trimmed for display.
+/// Texts before/between/after nested containers stay visible; untouched nested content is
+/// rendered by its own nested cards rather than repeated raw in the parent card.
+pub fn visctl_container_loose_text(text: str, block: VisualBlock) -> str {
+    let body = match visctl_container_body_span(text, block) {
+        .Some(found) => found,
+        .None => return "",
+    }
+    let nested = visctl_nested_containers(text, block)
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let cursor = body.start
+    let wrote = false
+    for i in 0..nested.len() {
+        let child = nested[i]
+        if child.depth != 1u64 { continue }
+        let cstart = if child.block.span.start < body.start { body.start } else { child.block.span.start }
+        let cend = if child.block.span.end > body.end { body.end } else { child.block.span.end }
+        if cstart > cursor {
+            let segment = text[cursor..cstart].trim()
+            if !segment.is_empty() {
+                if wrote { out.push_byte(10u8) }
+                out.push_str(segment)
+                wrote = true
+            }
+        }
+        if cend > cursor { cursor = cend }
+    }
+    if cursor < body.end {
+        let segment = text[cursor..body.end].trim()
+        if !segment.is_empty() {
+            if wrote { out.push_byte(10u8) }
+            out.push_str(segment)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+@derive(Copy)
+priv struct VisctlTitleGeometry {
+    kind_end: u64
+    open_bracket: u64
+    close_bracket: u64
+    has_brackets: bool
+    title_span: Span
+}
+
+priv fn visctl_container_body_span(text: str, block: VisualBlock) -> Option<Span> {
+    if !(block.kind is .Container { .. }) { return .None }
     let line = block.span.start
+    if line >= text.len() { return .None }
     let open_end = vis_line_content_end(text, line)
-    if open_end >= block.span.end { return "" }
+    if open_end >= block.span.end { return .None }
     let body_start = vis_next_line_start(text, line, block.span.end)
     let close_start = vis_container_close_start(text, block.span.start, block.span.end)
     let end = if close_start > body_start { close_start } else { block.span.end }
-    if body_start >= end || end > text.len() { return "" }
-    text[body_start..end].trim().clone()
+    if body_start >= end || end > text.len() { return .None }
+    .Some(Span.new(body_start, end))
+}
+
+priv fn visctl_title_geometry(text: str, block: VisualBlock) -> Option<VisctlTitleGeometry> {
+    if !(block.kind is .Container { .. }) { return .None }
+    if block.span.start >= text.len() { return .None }
+    let line_end = vis_line_content_end(text, block.span.start)
+    let i = block.span.start
+    let spaces = 0u64
+    while i < line_end && spaces < 3u64 && text.byte(i) == 32u8 {
+        i += 1u64
+        spaces += 1u64
+    }
+    let colon_start = i
+    while i < line_end && text.byte(i) == 58u8 { i += 1u64 }
+    if i - colon_start < 3u64 { return .None }
+    while i < line_end && (text.byte(i) == 32u8 || text.byte(i) == 9u8) { i += 1u64 }
+    let kind_start = i
+    while i < line_end && vis_ascii_letter(text.byte(i)) { i += 1u64 }
+    if i == kind_start { return .None }
+    let kind_end = i
+    let j = i
+    while j < line_end && (text.byte(j) == 32u8 || text.byte(j) == 9u8) { j += 1u64 }
+    if j < line_end && text.byte(j) == 91u8 {
+        let open_bracket = j
+        j += 1u64
+        let title_start = j
+        while j < line_end && text.byte(j) != 93u8 { j += 1u64 }
+        if j < line_end && text.byte(j) == 93u8 {
+            return .Some(VisctlTitleGeometry {
+                kind_end
+                open_bracket
+                close_bracket: j
+                has_brackets: true
+                title_span: Span.new(title_start, j)
+            })
+        }
+        return .None
+    }
+    .Some(VisctlTitleGeometry {
+        kind_end
+        open_bracket: 0u64
+        close_bracket: 0u64
+        has_brackets: false
+        title_span: Span.new(0u64, 0u64)
+    })
+}
+
+priv fn visctl_clean_title(value: str) -> Option<str> {
+    let trimmed = value.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 93u8 { return .None }
+        if b == 13u8 || b == 10u8 || b == 9u8 {
+            if out.len() > 0u64 && out.byte(out.len() - 1u64) != 32u8 {
+                out.push_byte(32u8)
+            }
+            continue
+        }
+        if b < 32u8 || b == 127u8 { return .None }
+        out.push_byte(b)
+    }
+    let cleaned = out.to_str() ?? ""
+    .Some(cleaned.trim().clone())
 }
 
 /// Cycle a simple Bouze aside container kind while preserving colon count, title, body, and line endings.
