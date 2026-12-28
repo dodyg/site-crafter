@@ -1,0 +1,528 @@
+namespace sitecrafter.app
+
+test "diagnostic nav maps parsed diagnostics to safe paths and labels" {
+    let stderr = "error: _content/page.md:12:5: Broken link\nwarning: C:\\site\\_content\\post.md:3: Deprecated\n"
+    let out = parse_build_output("bouze -s site", 1i64, "", stderr, "C:\\site")
+    assert out.diagnostics.len() == 2u64
+    let entries = diagnostic_nav_entries(out.diagnostics, "C:\\site")
+    assert entries.len() == 2u64
+    let first = entries[0u64]
+    assert first.severity == .Error
+    assert first.severity_label == "error"
+    assert first.raw_path == "_content/page.md"
+    assert first.path == "_content/page.md"
+    assert first.path_status == .Safe
+    assert first.line == 12u64
+    assert first.column == 5u64
+    assert first.message == "Broken link"
+    assert first.location_label == "_content/page.md:12:5"
+    assert first.label == "error _content/page.md:12:5: Broken link"
+    assert first.can_open
+    let second = entries[1u64]
+    assert second.severity == .Warning
+    assert second.severity_label == "warning"
+    assert second.path == "_content/post.md"
+    assert second.path_status == .Safe
+    assert second.line == 3u64
+    assert second.column == 0u64
+    assert second.location_label == "_content/post.md:3"
+    assert second.label == "warning _content/post.md:3: Deprecated"
+    assert second.can_open
+}
+
+test "diagnostic nav maps phrase locations from validation steps" {
+    let stderr = "error: check-links: /_content/page.md: line 4, col 2: broken link\n"
+    let out = parse_build_output("bouze", 1i64, "", stderr, "C:\\site")
+    assert out.diagnostics.len() == 1u64
+    let entry = diagnostic_nav_entry(out.diagnostics[0u64], "C:\\site")
+    assert entry.path == "_content/page.md"
+    assert entry.path_status == .Safe
+    assert entry.line == 4u64
+    assert entry.column == 2u64
+    assert entry.message == "broken link"
+    assert entry.label == "error _content/page.md:4:2: broken link"
+}
+
+test "diagnostic nav validates path containment and traversal" {
+    let missing = diagnostic_nav_resolve_path("", "C:\\site")
+    assert missing.status == .Missing
+    assert missing.relative_path == ""
+    assert diagnostic_nav_resolve_path("   ", "C:\\site").status == .Missing
+
+    let rel = diagnostic_nav_resolve_path(".\\_content\\.\\page.md", "C:\\site")
+    assert rel.status == .Safe
+    assert rel.relative_path == "_content/page.md"
+    let nested = diagnostic_nav_resolve_path("_content\\nested\\page.md", "C:\\site")
+    assert nested.status == .Safe
+    assert nested.relative_path == "_content/nested/page.md"
+
+    let inside_abs = diagnostic_nav_resolve_path("C:\\SITE\\_content\\page.md", "c:\\site")
+    assert inside_abs.status == .Safe
+    assert inside_abs.relative_path == "_content/page.md"
+    let outside_abs = diagnostic_nav_resolve_path("D:\\other\\page.md", "C:\\site")
+    assert outside_abs.status == .OutsideProject
+    assert outside_abs.relative_path == ""
+    let posix_outside = diagnostic_nav_resolve_path("/etc/passwd", "C:\\site")
+    assert posix_outside.status == .OutsideProject
+    let no_root = diagnostic_nav_resolve_path("C:\\site\\_content\\page.md", "")
+    assert no_root.status == .OutsideProject
+
+    let outside_relative = diagnostic_nav_resolve_path("../secret.md", "C:\\site")
+    assert outside_relative.status == .Traversal
+    assert outside_relative.relative_path == ""
+    let nested_traversal = diagnostic_nav_resolve_path("_content/../../secret.md", "C:\\site")
+    assert nested_traversal.status == .Traversal
+    let abs_traversal = diagnostic_nav_resolve_path("C:\\site\\_content\\..\\page.md", "C:\\site")
+    assert abs_traversal.status == .Traversal
+
+    let colon = diagnostic_nav_resolve_path("_content/page.md:stream", "C:\\site")
+    assert colon.status == .Invalid
+    let trailing_dot = diagnostic_nav_resolve_path("_content/page.", "C:\\site")
+    assert trailing_dot.status == .Invalid
+    let root_itself = diagnostic_nav_resolve_path("C:\\site", "C:\\site")
+    assert root_itself.status == .Invalid
+
+    let parsed_diag = Diagnostic {
+        severity: .Error,
+        path: "C:\\site\\_content\\page.md",
+        line: 1u64,
+        column: 1u64,
+        message: "x",
+    }
+    let resolved_diag = diagnostic_nav_path(parsed_diag, "C:\\site")
+    assert resolved_diag.status == .Safe
+    assert resolved_diag.relative_path == "_content/page.md"
+}
+
+test "diagnostic nav entries preserve missing and unsafe path display fallbacks" {
+    let no_path = Diagnostic {
+        severity: .Error,
+        path: "",
+        line: 0u64,
+        column: 0u64,
+        message: "Build failed",
+    }
+    let no_path_entry = diagnostic_nav_entry(no_path, "C:\\site")
+    assert no_path_entry.path_status == .Missing
+    assert no_path_entry.path == ""
+    assert no_path_entry.raw_path == ""
+    assert no_path_entry.location_label == ""
+    assert no_path_entry.label == "error: Build failed"
+    assert !no_path_entry.can_open
+
+    let line_only = Diagnostic {
+        severity: .Warning,
+        path: "_content/page.md",
+        line: 0u64,
+        column: 0u64,
+        message: "No line",
+    }
+    let line_only_entry = diagnostic_nav_entry(line_only, "C:\\site")
+    assert line_only_entry.path_status == .Safe
+    assert line_only_entry.location_label == "_content/page.md"
+    assert line_only_entry.label == "warning _content/page.md: No line"
+    assert line_only_entry.can_open
+
+    let unsafe = Diagnostic {
+        severity: .Error,
+        path: "..\\secret.md",
+        line: 2u64,
+        column: 1u64,
+        message: "Nope",
+    }
+    let unsafe_entry = diagnostic_nav_entry(unsafe, "C:\\site")
+    assert unsafe_entry.path_status == .Traversal
+    assert unsafe_entry.path == ""
+    assert unsafe_entry.raw_path == "..\\secret.md"
+    assert unsafe_entry.location_label == "..\\secret.md:2:1"
+    assert unsafe_entry.label == "error ..\\secret.md:2:1: Nope"
+    assert !unsafe_entry.can_open
+
+    assert diagnostic_nav_format_location("", 1u64, 1u64) == ""
+    assert diagnostic_nav_format_location("page.md", 0u64, 5u64) == "page.md"
+    assert diagnostic_nav_format_location("page.md", 3u64, 0u64) == "page.md:3"
+    assert diagnostic_nav_format_location("page.md", 3u64, 4u64) == "page.md:3:4"
+}
+
+test "diagnostic nav maps one-based line and column to UTF-8 byte offsets" {
+    let text = "line1\nline two\n"
+    let loc = diagnostic_nav_locate(text, 2u64, 3u64)
+    assert loc.offset == 8u64
+    assert loc.line_start == 6u64
+    assert loc.line_end == 14u64
+    assert loc.line == 2u64
+    assert loc.column == 3u64
+    assert !loc.clamped
+    assert loc.span == sitecrafter.editor.Span.new(8u64, 8u64)
+    assert diagnostic_nav_offset(text, 2u64, 3u64) == .Some(8u64)
+
+    let line_start_loc = diagnostic_nav_locate(text, 2u64, 0u64)
+    assert line_start_loc.offset == 6u64
+    assert line_start_loc.column == 0u64
+    assert diagnostic_nav_offset(text, 2u64, 0u64) == .Some(6u64)
+    assert diagnostic_nav_offset(text, 2u64, 1u64) == .Some(6u64)
+    assert diagnostic_nav_offset(text, 0u64, 3u64) is .None
+    assert diagnostic_nav_offset(text, 20u64, 3u64) is .None
+
+    let missing_line = diagnostic_nav_locate(text, 0u64, 3u64)
+    assert missing_line.offset == 0u64
+    assert missing_line.line == 0u64
+    assert missing_line.column == 0u64
+    assert missing_line.line_start == 0u64
+    assert missing_line.line_end == 5u64
+    assert !missing_line.clamped
+    assert missing_line.span == sitecrafter.editor.Span.new(0u64, 0u64)
+
+    let abc = "abc\ndef"
+    let end_of_line = diagnostic_nav_locate(abc, 1u64, 4u64)
+    assert end_of_line.offset == 3u64
+    assert end_of_line.column == 4u64
+    assert !end_of_line.clamped
+    let clamped_col = diagnostic_nav_locate(abc, 1u64, 9u64)
+    assert clamped_col.offset == 3u64
+    assert clamped_col.column == 4u64
+    assert clamped_col.clamped
+    let clamped_line = diagnostic_nav_locate(abc, 9u64, 2u64)
+    assert clamped_line.line == 2u64
+    assert clamped_line.line_start == 4u64
+    assert clamped_line.offset == 5u64
+    assert clamped_line.column == 2u64
+    assert clamped_line.clamped
+    let clamped_line_no_col = diagnostic_nav_locate(abc, 9u64, 0u64)
+    assert clamped_line_no_col.offset == 4u64
+    assert clamped_line_no_col.column == 0u64
+    assert clamped_line_no_col.clamped
+
+    let trailing = diagnostic_nav_locate("abc\n", 2u64, 1u64)
+    assert trailing.offset == 4u64
+    assert trailing.line == 2u64
+    assert trailing.column == 1u64
+    assert !trailing.clamped
+}
+
+test "diagnostic nav maps CRLF line endings and clamps before carriage return" {
+    let text = "alpha\r\nbeta\r\ngamma"
+    let first = diagnostic_nav_locate(text, 1u64, 5u64)
+    assert first.offset == 4u64
+    assert first.line_end == 5u64
+    assert !first.clamped
+    let second = diagnostic_nav_locate(text, 2u64, 3u64)
+    assert second.offset == 9u64
+    assert second.line_start == 7u64
+    assert second.line_end == 11u64
+    assert !second.clamped
+    assert diagnostic_nav_offset(text, 2u64, 3u64) == .Some(9u64)
+    let after_beta = diagnostic_nav_locate(text, 2u64, 5u64)
+    assert after_beta.offset == 11u64
+    assert after_beta.column == 5u64
+    assert !after_beta.clamped
+    let past_beta = diagnostic_nav_locate(text, 2u64, 6u64)
+    assert past_beta.offset == 11u64
+    assert past_beta.column == 5u64
+    assert past_beta.clamped
+    let third = diagnostic_nav_locate(text, 3u64, 1u64)
+    assert third.line_start == 13u64
+    assert third.offset == 13u64
+    assert third.line_end == 18u64
+
+    let empty_crlf = "a\r\n\r\nb"
+    let empty_line = diagnostic_nav_locate(empty_crlf, 2u64, 1u64)
+    assert empty_line.line_start == 3u64
+    assert empty_line.line_end == 3u64
+    assert empty_line.offset == 3u64
+    assert !empty_line.clamped
+    let last = diagnostic_nav_locate(empty_crlf, 3u64, 1u64)
+    assert last.line_start == 5u64
+    assert last.offset == 5u64
+}
+
+test "diagnostic nav maps multibyte columns to exact UTF-8 byte offsets" {
+    let text = "aé\n🩸b\n"
+    let accented = diagnostic_nav_locate(text, 1u64, 2u64)
+    assert accented.offset == 1u64
+    assert sitecrafter.editor.is_utf8_boundary(text, accented.offset)
+    let after_accented = diagnostic_nav_locate(text, 1u64, 3u64)
+    assert after_accented.offset == 3u64
+    assert after_accented.column == 3u64
+    assert !after_accented.clamped
+    assert diagnostic_nav_offset(text, 1u64, 3u64) == .Some(3u64)
+
+    let emoji = diagnostic_nav_locate(text, 2u64, 2u64)
+    assert emoji.offset == 8u64
+    assert emoji.line_start == 4u64
+    assert emoji.line_end == 9u64
+    assert sitecrafter.editor.is_utf8_boundary(text, emoji.offset)
+    assert diagnostic_nav_offset(text, 2u64, 2u64) == .Some(8u64)
+    let after_emoji = diagnostic_nav_locate(text, 2u64, 3u64)
+    assert after_emoji.offset == 9u64
+    assert after_emoji.column == 3u64
+    assert !after_emoji.clamped
+    let past = diagnostic_nav_locate(text, 2u64, 5u64)
+    assert past.offset == 9u64
+    assert past.column == 3u64
+    assert past.clamped
+    assert sitecrafter.editor.is_utf8_boundary(text, past.offset)
+
+    let across = "éx\nz"
+    let line2 = diagnostic_nav_locate(across, 2u64, 1u64)
+    assert line2.line_start == 4u64
+    assert line2.offset == 4u64
+}
+
+test "diagnostic nav plans safe open actions and skips unsafe or missing paths" {
+    let text = "one\ntwo\n"
+    let diagnostic = Diagnostic {
+        severity: .Error,
+        path: "_content/page.md",
+        line: 2u64,
+        column: 3u64,
+        message: "Bad",
+    }
+    let plan = diagnostic_nav_plan_open(diagnostic, "C:\\site", .Some(text.clone()))
+    match move plan {
+        .Open(action) => {
+            assert action.relative_path == "_content/page.md"
+            assert action.disk_path == "C:/site/_content/page.md"
+            assert action.span.start == action.span.end
+            assert action.span.start == action.location.offset
+            assert action.span.start == 6u64
+            assert action.location.line == 2u64
+            assert action.location.column == 3u64
+        },
+        .Skip(_) => assert false,
+    }
+
+    let missing_line = Diagnostic {
+        severity: .Warning,
+        path: "_content/page.md",
+        line: 0u64,
+        column: 0u64,
+        message: "No line",
+    }
+    let missing_line_plan = diagnostic_nav_plan_open(missing_line, "C:\\site", .Some(text.clone()))
+    match move missing_line_plan {
+        .Open(action) => {
+            assert action.span == sitecrafter.editor.Span.new(0u64, 0u64)
+            assert action.location.line == 0u64
+            assert action.location.column == 0u64
+        },
+        .Skip(_) => assert false,
+    }
+
+    let past_end = Diagnostic {
+        severity: .Error,
+        path: "_content/page.md",
+        line: 99u64,
+        column: 99u64,
+        message: "Stale",
+    }
+    let past_end_plan = diagnostic_nav_plan_open(past_end, "C:\\site", .Some(text.clone()))
+    match move past_end_plan {
+        .Open(action) => {
+            assert action.location.clamped
+            assert action.span.start == action.span.end
+            assert action.location.offset == 8u64
+        },
+        .Skip(_) => assert false,
+    }
+
+    let missing_path = Diagnostic {
+        severity: .Error,
+        path: "",
+        line: 1u64,
+        column: 1u64,
+        message: "No path",
+    }
+    let missing_path_plan = diagnostic_nav_plan_open(missing_path, "C:\\site", .Some(text.clone()))
+    match move missing_path_plan {
+        .Open(_) => assert false,
+        .Skip(reason) => assert reason == .MissingPath,
+    }
+
+    let traversal = Diagnostic {
+        severity: .Error,
+        path: "../secret.md",
+        line: 1u64,
+        column: 1u64,
+        message: "Escape",
+    }
+    let traversal_plan = diagnostic_nav_plan_open(traversal, "C:\\site", .Some(text.clone()))
+    match move traversal_plan {
+        .Open(_) => assert false,
+        .Skip(reason) => assert reason == .Traversal,
+    }
+
+    let outside = Diagnostic {
+        severity: .Error,
+        path: "D:\\other\\page.md",
+        line: 1u64,
+        column: 1u64,
+        message: "Outside",
+    }
+    let outside_plan = diagnostic_nav_plan_open(outside, "C:\\site", .Some(text.clone()))
+    match move outside_plan {
+        .Open(_) => assert false,
+        .Skip(reason) => assert reason == .OutsideProject,
+    }
+
+    let invalid = Diagnostic {
+        severity: .Error,
+        path: "_content/page.md:stream",
+        line: 1u64,
+        column: 1u64,
+        message: "Invalid",
+    }
+    let invalid_plan = diagnostic_nav_plan_open(invalid, "C:\\site", .Some(text.clone()))
+    match move invalid_plan {
+        .Open(_) => assert false,
+        .Skip(reason) => assert reason == .InvalidPath,
+    }
+
+    let safe_diag = Diagnostic {
+        severity: .Error,
+        path: "_content/page.md",
+        line: 1u64,
+        column: 1u64,
+        message: "Missing file",
+    }
+    let missing_file_plan = diagnostic_nav_plan_open(safe_diag, "C:\\site", .None)
+    match move missing_file_plan {
+        .Open(_) => assert false,
+        .Skip(reason) => assert reason == .FileUnavailable,
+    }
+
+    assert diagnostic_nav_disk_path("C:\\site", "_content/page.md") == "C:/site/_content/page.md"
+    assert diagnostic_nav_disk_path(".", "_content/page.md") == "_content/page.md"
+    assert diagnostic_nav_disk_path("", "_content/page.md") == "_content/page.md"
+    assert diagnostic_nav_disk_path("C:\\site", "") == ""
+}
+
+test "diagnostic nav plans parsed multibyte open caret at exact byte span" {
+    let stderr = "error: _content/page.md:2:2: broken link\n"
+    let out = parse_build_output("bouze", 1i64, "", stderr, "C:\\site")
+    let text = "aé\n🩸b\n"
+    let plan = diagnostic_nav_plan_open(out.diagnostics[0u64], "C:\\site", .Some(text.clone()))
+    match move plan {
+        .Open(action) => {
+            assert action.relative_path == "_content/page.md"
+            assert action.span == sitecrafter.editor.Span.new(8u64, 8u64)
+            assert action.location.line == 2u64
+            assert action.location.column == 2u64
+            assert sitecrafter.editor.is_utf8_boundary(text, action.span.start)
+        },
+        .Skip(_) => assert false,
+    }
+}
+
+test "diagnostic nav view preserves the complete raw log without truncation" {
+    let pad = std.bytes.Bytes.with_capacity(900u64)
+    let i = 0u64
+    while i < 900u64 {
+        pad.push_byte(97u8)
+        i += 1u64
+    }
+    let long_line = pad.to_str() ?? ""
+    let stdout = "start\r\n${long_line}\r\ntail marker\n"
+    let out = parse_build_output("bouze --check", 0i64, stdout, "", "C:\\site")
+    let view = diagnostic_nav_view(out, "C:\\site")
+    assert !view.failed
+    assert !view.parse_fallback
+    assert !view.raw_log_required
+    assert view.command == "bouze --check"
+    assert view.exit_code == 0i64
+    assert view.summary == ""
+    assert view.entries.len() == 0u64
+    assert view.raw_log.text == stdout
+    assert view.raw_log.text.len() > 600u64
+    assert view.raw_log.text.contains("tail marker")
+    assert !view.raw_log.text.ends_with("...")
+    assert view.raw_log.line_count == 3u64
+    assert view.raw_log.lines[0u64] == "start"
+    assert view.raw_log.lines[1u64].len() == 900u64
+    assert view.raw_log.lines[1u64] == long_line
+    assert view.raw_log.lines[2u64] == "tail marker"
+    assert !view.raw_log.is_empty
+}
+
+test "diagnostic nav view keeps full raw log on parse fallback and with diagnostics" {
+    let stderr = "unparseable failure\nstill here\nlast line"
+    let fallback = parse_build_output("bouze", 2i64, "", stderr, "C:\\site")
+    let fallback_view = diagnostic_nav_view(fallback, "C:\\site")
+    assert fallback_view.failed
+    assert fallback_view.parse_fallback
+    assert fallback_view.raw_log_required
+    assert fallback_view.entries.len() == 0u64
+    assert fallback_view.summary == "Build failed."
+    assert fallback_view.raw_log.text == stderr
+    assert fallback_view.raw_log.line_count == 3u64
+    assert fallback_view.raw_log.lines[0u64] == "unparseable failure"
+    assert fallback_view.raw_log.lines[2u64] == "last line"
+
+    let stdout = "Build ok"
+    let warning = "warning: _content/page.md:3: Deprecated\n"
+    let with_warning = parse_build_output("bouze", 0i64, stdout, warning, "C:\\site")
+    let warning_view = diagnostic_nav_view(with_warning, "C:\\site")
+    assert !warning_view.failed
+    assert !warning_view.parse_fallback
+    assert !warning_view.raw_log_required
+    assert warning_view.entries.len() == 1u64
+    assert warning_view.summary == "Build succeeded with 1 diagnostic(s)."
+    assert warning_view.raw_log.text == "${stdout}\n${warning}"
+    assert warning_view.raw_log.line_count == 2u64
+    assert warning_view.raw_log.lines[0u64] == "Build ok"
+    assert warning_view.raw_log.lines[1u64] == "warning: _content/page.md:3: Deprecated"
+
+    let failed_stderr = "error: _content/page.md:1:1: Bad\n"
+    let failed = parse_build_output("bouze", 1i64, "", failed_stderr, "C:\\site")
+    let failed_view = diagnostic_nav_view(failed, "C:\\site")
+    assert failed_view.failed
+    assert !failed_view.parse_fallback
+    assert !failed_view.raw_log_required
+    assert failed_view.entries.len() == 1u64
+    assert failed_view.entries[0u64].label == "error _content/page.md:1:1: Bad"
+    assert failed_view.summary == "Build failed with 1 diagnostic(s)."
+    assert failed_view.raw_log.text == failed_stderr
+}
+
+test "diagnostic nav open plan revalidates a forged safe entry path" {
+    let forged = DiagnosticNavEntry {
+        severity: .Error,
+        severity_label: "error",
+        raw_path: "../secret.md",
+        path: "../secret.md",
+        path_status: .Safe,
+        line: 1u64,
+        column: 1u64,
+        message: "Forged",
+        location_label: "../secret.md:1:1",
+        label: "error ../secret.md:1:1: Forged",
+        can_open: true,
+    }
+    let plan = diagnostic_nav_plan_open_entry(forged, "C:\\site", .Some("text"))
+    match move plan {
+        .Open(_) => assert false,
+        .Skip(reason) => assert reason == .Traversal,
+    }
+}
+
+test "diagnostic nav raw log view splits CRLF and handles empty logs" {
+    let empty_log = diagnostic_nav_raw_log_view("")
+    assert empty_log.is_empty
+    assert empty_log.line_count == 0u64
+    assert empty_log.text == ""
+    assert empty_log.lines.len() == 0u64
+
+    let crlf_log = diagnostic_nav_raw_log_view("a\r\nb\r\n")
+    assert crlf_log.text == "a\r\nb\r\n"
+    assert crlf_log.text.len() == 6u64
+    assert !crlf_log.is_empty
+    assert crlf_log.line_count == 2u64
+    assert crlf_log.lines[0u64] == "a"
+    assert crlf_log.lines[1u64] == "b"
+
+    let mixed_log = diagnostic_nav_raw_log_view("first\n\nlast")
+    assert mixed_log.line_count == 3u64
+    assert mixed_log.lines[0u64] == "first"
+    assert mixed_log.lines[1u64] == ""
+    assert mixed_log.lines[2u64] == "last"
+}

@@ -1,0 +1,483 @@
+namespace sitecrafter.app
+
+// Pure diagnostics navigation model for BLD-05.
+//
+// Maps parsed Diagnostic records to safe project-relative source paths, exact
+// UTF-8 byte caret offsets (1-based line and Unicode-scalar column), display
+// labels, full raw-log view data, and safe open plans. Nothing here reads,
+// writes, or opens files: callers supply project_root and, when planning an
+// open action, the source text already read for the resolved path.
+
+/// Outcome of validating a diagnostic path for source navigation.
+@derive(Copy, Eq, Show)
+pub enum DiagnosticNavPathStatus {
+    Safe
+    Missing
+    OutsideProject
+    Traversal
+    Invalid
+}
+
+/// Strictly validated project-relative path resolution for one diagnostic path.
+/// `relative_path` is empty unless `status` is Safe.
+@derive(Eq, Show)
+pub struct DiagnosticNavPath {
+    pub raw: str
+    pub relative_path: str
+    pub status: DiagnosticNavPathStatus
+}
+
+/// Diagnostic panel row with display labels and safe-path metadata.
+@derive(Eq, Show)
+pub struct DiagnosticNavEntry {
+    pub severity: DiagnosticSeverity
+    pub severity_label: str
+    pub raw_path: str
+    pub path: str
+    pub path_status: DiagnosticNavPathStatus
+    pub line: u64
+    pub column: u64
+    pub message: str
+    pub location_label: str
+    pub label: str
+    pub can_open: bool
+}
+
+/// 1-based line/column mapped to a safe UTF-8 byte caret in source text.
+/// `line` is 0 when the diagnostic had no line and the caret fell back to the
+/// document start; `column` is 0 when the diagnostic had no column and the
+/// caret fell back to the line start. `clamped` marks a line past the end or a
+/// column past the line end reduced to the nearest safe position.
+@derive(Copy, Eq, Show)
+pub struct DiagnosticNavLocation {
+    pub offset: u64
+    pub line_start: u64
+    pub line_end: u64
+    pub line: u64
+    pub column: u64
+    pub clamped: bool
+    pub span: sitecrafter.editor.Span
+}
+
+/// Reason a diagnostic cannot be opened as a source navigation action.
+@derive(Copy, Eq, Show)
+pub enum DiagnosticNavOpenSkip {
+    MissingPath
+    OutsideProject
+    Traversal
+    InvalidPath
+    FileUnavailable
+}
+
+/// Safe open instruction: project-relative and resolved paths plus caret span.
+@derive(Eq, Show)
+pub struct DiagnosticNavOpenAction {
+    pub relative_path: str
+    pub disk_path: str
+    pub span: sitecrafter.editor.Span
+    pub location: DiagnosticNavLocation
+}
+
+/// Outcome of planning a diagnostic open without touching the filesystem.
+@derive(Eq, Show)
+pub enum DiagnosticNavOpenPlan {
+    Open(DiagnosticNavOpenAction)
+    Skip(DiagnosticNavOpenSkip)
+}
+
+/// Complete raw build log for the log panel. `text` is byte-for-byte verbatim
+/// and `lines` is the full split (CRLF and LF aware); this model never truncates.
+@derive(Eq, Show)
+pub struct DiagnosticNavRawLog {
+    pub text: str
+    pub lines: Vec<str>
+    pub line_count: u64
+    pub is_empty: bool
+}
+
+/// Complete diagnostics-panel view plus the full raw log.
+@derive(Eq, Show)
+pub struct DiagnosticNavView {
+    pub command: str
+    pub exit_code: i64
+    pub failed: bool
+    pub parse_fallback: bool
+    pub entries: Vec<DiagnosticNavEntry>
+    pub summary: str
+    pub raw_log: DiagnosticNavRawLog
+    pub raw_log_required: bool
+}
+
+/// Map a diagnostic's raw path to a safe project-relative POSIX path.
+/// Accepts project-relative paths (normalizing separators, duplicate slashes,
+/// and `.` segments) and absolute paths that are contained by project_root.
+/// Rejects empty paths, any `..` segment, absolute paths outside the project,
+/// and invalid path segments.
+pub fn diagnostic_nav_resolve_path(raw: str, project_root: str) -> DiagnosticNavPath {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return DiagnosticNavPath {
+            raw: raw.clone(),
+            relative_path: "",
+            status: .Missing,
+        }
+    }
+    let slashed = diagnostic_nav_to_posix(trimmed)
+    if diagnostic_nav_has_parent_segment(slashed) {
+        return DiagnosticNavPath {
+            raw: raw.clone(),
+            relative_path: "",
+            status: .Traversal,
+        }
+    }
+    if diagnostic_nav_is_absolute(slashed) {
+        let root_text = project_root.trim()
+        if root_text.is_empty() {
+            return DiagnosticNavPath {
+                raw: raw.clone(),
+                relative_path: "",
+                status: .OutsideProject,
+            }
+        }
+        let absolute = production_normalize_path(slashed)
+        let root = production_normalize_path(root_text)
+        if root.is_empty() || !production_path_is_within(absolute, root) {
+            return DiagnosticNavPath {
+                raw: raw.clone(),
+                relative_path: "",
+                status: .OutsideProject,
+            }
+        }
+        let relative = diagnostic_nav_relative_under_root(absolute, root)
+        if relative.is_empty() {
+            return DiagnosticNavPath {
+                raw: raw.clone(),
+                relative_path: "",
+                status: .Invalid,
+            }
+        }
+        match media_normalize_relative_path(relative) {
+            .Some(path) => DiagnosticNavPath {
+                raw: raw.clone(),
+                relative_path: path,
+                status: .Safe,
+            },
+            .None => DiagnosticNavPath {
+                raw: raw.clone(),
+                relative_path: "",
+                status: .Invalid,
+            },
+        }
+    } else {
+        match media_normalize_relative_path(slashed) {
+            .Some(path) => DiagnosticNavPath {
+                raw: raw.clone(),
+                relative_path: path,
+                status: .Safe,
+            },
+            .None => DiagnosticNavPath {
+                raw: raw.clone(),
+                relative_path: "",
+                status: .Invalid,
+            },
+        }
+    }
+}
+
+/// Resolve a parsed Diagnostic's path against project_root.
+pub fn diagnostic_nav_path(diagnostic: Diagnostic, project_root: str) -> DiagnosticNavPath {
+    diagnostic_nav_resolve_path(diagnostic.path, project_root)
+}
+
+/// Format a display location using the same omission rules as diagnostic_location.
+pub fn diagnostic_nav_format_location(path: str, line: u64, column: u64) -> str {
+    if path.is_empty() { return "" }
+    if line == 0u64 { return path.clone() }
+    if column == 0u64 { return "${path}:${line}" }
+    "${path}:${line}:${column}"
+}
+
+/// Build the diagnostics-panel row for one parsed Diagnostic. Safe paths use
+/// their normalized project-relative form; unsafe paths keep the raw path for
+/// display only so the message is never lost.
+pub fn diagnostic_nav_entry(diagnostic: Diagnostic, project_root: str) -> DiagnosticNavEntry {
+    let resolved = diagnostic_nav_resolve_path(diagnostic.path, project_root)
+    let display_path = if resolved.status == .Safe {
+        resolved.relative_path.clone()
+    } else {
+        diagnostic.path.trim().clone()
+    }
+    let location_label = diagnostic_nav_format_location(display_path, diagnostic.line, diagnostic.column)
+    let severity_label = diagnostic_severity_label(diagnostic.severity)
+    let label = if location_label.is_empty() {
+        "${severity_label}: ${diagnostic.message}"
+    } else {
+        "${severity_label} ${location_label}: ${diagnostic.message}"
+    }
+    DiagnosticNavEntry {
+        severity: diagnostic.severity,
+        severity_label,
+        raw_path: diagnostic.path.clone(),
+        path: resolved.relative_path.clone(),
+        path_status: resolved.status,
+        line: diagnostic.line,
+        column: diagnostic.column,
+        message: diagnostic.message.clone(),
+        location_label,
+        label,
+        can_open: resolved.status == .Safe,
+    }
+}
+
+/// Build panel rows for all parsed diagnostics in order.
+pub fn diagnostic_nav_entries(diagnostics: Vec<Diagnostic>, project_root: str) -> Vec<DiagnosticNavEntry> {
+    let entries = Vec<DiagnosticNavEntry>.new()
+    for i in 0..diagnostics.len() {
+        entries.push(diagnostic_nav_entry(diagnostics[i], project_root))
+    }
+    entries
+}
+
+/// Map a 1-based line and Unicode-scalar column to a UTF-8 byte offset.
+/// Returns None when line is 0 or beyond the text; column 0 targets the line
+/// start and columns past the line end clamp to the line content end.
+pub fn diagnostic_nav_offset(text: str, line: u64, column: u64) -> Option<u64> {
+    if line == 0u64 { return .None }
+    let index = sitecrafter.editor.LineIndex.new(text)
+    if line > sitecrafter.editor.LineIndex.line_count(index) { return .None }
+    let location = diagnostic_nav_locate_with_index(text, index, line, column)
+    .Some(location.offset)
+}
+
+/// Map a 1-based line and Unicode-scalar column to a safe caret location.
+/// Missing lines fall back to the document start, missing columns to the line
+/// start, out-of-range lines clamp to the last line, and columns past the line
+/// content clamp to the line content end (before CRLF/LF), never splitting a
+/// UTF-8 scalar.
+pub fn diagnostic_nav_locate(text: str, line: u64, column: u64) -> DiagnosticNavLocation {
+    let index = sitecrafter.editor.LineIndex.new(text)
+    diagnostic_nav_locate_with_index(text, index, line, column)
+}
+
+/// Prepare the complete diagnostics view and full raw log for a BuildOutput.
+/// The raw log text is preserved verbatim with no truncation.
+pub fn diagnostic_nav_view(output: BuildOutput, project_root: str) -> DiagnosticNavView {
+    let entries = diagnostic_nav_entries(output.diagnostics, project_root)
+    let count = entries.len()
+    let summary = build_output_summary(output)
+    let raw_log_required = output.failed && (output.parse_fallback || count == 0u64)
+    let raw_log = diagnostic_nav_raw_log_view(output.raw_log)
+    DiagnosticNavView {
+        command: output.command.clone(),
+        exit_code: output.exit_code,
+        failed: output.failed,
+        parse_fallback: output.parse_fallback,
+        entries,
+        summary,
+        raw_log,
+        raw_log_required,
+    }
+}
+
+/// Build full raw-log view data from captured build output. Never truncates.
+pub fn diagnostic_nav_raw_log_view(raw_log: str) -> DiagnosticNavRawLog {
+    let lines = diagnostic_nav_split_lines(raw_log)
+    let line_count = lines.len()
+    DiagnosticNavRawLog {
+        text: raw_log.clone(),
+        lines,
+        line_count,
+        is_empty: raw_log.is_empty(),
+    }
+}
+
+/// Resolve a safe project-relative path against project_root for file_host use.
+pub fn diagnostic_nav_disk_path(project_root: str, relative_path: str) -> str {
+    if relative_path.is_empty() { return "" }
+    production_resolve_path(project_root.trim(), relative_path)
+}
+
+/// Plan a safe open action for a parsed Diagnostic. file_text is the source
+/// text read for the diagnostic's resolved path, or None when the file is
+/// missing or unreadable. Unsafe/missing paths and unavailable files are
+/// skipped; a safe file with no line opens at the document start.
+pub fn diagnostic_nav_plan_open(
+    diagnostic: Diagnostic,
+    project_root: str,
+    file_text: Option<str>,
+) -> DiagnosticNavOpenPlan {
+    let entry = diagnostic_nav_entry(diagnostic, project_root)
+    diagnostic_nav_plan_open_entry(entry, project_root, file_text)
+}
+
+/// Plan a safe open action from a prepared panel entry.
+pub fn diagnostic_nav_plan_open_entry(
+    entry: DiagnosticNavEntry,
+    project_root: str,
+    file_text: Option<str>,
+) -> DiagnosticNavOpenPlan {
+    match entry.path_status {
+        .Missing => return .Skip(.MissingPath),
+        .OutsideProject => return .Skip(.OutsideProject),
+        .Traversal => return .Skip(.Traversal),
+        .Invalid => return .Skip(.InvalidPath),
+        .Safe => (),
+    }
+    let checked = diagnostic_nav_resolve_path(entry.path, project_root)
+    match checked.status {
+        .Safe => (),
+        .Missing => return .Skip(.MissingPath),
+        .OutsideProject => return .Skip(.OutsideProject),
+        .Traversal => return .Skip(.Traversal),
+        .Invalid => return .Skip(.InvalidPath),
+    }
+    if file_text is .None { return .Skip(.FileUnavailable) }
+    let text = file_text ?? ""
+    let location = diagnostic_nav_locate(text, entry.line, entry.column)
+    let relative_path = checked.relative_path.clone()
+    let disk_path = diagnostic_nav_disk_path(project_root, relative_path)
+    .Open(DiagnosticNavOpenAction {
+        relative_path,
+        disk_path,
+        span: location.span,
+        location,
+    })
+}
+
+priv fn diagnostic_nav_locate_with_index(
+    text: str,
+    index: sitecrafter.editor.LineIndex,
+    line: u64,
+    column: u64,
+) -> DiagnosticNavLocation {
+    if line == 0u64 {
+        let end = diagnostic_nav_line_content_end(text, 0u64)
+        return DiagnosticNavLocation {
+            offset: 0u64,
+            line_start: 0u64,
+            line_end: end,
+            line: 0u64,
+            column: 0u64,
+            clamped: false,
+            span: sitecrafter.editor.Span.new(0u64, 0u64),
+        }
+    }
+    let count = sitecrafter.editor.LineIndex.line_count(index)
+    let clamped_line = line > count
+    let effective_line = if clamped_line { count } else { line }
+    let line_start = sitecrafter.editor.LineIndex.line_start(index, effective_line - 1u64)
+    let line_end = diagnostic_nav_line_content_end(text, line_start)
+    if column == 0u64 {
+        return DiagnosticNavLocation {
+            offset: line_start,
+            line_start,
+            line_end,
+            line: effective_line,
+            column: 0u64,
+            clamped: clamped_line,
+            span: sitecrafter.editor.Span.new(line_start, line_start),
+        }
+    }
+    let remaining = column - 1u64
+    let offset = line_start
+    let consumed = 0u64
+    while consumed < remaining && offset < line_end {
+        let width = diagnostic_nav_scalar_width(text.byte(offset))
+        let next = if offset + width > line_end { line_end } else { offset + width }
+        offset = next
+        consumed += 1u64
+    }
+    let clamped_column = consumed < remaining
+    let resolved_column = if clamped_column { consumed + 1u64 } else { column }
+    DiagnosticNavLocation {
+        offset,
+        line_start,
+        line_end,
+        line: effective_line,
+        column: resolved_column,
+        clamped: clamped_line || clamped_column,
+        span: sitecrafter.editor.Span.new(offset, offset),
+    }
+}
+
+priv fn diagnostic_nav_line_content_end(text: str, line_start: u64) -> u64 {
+    let i = line_start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return i }
+        i += 1u64
+    }
+    i
+}
+
+/// Width in UTF-8 bytes of the scalar beginning at a lead byte of valid UTF-8.
+priv fn diagnostic_nav_scalar_width(lead: u8) -> u64 {
+    if lead < 128u8 { return 1u64 }
+    if lead >= 192u8 && lead < 224u8 { return 2u64 }
+    if lead >= 224u8 && lead < 240u8 { return 3u64 }
+    if lead >= 240u8 && lead < 248u8 { return 4u64 }
+    1u64
+}
+
+priv fn diagnostic_nav_to_posix(path: str) -> str {
+    path.replace("\\", "/")
+}
+
+priv fn diagnostic_nav_is_absolute(path: str) -> bool {
+    if path.is_empty() { return false }
+    let first = path.byte(0u64)
+    if first == 47u8 { return true }
+    path.len() >= 2u64 && path.byte(1u64) == 58u8 && diagnostic_nav_is_ascii_letter(first)
+}
+
+priv fn diagnostic_nav_is_ascii_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn diagnostic_nav_has_parent_segment(path: str) -> bool {
+    let segment_start = 0u64
+    let i = 0u64
+    while i <= path.len() {
+        if i == path.len() || path.byte(i) == 47u8 {
+            if i - segment_start == 2u64
+                && path.byte(segment_start) == 46u8
+                && path.byte(segment_start + 1u64) == 46u8 {
+                return true
+            }
+            segment_start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn diagnostic_nav_relative_under_root(absolute: str, root: str) -> str {
+    if absolute.len() <= root.len() { return "" }
+    if root.ends_with("/") {
+        return absolute[root.len()..absolute.len()].clone()
+    }
+    if absolute.byte(root.len()) != 47u8 { return "" }
+    absolute[root.len() + 1u64..absolute.len()].clone()
+}
+
+priv fn diagnostic_nav_split_lines(text: str) -> Vec<str> {
+    let lines = Vec<str>.new()
+    if text.is_empty() { return lines }
+    let start = 0u64
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == 10u8 {
+            let end = if i > start && text.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            lines.push(text[start..end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < text.len() {
+        let end = if text.byte(text.len() - 1u64) == 13u8 { text.len() - 1u64 } else { text.len() }
+        if end >= start {
+            lines.push(text[start..end].clone())
+        }
+    }
+    lines
+}
