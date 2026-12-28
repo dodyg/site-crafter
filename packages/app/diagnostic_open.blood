@@ -1,0 +1,573 @@
+namespace sitecrafter.app
+
+// Pure shell-ready host adapter over diagnostic_nav.
+//
+// Given a diagnostic open plan or panel entry and project source text, this
+// module revalidates the project-relative source target, computes a clamped
+// UTF-8 caret location, and loads a bounded line/context excerpt for the
+// desktop shell. Filesystem reads are bounded, reject symlinks on every path
+// component, and never write, evaluate, or normalize source content.
+
+@derive(Copy, Eq, Show)
+pub enum DiagnosticOpenProblemKind {
+    MissingPath
+    OutsideProject
+    Escaping
+    InvalidPath
+    MissingFile
+    Unreadable
+    Symlink
+    NotFile
+}
+
+@derive(Eq, Show)
+pub struct DiagnosticOpenProblem {
+    pub kind: DiagnosticOpenProblemKind
+    pub path: str
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct DiagnosticOpenBounds {
+    pub before_lines: u64 = 2u64
+    pub after_lines: u64 = 2u64
+    pub max_lines: u64 = 5u64
+    pub max_bytes: u64 = 240u64
+    pub max_source_bytes: u64 = 1048576u64
+}
+
+@derive(Eq, Show)
+pub struct DiagnosticOpenContextLine {
+    pub number: u64
+    pub text: str
+    pub start: u64
+    pub end: u64
+    pub is_target: bool
+    pub clipped: bool
+}
+
+@derive(Eq, Show)
+pub struct DiagnosticOpenContext {
+    pub target_line: u64
+    pub first_line: u64
+    pub last_line: u64
+    pub lines: Vec<DiagnosticOpenContextLine>
+    pub excerpt: str
+    pub byte_len: u64
+    pub truncated_before: bool
+    pub truncated_after: bool
+    pub truncated: bool
+    pub clipped: bool
+}
+
+@derive(Eq, Show)
+pub struct DiagnosticOpenReady {
+    pub relative_path: str
+    pub disk_path: str
+    pub span: sitecrafter.editor.Span
+    pub location: DiagnosticNavLocation
+    pub context: DiagnosticOpenContext
+}
+
+@derive(Eq, Show)
+pub enum DiagnosticOpenOutcome {
+    Ready(DiagnosticOpenReady)
+    Rejected(DiagnosticOpenProblem)
+}
+
+priv enum DiagnosticOpenPathOutcome {
+    Safe { relative_path: str, disk_path: str }
+    Problem(DiagnosticOpenProblem)
+}
+
+priv enum DiagnosticOpenFileOutcome {
+    Text(str)
+    Problem(DiagnosticOpenProblem)
+}
+
+/// Prepare a safe open target from a diagnostic open plan and already supplied
+/// source text. The text is never modified; when omitted the target is rejected
+/// as unreadable rather than inventing source content.
+pub fn diagnostic_open_from_text(
+    plan: DiagnosticNavOpenPlan,
+    project_root: str,
+    file_text: Option<str>,
+    bounds: DiagnosticOpenBounds,
+) -> DiagnosticOpenOutcome {
+    match plan {
+        .Skip(reason) => .Rejected(diagnostic_open_problem(diagnostic_open_skip_kind(reason), "")),
+        .Open(action) => {
+            match diagnostic_open_resolve_path(project_root, action.relative_path) {
+                .Problem(problem) => .Rejected(problem),
+                .Safe { relative_path, disk_path } => {
+                    if file_text is .None {
+                        return .Rejected(diagnostic_open_problem(.Unreadable, relative_path))
+                    }
+                    let text = file_text ?? ""
+                    let outcome = diagnostic_open_ready(
+                        relative_path,
+                        disk_path,
+                        text,
+                        action.location.line,
+                        action.location.column,
+                        action.location.clamped,
+                        bounds,
+                    )
+                    outcome
+                },
+            }
+        },
+    }
+}
+
+/// Prepare a safe open target from a diagnostic open plan by reading bounded
+/// UTF-8 text through std.sys.Fs. Missing, unreadable, non-regular, and
+/// symlinked targets are rejected with structured problems.
+pub fn diagnostic_open_from_fs(
+    plan: DiagnosticNavOpenPlan,
+    project_root: str,
+    bounds: DiagnosticOpenBounds,
+) -> DiagnosticOpenOutcome needs { std.sys.Fs } {
+    match plan {
+        .Skip(reason) => .Rejected(diagnostic_open_problem(diagnostic_open_skip_kind(reason), "")),
+        .Open(action) => {
+            match diagnostic_open_resolve_path(project_root, action.relative_path) {
+                .Problem(problem) => .Rejected(problem),
+                .Safe { relative_path, disk_path } => {
+                    let read = diagnostic_open_read_source(
+                        project_root,
+                        relative_path,
+                        disk_path,
+                        bounds.max_source_bytes,
+                    )
+                    match read {
+                        .Problem(problem) => .Rejected(problem),
+                        .Text(text) => {
+                            let outcome = diagnostic_open_ready(
+                                relative_path,
+                                disk_path,
+                                text,
+                                action.location.line,
+                                action.location.column,
+                                action.location.clamped,
+                                bounds,
+                            )
+                            outcome
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Prepare a safe open target from a panel entry and supplied source text,
+/// using the entry's raw diagnostic line and column.
+pub fn diagnostic_open_entry_text(
+    entry: DiagnosticNavEntry,
+    project_root: str,
+    file_text: Option<str>,
+    bounds: DiagnosticOpenBounds,
+) -> DiagnosticOpenOutcome {
+    match diagnostic_open_check_entry(entry, project_root) {
+        .Problem(problem) => .Rejected(problem),
+        .Safe { relative_path, disk_path } => {
+            if file_text is .None {
+                return .Rejected(diagnostic_open_problem(.Unreadable, relative_path))
+            }
+            let text = file_text ?? ""
+            let outcome = diagnostic_open_ready(
+                relative_path,
+                disk_path,
+                text,
+                entry.line,
+                entry.column,
+                false,
+                bounds,
+            )
+            outcome
+        },
+    }
+}
+
+/// Prepare a safe open target from a panel entry by reading bounded UTF-8 text
+/// through std.sys.Fs, using the entry's raw diagnostic line and column.
+pub fn diagnostic_open_entry_fs(
+    entry: DiagnosticNavEntry,
+    project_root: str,
+    bounds: DiagnosticOpenBounds,
+) -> DiagnosticOpenOutcome needs { std.sys.Fs } {
+    match diagnostic_open_check_entry(entry, project_root) {
+        .Problem(problem) => .Rejected(problem),
+        .Safe { relative_path, disk_path } => {
+            let read = diagnostic_open_read_source(
+                project_root,
+                relative_path,
+                disk_path,
+                bounds.max_source_bytes,
+            )
+            match read {
+                .Problem(problem) => .Rejected(problem),
+                .Text(text) => {
+                    let outcome = diagnostic_open_ready(
+                        relative_path,
+                        disk_path,
+                        text,
+                        entry.line,
+                        entry.column,
+                        false,
+                        bounds,
+                    )
+                    outcome
+                },
+            }
+        },
+    }
+}
+
+/// Build a bounded context window around a diagnostic caret location. Lines
+/// keep their original global byte bounds and CR/LF-free content; clipping
+/// never splits a UTF-8 scalar and the joined excerpt stays within max_bytes.
+pub fn diagnostic_open_context(
+    text: str,
+    location: DiagnosticNavLocation,
+    bounds: DiagnosticOpenBounds,
+) -> DiagnosticOpenContext {
+    let index = sitecrafter.editor.LineIndex.new(text)
+    let total_lines = sitecrafter.editor.LineIndex.line_count(index)
+    let focus_line = if location.line == 0u64 {
+        1u64
+    } else if location.line > total_lines {
+        total_lines
+    } else {
+        location.line
+    }
+    let lines: Vec<DiagnosticOpenContextLine> = []
+    if bounds.max_lines == 0u64 {
+        return DiagnosticOpenContext {
+            target_line: focus_line,
+            first_line: 0u64,
+            last_line: 0u64,
+            lines,
+            excerpt: "",
+            byte_len: 0u64,
+            truncated_before: focus_line > 1u64,
+            truncated_after: total_lines > 0u64,
+            truncated: true,
+            clipped: false,
+        }
+    }
+    if bounds.max_bytes == 0u64 {
+        return DiagnosticOpenContext {
+            target_line: focus_line,
+            first_line: 0u64,
+            last_line: 0u64,
+            lines,
+            excerpt: "",
+            byte_len: 0u64,
+            truncated_before: focus_line > 1u64,
+            truncated_after: true,
+            truncated: true,
+            clipped: false,
+        }
+    }
+
+    let room_before = focus_line - 1u64
+    let room_after = total_lines - focus_line
+    let desired_before = if bounds.before_lines < room_before { bounds.before_lines } else { room_before }
+    let desired_after = if bounds.after_lines < room_after { bounds.after_lines } else { room_after }
+    let extra = bounds.max_lines - 1u64
+    let take_before = desired_before
+    let take_after = desired_after
+    while take_before + take_after > extra {
+        if take_after >= take_before && take_after > 0u64 {
+            take_after -= 1u64
+        } else if take_before > 0u64 {
+            take_before -= 1u64
+        } else {
+            break
+        }
+    }
+    let first = focus_line - take_before
+    let last = focus_line + take_after
+
+    let (target_start, target_end) = diagnostic_open_line_bounds(text, index, focus_line)
+    let target_raw = text[target_start..target_end]
+    let target_take = if target_raw.len() <= bounds.max_bytes {
+        target_raw.len()
+    } else {
+        diagnostic_open_floor_boundary(target_raw, bounds.max_bytes)
+    }
+    let target_clipped = target_take < target_raw.len()
+    let remaining = bounds.max_bytes - target_take
+    let lo = focus_line
+    let hi = focus_line
+    let after_clip: Option<u64> = .None
+
+    if !target_clipped {
+        while lo > first {
+            let (start, end) = diagnostic_open_line_bounds(text, index, lo - 1u64)
+            let cost = 1u64 + (end - start)
+            if cost <= remaining {
+                lo -= 1u64
+                remaining -= cost
+            } else {
+                break
+            }
+        }
+        while hi < last {
+            let (start, end) = diagnostic_open_line_bounds(text, index, hi + 1u64)
+            let line_len = end - start
+            let cost = 1u64 + line_len
+            if cost <= remaining {
+                hi += 1u64
+                remaining -= cost
+            } else {
+                if remaining > 1u64 && line_len > 0u64 {
+                    let take = diagnostic_open_floor_boundary(text[start..end], remaining - 1u64)
+                    if take > 0u64 {
+                        after_clip = .Some(take)
+                        hi += 1u64
+                        remaining -= 1u64 + take
+                    }
+                }
+                break
+            }
+        }
+    }
+
+    let texts: Vec<str> = []
+    let line_no = lo
+    while line_no <= hi {
+        let (start, end) = diagnostic_open_line_bounds(text, index, line_no)
+        let raw_line = text[start..end]
+        let take = if line_no == focus_line {
+            target_take
+        } else if line_no == hi {
+            match after_clip {
+                .Some(clip) => clip,
+                .None => raw_line.len(),
+            }
+        } else {
+            raw_line.len()
+        }
+        let piece = raw_line[0u64..take].clone()
+        lines.push(DiagnosticOpenContextLine {
+            number: line_no,
+            text: piece.clone(),
+            start,
+            end,
+            is_target: line_no == focus_line,
+            clipped: take < raw_line.len(),
+        })
+        texts.push(piece)
+        line_no += 1u64
+    }
+    let excerpt = std.text.join(texts, "\n")
+    let clipped = diagnostic_open_context_clipped(lines)
+    let truncated_before = lo > 1u64
+    let truncated_after = hi < total_lines
+    DiagnosticOpenContext {
+        target_line: focus_line,
+        first_line: lo,
+        last_line: hi,
+        lines,
+        byte_len: excerpt.len(),
+        excerpt,
+        truncated_before,
+        truncated_after,
+        truncated: truncated_before || truncated_after || clipped,
+        clipped,
+    }
+}
+
+priv fn diagnostic_open_ready(
+    relative_path: str,
+    disk_path: str,
+    text: str,
+    requested_line: u64,
+    requested_column: u64,
+    prior_clamped: bool,
+    bounds: DiagnosticOpenBounds,
+) -> DiagnosticOpenOutcome {
+    let located = diagnostic_nav_locate(text, requested_line, requested_column)
+    let location = DiagnosticNavLocation {
+        offset: located.offset,
+        line_start: located.line_start,
+        line_end: located.line_end,
+        line: located.line,
+        column: located.column,
+        clamped: located.clamped || prior_clamped,
+        span: located.span,
+    }
+    let context = diagnostic_open_context(text, location, bounds)
+    .Ready(DiagnosticOpenReady {
+        relative_path: relative_path.clone(),
+        disk_path: disk_path.clone(),
+        span: location.span,
+        location,
+        context,
+    })
+}
+
+priv fn diagnostic_open_context_clipped(lines: Vec<DiagnosticOpenContextLine>) -> bool {
+    for i in 0..lines.len() {
+        if lines[i].clipped { return true }
+    }
+    false
+}
+
+priv fn diagnostic_open_line_bounds(
+    text: str,
+    index: sitecrafter.editor.LineIndex,
+    line: u64,
+) -> (u64, u64) {
+    let start = sitecrafter.editor.LineIndex.line_start(index, line - 1u64)
+    let end = diagnostic_nav_line_content_end(text, start)
+    (start, end)
+}
+
+priv fn diagnostic_open_floor_boundary(text: str, limit: u64) -> u64 {
+    let cut = if limit > text.len() { text.len() } else { limit }
+    while cut > 0u64 && !sitecrafter.editor.is_utf8_boundary(text, cut) {
+        cut -= 1u64
+    }
+    cut
+}
+
+priv fn diagnostic_open_check_entry(
+    entry: DiagnosticNavEntry,
+    project_root: str,
+) -> DiagnosticOpenPathOutcome {
+    match entry.path_status {
+        .Missing => return .Problem(diagnostic_open_problem(.MissingPath, entry.raw_path)),
+        .OutsideProject => return .Problem(diagnostic_open_problem(.OutsideProject, entry.raw_path)),
+        .Traversal => return .Problem(diagnostic_open_problem(.Escaping, entry.raw_path)),
+        .Invalid => return .Problem(diagnostic_open_problem(.InvalidPath, entry.raw_path)),
+        .Safe => (),
+    }
+    diagnostic_open_resolve_path(project_root, entry.path)
+}
+
+priv fn diagnostic_open_resolve_path(
+    project_root: str,
+    raw_path: str,
+) -> DiagnosticOpenPathOutcome {
+    let resolved = diagnostic_nav_resolve_path(raw_path, project_root)
+    match resolved.status {
+        .Missing => return .Problem(diagnostic_open_problem(.MissingPath, raw_path)),
+        .OutsideProject => return .Problem(diagnostic_open_problem(.OutsideProject, raw_path)),
+        .Traversal => return .Problem(diagnostic_open_problem(.Escaping, raw_path)),
+        .Invalid => return .Problem(diagnostic_open_problem(.InvalidPath, raw_path)),
+        .Safe => (),
+    }
+    let relative_path = resolved.relative_path.clone()
+    let disk_path = diagnostic_nav_disk_path(project_root, relative_path)
+    if disk_path.is_empty() {
+        return .Problem(diagnostic_open_problem(.InvalidPath, raw_path))
+    }
+    let root = production_normalize_path(project_root.trim())
+    if !root.is_empty() && !production_path_is_within(disk_path, root) {
+        return .Problem(diagnostic_open_problem(.OutsideProject, raw_path))
+    }
+    .Safe { relative_path, disk_path }
+}
+
+priv fn diagnostic_open_read_source(
+    project_root: str,
+    relative_path: str,
+    disk_path: str,
+    max_bytes: u64,
+) -> DiagnosticOpenFileOutcome needs { std.sys.Fs } {
+    let i = 0u64
+    while i <= relative_path.len() {
+        if i == relative_path.len() || relative_path.byte(i) == 47u8 {
+            let prefix = relative_path[0u64..i].clone()
+            let component = diagnostic_nav_disk_path(project_root, prefix)
+            let stat_opt: Option<std.sys.Stat> = try {
+                Option.Some(std.sys.Fs.lstat(component)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            let is_last = i == relative_path.len()
+            match stat_opt {
+                Option.Some(stat) => {
+                    match stat.kind {
+                        .Symlink => return .Problem(diagnostic_open_problem(.Symlink, relative_path)),
+                        .Dir => {
+                            if is_last { return .Problem(diagnostic_open_problem(.NotFile, relative_path)) }
+                        },
+                        .File => {
+                            if !is_last { return .Problem(diagnostic_open_problem(.NotFile, relative_path)) }
+                        },
+                        .Other => return .Problem(diagnostic_open_problem(.NotFile, relative_path)),
+                    }
+                },
+                Option.None => {
+                    if diagnostic_open_exists(component) {
+                        return .Problem(diagnostic_open_problem(.Unreadable, relative_path))
+                    }
+                    return .Problem(diagnostic_open_problem(.MissingFile, relative_path))
+                },
+            }
+        }
+        i += 1u64
+    }
+
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        Option.Some(std.sys.Fs.read_regular_bounded_nofollow(disk_path, max_bytes)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if bytes_opt is .None {
+        return .Problem(diagnostic_open_problem(.Unreadable, relative_path))
+    }
+    let bytes = bytes_opt ?? std.bytes.Bytes.new()
+    let text_opt: Option<str> = try {
+        let text = bytes.to_str()?
+        Option.Some(text)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    if text_opt is .None {
+        return .Problem(diagnostic_open_problem(.Unreadable, relative_path))
+    }
+    .Text(text_opt ?? "")
+}
+
+priv fn diagnostic_open_exists(path: str) -> bool needs { std.sys.Fs } {
+    let exists_opt: Option<bool> = try {
+        Option.Some(std.sys.Fs.exists(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    exists_opt ?? false
+}
+
+priv fn diagnostic_open_skip_kind(skip: DiagnosticNavOpenSkip) -> DiagnosticOpenProblemKind {
+    match skip {
+        .MissingPath => .MissingPath,
+        .OutsideProject => .OutsideProject,
+        .Traversal => .Escaping,
+        .InvalidPath => .InvalidPath,
+        .FileUnavailable => .Unreadable,
+    }
+}
+
+priv fn diagnostic_open_problem(kind: DiagnosticOpenProblemKind, path: str) -> DiagnosticOpenProblem {
+    let message = match kind {
+        .MissingPath => "Diagnostic has no source path.",
+        .OutsideProject => "Source path is outside the project.",
+        .Escaping => "Source path escapes the project.",
+        .InvalidPath => "Source path is not a valid project-relative path.",
+        .MissingFile => "Source file is missing.",
+        .Unreadable => "Source file could not be read as UTF-8 text.",
+        .Symlink => "Source path contains a symbolic link.",
+        .NotFile => "Source path is not a regular file.",
+    }
+    DiagnosticOpenProblem {
+        kind,
+        path: path.clone(),
+        message,
+    }
+}

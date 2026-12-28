@@ -1,0 +1,413 @@
+namespace sitecrafter.app
+
+priv fn diagnostic_open_test_diag(path: str, line: u64, column: u64) -> Diagnostic {
+    Diagnostic {
+        severity: .Error,
+        path: path.clone(),
+        line,
+        column,
+        message: "Broken source",
+    }
+}
+
+priv fn diagnostic_open_test_ready(move outcome: DiagnosticOpenOutcome) -> DiagnosticOpenReady {
+    match move outcome {
+        .Ready(ready) => ready,
+        .Rejected(_) => {
+            assert false
+            let location = diagnostic_nav_locate("", 0u64, 0u64)
+            DiagnosticOpenReady {
+                relative_path: "",
+                disk_path: "",
+                span: sitecrafter.editor.Span.new(0u64, 0u64),
+                location,
+                context: diagnostic_open_context("", location, DiagnosticOpenBounds {}),
+            }
+        },
+    }
+}
+
+priv fn diagnostic_open_test_problem(move outcome: DiagnosticOpenOutcome) -> DiagnosticOpenProblem {
+    match move outcome {
+        .Ready(_) => {
+            assert false
+            DiagnosticOpenProblem { kind: .InvalidPath, path: "", message: "" }
+        },
+        .Rejected(problem) => problem,
+    }
+}
+
+test "diagnostic open prepares safe plan targets with clamped caret and bounded context" {
+    let text = "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n"
+    let diagnostic = diagnostic_open_test_diag("_content/page.md", 3u64, 2u64)
+    let plan = diagnostic_nav_plan_open(diagnostic, "C:\\site", .Some(text.clone()))
+    let bounds = DiagnosticOpenBounds {
+        before_lines: 1u64,
+        after_lines: 1u64,
+        max_lines: 3u64,
+        max_bytes: 64u64,
+        max_source_bytes: 4096u64,
+    }
+    let ready = diagnostic_open_test_ready(move diagnostic_open_from_text(plan, "C:\\site", .Some(text.clone()), bounds))
+    assert ready.relative_path == "_content/page.md"
+    assert ready.disk_path == "C:/site/_content/page.md"
+    assert ready.location.line == 3u64
+    assert ready.location.column == 2u64
+    assert ready.location.offset == 11u64
+    assert !ready.location.clamped
+    assert ready.span == sitecrafter.editor.Span.new(11u64, 11u64)
+    assert ready.context.target_line == 3u64
+    assert ready.context.first_line == 2u64
+    assert ready.context.last_line == 4u64
+    assert ready.context.truncated_before
+    assert ready.context.truncated_after
+    assert ready.context.truncated
+    assert !ready.context.clipped
+    assert ready.context.lines.len() == 3u64
+    assert ready.context.lines[0u64].number == 2u64
+    assert ready.context.lines[0u64].text == "two"
+    assert !ready.context.lines[0u64].is_target
+    assert ready.context.lines[1u64].number == 3u64
+    assert ready.context.lines[1u64].text == "three"
+    assert ready.context.lines[1u64].start == 10u64
+    assert ready.context.lines[1u64].end == 15u64
+    assert ready.context.lines[1u64].is_target
+    assert ready.context.lines[2u64].number == 4u64
+    assert ready.context.lines[2u64].text == "four"
+    assert ready.context.excerpt == "two\nthree\nfour"
+    assert ready.context.byte_len == 14u64
+}
+
+test "diagnostic open reads safe targets from MemFs with CRLF and multibyte UTF-8" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/site/_content")?
+        let text = "aé\r\n🩸b\r\nc\r\n"
+        assert write_text_atomic("C:/site/_content/page.md", text)
+        let before = read_text_file("C:/site/_content/page.md")
+        let diagnostic = diagnostic_open_test_diag("_content/page.md", 2u64, 2u64)
+        let entry = diagnostic_nav_entry(diagnostic, "C:\\site")
+        let bounds = DiagnosticOpenBounds {
+            before_lines: 1u64,
+            after_lines: 1u64,
+            max_lines: 3u64,
+            max_bytes: 120u64,
+            max_source_bytes: 4096u64,
+        }
+        let ready = diagnostic_open_test_ready(move diagnostic_open_entry_fs(entry, "C:\\site", bounds))
+        assert ready.relative_path == "_content/page.md"
+        assert ready.disk_path == "C:/site/_content/page.md"
+        assert ready.location.line == 2u64
+        assert ready.location.column == 2u64
+        assert ready.location.offset == 9u64
+        assert ready.location.line_start == 5u64
+        assert ready.location.line_end == 10u64
+        assert sitecrafter.editor.is_utf8_boundary(text, ready.location.offset)
+        assert ready.span == sitecrafter.editor.Span.new(9u64, 9u64)
+        assert ready.context.target_line == 2u64
+        assert ready.context.lines.len() == 3u64
+        assert ready.context.lines[0u64].number == 1u64
+        assert ready.context.lines[0u64].text == "aé"
+        assert ready.context.lines[0u64].end == 3u64
+        assert ready.context.lines[1u64].number == 2u64
+        assert ready.context.lines[1u64].text == "🩸b"
+        assert ready.context.lines[1u64].start == 5u64
+        assert ready.context.lines[1u64].end == 10u64
+        assert ready.context.lines[1u64].is_target
+        assert ready.context.lines[2u64].number == 3u64
+        assert ready.context.lines[2u64].text == "c"
+        assert ready.context.excerpt == "aé\n🩸b\nc"
+
+        assert read_text_file("C:/site/_content/page.md") == before
+        assert before == .Some(text)
+    }
+}
+
+test "diagnostic open reads safe plan targets from MemFs without mutating files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/site/_content")?
+        let text = "first\r\nsecond\r\n"
+        assert write_text_atomic("C:/site/_content/page.md", text)
+        let before_text = read_text_file("C:/site/_content/page.md")
+        let entries_before = std.sys.Fs.list("C:/site/_content")?
+        let diagnostic = diagnostic_open_test_diag("_content/page.md", 2u64, 3u64)
+        let plan = diagnostic_nav_plan_open(diagnostic, "C:\\site", .Some(text.clone()))
+        let ready = diagnostic_open_test_ready(move diagnostic_open_from_fs(plan, "C:\\site", DiagnosticOpenBounds {}))
+        assert ready.relative_path == "_content/page.md"
+        assert ready.disk_path == "C:/site/_content/page.md"
+        assert ready.location.line == 2u64
+        assert ready.location.column == 3u64
+        assert ready.location.offset == 9u64
+        assert ready.context.target_line == 2u64
+        assert ready.context.lines.len() == 3u64
+        assert ready.context.lines[2u64].number == 3u64
+        assert ready.context.lines[2u64].text == ""
+        assert ready.context.excerpt == "first\nsecond\n"
+
+        assert read_text_file("C:/site/_content/page.md") == before_text
+        assert read_text_file("C:/site/_content/page.md") == .Some(text)
+        let entries_after = std.sys.Fs.list("C:/site/_content")?
+        assert entries_after.len() == entries_before.len()
+    }
+}
+
+test "diagnostic open rejects missing unreadable and non-regular files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/site/_content")?
+        let missing = diagnostic_nav_entry(diagnostic_open_test_diag("_content/missing.md", 1u64, 1u64), "C:\\site")
+        let missing_problem = diagnostic_open_test_problem(move diagnostic_open_entry_fs(missing, "C:\\site", DiagnosticOpenBounds {}))
+        assert missing_problem.kind == .MissingFile
+        assert missing_problem.path == "_content/missing.md"
+        assert !missing_problem.message.is_empty()
+
+        let bad_bytes: Vec<u8> = [255u8, 254u8]
+        std.sys.Fs.write("C:/site/_content/bad.md", bad_bytes)?
+        let unreadable = diagnostic_nav_entry(diagnostic_open_test_diag("_content/bad.md", 1u64, 1u64), "C:\\site")
+        let unreadable_problem = diagnostic_open_test_problem(move diagnostic_open_entry_fs(unreadable, "C:\\site", DiagnosticOpenBounds {}))
+        assert unreadable_problem.kind == .Unreadable
+        assert unreadable_problem.path == "_content/bad.md"
+
+        std.sys.Fs.make_dir_all("C:/site/_content/folder.md")?
+        let folder = diagnostic_nav_entry(diagnostic_open_test_diag("_content/folder.md", 1u64, 1u64), "C:\\site")
+        let folder_problem = diagnostic_open_test_problem(move diagnostic_open_entry_fs(folder, "C:\\site", DiagnosticOpenBounds {}))
+        assert folder_problem.kind == .NotFile
+        assert folder_problem.path == "_content/folder.md"
+
+        let safe_diag = diagnostic_open_test_diag("_content/page.md", 1u64, 1u64)
+        let safe_plan = diagnostic_nav_plan_open(safe_diag, "C:\\site", .Some("text"))
+        let none_text = diagnostic_open_test_problem(move diagnostic_open_from_text(safe_plan, "C:\\site", .None, DiagnosticOpenBounds {}))
+        assert none_text.kind == .Unreadable
+        assert none_text.path == "_content/page.md"
+    }
+}
+
+test "diagnostic open rejects outside escaping invalid and missing paths" {
+    let text = "safe\n"
+    let bounds = DiagnosticOpenBounds {}
+
+    let missing = diagnostic_open_test_problem(move diagnostic_open_from_text(
+        diagnostic_nav_plan_open(diagnostic_open_test_diag("", 1u64, 1u64), "C:\\site", .Some(text.clone())),
+        "C:\\site",
+        .Some(text.clone()),
+        bounds,
+    ))
+    assert missing.kind == .MissingPath
+
+    let escaping = diagnostic_open_test_problem(move diagnostic_open_from_text(
+        diagnostic_nav_plan_open(diagnostic_open_test_diag("..\\secret.md", 1u64, 1u64), "C:\\site", .Some(text.clone())),
+        "C:\\site",
+        .Some(text.clone()),
+        bounds,
+    ))
+    assert escaping.kind == .Escaping
+
+    let outside = diagnostic_open_test_problem(move diagnostic_open_from_text(
+        diagnostic_nav_plan_open(diagnostic_open_test_diag("D:\\other\\page.md", 1u64, 1u64), "C:\\site", .Some(text.clone())),
+        "C:\\site",
+        .Some(text.clone()),
+        bounds,
+    ))
+    assert outside.kind == .OutsideProject
+
+    let invalid = diagnostic_open_test_problem(move diagnostic_open_from_text(
+        diagnostic_nav_plan_open(diagnostic_open_test_diag("_content/page.md:stream", 1u64, 1u64), "C:\\site", .Some(text.clone())),
+        "C:\\site",
+        .Some(text.clone()),
+        bounds,
+    ))
+    assert invalid.kind == .InvalidPath
+
+    let unavailable_plan = diagnostic_nav_plan_open(diagnostic_open_test_diag("_content/page.md", 1u64, 1u64), "C:\\site", .None)
+    let unavailable = diagnostic_open_test_problem(move diagnostic_open_from_text(unavailable_plan, "C:\\site", .Some(text.clone()), bounds))
+    assert unavailable.kind == .Unreadable
+}
+
+test "diagnostic open revalidates forged plans and ignores forged disk paths" {
+    let text = "one\ntwo\n"
+    let location = diagnostic_nav_locate(text, 1u64, 1u64)
+    let bounds = DiagnosticOpenBounds {}
+
+    let traversal_action = DiagnosticNavOpenAction {
+        relative_path: "../secret.md",
+        disk_path: "C:/site/../secret.md",
+        span: location.span,
+        location,
+    }
+    let traversal_plan: DiagnosticNavOpenPlan = .Open(traversal_action)
+    let traversal = diagnostic_open_test_problem(move diagnostic_open_from_text(traversal_plan, "C:\\site", .Some(text.clone()), bounds))
+    assert traversal.kind == .Escaping
+
+    let outside_action = DiagnosticNavOpenAction {
+        relative_path: "D:/other/page.md",
+        disk_path: "D:/other/page.md",
+        span: location.span,
+        location,
+    }
+    let outside_plan: DiagnosticNavOpenPlan = .Open(outside_action)
+    let outside = diagnostic_open_test_problem(move diagnostic_open_from_text(outside_plan, "C:\\site", .Some(text.clone()), bounds))
+    assert outside.kind == .OutsideProject
+
+    let invalid_action = DiagnosticNavOpenAction {
+        relative_path: "_content/page.md:stream",
+        disk_path: "C:/site/_content/page.md:stream",
+        span: location.span,
+        location,
+    }
+    let invalid_plan: DiagnosticNavOpenPlan = .Open(invalid_action)
+    let invalid = diagnostic_open_test_problem(move diagnostic_open_from_text(invalid_plan, "C:\\site", .Some(text.clone()), bounds))
+    assert invalid.kind == .InvalidPath
+
+    let forged_action = DiagnosticNavOpenAction {
+        relative_path: "_content/page.md",
+        disk_path: "D:/outside/page.md",
+        span: location.span,
+        location,
+    }
+    let forged_plan: DiagnosticNavOpenPlan = .Open(forged_action)
+    let ready = diagnostic_open_test_ready(move diagnostic_open_from_text(forged_plan, "C:\\site", .Some(text.clone()), bounds))
+    assert ready.relative_path == "_content/page.md"
+    assert ready.disk_path == "C:/site/_content/page.md"
+}
+
+test "diagnostic open clamps past-end columns and lines without splitting UTF-8" {
+    let text = "abc\ndef"
+    let bounds = DiagnosticOpenBounds { before_lines: 1u64, after_lines: 1u64, max_lines: 3u64, max_bytes: 64u64, max_source_bytes: 4096u64 }
+
+    let column_diag = diagnostic_open_test_diag("_content/page.md", 1u64, 99u64)
+    let column_plan = diagnostic_nav_plan_open(column_diag, "C:\\site", .Some(text.clone()))
+    let column_ready = diagnostic_open_test_ready(move diagnostic_open_from_text(column_plan, "C:\\site", .Some(text.clone()), bounds))
+    assert column_ready.location.clamped
+    assert column_ready.location.line == 1u64
+    assert column_ready.location.column == 4u64
+    assert column_ready.location.offset == 3u64
+    assert column_ready.location.line_end == 3u64
+    assert column_ready.span == sitecrafter.editor.Span.new(3u64, 3u64)
+
+    let line_diag = diagnostic_open_test_diag("_content/page.md", 99u64, 99u64)
+    let line_plan = diagnostic_nav_plan_open(line_diag, "C:\\site", .Some(text.clone()))
+    let line_ready = diagnostic_open_test_ready(move diagnostic_open_from_text(line_plan, "C:\\site", .Some(text.clone()), bounds))
+    assert line_ready.location.clamped
+    assert line_ready.location.line == 2u64
+    assert line_ready.location.offset == 7u64
+    assert line_ready.context.target_line == 2u64
+    assert line_ready.context.lines[line_ready.context.lines.len() - 1u64].is_target
+
+    let no_line = diagnostic_open_test_diag("_content/page.md", 0u64, 0u64)
+    let no_line_ready = diagnostic_open_test_ready(move diagnostic_open_from_text(
+        diagnostic_nav_plan_open(no_line, "C:\\site", .Some(text.clone())),
+        "C:\\site",
+        .Some(text.clone()),
+        bounds,
+    ))
+    assert no_line_ready.location.line == 0u64
+    assert no_line_ready.location.column == 0u64
+    assert no_line_ready.location.offset == 0u64
+    assert no_line_ready.context.target_line == 1u64
+    assert no_line_ready.context.lines[0u64].is_target
+
+    let multibyte = "aé\n🩸b\n"
+    let multibyte_ready = diagnostic_open_test_ready(move diagnostic_open_from_text(
+        diagnostic_nav_plan_open(diagnostic_open_test_diag("_content/page.md", 2u64, 5u64), "C:\\site", .Some(multibyte.clone())),
+        "C:\\site",
+        .Some(multibyte.clone()),
+        DiagnosticOpenBounds {},
+    ))
+    assert multibyte_ready.location.clamped
+    assert multibyte_ready.location.line == 2u64
+    assert multibyte_ready.location.column == 3u64
+    assert multibyte_ready.location.offset == 9u64
+    assert sitecrafter.editor.is_utf8_boundary(multibyte, multibyte_ready.location.offset)
+
+    let empty = ""
+    let empty_ready = diagnostic_open_test_ready(move diagnostic_open_from_text(
+        diagnostic_nav_plan_open(diagnostic_open_test_diag("_content/page.md", 4u64, 1u64), "C:\\site", .Some(empty.clone())),
+        "C:\\site",
+        .Some(empty.clone()),
+        DiagnosticOpenBounds {},
+    ))
+    assert empty_ready.location.line == 1u64
+    assert empty_ready.location.offset == 0u64
+    assert empty_ready.location.clamped
+    assert empty_ready.context.target_line == 1u64
+}
+
+test "diagnostic open context honors line and byte bounds and clips at UTF-8 boundaries" {
+    let text = "aa\nbb\ncc\ndd\nee\n"
+    let location = diagnostic_nav_locate(text, 3u64, 1u64)
+
+    let lines_bounded = diagnostic_open_context(text, location, DiagnosticOpenBounds {
+        before_lines: 2u64,
+        after_lines: 2u64,
+        max_lines: 3u64,
+        max_bytes: 100u64,
+        max_source_bytes: 1024u64,
+    })
+    assert lines_bounded.target_line == 3u64
+    assert lines_bounded.first_line == 2u64
+    assert lines_bounded.last_line == 4u64
+    assert lines_bounded.lines.len() == 3u64
+    assert lines_bounded.lines[0u64].number == 2u64
+    assert lines_bounded.lines[1u64].number == 3u64
+    assert lines_bounded.lines[1u64].is_target
+    assert lines_bounded.lines[2u64].number == 4u64
+    assert lines_bounded.excerpt == "bb\ncc\ndd"
+    assert lines_bounded.truncated_before
+    assert lines_bounded.truncated_after
+    assert lines_bounded.truncated
+    assert !lines_bounded.clipped
+
+    let bytes_bounded = diagnostic_open_context(text, location, DiagnosticOpenBounds {
+        before_lines: 1u64,
+        after_lines: 1u64,
+        max_lines: 3u64,
+        max_bytes: 7u64,
+        max_source_bytes: 1024u64,
+    })
+    assert bytes_bounded.excerpt == "bb\ncc\nd"
+    assert bytes_bounded.byte_len == 7u64
+    assert bytes_bounded.clipped
+    assert bytes_bounded.truncated
+    assert bytes_bounded.lines.len() == 3u64
+    assert !bytes_bounded.lines[0u64].clipped
+    assert !bytes_bounded.lines[1u64].clipped
+    assert bytes_bounded.lines[2u64].clipped
+    assert bytes_bounded.lines[2u64].text == "d"
+
+    let single = "a🩸b\n"
+    let single_location = diagnostic_nav_locate(single, 1u64, 1u64)
+    let clipped = diagnostic_open_context(single, single_location, DiagnosticOpenBounds {
+        before_lines: 0u64,
+        after_lines: 0u64,
+        max_lines: 1u64,
+        max_bytes: 3u64,
+        max_source_bytes: 1024u64,
+    })
+    assert clipped.clipped
+    assert clipped.excerpt == "a"
+    assert clipped.byte_len == 1u64
+    assert sitecrafter.editor.is_utf8_boundary(clipped.excerpt, clipped.excerpt.len())
+    assert clipped.lines[0u64].end == 6u64
+
+    let long_line = "0123456789"
+    let long_location = diagnostic_nav_locate(long_line, 1u64, 1u64)
+    let long_clipped = diagnostic_open_context(long_line, long_location, DiagnosticOpenBounds {
+        before_lines: 2u64,
+        after_lines: 2u64,
+        max_lines: 5u64,
+        max_bytes: 4u64,
+        max_source_bytes: 1024u64,
+    })
+    assert long_clipped.excerpt == "0123"
+    assert long_clipped.byte_len == 4u64
+    assert long_clipped.clipped
+
+    let zero_bytes = diagnostic_open_context(text, location, DiagnosticOpenBounds {
+        before_lines: 2u64,
+        after_lines: 2u64,
+        max_lines: 5u64,
+        max_bytes: 0u64,
+        max_source_bytes: 1024u64,
+    })
+    assert zero_bytes.lines.len() == 0u64
+    assert zero_bytes.excerpt == ""
+    assert zero_bytes.truncated
+}
