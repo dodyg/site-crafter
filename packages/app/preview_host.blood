@@ -64,6 +64,7 @@ pub struct PreviewHostState {
     pub debounce_ms: u64 = 300u64
     priv pending_paths: Vec<str> = []
     priv due_ms: Option<u64> = .None
+    priv dirty: bool = false
     priv tracker: PreviewTracker = PreviewTracker.new()
 }
 
@@ -73,6 +74,7 @@ pub fn PreviewHostState.new(move rules: PreviewWatchRules, debounce_ms: u64) -> 
         debounce_ms,
         pending_paths: Vec<str>.new(),
         due_ms: Option.None,
+        dirty: false,
         tracker: PreviewTracker.new(),
     }
 }
@@ -85,13 +87,20 @@ pub fn PreviewHostState.on_file_change(mut host: PreviewHostState, path: str, no
         if host.pending_paths[i] == normalized { break true }
     } else { false }
     if !found { host.pending_paths.push(normalized) }
+    host.dirty = true
     host.due_ms = Option.Some(now_ms.saturating_add(host.debounce_ms))
     true
 }
 
+/// Schedule a build without a file path, such as the first build when a project opens.
+pub fn PreviewHostState.mark_dirty(mut host: PreviewHostState, now_ms: u64) {
+    host.dirty = true
+    host.due_ms = Option.Some(now_ms)
+}
+
 /// Start the next preview build once the debounce window has elapsed and no build is in flight.
 pub fn PreviewHostState.poll_build(mut host: PreviewHostState, now_ms: u64) -> Option<u64> {
-    if host.pending_paths.is_empty() { return Option.None }
+    if !host.dirty { return Option.None }
     let due = match host.due_ms {
         Option.Some(due) => due,
         Option.None => return Option.None,
@@ -102,6 +111,7 @@ pub fn PreviewHostState.poll_build(mut host: PreviewHostState, now_ms: u64) -> O
     if generation_opt is .Some(_) {
         host.pending_paths.clear()
         host.due_ms = Option.None
+        host.dirty = false
     }
     generation_opt
 }
@@ -120,7 +130,7 @@ pub fn PreviewHostState.status(host: PreviewHostState) -> PreviewStatus {
 }
 
 pub fn PreviewHostState.has_pending(host: PreviewHostState) -> bool {
-    !host.pending_paths.is_empty()
+    host.dirty
 }
 
 priv fn preview_watch_resolve(project: str, path: str) -> str {
