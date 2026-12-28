@@ -1,0 +1,393 @@
+namespace sitecrafter.editor
+
+priv fn ct_test_has_path(tree: ContentTree, path: str) -> bool {
+    let i = 0u64
+    while i < tree.entries.len() {
+        if tree.entries[i].path == path { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ct_test_index(tree: ContentTree, path: str) -> u64 {
+    let i = 0u64
+    while i < tree.entries.len() {
+        if tree.entries[i].path == path { return i }
+        i += 1u64
+    }
+    assert false
+    0u64
+}
+
+priv fn ct_test_path(tree: ContentTree, index: u64) -> str {
+    tree.entries[index].path.clone()
+}
+
+priv fn ct_test_path_less(a: str, b: str) -> bool {
+    let len = if a.len() < b.len() { a.len() } else { b.len() }
+    let i = 0u64
+    while i < len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb { return ab < bb }
+        i += 1u64
+    }
+    a.len() < b.len()
+}
+
+priv fn ct_test_sorted(tree: ContentTree) -> bool {
+    let i = 1u64
+    while i < tree.entries.len() {
+        if ct_test_path_less(tree.entries[i].path, tree.entries[i - 1u64].path) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ct_test_same_paths(a: ContentTree, b: ContentTree) -> bool {
+    if a.entries.len() != b.entries.len() { return false }
+    let i = 0u64
+    while i < a.entries.len() {
+        if a.entries[i].path != b.entries[i].path { return false }
+        i += 1u64
+    }
+    true
+}
+
+test "content classification covers pages sections assets data includes config and custom roots" {
+    assert content_classify_path("_content/index.md") == .Page
+    assert content_classify_path("_content/blog/post.html") == .Page
+    assert content_classify_path("_content/feed.xml.liquid") == .Page
+    assert content_classify_path("_content/blog/") == .Section
+    assert content_classify_path("_content/blog") == .Section
+    assert content_classify_path("_content/") == .Section
+    assert content_classify_path("_content/assets/site.css") == .Asset
+    assert content_classify_path("_content/logo.png") == .Asset
+    assert content_classify_path("_content/blog/blog.yml") == .FolderData
+    assert content_classify_path("_content/blog/data.json") == .FolderData
+    assert content_classify_path("_data/site.yml") == .SiteData
+    assert content_classify_path("_data/i18n/en.json") == .SiteData
+    assert content_classify_path("_data/") == .SiteData
+    assert content_classify_path("_includes/base.html") == .IncludeLayout
+    assert content_classify_path("_includes/partials/nav.liquid") == .IncludeLayout
+    assert content_classify_path("bouze.yml") == .ConfigWorkflow
+    assert content_classify_path("douze.yml") == .ConfigWorkflow
+    assert content_classify_path("workflow.yaml") == .ConfigWorkflow
+    assert content_classify_path("README.md") == .Other
+    assert content_classify_path("_site/index.html") == .Other
+    assert content_classify_path(".bouze/site-crafter/theme.json") == .Other
+    assert content_classify_path("_content\\blog\\post.md") == .Page
+    assert content_classify_path("./_content/about.md") == .Page
+    assert content_classify_path("../outside.md") == .Other
+
+    let roots = ContentRoots { content: "pages", data: "data", includes: "templates" }
+    assert content_classify_path_with_roots("pages/about.md", roots) == .Page
+    assert content_classify_path_with_roots("pages/blog/", roots) == .Section
+    assert content_classify_path_with_roots("data/site.yml", roots) == .SiteData
+    assert content_classify_path_with_roots("templates/base.html", roots) == .IncludeLayout
+    assert content_classify_path_with_roots("_content/about.md", roots) == .Other
+}
+
+test "content metadata parses yaml fields dates drafts permalinks and unknown keys" {
+    let text = "---\ntitle: \"Hello: world\" # comment\ndraft: true\ndate: 2026-12-31\npermalink: /custom/post/\nunknown:\n  nested: keep\n---\n# Body\ntitle: Body must not win\n"
+    let meta = content_parse_metadata(text, "2026-12-28")
+    assert meta.state == .Yaml
+    assert meta.title == .Some("Hello: world")
+    assert meta.draft
+    assert meta.date == .Some("2026-12-31")
+    assert meta.future
+    assert meta.permalink == .Some("/custom/post/")
+    assert !meta.permalink_disabled
+    assert ContentMetadata.known(meta)
+
+    let plain = content_parse_metadata("---\ntitle: Plain\ndraft: false\ndate: 2026-12-20\n---\nBody\n", "2026-12-28")
+    assert plain.state == .Yaml
+    assert !plain.draft
+    assert !plain.future
+    assert plain.date == .Some("2026-12-20")
+
+    assert content_iso_date_is_future("2026-12-29", "2026-12-28")
+    assert !content_iso_date_is_future("2026-12-28", "2026-12-28")
+    assert !content_iso_date_is_future("2026-12-27", "2026-12-28")
+    assert content_iso_date_is_future("2026-12-29T08:00:00Z", "2026-12-28T23:00:00Z")
+    assert !content_iso_date_is_future("not-a-date", "2026-12-28")
+    assert !content_iso_date_is_future("2026-13-01", "2026-12-28")
+}
+
+test "content metadata falls back for missing malformed and toml front matter" {
+    let missing = content_parse_metadata("# Just body\ntitle: nope\n", "2026-12-28")
+    assert missing.state == .None
+    assert missing.title is .None
+    assert !missing.draft
+    assert !missing.future
+    assert !ContentMetadata.known(missing)
+
+    let unclosed = content_parse_metadata("---\ntitle: Unclosed\n", "2026-12-28")
+    assert unclosed.state == .None
+    assert unclosed.title is .None
+
+    let toml = content_parse_metadata("+++\ntitle = \"Toml\"\ndraft = true\ndate = 2027-01-01\n+++\nBody\n", "2026-12-28")
+    assert toml.state == .Toml
+    assert toml.title is .None
+    assert !toml.draft
+    assert !toml.future
+    assert toml.date is .None
+    assert !ContentMetadata.known(toml)
+
+    let malformed = content_parse_metadata("---\ntitle: \"unclosed\ndraft: true\n---\nBody\n", "2026-12-28")
+    assert malformed.state == .Malformed
+    assert malformed.title is .None
+    assert !malformed.draft
+    assert !ContentMetadata.known(malformed)
+
+    let bad_line = content_parse_metadata("---\ntitle: Good\nnot yaml at all\n---\nBody\n", "2026-12-28")
+    assert bad_line.state == .Malformed
+    assert bad_line.title is .None
+
+    let bad_flow = content_parse_metadata("---\ntitle: [unterminated\n---\nBody\n", "2026-12-28")
+    assert bad_flow.state == .Malformed
+    assert bad_flow.title is .None
+
+    let original = "---\ntitle: Keep\ncustom:\n  nested: true\n---\nBody\n"
+    let before = original.clone()
+    let kept = content_parse_metadata(original, "2026-12-28")
+    assert kept.title == .Some("Keep")
+    assert original == before
+    assert original.contains("custom:\n  nested: true")
+}
+
+test "content output url hints cover pages index custom permalinks and assets" {
+    let plain = content_parse_metadata("Body only\n", "2026-12-28")
+    assert content_output_url("_content/blog/post.md", plain) == .Some("/blog/post/")
+    assert content_output_url("_content/index.md", plain) == .Some("/")
+    assert content_output_url("_content/blog/index.md", plain) == .Some("/blog/")
+    assert content_output_url("_content/guide/README.md", plain) == .Some("/guide/")
+    assert content_output_url("_content/about.html", plain) == .Some("/about/")
+    assert content_output_url("_content/assets/site.css", plain) is .None
+    assert content_output_url("_data/site.yml", plain) is .None
+    assert content_output_url("_content/feed.xml.liquid", plain) == .Some("/feed.xml")
+    assert content_output_url("_content/feed.liquid", plain) == .Some("/feed.liquid")
+
+    let custom = content_parse_metadata("---\npermalink: /guide/start/\n---\nBody\n", "2026-12-28")
+    assert content_output_url("_content/anything.md", custom) == .Some("/guide/start/")
+    let custom_index = content_parse_metadata("---\npermalink: /custom/index.html\n---\nBody\n", "2026-12-28")
+    assert content_output_url("_content/post.md", custom_index) == .Some("/custom/")
+    let custom_no_slash = content_parse_metadata("---\npermalink: /guide/start\n---\nBody\n", "2026-12-28")
+    assert content_output_url("_content/post.md", custom_no_slash) == .Some("/guide/start/")
+
+    let disabled = content_parse_metadata("---\npermalink: false\n---\nBody\n", "2026-12-28")
+    assert disabled.permalink_disabled
+    assert disabled.permalink is .None
+    assert content_output_url("_content/post.md", disabled) is .None
+
+    let liquid_permalink = content_parse_metadata("---\npermalink: /blog/{{ date | date: '%Y' }}/{{ title | slug }}/\n---\nBody\n", "2026-12-28")
+    assert liquid_permalink.permalink is .Some
+    assert content_output_url("_content/post.md", liquid_permalink) is .None
+}
+
+test "content tree sorts entries builds nested sections and marks page metadata" {
+    let files: Vec<ContentFileInput> = [
+        ContentFileInput.new("bouze.yml", "site:\n  content: _content\n"),
+        ContentFileInput.new("_includes/base.html", "<html></html>\n"),
+        ContentFileInput.new("_data/site.yml", "title: Site\n"),
+        ContentFileInput.new("_content/blog/post.md", "---\ntitle: Post\ndraft: true\n---\nBody\n"),
+        ContentFileInput.new("_content\\blog\\2026\\future.md", "---\ntitle: Future\ndate: 2027-01-01\n---\nBody\n"),
+        ContentFileInput.new("_content/blog/blog.yml", "layout: post.html\n"),
+        ContentFileInput.new("_content/assets/site.css", "body {}\n"),
+        ContentFileInput.new("C:\\site\\_content\\about.md", "---\ntitle: About\n---\nBody\n"),
+        ContentFileInput.new("_content/index.md", "---\ntitle: Home\n---\nBody\n"),
+        ContentFileInput.new("README.md", "# readme\n"),
+        ContentFileInput.new("../outside.md", "---\ntitle: Outside\n---\n"),
+        ContentFileInput.new("D:\\other\\secret.md", "---\ntitle: Secret\n---\n"),
+    ]
+    let tree = content_tree_build("C:\\site", files, "2026-12-28")
+    assert ct_test_sorted(tree)
+    assert tree.entries.len() > 0u64
+    assert !ct_test_has_path(tree, "../outside.md")
+    assert !ct_test_has_path(tree, "outside.md")
+    assert !ct_test_has_path(tree, "secret.md")
+
+    let content_idx = ct_test_index(tree, "_content")
+    assert tree.entries[content_idx].kind == .Section
+    assert tree.entries[content_idx].is_dir
+    assert tree.entries[content_idx].parent is .None
+    assert tree.entries[content_idx].title == "_content"
+
+    let blog_idx = ct_test_index(tree, "_content/blog")
+    assert tree.entries[blog_idx].kind == .Section
+    assert tree.entries[blog_idx].is_dir
+    assert tree.entries[blog_idx].title == "blog"
+    assert tree.entries[blog_idx].parent == .Some("_content")
+
+    let nested_idx = ct_test_index(tree, "_content/blog/2026")
+    assert tree.entries[nested_idx].kind == .Section
+    assert tree.entries[nested_idx].parent == .Some("_content/blog")
+
+    let assets_idx = ct_test_index(tree, "_content/assets")
+    assert tree.entries[assets_idx].kind == .Section
+    assert tree.entries[assets_idx].parent == .Some("_content")
+
+    let home_idx = ct_test_index(tree, "_content/index.md")
+    assert tree.entries[home_idx].kind == .Page
+    assert !tree.entries[home_idx].is_dir
+    assert tree.entries[home_idx].parent == .Some("_content")
+    assert tree.entries[home_idx].metadata_known
+    assert tree.entries[home_idx].title == "Home"
+    assert tree.entries[home_idx].metadata.title == .Some("Home")
+    assert tree.entries[home_idx].metadata.state == .Yaml
+    assert tree.entries[home_idx].url == .Some("/")
+    assert tree.entries[home_idx].status == .Some(.Published)
+
+    let about_idx = ct_test_index(tree, "_content/about.md")
+    assert tree.entries[about_idx].kind == .Page
+    assert tree.entries[about_idx].title == "About"
+    assert tree.entries[about_idx].metadata_known
+    assert tree.entries[about_idx].url == .Some("/about/")
+
+    let post_idx = ct_test_index(tree, "_content/blog/post.md")
+    assert tree.entries[post_idx].kind == .Page
+    assert tree.entries[post_idx].title == "Post"
+    assert tree.entries[post_idx].metadata.draft
+    assert !tree.entries[post_idx].metadata.future
+    assert tree.entries[post_idx].status == .Some(.Draft)
+    assert tree.entries[post_idx].url == .Some("/blog/post/")
+    assert tree.entries[post_idx].parent == .Some("_content/blog")
+
+    let future_idx = ct_test_index(tree, "_content/blog/2026/future.md")
+    assert tree.entries[future_idx].metadata.future
+    assert !tree.entries[future_idx].metadata.draft
+    assert tree.entries[future_idx].status == .Some(.Future)
+    assert tree.entries[future_idx].url == .Some("/blog/2026/future/")
+
+    let data_idx = ct_test_index(tree, "_content/blog/blog.yml")
+    assert tree.entries[data_idx].kind == .FolderData
+    assert !tree.entries[data_idx].metadata_known
+    assert tree.entries[data_idx].url is .None
+    assert tree.entries[data_idx].status is .None
+
+    let css_idx = ct_test_index(tree, "_content/assets/site.css")
+    assert tree.entries[css_idx].kind == .Asset
+    assert tree.entries[css_idx].parent == .Some("_content/assets")
+    assert tree.entries[css_idx].url is .None
+    assert tree.entries[css_idx].status is .None
+
+    let data_root_idx = ct_test_index(tree, "_data")
+    assert tree.entries[data_root_idx].kind == .SiteData
+    assert tree.entries[data_root_idx].is_dir
+    let site_data_idx = ct_test_index(tree, "_data/site.yml")
+    assert tree.entries[site_data_idx].kind == .SiteData
+    assert tree.entries[site_data_idx].parent == .Some("_data")
+
+    let includes_root_idx = ct_test_index(tree, "_includes")
+    assert tree.entries[includes_root_idx].kind == .IncludeLayout
+    let base_idx = ct_test_index(tree, "_includes/base.html")
+    assert tree.entries[base_idx].kind == .IncludeLayout
+    assert tree.entries[base_idx].parent == .Some("_includes")
+
+    let config_idx = ct_test_index(tree, "bouze.yml")
+    assert tree.entries[config_idx].kind == .ConfigWorkflow
+    assert tree.entries[config_idx].status is .None
+
+    let readme_idx = ct_test_index(tree, "README.md")
+    assert tree.entries[readme_idx].kind == .Other
+
+    let tree_again = content_tree_build("C:/site", files, "2026-12-28")
+    assert ct_test_sorted(tree_again)
+    assert ct_test_same_paths(tree, tree_again)
+}
+
+test "content tree sorting is deterministic across input order" {
+    let forward: Vec<ContentFileInput> = [
+        ContentFileInput.new("_content/z.md", "# Z\n"),
+        ContentFileInput.new("_content/a.md", "# A\n"),
+        ContentFileInput.new("_content/blog/post.md", "# Post\n"),
+        ContentFileInput.new("bouze.yml", "site:\n"),
+    ]
+    let reversed: Vec<ContentFileInput> = [
+        ContentFileInput.new("bouze.yml", "site:\n"),
+        ContentFileInput.new("_content/blog/post.md", "# Post\n"),
+        ContentFileInput.new("_content/a.md", "# A\n"),
+        ContentFileInput.new("_content/z.md", "# Z\n"),
+    ]
+    let first = content_tree_build("D:/site", forward, "2026-12-28")
+    let second = content_tree_build("D:/site", reversed, "2026-12-28")
+    assert ct_test_sorted(first)
+    assert ct_test_same_paths(first, second)
+    assert first.entries.len() == 6u64
+    assert ct_test_path(first, 0u64) == "_content"
+    assert ct_test_path(first, 1u64) == "_content/a.md"
+    assert ct_test_path(first, 2u64) == "_content/blog"
+    assert ct_test_path(first, 3u64) == "_content/blog/post.md"
+    assert ct_test_path(first, 4u64) == "_content/z.md"
+    assert ct_test_path(first, 5u64) == "bouze.yml"
+}
+
+test "content tree marks drafts future dates both and metadata fallbacks" {
+    let files: Vec<ContentFileInput> = [
+        ContentFileInput.new("_content/blog/draft.md", "---\ntitle: Draft\ndraft: true\n---\nBody\n"),
+        ContentFileInput.new("_content/blog/both.md", "---\ntitle: Both\ndraft: true\ndate: 2027-01-01\n---\nBody\n"),
+        ContentFileInput.new("_content/blog/toml.md", "+++\ntitle = \"Toml\"\n+++\nBody\n"),
+        ContentFileInput.new("_content/blog/broken.md", "---\ntitle: \"bad\n---\nBody\n"),
+        ContentFileInput.new("_content/blog/plain.md", "# Plain\n"),
+    ]
+    let tree = content_tree_build("D:/site", files, "2026-12-28")
+
+    let draft_idx = ct_test_index(tree, "_content/blog/draft.md")
+    assert tree.entries[draft_idx].metadata.draft
+    assert tree.entries[draft_idx].status == .Some(.Draft)
+    assert tree.entries[draft_idx].metadata_known
+
+    let both_idx = ct_test_index(tree, "_content/blog/both.md")
+    assert tree.entries[both_idx].metadata.draft
+    assert tree.entries[both_idx].metadata.future
+    assert tree.entries[both_idx].status == .Some(.DraftFuture)
+
+    let toml_idx = ct_test_index(tree, "_content/blog/toml.md")
+    assert tree.entries[toml_idx].metadata.state == .Toml
+    assert !tree.entries[toml_idx].metadata_known
+    assert tree.entries[toml_idx].title == "toml"
+    assert tree.entries[toml_idx].status == .Some(.Published)
+    assert tree.entries[toml_idx].url == .Some("/blog/toml/")
+
+    let broken_idx = ct_test_index(tree, "_content/blog/broken.md")
+    assert tree.entries[broken_idx].metadata.state == .Malformed
+    assert !tree.entries[broken_idx].metadata_known
+    assert tree.entries[broken_idx].title == "broken"
+    assert tree.entries[broken_idx].status == .Some(.Published)
+
+    let plain_idx = ct_test_index(tree, "_content/blog/plain.md")
+    assert tree.entries[plain_idx].metadata.state == .None
+    assert !tree.entries[plain_idx].metadata_known
+    assert tree.entries[plain_idx].title == "plain"
+    assert tree.entries[plain_idx].url == .Some("/blog/plain/")
+}
+
+test "content tree supports custom roots and keeps inputs unchanged" {
+    let roots = ContentRoots { content: "pages", data: "data", includes: "templates" }
+    let path = "pages\\blog\\post.md"
+    let text = "---\ntitle: Custom\ncustom: keep me\n---\nBody\n"
+    let original_path = path.clone()
+    let original_text = text.clone()
+    let files: Vec<ContentFileInput> = [ContentFileInput.new(path, text)]
+    let tree = content_tree_build_with_roots("D:\\site", files, "2026-12-28", roots)
+    assert files[0u64].path == original_path
+    assert files[0u64].text == original_text
+    assert original_text.contains("custom: keep me")
+
+    let page_idx = ct_test_index(tree, "pages/blog/post.md")
+    assert tree.entries[page_idx].kind == .Page
+    assert tree.entries[page_idx].title == "Custom"
+    assert tree.entries[page_idx].url == .Some("/blog/post/")
+    let root_idx = ct_test_index(tree, "pages")
+    assert tree.entries[root_idx].kind == .Section
+    let blog_idx = ct_test_index(tree, "pages/blog")
+    assert tree.entries[blog_idx].kind == .Section
+    assert tree.entries[blog_idx].parent == .Some("pages")
+
+    let crlf = "---\r\ntitle: CRLF\r\ncustom: keep\r\n---\r\nBody\r\n"
+    let before = crlf.clone()
+    let meta = content_parse_metadata(crlf, "2026-12-28")
+    assert meta.title == .Some("CRLF")
+    assert crlf == before
+    assert crlf.contains("custom: keep\r\n")
+}

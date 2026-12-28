@@ -1,0 +1,828 @@
+namespace sitecrafter.editor
+
+/// Kind of project entry shown in the content browser.
+@derive(Copy, Eq, Show)
+pub enum ContentPathKind {
+    Page
+    Section
+    Asset
+    FolderData
+    SiteData
+    IncludeLayout
+    ConfigWorkflow
+    Other
+}
+
+/// Result quality of reading page front matter without rewriting it.
+@derive(Copy, Eq, Show)
+pub enum ContentMetaState {
+    None
+    Yaml
+    Toml
+    Malformed
+}
+
+/// Browser-facing status for a content page when draft/future metadata is known.
+@derive(Copy, Eq, Show)
+pub enum ContentPageStatus {
+    Published
+    Draft
+    Future
+    DraftFuture
+}
+
+/// Folder names that identify Bouze project areas. Defaults match Bouze conventions.
+@derive(Eq, Show)
+pub struct ContentRoots {
+    pub content: str = "_content"
+    pub data: str = "_data"
+    pub includes: str = "_includes"
+}
+
+/// One project-relative source file (or an explicit directory when its path ends with a separator).
+@derive(Eq, Show)
+pub struct ContentFileInput {
+    pub path: str
+    pub text: str
+}
+
+/// Simple metadata extracted from YAML front matter. Unknown keys stay untouched in the source text.
+@derive(Eq, Show)
+pub struct ContentMetadata {
+    pub state: ContentMetaState
+    pub title: Option<str>
+    pub draft: bool
+    pub date: Option<str>
+    pub future: bool
+    pub permalink: Option<str>
+    pub permalink_disabled: bool
+}
+
+/// One sorted content-browser entry. Parent paths describe the tree projection.
+@derive(Eq, Show)
+pub struct ContentEntry {
+    pub path: str
+    pub name: str
+    pub kind: ContentPathKind
+    pub is_dir: bool
+    pub parent: Option<str>
+    pub title: str
+    pub metadata: ContentMetadata
+    pub metadata_known: bool
+    pub url: Option<str>
+    pub status: Option<ContentPageStatus>
+}
+
+/// Flattened, deterministically sorted tree projection for one project snapshot.
+@derive(Eq, Show)
+pub struct ContentTree {
+    pub project_root: str
+    pub roots: ContentRoots
+    pub current_date: str
+    pub entries: Vec<ContentEntry>
+}
+
+pub fn ContentRoots.new() -> ContentRoots {
+    ContentRoots { content: "_content", data: "_data", includes: "_includes" }
+}
+
+pub fn ContentRoots.duplicate(roots: ContentRoots) -> ContentRoots {
+    ContentRoots {
+        content: roots.content.clone(),
+        data: roots.data.clone(),
+        includes: roots.includes.clone(),
+    }
+}
+
+pub fn ContentFileInput.new(path: str, text: str) -> ContentFileInput {
+    ContentFileInput { path: path.clone(), text: text.clone() }
+}
+
+pub fn ContentMetadata.known(metadata: ContentMetadata) -> bool {
+    metadata.state == .Yaml
+}
+
+/// Classify a project-relative path using the default Bouze folders.
+/// Directory paths end with a separator or are extensionless content folders.
+pub fn content_classify_path(path: str) -> ContentPathKind {
+    content_classify_path_with_roots(path, ContentRoots.new())
+}
+
+/// Classify a project-relative path using custom content/data/include folder names.
+pub fn content_classify_path_with_roots(path: str, roots: ContentRoots) -> ContentPathKind {
+    let rel = match ct_relative_normalized(path) {
+        .Some(value) => value,
+        .None => return .Other,
+    }
+    let trailing = path.ends_with("/") || path.ends_with("\\")
+    let content_root = ct_clean_folder(roots.content)
+    let dir_hint = trailing || ct_content_dir_like(rel, content_root)
+    ct_classify_rel(rel, dir_hint, roots)
+}
+
+/// Parse simple YAML front matter fields from the protected front matter region only.
+/// Missing, unclosed, TOML, and malformed front matter fall back to empty metadata.
+pub fn content_parse_metadata(text: str, current_date: str) -> ContentMetadata {
+    let fm = match detect_front_matter(text) {
+        .Some(found) => found,
+        .None => return ct_empty_metadata(),
+    }
+    if fm.kind == .Toml { return ct_metadata_with_state(.Toml) }
+    if fm.content.start > fm.content.end || fm.content.end > text.len() { return ct_metadata_with_state(.Malformed) }
+    let fm_region = text[fm.content.start..fm.content.end].clone()
+    ct_parse_yaml_metadata(fm_region, current_date)
+}
+
+/// True when a valid ISO date prefix (YYYY-MM-DD) is strictly after current_date's date prefix.
+pub fn content_iso_date_is_future(date: str, current_date: str) -> bool {
+    let date_prefix = match ct_iso_date_prefix(date) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let current_prefix = match ct_iso_date_prefix(current_date) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    ct_str_less(current_prefix, date_prefix)
+}
+
+/// Clean output URL hint for a content page under the default _content folder.
+pub fn content_output_url(path: str, metadata: ContentMetadata) -> Option<str> {
+    content_output_url_with_roots(path, metadata, ContentRoots.new())
+}
+
+/// Clean output URL hint for a content page under custom project roots.
+/// Returns None for assets, non-content files, disabled permalinks, and Liquid permalinks.
+pub fn content_output_url_with_roots(path: str, metadata: ContentMetadata, roots: ContentRoots) -> Option<str> {
+    let rel = match ct_relative_normalized(path) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let content_root = ct_clean_folder(roots.content)
+    let sub = match ct_under_folder(rel, content_root) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if sub.is_empty() { return .None }
+    if ct_classify_rel(rel, false, roots) != .Page { return .None }
+    if metadata.permalink_disabled { return .None }
+    if metadata.permalink is .Some(custom) {
+        let trimmed = custom.trim()
+        if !trimmed.is_empty() {
+            if trimmed.contains("{{") || trimmed.contains("{%") { return .None }
+            return .Some(ct_clean_custom_url(trimmed))
+        }
+    }
+    ct_default_output_url(sub)
+}
+
+/// Build a deterministic sorted content entry list from a project root and file inputs.
+pub fn content_tree_build(project_root: str, files: Vec<ContentFileInput>, current_date: str) -> ContentTree {
+    content_tree_build_with_roots(project_root, files, current_date, ContentRoots.new())
+}
+
+/// Build a deterministic sorted content entry list using custom project roots.
+/// Relative paths are normalized to forward slashes; paths outside project_root or escaping it are ignored.
+pub fn content_tree_build_with_roots(project_root: str, files: Vec<ContentFileInput>, current_date: str, roots: ContentRoots) -> ContentTree {
+    let root_norm = ct_normalize_any(project_root) ?? ""
+    let entries: Vec<ContentEntry> = []
+    for input in files {
+        let raw_path = input.path.clone()
+        let dir_hint = raw_path.ends_with("/") || raw_path.ends_with("\\")
+        let rel = match ct_project_relative(root_norm, raw_path) {
+            .Some(value) => value,
+            .None => continue,
+        }
+        if rel.is_empty() { continue }
+        let i = 0u64
+        while i < rel.len() {
+            if rel.byte(i) == 47u8 {
+                let dir_path = rel[0u64..i].clone()
+                if !dir_path.is_empty() { ct_add_dir(mut entries, dir_path, roots) }
+            }
+            i += 1u64
+        }
+        if dir_hint {
+            ct_add_dir(mut entries, rel, roots)
+            continue
+        }
+        if ct_has_path(entries, rel) { continue }
+        let kind = ct_classify_rel(rel, false, roots)
+        let parent = ct_parent_path(rel)
+        let name = ct_base_name(rel)
+        let metadata = if kind == .Page { content_parse_metadata(input.text, current_date) } else { ct_empty_metadata() }
+        let title = if kind == .Page {
+            if metadata.title is .Some(known_title) { known_title.clone() } else { ct_page_fallback_title(name) }
+        } else {
+            name.clone()
+        }
+        let metadata_known = kind == .Page && metadata.state == .Yaml
+        let url: Option<str> = if kind == .Page { content_output_url_with_roots(rel, metadata, roots) } else { .None }
+        let status: Option<ContentPageStatus> = if kind == .Page { .Some(ct_page_status(metadata.draft, metadata.future)) } else { .None }
+        entries.push(ContentEntry {
+            path: rel.clone(),
+            name: name.clone(),
+            kind,
+            is_dir: false,
+            parent,
+            title,
+            metadata,
+            metadata_known,
+            url,
+            status,
+        })
+    }
+    entries.sort_by(|a: ContentEntry, b: ContentEntry| -> std.Ordering {
+        ct_path_order(a.path, b.path)
+    })
+    ContentTree {
+        project_root: root_norm,
+        roots: ContentRoots.duplicate(roots),
+        current_date: current_date.clone(),
+        entries,
+    }
+}
+
+priv fn ct_empty_metadata() -> ContentMetadata {
+    ContentMetadata {
+        state: .None,
+        title: .None,
+        draft: false,
+        date: .None,
+        future: false,
+        permalink: .None,
+        permalink_disabled: false,
+    }
+}
+
+priv fn ct_metadata_with_state(state: ContentMetaState) -> ContentMetadata {
+    ContentMetadata {
+        state,
+        title: .None,
+        draft: false,
+        date: .None,
+        future: false,
+        permalink: .None,
+        permalink_disabled: false,
+    }
+}
+
+priv fn ct_parse_yaml_metadata(fm_region: str, current_date: str) -> ContentMetadata {
+    let meta = ContentMetadata {
+        state: .Yaml,
+        title: .None,
+        draft: false,
+        date: .None,
+        future: false,
+        permalink: .None,
+        permalink_disabled: false,
+    }
+    let malformed = false
+    let seen_top = false
+    let lines = ct_split_lines(fm_region)
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        if line.byte(0u64) == 9u8 {
+            malformed = true
+            continue
+        }
+        if line.byte(0u64) == 32u8 {
+            if !seen_top { malformed = true }
+            continue
+        }
+        seen_top = true
+        let colon_at = match ct_find_byte(line, 0u64, 58u8) {
+            .Some(pos) => pos,
+            .None => {
+                malformed = true
+                continue
+            },
+        }
+        let key = line[0u64..colon_at].trim()
+        if key.is_empty() {
+            malformed = true
+            continue
+        }
+        let raw_value = line[colon_at + 1u64..line.len()].clone()
+        let inner: Option<str> = match ct_parse_yaml_scalar(raw_value) {
+            .Some(value) => value,
+            .None => {
+                malformed = true
+                continue
+            },
+        }
+        if key == "title" {
+            meta.title = if inner is .Some(value) { .Some(value.clone()) } else { .None }
+        } else if key == "draft" {
+            if inner is .Some(value) {
+                let flag = ct_parse_yaml_bool(value)
+                if flag is .Some(parsed_flag) { meta.draft = parsed_flag }
+            }
+        } else if key == "date" {
+            meta.date = if inner is .Some(value) { .Some(value.clone()) } else { .None }
+        } else if key == "permalink" {
+            if inner is .Some(value) {
+                if ct_equals_ci(value, "false") {
+                    meta.permalink = .None
+                    meta.permalink_disabled = true
+                } else {
+                    meta.permalink = .Some(value.clone())
+                    meta.permalink_disabled = false
+                }
+            } else {
+                meta.permalink = .None
+            }
+        }
+    }
+    if malformed { return ct_metadata_with_state(.Malformed) }
+    if meta.date is .Some(raw_date) { meta.future = content_iso_date_is_future(raw_date, current_date) }
+    meta
+}
+
+priv fn ct_split_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let i = 0u64
+    let line_start = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 {
+            lines.push(text[line_start..i].clone())
+            if b == 13u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8 { i += 1u64 }
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if line_start < text.len() { lines.push(text[line_start..text.len()].clone()) }
+    lines
+}
+
+priv fn ct_find_byte(s: str, start: u64, target: u8) -> Option<u64> {
+    let i = start
+    while i < s.len() {
+        if s.byte(i) == target { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Outer None means malformed; inner None means null or empty YAML scalar.
+priv fn ct_parse_yaml_scalar(raw: str) -> Option<Option<str>> {
+    let s = raw.trim()
+    if s.is_empty() { return .Some(.None) }
+    let first = s.byte(0u64)
+    if first == 34u8 || first == 39u8 {
+        let quote = first
+        let out = std.bytes.Bytes.with_capacity(s.len())
+        let i = 1u64
+        let closed = false
+        let close_at = 0u64
+        while i < s.len() {
+            let b = s.byte(i)
+            if quote == 34u8 && b == 92u8 {
+                if i + 1u64 >= s.len() { return .None }
+                let next = s.byte(i + 1u64)
+                let mapped = if next == 110u8 { 10u8 } else if next == 116u8 { 9u8 } else { next }
+                out.push_byte(mapped)
+                i += 2u64
+                continue
+            }
+            if b == quote {
+                if quote == 39u8 && i + 1u64 < s.len() && s.byte(i + 1u64) == 39u8 {
+                    out.push_byte(39u8)
+                    i += 2u64
+                    continue
+                }
+                closed = true
+                close_at = i
+                break
+            }
+            out.push_byte(b)
+            i += 1u64
+        }
+        if !closed { return .None }
+        let tail = s[close_at + 1u64..s.len()].trim()
+        if !tail.is_empty() && !tail.starts_with("#") { return .None }
+        return .Some(.Some(out.to_str() ?? ""))
+    }
+    let clean = ct_strip_yaml_comment(s)
+    let value = clean.trim()
+    if value.is_empty() { return .Some(.None) }
+    if ct_equals_ci(value, "null") || value == "~" { return .Some(.None) }
+    if value.starts_with("[") && !value.ends_with("]") { return .None }
+    if value.starts_with("{") && !value.ends_with("}") { return .None }
+    .Some(.Some(value.clone()))
+}
+
+priv fn ct_strip_yaml_comment(s: str) -> str {
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 35u8 && (i == 0u64 || s.byte(i - 1u64) == 32u8 || s.byte(i - 1u64) == 9u8) {
+            return s[0u64..i].clone()
+        }
+        i += 1u64
+    }
+    s.clone()
+}
+
+priv fn ct_parse_yaml_bool(value: str) -> Option<bool> {
+    let lower = ct_ascii_lower(value)
+    if lower == "true" || lower == "yes" || lower == "on" { return .Some(true) }
+    if lower == "false" || lower == "no" || lower == "off" { return .Some(false) }
+    .None
+}
+
+priv fn ct_iso_date_prefix(s: str) -> Option<str> {
+    if s.len() < 10u64 { return .None }
+    let i = 0u64
+    while i < 10u64 {
+        let b = s.byte(i)
+        if i == 4u64 || i == 7u64 {
+            if b != 45u8 { return .None }
+        } else if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    let month: u64 = (s.byte(5u64) - 48u8).to_u64() * 10u64 + (s.byte(6u64) - 48u8).to_u64()
+    let day: u64 = (s.byte(8u64) - 48u8).to_u64() * 10u64 + (s.byte(9u64) - 48u8).to_u64()
+    if month < 1u64 || month > 12u64 || day < 1u64 || day > 31u64 { return .None }
+    .Some(s[0u64..10u64].clone())
+}
+
+priv fn ct_page_status(draft: bool, future: bool) -> ContentPageStatus {
+    if draft {
+        if future { return .DraftFuture }
+        return .Draft
+    }
+    if future { return .Future }
+    .Published
+}
+
+priv fn ct_page_fallback_title(name: str) -> str {
+    let stem = ct_stem(name)
+    if stem.is_empty() { name.clone() } else { stem }
+}
+
+priv fn ct_stem(name: str) -> str {
+    let i = name.len()
+    while i > 1u64 {
+        let b = name.byte(i - 1u64)
+        if b == 46u8 { return name[0u64..i - 1u64].clone() }
+        if b == 47u8 || b == 92u8 { break }
+        i -= 1u64
+    }
+    name.clone()
+}
+
+priv fn ct_classify_rel(rel: str, is_dir: bool, roots: ContentRoots) -> ContentPathKind {
+    let content_root = ct_clean_folder(roots.content)
+    if !content_root.is_empty() {
+        if rel == content_root { return .Section }
+        if ct_is_under_folder(rel, content_root) {
+            if is_dir || !ct_last_segment_has_dot(rel) { return .Section }
+            let name = ct_base_name(rel)
+            if ct_is_folder_data_name(name) { return .FolderData }
+            if ct_is_page_name(name) { return .Page }
+            return .Asset
+        }
+    }
+    let data_root = ct_clean_folder(roots.data)
+    if !data_root.is_empty() && (rel == data_root || ct_is_under_folder(rel, data_root)) { return .SiteData }
+    let includes_root = ct_clean_folder(roots.includes)
+    if !includes_root.is_empty() && (rel == includes_root || ct_is_under_folder(rel, includes_root)) { return .IncludeLayout }
+    if !rel.contains("/") && (ct_ends_with_ci(rel, ".yml") || ct_ends_with_ci(rel, ".yaml")) { return .ConfigWorkflow }
+    .Other
+}
+
+priv fn ct_content_dir_like(rel: str, content_root: str) -> bool {
+    if content_root.is_empty() { return false }
+    if rel == content_root { return true }
+    if !ct_is_under_folder(rel, content_root) { return false }
+    !ct_last_segment_has_dot(rel)
+}
+
+priv fn ct_is_page_name(name: str) -> bool {
+    ct_ends_with_ci(name, ".md")
+        || ct_ends_with_ci(name, ".markdown")
+        || ct_ends_with_ci(name, ".mdown")
+        || ct_ends_with_ci(name, ".mkd")
+        || ct_ends_with_ci(name, ".html")
+        || ct_ends_with_ci(name, ".htm")
+        || ct_ends_with_ci(name, ".liquid")
+}
+
+priv fn ct_is_folder_data_name(name: str) -> bool {
+    ct_ends_with_ci(name, ".yml")
+        || ct_ends_with_ci(name, ".yaml")
+        || ct_ends_with_ci(name, ".json")
+        || ct_ends_with_ci(name, ".toml")
+}
+
+priv fn ct_add_dir(mut entries: Vec<ContentEntry>, path: str, roots: ContentRoots) {
+    if ct_has_path(entries, path) { return }
+    let name = ct_base_name(path)
+    let parent = ct_parent_path(path)
+    let kind = ct_classify_rel(path, true, roots)
+    entries.push(ContentEntry {
+        path: path.clone(),
+        name: name.clone(),
+        kind,
+        is_dir: true,
+        parent,
+        title: name.clone(),
+        metadata: ct_empty_metadata(),
+        metadata_known: false,
+        url: .None,
+        status: .None,
+    })
+}
+
+priv fn ct_has_path(entries: Vec<ContentEntry>, path: str) -> bool {
+    let i = 0u64
+    while i < entries.len() {
+        if entries[i].path == path { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ct_path_order(a: str, b: str) -> std.Ordering {
+    if ct_str_less(a, b) { return .Less }
+    if ct_str_less(b, a) { return .Greater }
+    .Equal
+}
+
+priv fn ct_str_less(a: str, b: str) -> bool {
+    let len = if a.len() < b.len() { a.len() } else { b.len() }
+    let i = 0u64
+    while i < len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb { return ab < bb }
+        i += 1u64
+    }
+    a.len() < b.len()
+}
+
+priv fn ct_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn ct_equals_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ct_lower_byte(a.byte(i)) != ct_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn ct_ends_with_ci(text: str, suffix: str) -> bool {
+    if suffix.len() > text.len() { return false }
+    let offset = text.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if ct_lower_byte(text.byte(offset + i)) != ct_lower_byte(suffix.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn ct_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ct_strip_suffix_ci(s: str, suffix: str) -> Option<str> {
+    if !ct_ends_with_ci(s, suffix) { return .None }
+    .Some(s[0u64..s.len() - suffix.len()].clone())
+}
+
+priv fn ct_to_posix(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        out.push_byte(if b == 92u8 { 47u8 } else { b })
+    }
+    out.to_str() ?? path.clone()
+}
+
+/// Resolve '.', '..', and duplicate separators without touching the filesystem.
+/// Relative paths that escape above their start return None.
+priv fn ct_normalize_any(path: str) -> Option<str> {
+    if path.is_empty() { return .Some("") }
+    let p = ct_to_posix(path)
+    let drive = p.len() >= 2u64 && p.byte(1u64) == 58u8 && ct_ascii_letter(p.byte(0u64))
+    let starts_slash = !drive && p.len() > 0u64 && p.byte(0u64) == 47u8
+    let start = if drive {
+        if p.len() > 2u64 && p.byte(2u64) == 47u8 { 3u64 } else { 2u64 }
+    } else if starts_slash { 1u64 } else { 0u64 }
+    let stack: Vec<str> = []
+    let i = start
+    let seg_start = start
+    while i <= p.len() {
+        let at_end = i == p.len()
+        let sep = at_end || p.byte(i) == 47u8
+        if sep {
+            let seg = p[seg_start..i]
+            if seg.len() > 0u64 && !(seg.len() == 1u64 && seg.byte(0u64) == 46u8) {
+                if seg.len() == 2u64 && seg.byte(0u64) == 46u8 && seg.byte(1u64) == 46u8 {
+                    if stack.len() > 0u64 {
+                        stack = stack.slice(0u64, stack.len() - 1u64)
+                    } else if !drive && !starts_slash {
+                        return .None
+                    }
+                } else {
+                    stack.push(seg.clone())
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(p.len() + 2u64)
+    if drive {
+        out.push_byte(p.byte(0u64))
+        out.push_byte(58u8)
+        out.push_byte(47u8)
+        let si = 0u64
+        while si < stack.len() {
+            if si > 0u64 { out.push_byte(47u8) }
+            out.push_str(stack[si])
+            si += 1u64
+        }
+    } else if starts_slash {
+        if stack.len() == 0u64 {
+            out.push_byte(47u8)
+        } else {
+            let si = 0u64
+            while si < stack.len() {
+                out.push_byte(47u8)
+                out.push_str(stack[si])
+                si += 1u64
+            }
+        }
+    } else {
+        let si = 0u64
+        while si < stack.len() {
+            if si > 0u64 { out.push_byte(47u8) }
+            out.push_str(stack[si])
+            si += 1u64
+        }
+    }
+    .Some(out.to_str() ?? "")
+}
+
+priv fn ct_ascii_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn ct_is_absolute_norm(path: str) -> bool {
+    path.starts_with("/") || (path.len() >= 2u64 && path.byte(1u64) == 58u8 && ct_ascii_letter(path.byte(0u64)))
+}
+
+priv fn ct_starts_with_ci(text: str, prefix: str) -> bool {
+    if prefix.len() > text.len() { return false }
+    for i in 0..prefix.len() {
+        if ct_lower_byte(text.byte(i)) != ct_lower_byte(prefix.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn ct_root_prefix(root: str) -> str {
+    if root == "/" { return "/" }
+    if root.ends_with("/") { return root.clone() }
+    "${root}/"
+}
+
+priv fn ct_project_relative(root_norm: str, raw_path: str) -> Option<str> {
+    let full = ct_normalize_any(raw_path) ?? ""
+    if full.is_empty() { return .None }
+    if !root_norm.is_empty() {
+        let prefix = ct_root_prefix(root_norm)
+        if ct_starts_with_ci(full, prefix) {
+            let tail = full[prefix.len()..full.len()].clone()
+            if tail.is_empty() { return .None }
+            return .Some(tail)
+        }
+        if ct_is_absolute_norm(full) { return .None }
+        return .Some(full)
+    }
+    if ct_is_absolute_norm(full) { return .None }
+    .Some(full)
+}
+
+priv fn ct_relative_normalized(path: str) -> Option<str> {
+    let normalized = ct_normalize_any(path) ?? ""
+    if normalized.is_empty() { return .None }
+    if ct_is_absolute_norm(normalized) {
+        if normalized.byte(0u64) != 47u8 { return .None }
+        let rel = normalized[1u64..normalized.len()].clone()
+        if rel.is_empty() { return .None }
+        return .Some(rel)
+    }
+    .Some(normalized)
+}
+
+priv fn ct_clean_folder(path: str) -> str {
+    let normalized = ct_normalize_any(path) ?? ""
+    let stripped = if normalized.starts_with("/") { normalized[1u64..normalized.len()].clone() } else { normalized }
+    if stripped.is_empty() { return "" }
+    if stripped.byte(stripped.len() - 1u64) == 47u8 {
+        return stripped[0u64..stripped.len() - 1u64].clone()
+    }
+    stripped
+}
+
+priv fn ct_under_folder(path: str, folder: str) -> Option<str> {
+    if folder.is_empty() { return .None }
+    let prefix = if folder.ends_with("/") { folder.clone() } else { "${folder}/" }
+    if !path.starts_with(prefix) { return .None }
+    .Some(path[prefix.len()..path.len()].clone())
+}
+
+priv fn ct_is_under_folder(path: str, folder: str) -> bool {
+    if folder.is_empty() { return false }
+    let prefix = if folder.ends_with("/") { folder.clone() } else { "${folder}/" }
+    path.starts_with(prefix)
+}
+
+priv fn ct_parent_path(path: str) -> Option<str> {
+    let i = path.len()
+    while i > 0u64 {
+        if path.byte(i - 1u64) == 47u8 {
+            let end = i - 1u64
+            if end == 0u64 { return .None }
+            return .Some(path[0u64..end].clone())
+        }
+        i -= 1u64
+    }
+    .None
+}
+
+priv fn ct_base_name(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        if path.byte(i - 1u64) == 47u8 { return path[i..path.len()].clone() }
+        i -= 1u64
+    }
+    path.clone()
+}
+
+priv fn ct_last_segment_has_dot(path: str) -> bool {
+    let name = ct_base_name(path)
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        if name.byte(i) == 46u8 { return true }
+    }
+    false
+}
+
+priv fn ct_clean_custom_url(raw: str) -> str {
+    let posix = ct_to_posix(raw.trim())
+    if posix.is_empty() { return "/" }
+    let with_root = if posix.starts_with("/") { posix } else { "/${posix}" }
+    let index_html = ct_strip_suffix_ci(with_root, "/index.html")
+    if index_html is .Some(base) { return "${base}/" }
+    let index_htm = ct_strip_suffix_ci(with_root, "/index.htm")
+    if index_htm is .Some(base) { return "${base}/" }
+    if ct_last_segment_has_dot(with_root) { return with_root }
+    if with_root.ends_with("/") { return with_root }
+    "${with_root}/"
+}
+
+priv fn ct_default_output_url(sub: str) -> Option<str> {
+    let liquid_base = ct_strip_suffix_ci(sub, ".liquid")
+    if liquid_base is .Some(base) {
+        let page_path = ct_strip_page_ext(base)
+        if page_path is .Some(stripped) { return .Some(ct_clean_page_url(stripped)) }
+        if ct_last_segment_has_dot(base) { return .Some("/${base}") }
+        return .Some("/${sub}")
+    }
+    let page_path = ct_strip_page_ext(sub)
+    if page_path is .Some(stripped) { return .Some(ct_clean_page_url(stripped)) }
+    .None
+}
+
+priv fn ct_strip_page_ext(path: str) -> Option<str> {
+    if ct_ends_with_ci(path, ".markdown") { return .Some(path[0u64..path.len() - 9u64].clone()) }
+    if ct_ends_with_ci(path, ".mdown") { return .Some(path[0u64..path.len() - 6u64].clone()) }
+    if ct_ends_with_ci(path, ".html") { return .Some(path[0u64..path.len() - 5u64].clone()) }
+    if ct_ends_with_ci(path, ".mkd") { return .Some(path[0u64..path.len() - 4u64].clone()) }
+    if ct_ends_with_ci(path, ".htm") { return .Some(path[0u64..path.len() - 4u64].clone()) }
+    if ct_ends_with_ci(path, ".md") { return .Some(path[0u64..path.len() - 3u64].clone()) }
+    .None
+}
+
+priv fn ct_clean_page_url(page_path: str) -> str {
+    let name = ct_base_name(page_path)
+    let lower = ct_ascii_lower(name)
+    if lower == "index" || lower == "readme" {
+        let parent = ct_parent_path(page_path)
+        if parent is .Some(dir) { return "/${dir}/" }
+        return "/"
+    }
+    "/${page_path}/"
+}
