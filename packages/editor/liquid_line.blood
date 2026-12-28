@@ -1,0 +1,281 @@
+namespace sitecrafter.editor
+
+/// Cross-line Liquid highlighting state.
+@derive(Copy, Eq, Show)
+pub enum LiquidLineState {
+    Normal
+    Output { quote: u8 }
+    Tag { quote: u8, block: u8 }
+    Raw
+    Comment
+}
+
+/// Tokenize one line of Liquid constructs, carrying open tags, strings, and raw/comment blocks.
+pub fn tokenize_liquid_line(line: str, state: LiquidLineState) -> (Vec<Token>, LiquidLineState) {
+    let out: Vec<Token> = []
+    let i = 0u64
+    let current = state
+    while i < line.len() {
+        match current {
+            .Normal => {
+                let open_opt = ll_find_opener(line, i)
+                if open_opt is .None { break }
+                let open = open_opt ?? line.len()
+                let output = line.byte(open + 1u64) == 123u8
+                let close_opt = ll_find_close(line, open + 2u64, if output { 125u8 } else { 37u8 }, 125u8, 0u8).0
+                let limit = if close_opt is .Some(pos) { pos } else { line.len() }
+                let block = if output { 0u8 } else { ll_tag_block(line, open, limit) }
+                let scanned = ll_construct(line, open, output, 0u8, block, false, mut out)
+                i = scanned.0
+                current = scanned.1
+            }
+            .Output { quote } => {
+                let scanned = ll_construct(line, 0u64, true, quote, 0u8, true, mut out)
+                i = scanned.0
+                current = scanned.1
+            }
+            .Tag { quote, block } => {
+                let scanned = ll_construct(line, 0u64, false, quote, block, true, mut out)
+                i = scanned.0
+                current = scanned.1
+            }
+            .Raw => {
+                let open_opt = ll_find_opener_tag(line, i)
+                if open_opt is .None { break }
+                let open = open_opt ?? line.len()
+                let close_opt = ll_find_close(line, open + 2u64, 37u8, 125u8, 0u8).0
+                if close_opt is .None { break }
+                let close = close_opt ?? line.len()
+                if ll_tag_is(line, open, close, "endraw") {
+                    let scanned = ll_construct(line, open, false, 0u8, 0u8, false, mut out)
+                    i = scanned.0
+                    current = scanned.1
+                } else {
+                    i = close + 2u64
+                }
+            }
+            .Comment => {
+                let open_opt = ll_find_opener_tag(line, i)
+                if open_opt is .None {
+                    if i < line.len() { out.push(Token.new(i, line.len(), .Comment)) }
+                    break
+                }
+                let open = open_opt ?? line.len()
+                if open > i { out.push(Token.new(i, open, .Comment)) }
+                let close_opt = ll_find_close(line, open + 2u64, 37u8, 125u8, 0u8).0
+                if close_opt is .None {
+                    if open < line.len() { out.push(Token.new(open, line.len(), .Comment)) }
+                    break
+                }
+                let close = close_opt ?? line.len()
+                if ll_tag_is(line, open, close, "endcomment") {
+                    let scanned = ll_construct(line, open, false, 0u8, 0u8, false, mut out)
+                    i = scanned.0
+                    current = scanned.1
+                } else {
+                    out.push(Token.new(open, close + 2u64, .Comment))
+                    i = close + 2u64
+                }
+            }
+        }
+    }
+    (out, current)
+}
+
+priv fn ll_find_opener(line: str, from: u64) -> Option<u64> {
+    let i = from
+    while i + 1u64 < line.len() {
+        if line.byte(i) == 123u8 && (line.byte(i + 1u64) == 123u8 || line.byte(i + 1u64) == 37u8) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ll_find_opener_tag(line: str, from: u64) -> Option<u64> {
+    let i = from
+    while i + 1u64 < line.len() {
+        if line.byte(i) == 123u8 && line.byte(i + 1u64) == 37u8 { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ll_find_close(line: str, from: u64, close_a: u8, close_b: u8, quote_in: u8) -> (Option<u64>, u8) {
+    let quote = quote_in
+    let i = from
+    while i < line.len() {
+        let b = line.byte(i)
+        if quote != 0u8 {
+            if b == 92u8 {
+                i += if i + 1u64 < line.len() { 2u64 } else { 1u64 }
+                continue
+            }
+            if b == quote { quote = 0u8 }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            quote = b
+            i += 1u64
+            continue
+        }
+        if b == close_a && i + 1u64 < line.len() && line.byte(i + 1u64) == close_b {
+            return (.Some(i), 0u8)
+        }
+        i += 1u64
+    }
+    (.None, quote)
+}
+
+priv fn ll_construct(line: str, start: u64, output: bool, quote_in: u8, block: u8, continued: bool, mut out: Vec<Token>) -> (u64, LiquidLineState) {
+    let from = if !continued {
+        let open_end = ll_opener_end(line, start)
+        out.push(Token.new(start, open_end, .Delimiter))
+        open_end
+    } else {
+        0u64
+    }
+    let close_a: u8 = if output { 125u8 } else { 37u8 }
+    let close_b: u8 = 125u8
+    let next_if_closed: LiquidLineState = if block == 1u8 {
+        .Raw
+    } else if block == 2u8 {
+        .Comment
+    } else {
+        .Normal
+    }
+    if quote_in != 0u8 {
+        let quote_end = ll_find_quote_end(line, from, quote_in)
+        if quote_end is .None {
+            if from < line.len() { out.push(Token.new(from, line.len(), .String)) }
+            return (line.len(), if output { .Output { quote: quote_in } } else { .Tag { quote: quote_in, block } })
+        }
+        let q = quote_end ?? line.len()
+        out.push(Token.new(from, q + 1u64, .String))
+        let close_opt = ll_find_close(line, q + 1u64, close_a, close_b, 0u8)
+        if close_opt.0 is .Some(pos) {
+            let close = pos
+            let close_start = if close > q + 1u64 && line.byte(close - 1u64) == 45u8 { close - 1u64 } else { close }
+            tokenize_liquid_inner(line, q + 1u64, close_start, mut out)
+            out.push(Token.new(close_start, close + 2u64, .Delimiter))
+            return (close + 2u64, next_if_closed)
+        }
+        tokenize_liquid_inner(line, q + 1u64, line.len(), mut out)
+        return (line.len(), if output { .Output { quote: 0u8 } } else { .Tag { quote: 0u8, block } })
+    }
+    let close_opt = ll_find_close(line, from, close_a, close_b, 0u8)
+    if close_opt.0 is .Some(pos) {
+        let close = pos
+        let close_start = if close > from && line.byte(close - 1u64) == 45u8 { close - 1u64 } else { close }
+        tokenize_liquid_inner(line, from, close_start, mut out)
+        out.push(Token.new(close_start, close + 2u64, .Delimiter))
+        return (close + 2u64, next_if_closed)
+    }
+    tokenize_liquid_inner(line, from, line.len(), mut out)
+    let quote = close_opt.1
+    (line.len(), if output { .Output { quote } } else { .Tag { quote, block } })
+}
+
+priv fn ll_opener_end(line: str, start: u64) -> u64 {
+    let end = start + 2u64
+    if end < line.len() && line.byte(end) == 45u8 { end + 1u64 } else { end }
+}
+
+priv fn ll_find_quote_end(line: str, from: u64, quote: u8) -> Option<u64> {
+    let i = from
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 92u8 {
+            i += if i + 1u64 < line.len() { 2u64 } else { 1u64 }
+            continue
+        }
+        if b == quote { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ll_tag_block(line: str, open: u64, limit: u64) -> u8 {
+    if ll_tag_is(line, open, limit, "raw") { return 1u8 }
+    if ll_tag_is(line, open, limit, "comment") { return 2u8 }
+    0u8
+}
+
+priv fn ll_tag_is(line: str, open: u64, limit: u64, name: str) -> bool {
+    let i = open + 2u64
+    if i < limit && line.byte(i) == 45u8 { i += 1u64 }
+    while i < limit && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
+    let start = i
+    while i < limit && ll_name_byte(line.byte(i)) { i += 1u64 }
+    if i - start != name.len() { return false }
+    for j in 0..name.len() {
+        if line.byte(start + j) != name.byte(j) { return false }
+    }
+    if i >= limit { return true }
+    let next = line.byte(i)
+    next == 32u8 || next == 9u8 || next == 45u8
+}
+
+priv fn ll_name_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+/// Scan one Liquid construct or continuation at line offset start for composite lexers.
+/// Appends relative tokens to out and returns the offset where normal scanning resumes
+/// plus the updated Liquid state.
+pub fn scan_liquid_line_at(line: str, start: u64, state: LiquidLineState, mut out: Vec<Token>) -> (u64, LiquidLineState) {
+    match state {
+        .Normal => {
+            if start + 1u64 >= line.len() || line.byte(start) != 123u8 { return (start, .Normal) }
+            let output = line.byte(start + 1u64) == 123u8
+            if !output && line.byte(start + 1u64) != 37u8 { return (start, .Normal) }
+            let close_opt = ll_find_close(line, start + 2u64, if output { 125u8 } else { 37u8 }, 125u8, 0u8).0
+            let limit = if close_opt is .Some(pos) { pos } else { line.len() }
+            let block = if output { 0u8 } else { ll_tag_block(line, start, limit) }
+            ll_construct(line, start, output, 0u8, block, false, mut out)
+        }
+        .Output { quote } => ll_construct(line, 0u64, true, quote, 0u8, true, mut out),
+        .Tag { quote, block } => ll_construct(line, 0u64, false, quote, block, true, mut out),
+        .Raw => {
+            let i = start
+            while i < line.len() {
+                let open_opt = ll_find_opener_tag(line, i)
+                if open_opt is .None { return (line.len(), .Raw) }
+                let open = open_opt ?? line.len()
+                let close_opt = ll_find_close(line, open + 2u64, 37u8, 125u8, 0u8).0
+                if close_opt is .None { return (line.len(), .Raw) }
+                let close = close_opt ?? line.len()
+                if ll_tag_is(line, open, close, "endraw") {
+                    return ll_construct(line, open, false, 0u8, 0u8, false, mut out)
+                }
+                i = close + 2u64
+            }
+            (line.len(), .Raw)
+        }
+        .Comment => {
+            let i = start
+            while i < line.len() {
+                let open_opt = ll_find_opener_tag(line, i)
+                if open_opt is .None {
+                    if i < line.len() { out.push(Token.new(i, line.len(), .Comment)) }
+                    return (line.len(), .Comment)
+                }
+                let open = open_opt ?? line.len()
+                if open > i { out.push(Token.new(i, open, .Comment)) }
+                let close_opt = ll_find_close(line, open + 2u64, 37u8, 125u8, 0u8).0
+                if close_opt is .None {
+                    if open < line.len() { out.push(Token.new(open, line.len(), .Comment)) }
+                    return (line.len(), .Comment)
+                }
+                let close = close_opt ?? line.len()
+                if ll_tag_is(line, open, close, "endcomment") {
+                    return ll_construct(line, open, false, 0u8, 0u8, false, mut out)
+                }
+                out.push(Token.new(open, close + 2u64, .Comment))
+                i = close + 2u64
+            }
+            (line.len(), .Comment)
+        }
+    }
+}

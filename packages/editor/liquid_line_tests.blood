@@ -1,0 +1,44 @@
+namespace sitecrafter.editor
+
+priv fn ll_styles(tokens: Vec<Token>) -> Vec<TokenStyle> {
+    let out: Vec<TokenStyle> = []
+    for i in 0..tokens.len() { out.push(tokens[i].style) }
+    out
+}
+
+test "liquid line lexer tokenizes one line and carries multi-line tag state" {
+    let first = tokenize_liquid_line("{% if x", .Normal)
+    assert ll_styles(first.0) == [.Delimiter, .Keyword, .Variable]
+    assert first.1 is .Tag { .. }
+
+    let second = tokenize_liquid_line("and y %}", first.1)
+    assert ll_styles(second.0) == [.Operator, .Variable, .Delimiter]
+    assert second.1 is .Normal
+}
+
+test "liquid line lexer carries quoted strings across lines" {
+    let first = tokenize_liquid_line("{{ \"abc", .Normal)
+    assert ll_styles(first.0) == [.Delimiter, .String]
+    assert first.1 is .Output { .. }
+    let second = tokenize_liquid_line("def\" | upcase }}", first.1)
+    assert ll_styles(second.0) == [.String, .Operator, .Filter, .Delimiter]
+    assert second.1 is .Normal
+}
+
+test "liquid line lexer handles raw and comment blocks across lines" {
+    let raw_first = tokenize_liquid_line("{% raw %}{{ x }}", .Normal)
+    assert raw_first.1 is .Raw
+    let raw_second = tokenize_liquid_line("{% endraw %} {{ y }}", raw_first.1)
+    assert raw_second.1 is .Normal
+    let normal = false
+    for i in 0..raw_second.0.len() {
+        if raw_second.0[i].style == .Variable && slice_text("{% endraw %} {{ y }}", raw_second.0[i].span) == .Some("y") { normal = true }
+    }
+    assert normal
+
+    let comment_first = tokenize_liquid_line("{% comment %}hidden", .Normal)
+    assert comment_first.1 is .Comment
+    let comment_second = tokenize_liquid_line("more {% endcomment %} {{ z }}", comment_first.1)
+    assert comment_second.1 is .Normal
+    assert ll_styles(comment_second.0).contains(.Variable)
+}

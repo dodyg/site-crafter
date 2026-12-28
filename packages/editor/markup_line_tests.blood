@@ -1,0 +1,69 @@
+namespace sitecrafter.editor
+
+priv fn ml_has(tokens: Vec<Token>, style: TokenStyle) -> bool {
+    for i in 0..tokens.len() { if tokens[i].style == style { return true } }
+    false
+}
+
+test "markup line lexer tokenizes html tags attributes and comments" {
+    let first = tokenize_markup_line("<p class=\"x\">Hi</p>", initial_markup_line_state(), false, false)
+    assert ml_has(first.0, .Tag)
+    assert ml_has(first.0, .Attribute)
+    assert ml_has(first.0, .Operator)
+    assert ml_has(first.0, .String)
+    assert first.1.mode is .Text
+
+    let comment = tokenize_markup_line("<p>a<!-- note", initial_markup_line_state(), false, false)
+    assert comment.1.mode is .Comment
+    assert comment.0[comment.0.len() - 1u64].style == .Comment
+    let comment_end = tokenize_markup_line("continued --> b", comment.1, false, false)
+    assert comment_end.1.mode is .Text
+    assert comment_end.0[0u64].style == .Comment
+    assert ml_has(comment_end.0, .Tag) == false
+}
+
+test "markup line lexer carries tag attributes across lines" {
+    let first = tokenize_markup_line("<div class=\"a", initial_markup_line_state(), false, false)
+    assert first.1.mode is .Tag { .. }
+    let second = tokenize_markup_line("b\">", first.1, false, false)
+    assert second.1.mode is .Text
+    assert second.0[0u64].style == .String
+    assert second.0[second.0.len() - 1u64] == Token.new(2u64, 3u64, .Delimiter)
+}
+
+test "markup line lexer delegates style and script blocks across lines" {
+    let style = tokenize_markup_line("<style>a { color: red;", initial_markup_line_state(), false, false)
+    assert style.1.mode is .Style { .. }
+    assert ml_has(style.0, .Property)
+    assert ml_has(style.0, .Value)
+    let style_end = tokenize_markup_line("} </style>", style.1, false, false)
+    assert style_end.1.mode is .Text
+    assert ml_has(style_end.0, .Tag)
+
+    let script = tokenize_markup_line("<script>const x = 1;", initial_markup_line_state(), false, false)
+    assert script.1.mode is .Script { .. }
+    assert ml_has(script.0, .Keyword)
+    assert ml_has(script.0, .Number)
+    let script_end = tokenize_markup_line("/* note */ x = 2;</script>", script.1, false, false)
+    assert script_end.1.mode is .Text
+    assert ml_has(script_end.0, .Comment)
+    assert ml_has(script_end.0, .Number)
+    assert ml_has(script_end.0, .Tag)
+}
+
+test "markup line lexer overlays multiline liquid and handles xml cdata" {
+    let first = tokenize_markup_line("<p>{{ title", initial_markup_line_state(), false, true)
+    assert first.1.liquid is .Output { .. }
+    let second = tokenize_markup_line("}}</p>", first.1, false, true)
+    assert second.1.liquid is .Normal
+    assert ml_has(first.0, .Variable)
+    assert ml_has(second.0, .Delimiter)
+    assert ml_has(second.0, .Tag)
+
+    let xml = tokenize_markup_line("<x><![CDATA[a < b", initial_markup_line_state(), true, false)
+    assert xml.1.mode is .Cdata
+    let xml_end = tokenize_markup_line("]]></x>", xml.1, true, false)
+    assert xml_end.1.mode is .Text
+    assert ml_has(xml_end.0, .String)
+    assert ml_has(xml_end.0, .Tag)
+}

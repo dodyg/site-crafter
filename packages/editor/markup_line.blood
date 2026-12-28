@@ -1,0 +1,459 @@
+namespace sitecrafter.editor
+
+/// Raw-text HTML tag opened by the current tag.
+@derive(Copy, Eq, Show)
+pub enum RawTag {
+    None
+    Style
+    Script
+}
+
+/// Cross-line markup highlighting mode.
+@derive(Copy, Eq)
+pub enum MarkupMode {
+    Text
+    Comment
+    Cdata
+    Declaration
+    Tag { closing: bool, raw_tag: RawTag, quote: u8, expect_value: bool }
+    Style { css: CssLineState }
+    Script { js: syntax.Lexer }
+}
+
+/// Cross-line HTML/XML highlighting state.
+@derive(Copy, Eq)
+pub struct MarkupLineState {
+    pub mode: MarkupMode
+    pub liquid: LiquidLineState
+}
+
+pub fn initial_markup_line_state() -> MarkupLineState {
+    MarkupLineState { mode: .Text, liquid: .Normal }
+}
+
+/// Tokenize one HTML/XML line and return line-relative tokens plus next-line state.
+/// State is intentionally Copy so per-line snapshots stay cheap and explicit.
+priv fn tokenize_markup_line(line: str, state: MarkupLineState, xml: bool, liquid_overlay: bool) -> (Vec<Token>, MarkupLineState) {
+    let out: Vec<Token> = []
+    let mode = state.mode
+    let liquid = state.liquid
+    let pos = 0u64
+    while pos < line.len() {
+        match mode {
+            .Text => {
+                if liquid_overlay && (!(liquid is .Normal) || (pos + 1u64 < line.len() && is_liquid_open_at(line, pos))) {
+                    let before = pos
+                    let scanned = scan_liquid_line_at(line, pos, liquid, mut out)
+                    pos = scanned.0
+                    liquid = scanned.1
+                    if !(liquid is .Normal) && pos >= line.len() { break }
+                    if pos <= before { pos = before + 1u64 }
+                    continue
+                }
+                if line.byte(pos) != 60u8 {
+                    pos += 1u64
+                    continue
+                }
+                if ml_starts(line, pos, "<!--") {
+                    let close = ml_find(line, pos + 4u64, line.len(), "-->")
+                    if close is .Some(c) {
+                        out.push(Token.new(pos, c + 3u64, .Comment))
+                        pos = c + 3u64
+                        continue
+                    }
+                    out.push(Token.new(pos, line.len(), .Comment))
+                    pos = line.len()
+                    mode = .Comment
+                    break
+                }
+                if xml && ml_starts(line, pos, "<![CDATA[") {
+                    let close = ml_find(line, pos + 9u64, line.len(), "]]>")
+                    if close is .Some(c) {
+                        out.push(Token.new(pos, c + 3u64, .String))
+                        pos = c + 3u64
+                        continue
+                    }
+                    out.push(Token.new(pos, line.len(), .String))
+                    pos = line.len()
+                    mode = .Cdata
+                    break
+                }
+                if ml_starts(line, pos, "<!") || ml_starts(line, pos, "<?") {
+                    let pi = ml_starts(line, pos, "<?")
+                    let close = if pi {
+                        ml_find(line, pos + 2u64, line.len(), "?>")
+                    } else {
+                        ml_find_byte(line, pos + 2u64, line.len(), 62u8)
+                    }
+                    if close is .Some(c) {
+                        let end = if pi { c + 2u64 } else { c + 1u64 }
+                        out.push(Token.new(pos, end, .Keyword))
+                        pos = end
+                        continue
+                    }
+                    out.push(Token.new(pos, line.len(), .Keyword))
+                    pos = line.len()
+                    mode = .Declaration
+                    break
+                }
+                if pos + 1u64 < line.len() {
+                    let closing = line.byte(pos + 1u64) == 47u8
+                    let name_pos = if closing { pos + 2u64 } else { pos + 1u64 }
+                    if name_pos < line.len() && ml_is_name_start(line.byte(name_pos)) {
+                        let start = pos
+                        let i = name_pos
+                        while i < line.len() && ml_is_name_byte(line.byte(i)) { i += 1u64 }
+                        let name_end = i
+                        out.push(Token.new(start, name_pos, .Delimiter))
+                        out.push(Token.new(name_pos, name_end, .Tag))
+                        let raw_tag: RawTag = if !xml && !closing { ml_raw_tag(line, name_pos, name_end) } else { RawTag.None }
+                        let rest = ml_tag_rest(line, name_end, 0u8, false, liquid_overlay, liquid, mut out)
+                        liquid = rest.liquid
+                        if rest.closed {
+                            pos = rest.end
+                            if !closing && !rest.self_closing {
+                                match raw_tag {
+                                    .Style => {
+                                        mode = .Style { css: initial_css_line_state() }
+                                        liquid = .Normal
+                                        continue
+                                    },
+                                    .Script => {
+                                        mode = .Script { js: syntax.start("js") }
+                                        liquid = .Normal
+                                        continue
+                                    },
+                                    .None => (),
+                                }
+                            }
+                            continue
+                        }
+                        pos = line.len()
+                        mode = .Tag { closing, raw_tag, quote: rest.quote, expect_value: rest.expect_value }
+                        break
+                    }
+                }
+                pos += 1u64
+            }
+            .Comment => {
+                let close = ml_find(line, pos, line.len(), "-->")
+                if close is .Some(c) {
+                    out.push(Token.new(pos, c + 3u64, .Comment))
+                    pos = c + 3u64
+                    mode = .Text
+                    continue
+                }
+                out.push(Token.new(pos, line.len(), .Comment))
+                pos = line.len()
+                break
+            }
+            .Cdata => {
+                let close = ml_find(line, pos, line.len(), "]]>")
+                if close is .Some(c) {
+                    out.push(Token.new(pos, c + 3u64, .String))
+                    pos = c + 3u64
+                    mode = .Text
+                    continue
+                }
+                out.push(Token.new(pos, line.len(), .String))
+                pos = line.len()
+                break
+            }
+            .Declaration => {
+                let close = ml_find_byte(line, pos, line.len(), 62u8)
+                if close is .Some(c) {
+                    out.push(Token.new(pos, c + 1u64, .Keyword))
+                    pos = c + 1u64
+                    mode = .Text
+                    continue
+                }
+                out.push(Token.new(pos, line.len(), .Keyword))
+                pos = line.len()
+                break
+            }
+            .Tag { closing, raw_tag, quote, expect_value } => {
+                let rest = ml_tag_rest(line, pos, quote, expect_value, liquid_overlay, liquid, mut out)
+                liquid = rest.liquid
+                if rest.closed {
+                    pos = rest.end
+                    mode = .Text
+                    if !closing && !rest.self_closing {
+                        match raw_tag {
+                            .Style => {
+                                mode = .Style { css: initial_css_line_state() }
+                                liquid = .Normal
+                            },
+                            .Script => {
+                                mode = .Script { js: syntax.start("js") }
+                                liquid = .Normal
+                            },
+                            .None => (),
+                        }
+                    }
+                    continue
+                }
+                pos = line.len()
+                mode = .Tag { closing, raw_tag, quote: rest.quote, expect_value: rest.expect_value }
+                break
+            }
+            .Style { css } => {
+                let close_opt = ml_find_ci(line, pos, line.len(), "</style")
+                let stop = if close_opt is .Some(c) { c } else { line.len() }
+                let next_css = tokenize_css_segment(line, pos, stop, css, liquid_overlay, mut out)
+                if close_opt is .Some(c) {
+                    pos = c
+                    mode = .Text
+                    liquid = .Normal
+                    continue
+                }
+                mode = .Style { css: next_css }
+                pos = line.len()
+                break
+            }
+            .Script { js } => {
+                let js_state = js
+                if liquid_overlay && (!(liquid is .Normal) || (pos + 1u64 < line.len() && is_liquid_open_at(line, pos))) {
+                    let before = pos
+                    let scanned = scan_liquid_line_at(line, pos, liquid, mut out)
+                    pos = scanned.0
+                    liquid = scanned.1
+                    mode = .Script { js: js_state }
+                    if !(liquid is .Normal) && pos >= line.len() { break }
+                    if pos <= before { pos = before + 1u64 }
+                    continue
+                }
+                let close_opt = ml_find_ci(line, pos, line.len(), "</script")
+                let limit = if close_opt is .Some(c) { c } else { line.len() }
+                let liquid_open: Option<u64> = if liquid_overlay { ml_find_liquid_open(line, pos, limit) } else { .None }
+                let segment_end = if liquid_open is .Some(o) { o } else { limit }
+                if segment_end > pos {
+                    let segment = line[pos..segment_end]
+                    let spans: Vec<syntax.Span> = []
+                    syntax.lex_line(mut js_state, segment, mut spans)
+                    for i in 0..spans.len() {
+                        let span = spans[i]
+                        let style = syntax_tone_style(span.tone)
+                        if style is .Some(found) && span.end > span.start {
+                            out.push(Token.new(pos + span.start, pos + span.end, found))
+                        }
+                    }
+                }
+                if liquid_open is .Some(o) {
+                    pos = o
+                    mode = .Script { js: js_state }
+                    continue
+                }
+                if close_opt is .Some(c) {
+                    pos = c
+                    mode = .Text
+                    liquid = .Normal
+                    continue
+                }
+                mode = .Script { js: js_state }
+                pos = line.len()
+                break
+            }
+        }
+    }
+    (out, MarkupLineState { mode, liquid })
+}
+
+@derive(Copy)
+priv struct MltTagRest {
+    end: u64
+    closed: bool
+    self_closing: bool
+    quote: u8
+    expect_value: bool
+    liquid: LiquidLineState
+}
+
+priv fn ml_tag_rest(
+    line: str,
+    start: u64,
+    quote_in: u8,
+    expect_in: bool,
+    liquid_overlay: bool,
+    liquid_in: LiquidLineState,
+    mut out: Vec<Token>,
+) -> MltTagRest {
+    let i = start
+    let quote = quote_in
+    let expect = expect_in
+    let liquid = liquid_in
+    while i < line.len() {
+        if liquid_overlay && (!(liquid is .Normal) || (i + 1u64 < line.len() && is_liquid_open_at(line, i))) {
+            let before = i
+            let scanned = scan_liquid_line_at(line, i, liquid, mut out)
+            i = scanned.0
+            liquid = scanned.1
+            if !(liquid is .Normal) && i >= line.len() {
+                return MltTagRest { end: i, closed: false, self_closing: false, quote, expect_value: expect, liquid }
+            }
+            if i <= before { i = before + 1u64 }
+            continue
+        }
+        if quote != 0u8 {
+            let close = ml_find_quote(line, i, line.len(), quote)
+            if close is .Some(c) {
+                out.push(Token.new(i, c + 1u64, .String))
+                quote = 0u8
+                i = c + 1u64
+                continue
+            }
+            out.push(Token.new(i, line.len(), .String))
+            return MltTagRest { end: line.len(), closed: false, self_closing: false, quote, expect_value: expect, liquid }
+        }
+        let b = line.byte(i)
+        if ml_space(b) { i += 1u64; continue }
+        if b == 62u8 {
+            out.push(Token.new(i, i + 1u64, .Delimiter))
+            return MltTagRest { end: i + 1u64, closed: true, self_closing: false, quote: 0u8, expect_value: false, liquid }
+        }
+        if b == 47u8 && i + 1u64 < line.len() && line.byte(i + 1u64) == 62u8 {
+            out.push(Token.new(i, i + 2u64, .Delimiter))
+            return MltTagRest { end: i + 2u64, closed: true, self_closing: true, quote: 0u8, expect_value: false, liquid }
+        }
+        if expect {
+            if b == 34u8 || b == 39u8 {
+                let close = ml_find_quote(line, i + 1u64, line.len(), b)
+                if close is .Some(c) {
+                    out.push(Token.new(i, c + 1u64, .String))
+                    i = c + 1u64
+                    expect = false
+                    continue
+                }
+                out.push(Token.new(i, line.len(), .String))
+                return MltTagRest { end: line.len(), closed: false, self_closing: false, quote: b, expect_value: true, liquid }
+            }
+            let start_v = i
+            while i < line.len() {
+                let c = line.byte(i)
+                if ml_space(c) || c == 62u8 { break }
+                i += 1u64
+            }
+            if i > start_v {
+                out.push(Token.new(start_v, i, .String))
+                expect = false
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if b == 61u8 {
+            out.push(Token.new(i, i + 1u64, .Operator))
+            expect = true
+            i += 1u64
+            continue
+        }
+        let attr_start = i
+        while i < line.len() {
+            let c = line.byte(i)
+            if ml_space(c) || c == 61u8 || c == 62u8 || c == 47u8 { break }
+            i += 1u64
+        }
+        if i > attr_start {
+            out.push(Token.new(attr_start, i, .Attribute))
+        } else {
+            i += 1u64
+        }
+    }
+    MltTagRest { end: line.len(), closed: false, self_closing: false, quote, expect_value: expect, liquid }
+}
+
+
+priv fn ml_raw_tag(line: str, start: u64, end: u64) -> RawTag {
+    if ml_name_eq(line, start, end, "style") { return .Style }
+    if ml_name_eq(line, start, end, "script") { return .Script }
+    .None
+}
+
+priv fn ml_name_eq(line: str, start: u64, end: u64, name: str) -> bool {
+    if end - start != name.len() { return false }
+    for i in 0..name.len() {
+        if ml_lower(line.byte(start + i)) != name.byte(i) { return false }
+    }
+    true
+}
+
+priv fn ml_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ml_starts(line: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > line.len() { return false }
+    for i in 0..needle.len() {
+        if line.byte(at + i) != needle.byte(i) { return false }
+    }
+    true
+}
+
+priv fn ml_find(line: str, from: u64, limit: u64, needle: str) -> Option<u64> {
+    if needle.is_empty() || from > limit || needle.len() > limit { return .None }
+    let i = from
+    while i + needle.len() <= limit {
+        let ok = for j in 0..needle.len() {
+            if line.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ml_find_ci(line: str, from: u64, limit: u64, needle_lower: str) -> Option<u64> {
+    if needle_lower.is_empty() || from > limit || needle_lower.len() > limit { return .None }
+    let i = from
+    while i + needle_lower.len() <= limit {
+        let ok = for j in 0..needle_lower.len() {
+            if ml_lower(line.byte(i + j)) != needle_lower.byte(j) { break false }
+        } else { true }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ml_find_byte(line: str, from: u64, limit: u64, target: u8) -> Option<u64> {
+    let i = from
+    while i < limit {
+        if line.byte(i) == target { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ml_find_liquid_open(line: str, from: u64, limit: u64) -> Option<u64> {
+    let i = from
+    while i + 1u64 < limit {
+        if is_liquid_open_at(line, i) { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ml_find_quote(line: str, from: u64, limit: u64, quote: u8) -> Option<u64> {
+    let i = from
+    while i < limit {
+        let b = line.byte(i)
+        if b == 92u8 {
+            i += if i + 1u64 < limit { 2u64 } else { 1u64 }
+            continue
+        }
+        if b == quote { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ml_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn ml_is_name_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn ml_is_name_byte(b: u8) -> bool {
+    ml_is_name_start(b) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 58u8 || b == 46u8
+}

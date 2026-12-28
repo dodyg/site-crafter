@@ -1,0 +1,51 @@
+namespace sitecrafter.editor
+
+priv fn cl_has(tokens: Vec<Token>, style: TokenStyle) -> bool {
+    for i in 0..tokens.len() { if tokens[i].style == style { return true } }
+    false
+}
+
+test "css line lexer tokenizes declarations and reports state" {
+    let first = tokenize_css_line("a { color: red;", initial_css_line_state(), false)
+    assert cl_has(first.0, .Selector)
+    assert cl_has(first.0, .Property)
+    assert cl_has(first.0, .Value)
+    assert first.1.depth == 1u64
+    assert !first.1.in_value
+}
+
+test "css line lexer carries block comments across lines" {
+    let first = tokenize_css_line("a { /* comment", initial_css_line_state(), false)
+    assert first.1.in_comment
+    assert first.0[first.0.len() - 1u64].style == .Comment
+
+    let second = tokenize_css_line("continued */ color: red; }", first.1, false)
+    assert !second.1.in_comment
+    assert second.0[0u64] == Token.new(0u64, 12u64, .Comment)
+    assert cl_has(second.0, .Property)
+    assert cl_has(second.0, .Value)
+    assert second.1.depth == 0u64
+}
+
+test "css line lexer carries declaration value context across lines" {
+    let line1 = tokenize_css_line("a {", initial_css_line_state(), false)
+    let line2 = tokenize_css_line("  color:", line1.1, false)
+    assert line2.1.in_value
+    assert cl_has(line2.0, .Property)
+    let line3 = tokenize_css_line("  red;", line2.1, false)
+    assert !line3.1.in_value
+    assert cl_has(line3.0, .Value)
+    let line4 = tokenize_css_line("}", line3.1, false)
+    assert line4.1.depth == 0u64
+}
+
+test "css line lexer overlays multi-line liquid state" {
+    let first = tokenize_css_line("a { color: {{ theme", initial_css_line_state(), true)
+    assert cl_has(first.0, .Variable)
+    assert first.1.liquid is .Output { .. }
+    let second = tokenize_css_line(".color }}; }", first.1, true)
+    assert second.1.liquid is .Normal
+    assert cl_has(second.0, .Variable)
+    assert cl_has(second.0, .Delimiter)
+    assert second.1.depth == 0u64
+}

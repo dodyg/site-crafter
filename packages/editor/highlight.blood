@@ -1,0 +1,176 @@
+namespace sitecrafter.editor
+
+/// Unified cross-line highlighter state carried between lines.
+@derive(Copy, Eq)
+pub enum LexState {
+    Plain
+    Liquid(LiquidLineState)
+    Css(CssLineState)
+    Markup(MarkupLineState)
+    Syntax { lexer: syntax.Lexer, liquid: LiquidLineState }
+}
+
+/// Initial line state for a language and overlay setting.
+pub fn initial_lex_state(lang: Language, liquid_overlay: bool) -> LexState {
+    match lang {
+        .Markdown => if liquid_overlay { .Liquid(.Normal) } else { .Plain },
+        .Html => .Markup(initial_markup_line_state()),
+        .Xml => .Markup(initial_markup_line_state()),
+        .Css => .Css(initial_css_line_state()),
+        .JavaScript => .Syntax { lexer: syntax.start("js"), liquid: .Normal },
+        .Yaml => .Syntax { lexer: syntax.start("yaml"), liquid: .Normal },
+        .Toml => .Syntax { lexer: syntax.start("toml"), liquid: .Normal },
+        .Json => .Syntax { lexer: syntax.start("json"), liquid: .Normal },
+        _ => .Plain,
+    }
+}
+
+/// Line-oriented highlighter contract: tokenize one line and return the next-line state.
+/// Token spans are relative to the supplied line.
+pub fn tokenize_line(spec: LanguageSpec, line: str, state: LexState) -> (Vec<Token>, LexState) {
+    match spec.language {
+        .Markdown => {
+            if !spec.liquid_overlay { return ([], state) }
+            let liquid_state = if state is .Liquid(current) { current } else { LiquidLineState.Normal }
+            let scanned = tokenize_liquid_line(line, liquid_state)
+            (scanned.0, .Liquid(scanned.1))
+        }
+        .Html => {
+            let markup = if state is .Markup(current) { current } else { initial_markup_line_state() }
+            let scanned = tokenize_markup_line(line, markup, false, spec.liquid_overlay)
+            (scanned.0, .Markup(scanned.1))
+        }
+        .Xml => {
+            let markup = if state is .Markup(current) { current } else { initial_markup_line_state() }
+            let scanned = tokenize_markup_line(line, markup, true, spec.liquid_overlay)
+            (scanned.0, .Markup(scanned.1))
+        }
+        .Css => {
+            let css = if state is .Css(current) { current } else { initial_css_line_state() }
+            let scanned = tokenize_css_line(line, css, spec.liquid_overlay)
+            (scanned.0, .Css(scanned.1))
+        }
+        .JavaScript => hl_syntax_line(line, state, "js", spec.liquid_overlay),
+        .Yaml => hl_syntax_line(line, state, "yaml", spec.liquid_overlay),
+        .Toml => hl_syntax_line(line, state, "toml", spec.liquid_overlay),
+        .Json => hl_syntax_line(line, state, "json", spec.liquid_overlay),
+        _ => ([], state),
+    }
+}
+
+priv fn hl_syntax_line(line: str, state: LexState, language_name: str, liquid_overlay: bool) -> (Vec<Token>, LexState) {
+    let lexer = if state is .Syntax { lexer: value, .. } { value } else { syntax.start(language_name) }
+    let liquid_state = if state is .Syntax { liquid: value, .. } { value } else { LiquidLineState.Normal }
+    let spans: Vec<syntax.Span> = []
+    syntax.lex_line(mut lexer, line, mut spans)
+    let base: Vec<Token> = []
+    for i in 0..spans.len() {
+        let span = spans[i]
+        let style = syntax_tone_style(span.tone)
+        if style is .Some(found) && span.end > span.start {
+            base.push(Token.new(span.start, span.end, found))
+        }
+    }
+    if liquid_overlay {
+        let overlay = tokenize_liquid_line(line, liquid_state)
+        (merge_token_layers(base, overlay.0), .Syntax { lexer, liquid: overlay.1 })
+    } else {
+        (base, .Syntax { lexer, liquid: liquid_state })
+    }
+}
+
+/// Incremental line-state cache keyed by document revision with lazy per-line state.
+pub struct HighlightCache {
+    priv spec: LanguageSpec
+    priv revision: u64
+    priv text: str
+    priv line_index: LineIndex
+    priv states: Vec<LexState>
+}
+
+pub fn HighlightCache.new(doc: TextDocument, path: str) -> HighlightCache {
+    let spec = language_spec_for_path(path)
+    let text = TextDocument.text(doc)
+    let line_index = LineIndex.new(text)
+    let states: Vec<LexState> = [initial_lex_state(spec.language, spec.liquid_overlay)]
+    HighlightCache { spec, revision: TextDocument.revision(doc), text, line_index, states }
+}
+
+pub fn HighlightCache.is_current(cache: HighlightCache, doc: TextDocument) -> bool {
+    cache.revision == TextDocument.revision(doc)
+}
+
+/// Number of lines whose state has been computed lazily.
+pub fn HighlightCache.cached_lines(cache: HighlightCache) -> u64 {
+    if cache.states.len() == 0u64 { 0u64 } else { cache.states.len() - 1u64 }
+}
+
+/// Tokenize one line on demand, computing only preceding line states as needed.
+pub fn HighlightCache.tokens_for_line(mut cache: HighlightCache, line: u64) -> Vec<Token> {
+    if line >= LineIndex.line_count(cache.line_index) { return [] }
+    let state = hl_ensure_line_state(mut cache, line)
+    let start = LineIndex.line_start(cache.line_index, line)
+    let end = hl_line_end(cache.text, start)
+    let line_text = cache.text[start..end]
+    let scanned = tokenize_line(cache.spec, line_text, state)
+    let tokens = scanned.0
+    if cache.states.len() == line + 1u64 { cache.states.push(scanned.1) }
+    let out: Vec<Token> = []
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        out.push(Token.new(start + token.span.start, start + token.span.end, token.style))
+    }
+    out
+}
+
+/// Tokenize all lines intersecting a visible byte range on demand.
+pub fn HighlightCache.tokens_in_range(mut cache: HighlightCache, start: u64, end: u64) -> Vec<Token> {
+    let limit = if end > cache.text.len() { cache.text.len() } else { end }
+    if start >= limit || start >= cache.text.len() { return [] }
+    let first_line = LineIndex.line_of(cache.line_index, start)
+    let last_offset = limit - 1u64
+    let last_line = LineIndex.line_of(cache.line_index, last_offset)
+    let out: Vec<Token> = []
+    let line = first_line
+    while line <= last_line {
+        let state = hl_ensure_line_state(mut cache, line)
+        let line_start = LineIndex.line_start(cache.line_index, line)
+        let line_end = hl_line_end(cache.text, line_start)
+        let line_text = cache.text[line_start..line_end]
+        let scanned = tokenize_line(cache.spec, line_text, state)
+        let tokens = scanned.0
+        if cache.states.len() == line + 1u64 { cache.states.push(scanned.1) }
+        for i in 0..tokens.len() {
+            let token = tokens[i]
+            let absolute = Token.new(line_start + token.span.start, line_start + token.span.end, token.style)
+            if absolute.span.start < limit && absolute.span.end > start {
+                out.push(absolute)
+            }
+        }
+        line += 1u64
+    }
+    out
+}
+
+priv fn hl_ensure_line_state(mut cache: HighlightCache, line: u64) -> LexState {
+    while cache.states.len() <= line {
+        let index = cache.states.len() - 1u64
+        let start = LineIndex.line_start(cache.line_index, index)
+        let end = hl_line_end(cache.text, start)
+        let line_text = cache.text[start..end]
+        let previous = cache.states[index]
+        let scanned = tokenize_line(cache.spec, line_text, previous)
+        cache.states.push(scanned.1)
+    }
+    cache.states[line]
+}
+
+priv fn hl_line_end(text: str, line_start: u64) -> u64 {
+    let i = line_start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return i }
+        i += 1u64
+    }
+    i
+}
