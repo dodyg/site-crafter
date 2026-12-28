@@ -8,10 +8,17 @@ namespace sitecrafter.desktop
 pub enum ShellProductionDialog {
     None
     Production
+    Export
 }
 
-@derive(Copy, Eq, Show)
 pub enum ShellProductionMsg {
+    Export
+    Back
+    Destination(str)
+    Policy(sitecrafter.app.ExportHostExistingPolicy)
+    Review
+    CopyFiles
+    SaveZip
     Open
     Close
     Build
@@ -21,6 +28,7 @@ pub enum ShellProductionMsg {
 
 @derive(Eq)
 pub struct ShellProductionState {
+    pub export_note: str = ""
     pub dialog: ShellProductionDialog = .None
     pub output_root: str = ""
     pub staging_root: str = ""
@@ -126,16 +134,10 @@ priv fn shell_production_inputs(s: ShellState) -> Vec<str> needs { std.sys.Fs } 
 }
 
 priv fn shell_production_config(s: ShellState, confirm_overwrite: bool) -> sitecrafter.app.ProductionHostConfig needs { std.sys.Fs } {
-    sitecrafter.app.ProductionHostConfig {
-        project_root: s.project_root.clone()
-        source_root: "."
-        output_root: s.output_root.clone()
-        staging_root: s.production_staging_root.clone()
-        inputs: shell_production_inputs(s)
-        tracked: Option.None
-        record_path: s.production_record_path.clone()
-        confirm_unmanaged_overwrite: confirm_overwrite
-    }
+    let config = s.export_flow.host_config.clone()
+    config.inputs = shell_production_inputs(s)
+    config.confirm_unmanaged_overwrite = confirm_overwrite
+    config
 }
 
 priv fn shell_production_options(s: ShellState) -> sitecrafter.app.PreviewOptions {
@@ -155,17 +157,18 @@ priv fn shell_production_refresh_cleanup(mut s: ShellState) needs { std.sys.Fs }
 }
 
 pub fn shell_production_open(mut s: ShellState) needs { std.sys.Fs } {
+    s.export_flow = sitecrafter.app.ProductionExportFlowState.new(shell_production_config(s, false))
     s.authoring.dialog = .None
     s.production.dialog = .Production
-    s.production.output_root = s.output_root.clone()
-    s.production.staging_root = s.production_staging_root.clone()
-    s.production.record_path = s.production_record_path.clone()
+    s.production.output_root = s.export_flow.host_config.output_root.clone()
+    s.production.staging_root = s.export_flow.host_config.staging_root.clone()
+    s.production.record_path = s.export_flow.host_config.record_path.clone()
     s.production.staged = Vec<str>.new()
     s.production.published = Vec<str>.new()
     s.production.overwrite_conflicts = Vec<str>.new()
     s.production.needs_overwrite_confirm = false
     s.production.cleanup_removed = Vec<str>.new()
-    s.production.diagnostics = sitecrafter.app.production_host_validate_config(shell_production_config(s, false))
+    s.production.diagnostics = sitecrafter.app.production_host_validate_config(s.export_flow.host_config)
     s.production.status = if s.production.diagnostics.len() > 0u64 { "Blocked" } else { "Ready" }
     s.production.summary = if s.production.diagnostics.len() > 0u64 {
         "Fix the target or workflow overlap diagnostics before building."
@@ -211,6 +214,8 @@ pub fn shell_production_apply_result(mut state: ShellProductionState, result: si
 priv fn shell_production_apply_and_refresh(mut s: ShellState, result: sitecrafter.app.ProductionHostResult) needs { std.sys.Fs } {
     let ok = result.ok
     shell_production_apply_result(mut s.production, result)
+    sitecrafter.app.ProductionExportFlowState.apply_build_result(mut s.export_flow, result)
+    s.production.export_note = ""
     if ok {
         shell_production_refresh_cleanup(mut s)
         shell_ui_show_toast(mut s.ui, .Success, "Production published", s.production.summary.clone())
@@ -269,6 +274,21 @@ pub fn shell_production_handle(
     move message: ShellProductionMsg,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match move message {
+        ShellProductionMsg.Export => s.production.dialog = .Export,
+        ShellProductionMsg.Back => s.production.dialog = .Production,
+        ShellProductionMsg.Destination(path) => {
+            if sitecrafter.app.ProductionExportFlowState.set_destination(mut s.export_flow, path) {
+                s.production.export_note = ""
+            }
+        },
+        ShellProductionMsg.Policy(policy) => {
+            if sitecrafter.app.ProductionExportFlowState.set_policy(mut s.export_flow, policy) {
+                s.production.export_note = ""
+            }
+        },
+        ShellProductionMsg.Review => s.production.export_note = shell_export_review(mut s.export_flow),
+        ShellProductionMsg.CopyFiles => s.production.export_note = shell_export_copy(mut s.export_flow),
+        ShellProductionMsg.SaveZip => s.production.export_note = shell_export_zip(s.export_flow),
         ShellProductionMsg.Open => shell_production_open(mut s),
         ShellProductionMsg.Close => s.production.dialog = .None,
         ShellProductionMsg.Build => shell_production_build(mut s),
@@ -281,7 +301,7 @@ priv fn shell_production_paths_text(s: ShellProductionState) -> str {
     "Output: ${s.output_root} | Staging: ${s.staging_root}"
 }
 
-pub fn shell_production_draw(mut v: ui.View<Msg>, s: ShellProductionState) {
+pub fn shell_production_draw(mut v: ui.View<Msg>, s: ShellProductionState, flow: sitecrafter.app.ProductionExportFlowState) {
     if s.dialog is ShellProductionDialog.None { return }
     let theme = shell_ui_theme(true)
     let props = blood_ui.components.dialog.DialogProps {
@@ -292,6 +312,13 @@ pub fn shell_production_draw(mut v: ui.View<Msg>, s: ShellProductionState) {
         show_close_button: true
         dismiss_on_escape: true
         dismiss_on_outside: true
+    }
+    if s.dialog is .Export {
+        blood_ui.components.dialog.dialog(mut v, "shell_export_dialog", props, theme,
+            Msg.Production(ShellProductionMsg.Close), |mut v| {
+                shell_export_draw(mut v, flow, s.export_note)
+            })
+        return
     }
     blood_ui.components.dialog.dialog(
         mut v,
@@ -376,6 +403,10 @@ pub fn shell_production_draw(mut v: ui.View<Msg>, s: ShellProductionState) {
                         theme,
                         Msg.Production(ShellProductionMsg.RunCleanup),
                     )
+                }
+                if s.published.len() > 0u64 && !s.needs_overwrite_confirm {
+                    blood_ui.components.button.button(mut v, "production_export", "Export…",
+                        blood_ui.components.button.ButtonProps { size: .Sm }, theme, Msg.Production(ShellProductionMsg.Export))
                 }
                 if s.needs_overwrite_confirm {
                     blood_ui.components.button.button(

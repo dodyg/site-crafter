@@ -1,0 +1,55 @@
+namespace sitecrafter.desktop
+
+test "desktop export reviews collisions, publishes only current files and protects ZIP output" {
+    provide { std.sys.MemFs } {
+        let config = sitecrafter.app.ProductionHostConfig {
+            project_root: "C:/work/site"
+            source_root: "."
+            output_root: "C:/work/site/_site"
+            staging_root: "C:/work/staging"
+            record_path: "C:/state/build.record"
+        }
+        let flow = sitecrafter.app.ProductionExportFlowState.new(config)
+        assert shell_export_review(mut flow).contains("Publish")
+        assert shell_export_zip(flow).contains("first")
+        std.sys.Fs.make_dir_all(config.staging_root)?
+        std.sys.Fs.make_dir_all(config.output_root)?
+        assert sitecrafter.app.write_text_atomic("C:/work/staging/index.html", "new")
+        assert sitecrafter.app.write_text_atomic("C:/work/site/_site/private.txt", "private")
+        let build = sitecrafter.app.production_host_publish(config, ["index.html"])
+        assert build.ok
+        sitecrafter.app.ProductionExportFlowState.apply_build_result(mut flow, build)
+        sitecrafter.app.ProductionExportFlowState.set_destination(mut flow, "C:/work/staging/site")
+        assert shell_export_review(mut flow).contains("staging")
+        sitecrafter.app.ProductionExportFlowState.set_destination(mut flow, "C:/dist")
+        sitecrafter.app.ProductionExportFlowState.set_policy(mut flow, .Overwrite)
+        assert shell_export_review(mut flow).contains("1 file")
+        assert !std.sys.Fs.exists("C:/dist")?
+        std.sys.Fs.make_dir_all("C:/dist")?
+        assert sitecrafter.app.write_text_atomic("C:/dist/index.html", "old")
+        assert sitecrafter.app.write_text_atomic("C:/dist/keep.txt", "keep")
+        assert shell_export_copy(mut flow).contains("changed")
+        sitecrafter.app.ProductionExportFlowState.set_policy(mut flow, .Empty)
+        assert shell_export_review(mut flow).contains("blocked")
+        sitecrafter.app.ProductionExportFlowState.set_policy(mut flow, .Merge)
+        assert shell_export_review(mut flow).contains("blocked")
+        sitecrafter.app.ProductionExportFlowState.set_policy(mut flow, .Overwrite)
+        assert shell_export_copy(mut flow).contains("Review")
+        assert shell_export_review(mut flow).contains("overwritten")
+        assert sitecrafter.app.read_text_file("C:/dist/index.html") == .Some("old")
+        assert shell_export_copy(mut flow).contains("C:/dist")
+        assert sitecrafter.app.read_text_file("C:/dist/index.html") == .Some("new")
+        assert sitecrafter.app.read_text_file("C:/dist/keep.txt") == .Some("keep")
+        assert !std.sys.Fs.exists("C:/dist/private.txt")?
+        assert shell_export_zip(flow).contains("C:/dist.zip")
+        let bytes = std.sys.Fs.read("C:/dist.zip")?
+        let expected = sitecrafter.app.export_host_build_zip_default("C:/dist", ["index.html"])
+        match expected.archive {
+            Option.Some(archive) => assert std.bytes.eq(bytes.view_of(), archive.bytes.view_of()),
+            Option.None => assert false,
+        }
+        assert shell_export_zip(flow).contains("Cannot save")
+        sitecrafter.app.ProductionExportFlowState.set_destination(mut flow, "C:/other")
+        assert shell_export_zip(flow).contains("first")
+    }
+}

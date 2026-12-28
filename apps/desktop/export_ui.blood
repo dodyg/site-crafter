@@ -1,0 +1,125 @@
+namespace sitecrafter.desktop
+
+priv fn shell_export_review(mut flow: sitecrafter.app.ProductionExportFlowState) -> str needs { std.sys.Fs } {
+    match flow.build_result {
+        Option.Some(build) => {
+            if !build.ok { return "Publish a successful build first." }
+        },
+        Option.None => return "Publish a successful build first.",
+    }
+    let config = flow.host_config.clone()
+    let path = flow.export_config.destination_root.trim()
+    if !path.is_empty() && (sitecrafter.app.production_targets_overlap(path, config.staging_root, config.project_root)
+        || sitecrafter.app.production_targets_overlap(path, config.record_path, config.project_root)) {
+        flow.export_plan = .None
+        return "Choose a folder outside production staging and build records."
+    }
+    let plan = sitecrafter.app.ProductionExportFlowState.plan_export(mut flow)
+    if plan.requires_confirmation {
+        return "Export blocked by ${plan.collisions[0u64]}. Conflicts: ${plan.collisions.len()}. Choose Overwrite to review replacements."
+    }
+    if plan.ok && plan.collisions.len() > 0u64 {
+        let summary = sitecrafter.app.production_export_flow_export_plan_summary(plan)
+        return "${summary} First replacement: ${plan.collisions[0u64]}."
+    }
+    sitecrafter.app.production_export_flow_export_plan_summary(plan)
+}
+
+priv fn shell_export_copy(mut flow: sitecrafter.app.ProductionExportFlowState) -> str needs { std.sys.Fs } {
+    let reviewed = match flow.export_plan.clone() {
+        Option.Some(plan) => plan,
+        Option.None => return "Review the export first.",
+    }
+    if !reviewed.ok { return "Resolve the export conflicts first." }
+    let outcome = sitecrafter.app.export_host_export_reviewed(sitecrafter.app.production_export_flow_export_config(flow), reviewed)
+    flow.export_plan = .None
+    match outcome {
+        Option.None => "The export plan changed. Review it again before copying.",
+        Option.Some(result) => {
+            sitecrafter.app.ProductionExportFlowState.apply_export_result(mut flow, result)
+            if result.ok {
+                sitecrafter.app.ProductionExportFlowState.set_zip_path(mut flow, "${result.destination_root}.zip")
+                sitecrafter.app.ProductionExportFlowState.prepare_preview(mut flow)
+            }
+            sitecrafter.app.production_export_flow_export_result_summary(result)
+        },
+    }
+}
+
+// Build directly from the successful file list so the UI never retains archive bytes.
+priv fn shell_export_zip(flow: sitecrafter.app.ProductionExportFlowState) -> str needs { std.sys.Fs } {
+    let result = match flow.export_result {
+        Option.Some(found) => found.clone(),
+        Option.None => return "Export the folder first.",
+    }
+    if !result.ok { return "Export the folder first." }
+    let path = flow.zip_path.clone()
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+    if exists { return "Cannot save ${path}. Move the existing archive or choose another destination." }
+    let outcome = sitecrafter.app.export_host_build_zip_for_result(result, sitecrafter.app.export_zip_default_limits())
+    match outcome.archive {
+        Option.Some(archive) => {
+            let saved = sitecrafter.app.export_host_write_zip(path, archive.bytes.view_of())
+            if !saved.ok { return saved.diagnostics[0u64].message.clone() }
+            "Saved ${saved.path} (${sitecrafter.app.export_host_size_label(saved.size)}). Files included: ${outcome.file_count}."
+        },
+        Option.None => outcome.diagnostics[0u64].message.clone(),
+    }
+}
+
+priv fn shell_export_policy(mut v: ui.View<Msg>, label: str, policy: sitecrafter.app.ExportHostExistingPolicy, selected: sitecrafter.app.ExportHostExistingPolicy) {
+    let props = blood_ui.components.button.ButtonProps { size: .Sm, variant: if policy == selected { .Default } else { .Outline } }
+    blood_ui.components.button.button(mut v, label, label, props, shell_ui_theme(true), Msg.Production(ShellProductionMsg.Policy(policy)))
+}
+
+priv fn shell_export_draw(mut v: ui.View<Msg>, flow: sitecrafter.app.ProductionExportFlowState, note: str) {
+    let theme = shell_ui_theme(true)
+    let policy = flow.export_config.existing_policy
+    blood_ui.components.dialog.dialog_header(mut v, "header", "Export site",
+        "Copy the latest published files. You can save a ZIP beside the folder after export.", theme)
+    blood_ui.components.input.input_field(mut v, "destination", "Destination folder", "C:/Exports/site",
+        flow.export_config.destination_root, "", blood_ui.components.input.InputProps { size: .Sm }, theme,
+        |move value| -> Msg { Msg.Production(ShellProductionMsg.Destination(move value)) })
+    v.row("policies", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+        shell_export_policy(mut v, "Empty", .Empty, policy)
+        shell_export_policy(mut v, "Merge", .Merge, policy)
+        shell_export_policy(mut v, "Overwrite", .Overwrite, policy)
+    })
+    v.text_box("policy", sitecrafter.app.production_export_flow_policy_description(policy), .Fill, .Hug, ui.StyleId.none())
+    if !note.is_empty() { v.text_box("summary", note, .Fill, .Hug, ui.StyleId.none()) }
+    let reveal = sitecrafter.app.production_export_flow_reveal_exported_action(flow)
+    if reveal.available {
+        v.text_box("archive", "ZIP file  ${flow.zip_path}", .Fill, .Hug, ui.StyleId.none())
+        let preview = sitecrafter.app.production_export_flow_preview_action(flow)
+        v.row("site_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+            let disabled = blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline, disabled: true }
+            blood_ui.components.button.button(mut v, "reveal", reveal.label, disabled, theme, Msg.Production(ShellProductionMsg.Back))
+            blood_ui.components.button.button(mut v, "preview", preview.label, disabled, theme, Msg.Production(ShellProductionMsg.Back))
+        })
+    }
+    v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+        let outline = blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }
+        blood_ui.components.button.button(mut v, "back", "Back", outline, theme, Msg.Production(ShellProductionMsg.Back))
+        blood_ui.components.button.button(mut v, "review", "Review export", outline, theme, Msg.Production(ShellProductionMsg.Review))
+        match flow.export_plan {
+            Option.Some(plan) => {
+                if plan.ok {
+                    let replace = plan.collisions.len() > 0u64
+                    let label = if replace { "Overwrite ${plan.collisions.len()} and export" } else { "Export folder" }
+                    blood_ui.components.button.button(mut v, "copy", label,
+                        blood_ui.components.button.ButtonProps { size: .Sm, variant: if replace { .Destructive } else { .Default } },
+                        theme, Msg.Production(ShellProductionMsg.CopyFiles))
+                }
+            },
+            Option.None => (),
+        }
+        if reveal.available {
+            blood_ui.components.button.button(mut v, "zip", "Save ZIP", blood_ui.components.button.ButtonProps { size: .Sm },
+                theme, Msg.Production(ShellProductionMsg.SaveZip))
+        }
+    })
+}
