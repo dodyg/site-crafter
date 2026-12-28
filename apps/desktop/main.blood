@@ -2,10 +2,12 @@ namespace sitecrafter.desktop
 
 const TICK_MS: i64 = 50i64
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 enum Msg {
     Tick
     Quit
+    Save
+    Command(sitecrafter.editor.EditorCommand)
 }
 
 @derive(Copy, Eq, Show)
@@ -19,6 +21,15 @@ struct ShellState {
     generation: u64
     project_root: str
     bouze_program: str
+    session: sitecrafter.app.TabSession
+    active_id: u64
+    book: ui.SharedDocument
+    pane: ui.authority.Owner
+    path: str
+    outline: Vec<sitecrafter.editor.OutlineItem>
+    dirty: bool
+    editor_note: str
+    editor_generation: u64
 }
 
 priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
@@ -35,24 +46,43 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
         pad: ui.Insets.all(14.0)
     })
 
-    v.col("shell_root", ui.Box { h: .Fill, gap: 14.0, style: root }) { mut v =>
+    v.col("shell_root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
         v.row("shell_header", ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v =>
             v.text("shell_title", "Site Crafter", title)
             v.space()
+            if s.dirty {
+                v.button("shell_save", "Save *", Msg.Save)
+            } else {
+                v.text("shell_saved_state", "Saved", muted)
+            }
             v.button("shell_quit", "Quit", Msg.Quit)
         }
-        v.col("preview_card", ui.Box { h: .Hug, gap: 8.0, style: card }) { mut v =>
-            v.text("preview_heading", "Live preview", title)
-            v.text("preview_url", s.url, ui.StyleId.none())
-            v.text("preview_status", s.status, muted)
-            v.text("preview_generation", "Serving published generation ${s.generation}", muted)
+        v.col("preview_card", ui.Box { h: .Hug, gap: 4.0, style: card }) { mut v =>
+            v.row("preview_line", ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                v.text("preview_url", s.url, ui.StyleId.none())
+                v.text("preview_status", s.status, muted)
+            }
+            v.text("preview_generation", "Generation ${s.generation} | Project: ${s.project_root} | Bouze: ${s.bouze_program}", muted)
         }
-        v.col("project_card", ui.Box { h: .Hug, gap: 8.0, style: card }) { mut v =>
-            v.text("project_heading", "Project", title)
-            v.text("project_path", s.project_root, muted)
-            v.text("project_program", "Bouze executable: ${s.bouze_program}", muted)
-            v.text("project_hint", "The host loop polls watched source files, builds into an isolated generation, and serves the last successful output.", muted)
+        v.col("editor_host", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+            sitecrafter.editor.ui.draw_source_mapped(
+                s.book,
+                s.pane,
+                s.path,
+                s.outline,
+                |msg: sitecrafter.editor.ui.SourceMsg| -> Msg {
+                    match msg {
+                        .Command(command) => .Command(command),
+                    }
+                },
+                mut v,
+            )
+        }
+        v.row("editor_footer", ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+            v.text("editor_path", "Editing ${s.path}", muted)
+            v.text("editor_dirty", if s.dirty { "Modified" } else { "Saved" }, muted)
+            v.text("editor_note", s.editor_note, muted)
         }
     }
 }
@@ -72,6 +102,78 @@ priv fn shell_status_label(status: sitecrafter.app.PreviewStatus) -> str {
 priv fn shell_refresh_view(mut state: ShellState, runtime: sitecrafter.app.PreviewRuntime) {
     state.status = shell_status_label(sitecrafter.app.PreviewRuntime.status(runtime))
     state.generation = sitecrafter.app.PreviewRuntime.reload_generation(runtime)
+}
+
+priv fn shell_editor_selection(book: ui.SharedDocument, pane: ui.authority.Owner) -> sitecrafter.editor.Span {
+    let session_opt = book.session(pane)
+    match session_opt {
+        Option.Some(session) => {
+            let anchor = session.selection.anchor
+            let caret = session.selection.caret
+            let start = if anchor < caret { anchor } else { caret }
+            let end = if anchor < caret { caret } else { anchor }
+            sitecrafter.editor.Span.new(start, end)
+        },
+        Option.None => sitecrafter.editor.Span.new(0u64, 0u64),
+    }
+}
+
+priv fn shell_reload_editor(mut s: ShellState, next_generation: u64) -> bool {
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    let path_opt = sitecrafter.app.TabSession.tab_path(s.session, s.active_id)
+    let path = path_opt ?? s.path.clone()
+    let outline = sitecrafter.editor.outline_for(text, sitecrafter.editor.language_for_path(path))
+    let book_key = "editor_book_${next_generation}"
+    let book_opt = ui.SharedDocument.new(ui.key(book_key), text, ui.doc.HistoryLimit {}, 1u64)
+    let book = match book_opt {
+        Option.Some(book) => book,
+        Option.None => return false,
+    }
+    let pane_key = "editor_pane_${next_generation}"
+    let pane_opt = book.mount(ui.key(pane_key), 1u64)
+    let pane = match pane_opt {
+        Option.Some(pane) => pane,
+        Option.None => return false,
+    }
+    s.book = book
+    s.pane = pane
+    s.path = path
+    s.outline = outline
+    s.editor_generation = next_generation
+    s.dirty = sitecrafter.app.TabSession.tab_is_dirty(s.session, s.active_id) ?? false
+    true
+}
+
+priv fn shell_apply_command(mut s: ShellState, command: sitecrafter.editor.EditorCommand) {
+    let selection = shell_editor_selection(s.book, s.pane)
+    let outcome = sitecrafter.app.dispatch_command(mut s.session, s.active_id, selection, command, "")
+    match outcome {
+        .Applied { .. } | .Unchanged { .. } => {
+            let next_generation = s.editor_generation + 1u64
+            if shell_reload_editor(mut s, next_generation) {
+                s.editor_note = "Command applied to the session; Save writes the file and triggers preview."
+            } else {
+                s.editor_note = "Command applied, but the source view could not refresh."
+            }
+        },
+        .Rejected(_) => s.editor_note = "Command rejected by the editor model.",
+        .NotApplicable => s.editor_note = "Command is not applicable at the current selection.",
+        .Unsupported => s.editor_note = "Command is not supported for this file.",
+        .MissingTab => s.editor_note = "No active source tab.",
+    }
+}
+
+priv fn shell_save_active(mut s: ShellState) needs { std.sys.Fs } {
+    match sitecrafter.app.save_tab(mut s.session, s.active_id) {
+        .Saved { .. } => {
+            s.dirty = false
+            s.editor_note = "Saved; the preview watcher will rebuild."
+        },
+        .Missing => s.editor_note = "No active source tab to save.",
+        .Stale => s.editor_note = "The tab changed during save; try again.",
+        .IoFailed => s.editor_note = "Could not save the source file.",
+    }
 }
 
 @derive(Eq, Show)
@@ -252,7 +354,7 @@ priv fn shell_try_start_build(
 }
 
 priv fn shell_draw_title(_s: ShellState, mut sh: ui.app.Shell<Win, Msg>) {
-    sh.window(.Main, "Site Crafter", 980.0, 700.0)
+    sh.window(.Main, "Site Crafter", 960.0, 640.0)
     sh.every("preview-tick", std.time.millis(TICK_MS), .Tick)
 }
 
@@ -265,6 +367,32 @@ pub fn main() -> u8 {
         let output_root = std.sys.Env.var_non_empty("SITECRAFTER_OUTPUT") ?? "${project_root}/_site"
         let workflow_path = std.sys.Env.var_non_empty("SITECRAFTER_WORKFLOW") ?? "bouze.yml"
         let options = sitecrafter.app.PreviewOptions { include_drafts: true, parallelism: 0u64 }
+
+        let initial_file = std.sys.Env.var_non_empty("SITECRAFTER_FILE") ?? "${project_root}/_content/page.md"
+        let session = sitecrafter.app.TabSession.new()
+        let open_outcome = sitecrafter.app.open_file_tab(mut session, initial_file)
+        let active_id = match open_outcome {
+            .Opened { id } => id,
+            .Existing { id } => id,
+            .ReadFailed => match sitecrafter.app.TabSession.open(mut session, initial_file, "") {
+                .Opened { id } => id,
+                .Existing { id } => id,
+            },
+        }
+        let initial_text = sitecrafter.app.TabSession.tab_text(session, active_id) ?? ""
+        let file_path = sitecrafter.app.TabSession.tab_path(session, active_id) ?? initial_file
+        let outline = sitecrafter.editor.outline_for(initial_text, sitecrafter.editor.language_for_path(file_path))
+        let book_opt = ui.SharedDocument.new(ui.key("editor_book_0"), initial_text, ui.doc.HistoryLimit {}, 1u64)
+        let book = match book_opt {
+            Option.Some(book) => book,
+            Option.None => return 2u8,
+        }
+        let pane_opt = book.mount(ui.key("editor_pane_0"), 1u64)
+        let pane = match pane_opt {
+            Option.Some(pane) => pane,
+            Option.None => return 2u8,
+        }
+        let initial_dirty = sitecrafter.app.TabSession.tab_is_dirty(session, active_id) ?? false
 
         let runtime_opt = sitecrafter.app.PreviewRuntime.start(sitecrafter.app.PreviewRuntimeConfig {
             project_root: project_root.clone(),
@@ -287,6 +415,15 @@ pub fn main() -> u8 {
             generation: 0u64,
             project_root: project_root.clone(),
             bouze_program: bouze_program.clone(),
+            session,
+            active_id,
+            book,
+            pane,
+            path: file_path,
+            outline,
+            dirty: initial_dirty,
+            editor_note: "Source baseline loaded. Toolbar edits update the session; direct typing projection awaits SharedDocument text accessors.",
+            editor_generation: 0u64,
         }
         sitecrafter.app.PreviewRuntime.request_initial_build(mut runtime, std.perf.now_ns() / 1_000_000u64)
         let build_slot = BuildSlot {}
@@ -318,6 +455,8 @@ pub fn main() -> u8 {
                         shell_refresh_view(mut s, runtime)
                     }
                     .Quit => cmds.quit(),
+                    .Command(command) => shell_apply_command(mut s, command),
+                    .Save => shell_save_active(mut s),
                 }
             },
         ) {}

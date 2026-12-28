@@ -16,27 +16,47 @@ pub struct SourceState {
 
 /// Draw the language-aware toolbar, outline pane, and plain SharedDocument editor.
 pub fn draw_source(s: SourceState, mut v: ui.View<SourceMsg>) {
+    draw_source_mapped(s.book, s.pane, s.path, s.outline, |msg: SourceMsg| -> SourceMsg { msg }, mut v)
+}
+
+/// Draw the Source view into a host message type, mapping toolbar commands through wrap.
+pub fn draw_source_mapped<Msg>(
+    book: ui.SharedDocument,
+    pane: ui.authority.Owner,
+    path: str,
+    outline: Vec<sitecrafter.editor.OutlineItem>,
+    wrap: |SourceMsg| -> Msg from { wrap },
+    mut v: ui.View<Msg>,
+) {
     let t = ui.Theme.dark()
     let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(8.0) })
     let muted = v.style(ui.Style { color: .Some(t.muted) })
-    let commands = sitecrafter.editor.commands_for_path(s.path, false)
+    let commands = sitecrafter.editor.commands_for_path(path, false)
     v.col("source_root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
-        v.row("toolbar", ui.Box { h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-            for i in 0..commands.len() {
-                let command = commands[i]
-                v.button("toolbar_${i}", sitecrafter.editor.command_label(command), SourceMsg.Command(command))
+        v.col("toolbar", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+            let per_row = 6u64
+            let row_count = (commands.len() + per_row - 1u64) / per_row
+            for row in 0..row_count {
+                let start = row * per_row
+                let end = if start + per_row < commands.len() { start + per_row } else { commands.len() }
+                v.row("toolbar_row_${row}", ui.Box { h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                    for i in start..end {
+                        let command = commands[i]
+                        v.button("toolbar_${i}", sitecrafter.editor.command_label(command), wrap(SourceMsg.Command(command)))
+                    }
+                }
             }
         }
         v.row("source_body", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
             v.col("outline_panel", ui.Box { w: .Fixed { pt: 180.0 }, gap: 4.0 }) { mut v =>
                 v.text("outline_title", "Outline", muted)
-                for i in 0..s.outline.len() {
-                    let item = s.outline[i]
+                for i in 0..outline.len() {
+                    let item = outline[i]
                     v.text("outline_${i}", "Line ${item.line + 1u64}", muted)
                 }
             }
             v.col("editor_panel", ui.Box { h: .Fill, w: .Fill }) { mut v =>
-                v.editor_in("source_editor", s.path, .Fill, .Fill, ui.Font.body(), s.book, s.pane)
+                v.editor_in("source_editor", path, .Fill, .Fill, ui.Font.body(), book, pane)
             }
         }
     }
