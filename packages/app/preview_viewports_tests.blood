@@ -1,0 +1,215 @@
+namespace sitecrafter.app
+
+test "preview viewport presets are unique ordered and labeled deterministically" {
+    let presets = preview_viewport_presets()
+    assert presets.len() == PREVIEW_VIEWPORT_PRESET_COUNT
+    assert presets.len() == 4u64
+    assert presets[0u64] == .Mobile
+    assert presets[1u64] == .Tablet
+    assert presets[2u64] == .Desktop
+    assert presets[3u64] == .Wide
+    assert preview_viewport_presets() == [.Mobile, .Tablet, .Desktop, .Wide]
+
+    assert preview_viewport_default() == .Desktop
+
+    for i in 0..presets.len() {
+        let preset = presets[i]
+        let name = preview_viewport_name(preset)
+        let label = preview_viewport_label(preset)
+        let size = preview_viewport_size(preset)
+        assert !name.is_empty()
+        assert !label.is_empty()
+        assert size.width > 0u64
+        assert size.height > 0u64
+        assert preview_viewport_width(preset) == size.width
+        assert preview_viewport_height(preset) == size.height
+        assert preview_viewport_index(preset) == i
+        for j in 0..i {
+            let earlier = presets[j]
+            assert preview_viewport_name(earlier) != name
+            assert preview_viewport_label(earlier) != label
+            assert preview_viewport_index(earlier) != preview_viewport_index(preset)
+            assert preview_viewport_width(earlier) != size.width
+            assert preview_viewport_height(earlier) != size.height
+        }
+    }
+    for i in 1..presets.len() {
+        assert preview_viewport_width(presets[i - 1u64]) < preview_viewport_width(presets[i])
+    }
+
+    assert preview_viewport_name(.Mobile) == "mobile"
+    assert preview_viewport_name(.Tablet) == "tablet"
+    assert preview_viewport_name(.Desktop) == "desktop"
+    assert preview_viewport_name(.Wide) == "wide"
+    assert preview_viewport_label(.Mobile) == "Mobile"
+    assert preview_viewport_label(.Tablet) == "Tablet"
+    assert preview_viewport_label(.Desktop) == "Desktop"
+    assert preview_viewport_label(.Wide) == "Wide"
+    assert preview_viewport_size(.Mobile) == PreviewViewportSize.new(390u64, 844u64)
+    assert preview_viewport_size(.Tablet) == PreviewViewportSize.new(768u64, 1024u64)
+    assert preview_viewport_size(.Desktop) == PreviewViewportSize.new(1440u64, 900u64)
+    assert preview_viewport_size(.Wide) == PreviewViewportSize.new(1920u64, 1080u64)
+    assert preview_viewport_size_label(PreviewViewportSize.new(390u64, 844u64)) == "390 x 844"
+    assert preview_viewport_option_label(.Mobile) == "Mobile (390 x 844)"
+    assert preview_viewport_option_label(.Tablet) == "Tablet (768 x 1024)"
+    assert preview_viewport_option_label(.Desktop) == "Desktop (1440 x 900)"
+    assert preview_viewport_option_label(.Wide) == "Wide (1920 x 1080)"
+}
+
+test "preview viewport next previous and index helpers follow picker order" {
+    let presets = preview_viewport_presets()
+    for i in 0..presets.len() {
+        let preset = presets[i]
+        let next_index = (i + 1u64) % presets.len()
+        let previous_index = (i + presets.len() - 1u64) % presets.len()
+        assert preview_viewport_next(preset) == presets[next_index]
+        assert preview_viewport_previous(preset) == presets[previous_index]
+        let at = preview_viewport_at(i)
+        assert at.is_some()
+        assert (at ?? .Desktop) == preset
+    }
+    assert preview_viewport_at(PREVIEW_VIEWPORT_PRESET_COUNT).is_none()
+    assert preview_viewport_at(99u64).is_none()
+    assert preview_viewport_next(.Mobile) == .Tablet
+    assert preview_viewport_next(.Tablet) == .Desktop
+    assert preview_viewport_next(.Desktop) == .Wide
+    assert preview_viewport_next(.Wide) == .Mobile
+    assert preview_viewport_previous(.Mobile) == .Wide
+    assert preview_viewport_previous(.Tablet) == .Mobile
+    assert preview_viewport_previous(.Desktop) == .Tablet
+    assert preview_viewport_previous(.Wide) == .Desktop
+}
+
+test "preview viewport selection uses names and falls back to desktop" {
+    assert preview_viewport_select("") == .Desktop
+    assert preview_viewport_select("   ") == .Desktop
+    assert preview_viewport_select("unknown") == .Desktop
+    assert preview_viewport_select("giant") == .Desktop
+    assert preview_viewport_select("mobile") == .Mobile
+    assert preview_viewport_select("  TABLET  ") == .Tablet
+    assert preview_viewport_select("Desktop") == .Desktop
+    assert preview_viewport_select(" WIDE ") == .Wide
+
+    for preset in preview_viewport_presets() {
+        let parsed = preview_viewport_from_name(preview_viewport_name(preset))
+        assert parsed.is_some()
+        assert (parsed ?? .Mobile) == preset
+        assert preview_viewport_select(preview_viewport_name(preset)) == preset
+    }
+    assert preview_viewport_from_name("oversized").is_none()
+    assert preview_viewport_from_name("").is_none()
+    assert preview_viewport_from_name("   ").is_none()
+}
+
+test "preview viewport state defaults, cycles, and preserves invalid selection" {
+    let state = PreviewViewportState.new()
+    assert state.preset == .Desktop
+    assert PreviewViewportState.name(state) == "desktop"
+    assert PreviewViewportState.label(state) == "Desktop"
+    assert PreviewViewportState.size(state) == PreviewViewportSize.new(1440u64, 900u64)
+    assert PreviewViewportState.new() == state
+
+    PreviewViewportState.select_next(mut state)
+    assert state.preset == .Wide
+    PreviewViewportState.select_next(mut state)
+    assert state.preset == .Mobile
+    PreviewViewportState.select_next(mut state)
+    assert state.preset == .Tablet
+    PreviewViewportState.select_previous(mut state)
+    assert state.preset == .Mobile
+    PreviewViewportState.select_previous(mut state)
+    assert state.preset == .Wide
+    PreviewViewportState.select(mut state, .Tablet)
+    assert state.preset == .Tablet
+
+    assert PreviewViewportState.select_name(mut state, "  mobile ")
+    assert state.preset == .Mobile
+    assert !PreviewViewportState.select_name(mut state, "giant")
+    assert state.preset == .Mobile
+
+    PreviewViewportState.select_or_default(mut state, "missing")
+    assert state.preset == .Desktop
+    PreviewViewportState.select_or_default(mut state, " wide ")
+    assert state.preset == .Wide
+}
+
+test "preview viewport clamping caps sizes at small and large available panes" {
+    let desktop = preview_viewport_size(.Desktop)
+    let large = PreviewViewportSize.new(4000u64, 3000u64)
+    assert preview_viewport_clamp(desktop, large) == desktop
+    let small = PreviewViewportSize.new(320u64, 240u64)
+    assert preview_viewport_clamp(desktop, small) == small
+    let narrow = PreviewViewportSize.new(1000u64, 2000u64)
+    assert preview_viewport_clamp(desktop, narrow) == PreviewViewportSize.new(1000u64, 900u64)
+    let short = PreviewViewportSize.new(2000u64, 500u64)
+    assert preview_viewport_clamp(desktop, short) == PreviewViewportSize.new(1440u64, 500u64)
+    let zero_width = PreviewViewportSize.new(0u64, 500u64)
+    assert preview_viewport_clamp(desktop, zero_width) == PreviewViewportSize.new(0u64, 500u64)
+    let zero_height = PreviewViewportSize.new(500u64, 0u64)
+    assert preview_viewport_clamp(desktop, zero_height) == PreviewViewportSize.new(500u64, 0u64)
+    let empty = PreviewViewportSize.new(0u64, 0u64)
+    assert preview_viewport_clamp(desktop, empty) == empty
+    assert preview_viewport_clamp(empty, large) == empty
+}
+
+test "preview viewport fit shrinks proportionally without upscaling" {
+    assert preview_viewport_fit(.Desktop, PreviewViewportSize.new(4000u64, 3000u64)) == PreviewViewportSize.new(1440u64, 900u64)
+    assert preview_viewport_fit(.Desktop, PreviewViewportSize.new(1440u64, 900u64)) == PreviewViewportSize.new(1440u64, 900u64)
+    assert preview_viewport_fit(.Desktop, PreviewViewportSize.new(720u64, 900u64)) == PreviewViewportSize.new(720u64, 450u64)
+    assert preview_viewport_fit(.Desktop, PreviewViewportSize.new(1440u64, 450u64)) == PreviewViewportSize.new(720u64, 450u64)
+    assert preview_viewport_fit(.Desktop, PreviewViewportSize.new(1000u64, 1000u64)) == PreviewViewportSize.new(1000u64, 625u64)
+    assert preview_viewport_fit(.Mobile, PreviewViewportSize.new(300u64, 300u64)) == PreviewViewportSize.new(138u64, 300u64)
+    assert preview_viewport_fit(.Mobile, PreviewViewportSize.new(1u64, 1u64)) == PreviewViewportSize.new(1u64, 1u64)
+    assert preview_viewport_fit(.Wide, PreviewViewportSize.new(0u64, 500u64)) == PreviewViewportSize.new(0u64, 0u64)
+    assert preview_viewport_fit(.Desktop, PreviewViewportSize.new(0u64, 0u64)) == PreviewViewportSize.new(0u64, 0u64)
+
+    let fitted = preview_viewport_fit(.Mobile, PreviewViewportSize.new(195u64, 1000u64))
+    assert fitted.width <= 195u64
+    assert fitted.height <= 1000u64
+    assert fitted == PreviewViewportSize.new(195u64, 422u64)
+}
+
+test "preview viewport resolution reports fitted size orientation and clamping" {
+    let state = PreviewViewportState.new()
+    let resolved = PreviewViewportState.resolve(state, PreviewViewportSize.new(1000u64, 1000u64))
+    assert resolved.preset == .Desktop
+    assert resolved.nominal == PreviewViewportSize.new(1440u64, 900u64)
+    assert resolved.fitted == PreviewViewportSize.new(1000u64, 625u64)
+    assert resolved.orientation == .Landscape
+    assert resolved.clamped
+
+    let full = preview_viewport_resolve(.Mobile, PreviewViewportSize.new(500u64, 1000u64))
+    assert full.preset == .Mobile
+    assert full.nominal == PreviewViewportSize.new(390u64, 844u64)
+    assert full.fitted == PreviewViewportSize.new(390u64, 844u64)
+    assert full.orientation == .Portrait
+    assert !full.clamped
+
+    assert PreviewViewportState.fit(state, PreviewViewportSize.new(720u64, 900u64)) == PreviewViewportSize.new(720u64, 450u64)
+    assert PreviewViewportState.resolve(state, PreviewViewportSize.new(1000u64, 1000u64)) == resolved
+}
+
+test "preview viewport orientation ratio and rotation helpers are deterministic" {
+    assert preview_viewport_orientation(PreviewViewportSize.new(390u64, 844u64)) == .Portrait
+    assert preview_viewport_orientation(PreviewViewportSize.new(1440u64, 900u64)) == .Landscape
+    assert preview_viewport_orientation(PreviewViewportSize.new(600u64, 600u64)) == .Square
+    assert preview_viewport_orientation(PreviewViewportSize.new(0u64, 0u64)) == .Square
+    assert preview_viewport_orientation_label(.Portrait) == "Portrait"
+    assert preview_viewport_orientation_label(.Landscape) == "Landscape"
+    assert preview_viewport_orientation_label(.Square) == "Square"
+
+    assert preview_viewport_orientation(preview_viewport_size(.Mobile)) == .Portrait
+    assert preview_viewport_orientation(preview_viewport_size(.Tablet)) == .Portrait
+    assert preview_viewport_orientation(preview_viewport_size(.Desktop)) == .Landscape
+    assert preview_viewport_orientation(preview_viewport_size(.Wide)) == .Landscape
+
+    assert preview_viewport_aspect_ratio(PreviewViewportSize.new(1600u64, 800u64)) == 2.0
+    assert preview_viewport_aspect_ratio(PreviewViewportSize.new(800u64, 1600u64)) == 0.5
+    assert preview_viewport_aspect_ratio(PreviewViewportSize.new(500u64, 0u64)) == 0.0
+
+    let rotated = preview_viewport_rotate(PreviewViewportSize.new(390u64, 844u64))
+    assert rotated == PreviewViewportSize.new(844u64, 390u64)
+    assert preview_viewport_orientation(rotated) == .Landscape
+    assert preview_viewport_rotate(rotated) == PreviewViewportSize.new(390u64, 844u64)
+    assert preview_viewport_size_label(rotated) == "844 x 390"
+}
