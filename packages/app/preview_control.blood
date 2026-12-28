@@ -1,0 +1,367 @@
+namespace sitecrafter.app
+
+// Pure build-mode and override model for the preview command line.
+// No filesystem, clock, or process effects live here: callers read the state,
+// validate overrides, and pass the resulting flags or PreviewOptions to the
+// existing preview command builders.
+
+/// Largest explicit `--parallelism` value accepted by the controls.
+/// Zero means Bouze's automatic default and omits the flag.
+pub const PREVIEW_CONTROL_MAX_PARALLELISM: u64 = 64u64
+
+/// Preview content mode: the stock draft preview for `bouze serve`, or the
+/// production-equivalent view that excludes drafts and future-dated pages.
+@derive(Copy, Eq, Show)
+pub enum PreviewControlMode {
+    DraftPreview
+    ProductionEquivalent
+}
+
+/// Editable preview mode and build overrides. Strings stay raw so the UI can
+/// keep invalid input visible while validation reports the problem.
+@derive(Eq, Show)
+pub struct PreviewControlState {
+    pub mode: PreviewControlMode = .DraftPreview
+    pub build_date: str = ""
+    pub parallelism: u64 = 0u64
+    pub workflow_path: str = ""
+}
+
+/// Result of validating the optional build-date and parallelism overrides.
+@derive(Eq, Show)
+pub struct PreviewControlValidation {
+    pub date_error: str
+    pub parallelism_error: str
+    pub valid: bool
+}
+
+/// Parsed parallelism text field: empty/zero means automatic, 1..=64 is explicit.
+@derive(Copy, Eq, Show)
+pub enum PreviewControlParallelismInput {
+    Default
+    Value { parallelism: u64 }
+    Invalid
+}
+
+/// Default control state: draft preview, no overrides, no custom workflow.
+pub fn PreviewControlState.new() -> PreviewControlState {
+    PreviewControlState {
+        mode: .DraftPreview,
+        build_date: "",
+        parallelism: 0u64,
+        workflow_path: "",
+    }
+}
+
+/// Switch between draft preview and production-equivalent preview.
+pub fn PreviewControlState.toggle_mode(mut state: PreviewControlState) {
+    if state.mode == .DraftPreview {
+        state.mode = .ProductionEquivalent
+    } else {
+        state.mode = .DraftPreview
+    }
+}
+
+pub fn PreviewControlState.set_mode(mut state: PreviewControlState, mode: PreviewControlMode) {
+    state.mode = mode
+}
+
+/// Store the raw build-date text; validation trims and validates it on demand.
+pub fn PreviewControlState.set_build_date(mut state: PreviewControlState, raw: str) {
+    state.build_date = raw.clone()
+}
+
+/// Set the explicit parallelism. Returns false and leaves the state unchanged
+/// when the value is outside 0..=PREVIEW_CONTROL_MAX_PARALLELISM.
+pub fn PreviewControlState.set_parallelism(mut state: PreviewControlState, parallelism: u64) -> bool {
+    if !preview_control_parallelism_is_valid(parallelism) { return false }
+    state.parallelism = parallelism
+    true
+}
+
+/// Apply parallelism field text: empty/0 resets to automatic, a valid explicit
+/// value is stored, and invalid text leaves the previous state untouched.
+pub fn PreviewControlState.apply_parallelism_text(mut state: PreviewControlState, raw: str) -> PreviewControlParallelismInput {
+    let parsed = preview_control_parse_parallelism(raw)
+    match parsed {
+        .Default => { state.parallelism = 0u64 }
+        .Value { parallelism } => { state.parallelism = parallelism }
+        .Invalid => ()
+    }
+    parsed
+}
+
+pub fn PreviewControlState.set_workflow(mut state: PreviewControlState, workflow_path: str) {
+    state.workflow_path = workflow_path.clone()
+}
+
+/// Clear the build-date and parallelism overrides, keeping the mode and workflow.
+pub fn PreviewControlState.clear_overrides(mut state: PreviewControlState) {
+    state.build_date = ""
+    state.parallelism = 0u64
+}
+
+/// True when a valid build date or explicit parallelism will affect the next build.
+pub fn PreviewControlState.has_overrides(state: PreviewControlState) -> bool {
+    !preview_control_effective_date(state).is_empty()
+        || (preview_control_parallelism_is_valid(state.parallelism) && state.parallelism > 0u64)
+}
+
+/// True when the mode includes drafts and future-dated pages (bouze serve default).
+pub fn preview_control_includes_drafts(mode: PreviewControlMode) -> bool {
+    mode == .DraftPreview
+}
+
+/// Empty text is valid (no override); otherwise the trimmed value must be an ISO
+/// date `YYYY-MM-DD` or ISO date-time such as `2026-12-31T09:30:00Z`.
+pub fn preview_control_date_is_valid(date: str) -> bool {
+    let s = date.trim()
+    if s.is_empty() { return true }
+    preview_control_iso_date_is_valid(s)
+}
+
+/// Trimmed date used for `--date`; empty when unset or invalid.
+pub fn preview_control_effective_date(state: PreviewControlState) -> str {
+    let trimmed = state.build_date.trim()
+    if trimmed.is_empty() || !preview_control_iso_date_is_valid(trimmed) { return "" }
+    trimmed
+}
+
+/// Zero is valid and means automatic; explicit values are capped at 64.
+pub fn preview_control_parallelism_is_valid(parallelism: u64) -> bool {
+    parallelism <= PREVIEW_CONTROL_MAX_PARALLELISM
+}
+
+/// Parse a parallelism text field without effects.
+pub fn preview_control_parse_parallelism(raw: str) -> PreviewControlParallelismInput {
+    let s = raw.trim()
+    if s.is_empty() { return .Default }
+    let value = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .Invalid }
+        value = value * 10u64 + (b - 48u8).to_u64()
+        if value > PREVIEW_CONTROL_MAX_PARALLELISM { return .Invalid }
+    }
+    if value == 0u64 { return .Default }
+    .Value { parallelism: value }
+}
+
+/// Validate both overrides, returning UI-ready error text for each invalid field.
+pub fn preview_control_validate(state: PreviewControlState) -> PreviewControlValidation {
+    let date_error = if preview_control_date_is_valid(state.build_date) {
+        ""
+    } else {
+        preview_control_date_error_message()
+    }
+    let parallelism_error = if preview_control_parallelism_is_valid(state.parallelism) {
+        ""
+    } else {
+        preview_control_parallelism_error_message()
+    }
+    let valid = date_error.is_empty() && parallelism_error.is_empty()
+    PreviewControlValidation { date_error, parallelism_error, valid }
+}
+
+/// Active mode label that the UI shows for the preview controls.
+pub fn preview_control_mode_label(mode: PreviewControlMode) -> str {
+    match mode {
+        .DraftPreview => "Draft preview"
+        .ProductionEquivalent => "Production-equivalent preview"
+    }
+}
+
+/// Plain-language explanation of which draft and future-dated content is visible.
+pub fn preview_control_draft_visibility(mode: PreviewControlMode) -> str {
+    match mode {
+        .DraftPreview => "Drafts and future-dated pages are visible, matching bouze serve."
+        .ProductionEquivalent => "Drafts and future-dated pages are hidden, matching --no-drafts and a production build."
+    }
+}
+
+/// Label for the control that switches the preview to the other mode.
+pub fn preview_control_toggle_label(state: PreviewControlState) -> str {
+    match state.mode {
+        .DraftPreview => "Switch to production-equivalent preview"
+        .ProductionEquivalent => "Switch to draft preview"
+    }
+}
+
+/// Short readiness badge for the preview controls.
+pub fn preview_control_readiness_label(state: PreviewControlState) -> str {
+    if preview_control_validate(state).valid { "Ready" } else { "Overrides need attention" }
+}
+
+/// Summary of the overrides that will be passed to the next build, or none.
+pub fn preview_control_override_summary(state: PreviewControlState) -> str {
+    let date = preview_control_effective_date(state)
+    let explicit_parallelism = preview_control_parallelism_is_valid(state.parallelism) && state.parallelism > 0u64
+    if date.is_empty() && !explicit_parallelism {
+        return "No build overrides."
+    }
+    let parts: Vec<str> = []
+    if !date.is_empty() {
+        parts.push("build date ${date}")
+    }
+    if explicit_parallelism {
+        parts.push("parallelism ${state.parallelism}")
+    }
+    let joined = std.text.join(parts, ", ")
+    "Overrides: ${joined}."
+}
+
+/// One-line status text for the preview mode bar: active mode, draft visibility,
+/// effective overrides, or the validation problem that must be fixed.
+pub fn preview_control_status_summary(state: PreviewControlState) -> str {
+    let base = "${preview_control_mode_label(state.mode)} - ${preview_control_draft_visibility(state.mode)}"
+    let validation = preview_control_validate(state)
+    if !validation.valid {
+        let issues = preview_control_validation_issues(validation)
+        return "${base} Fix overrides before rebuilding: ${issues}"
+    }
+    "${base} ${preview_control_override_summary(state)}"
+}
+
+/// Map the control state onto the existing PreviewOptions used by preview_args.
+/// Invalid overrides are omitted so they never reach the command line.
+pub fn preview_control_options(state: PreviewControlState) -> PreviewOptions {
+    let parallelism = if preview_control_parallelism_is_valid(state.parallelism) { state.parallelism } else { 0u64 }
+    PreviewOptions {
+        include_drafts: preview_control_includes_drafts(state.mode)
+        parallelism
+        workflow_path: state.workflow_path.clone()
+    }
+}
+
+/// Flags appended after `-s`/`-o` to express mode, build date, parallelism, and
+/// workflow without editing project configuration.
+pub fn preview_control_flags(state: PreviewControlState) -> Vec<str> {
+    let flags: Vec<str> = []
+    if !preview_control_includes_drafts(state.mode) {
+        flags.push("--no-drafts")
+    }
+    let date = preview_control_effective_date(state)
+    if !date.is_empty() {
+        flags.push("--date")
+        flags.push(date)
+    }
+    if preview_control_parallelism_is_valid(state.parallelism) && state.parallelism > 0u64 {
+        flags.push("--parallelism")
+        flags.push("${state.parallelism}")
+    }
+    if !state.workflow_path.is_empty() {
+        flags.push("-w")
+        flags.push(state.workflow_path.clone())
+    }
+    flags
+}
+
+/// Full preview arguments pinning `-s` and `-o` like preview_args, plus the
+/// optional `--date` override that PreviewOptions does not yet carry.
+pub fn preview_control_args(project_root: str, staging_root: str, state: PreviewControlState) -> Vec<str> {
+    let args: Vec<str> = ["-s", project_root.clone(), "-o", staging_root.clone()]
+    let flags = preview_control_flags(state)
+    for flag in move flags {
+        args.push(flag)
+    }
+    args
+}
+
+priv fn preview_control_validation_issues(validation: PreviewControlValidation) -> str {
+    if validation.date_error.is_empty() { return validation.parallelism_error.clone() }
+    if validation.parallelism_error.is_empty() { return validation.date_error.clone() }
+    "${validation.date_error} ${validation.parallelism_error}"
+}
+
+priv fn preview_control_date_error_message() -> str {
+    "Build date must be an ISO date (YYYY-MM-DD) or date-time (YYYY-MM-DDTHH:MM:SSZ)."
+}
+
+priv fn preview_control_parallelism_error_message() -> str {
+    "Parallelism must be 0 for automatic or between 1 and 64."
+}
+
+priv fn preview_control_iso_date_is_valid(s: str) -> bool {
+    if s.len() < 10u64 { return false }
+    if s.byte(4u64) != 45u8 || s.byte(7u64) != 45u8 { return false }
+    if !preview_control_digits(s, 0u64, 4u64) || !preview_control_digits(s, 5u64, 7u64) || !preview_control_digits(s, 8u64, 10u64) {
+        return false
+    }
+    let year = preview_control_four_digits(s, 0u64)
+    let month = preview_control_two_digits(s, 5u64)
+    let day = preview_control_two_digits(s, 8u64)
+    if year < 1u64 || month < 1u64 || month > 12u64 { return false }
+    if day < 1u64 || day > preview_control_days_in_month(year, month) { return false }
+    if s.len() == 10u64 { return true }
+    if s.byte(10u64) != 84u8 { return false }
+    if s.len() < 16u64 { return false }
+    if s.byte(13u64) != 58u8 { return false }
+    if !preview_control_digits(s, 11u64, 13u64) || !preview_control_digits(s, 14u64, 16u64) { return false }
+    let hour = preview_control_two_digits(s, 11u64)
+    let minute = preview_control_two_digits(s, 14u64)
+    if hour > 23u64 || minute > 59u64 { return false }
+    let index = 16u64
+    if index < s.len() && s.byte(index) == 58u8 {
+        if s.len() < index + 3u64 { return false }
+        if !preview_control_digits(s, index + 1u64, index + 3u64) { return false }
+        if preview_control_two_digits(s, index + 1u64) > 59u64 { return false }
+        index += 3u64
+    }
+    if index < s.len() && s.byte(index) == 46u8 {
+        index += 1u64
+        let start = index
+        while index < s.len() && s.byte(index) >= 48u8 && s.byte(index) <= 57u8 {
+            index += 1u64
+        }
+        let digits = index - start
+        if digits == 0u64 || digits > 9u64 { return false }
+    }
+    if index == s.len() { return true }
+    let b = s.byte(index)
+    if b == 90u8 { return index + 1u64 == s.len() }
+    if b == 43u8 || b == 45u8 {
+        if s.len() != index + 6u64 { return false }
+        if s.byte(index + 3u64) != 58u8 { return false }
+        if !preview_control_digits(s, index + 1u64, index + 3u64) || !preview_control_digits(s, index + 4u64, index + 6u64) {
+            return false
+        }
+        let offset_hour = preview_control_two_digits(s, index + 1u64)
+        let offset_minute = preview_control_two_digits(s, index + 4u64)
+        if offset_hour > 23u64 || offset_minute > 59u64 { return false }
+        return true
+    }
+    false
+}
+
+priv fn preview_control_digits(s: str, start: u64, end: u64) -> bool {
+    if end > s.len() { return false }
+    for i in start..end {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+priv fn preview_control_two_digits(s: str, at: u64) -> u64 {
+    (s.byte(at) - 48u8).to_u64() * 10u64 + (s.byte(at + 1u64) - 48u8).to_u64()
+}
+
+priv fn preview_control_four_digits(s: str, at: u64) -> u64 {
+    let value = 0u64
+    for i in at..at + 4u64 {
+        value = value * 10u64 + (s.byte(i) - 48u8).to_u64()
+    }
+    value
+}
+
+priv fn preview_control_days_in_month(year: u64, month: u64) -> u64 {
+    if month == 2u64 {
+        return if preview_control_is_leap_year(year) { 29u64 } else { 28u64 }
+    }
+    if month == 4u64 || month == 6u64 || month == 9u64 || month == 11u64 { return 30u64 }
+    31u64
+}
+
+priv fn preview_control_is_leap_year(year: u64) -> bool {
+    (year % 4u64 == 0u64 && year % 100u64 != 0u64) || year % 400u64 == 0u64
+}

@@ -1,0 +1,219 @@
+namespace sitecrafter.app
+
+test "preview control defaults to draft preview and explains draft visibility" {
+    let state = PreviewControlState.new()
+    assert state.mode == .DraftPreview
+    assert state.build_date.is_empty()
+    assert state.parallelism == 0u64
+    assert state.workflow_path.is_empty()
+    assert preview_control_includes_drafts(state.mode)
+    assert preview_control_mode_label(state.mode) == "Draft preview"
+    assert preview_control_draft_visibility(state.mode) == "Drafts and future-dated pages are visible, matching bouze serve."
+    assert preview_control_toggle_label(state) == "Switch to production-equivalent preview"
+    assert preview_control_readiness_label(state) == "Ready"
+    assert preview_control_override_summary(state) == "No build overrides."
+    assert preview_control_status_summary(state) == "Draft preview - Drafts and future-dated pages are visible, matching bouze serve. No build overrides."
+    assert !PreviewControlState.has_overrides(state)
+
+    let validation = preview_control_validate(state)
+    assert validation.valid
+    assert validation.date_error.is_empty()
+    assert validation.parallelism_error.is_empty()
+
+    let options = preview_control_options(state)
+    assert options.include_drafts
+    assert options.parallelism == 0u64
+    assert options.workflow_path.is_empty()
+    assert preview_control_flags(state).is_empty()
+    assert preview_control_args("/site", "/preview", state) == ["-s", "/site", "-o", "/preview"]
+    assert preview_control_args("/site", "/preview", state) == preview_args("/site", "/preview", options)
+}
+
+test "preview control toggles production equivalent and matches existing argument builders" {
+    let state = PreviewControlState.new()
+    PreviewControlState.toggle_mode(mut state)
+    assert state.mode == .ProductionEquivalent
+    assert !preview_control_includes_drafts(state.mode)
+    assert preview_control_mode_label(state.mode) == "Production-equivalent preview"
+    assert preview_control_draft_visibility(state.mode) == "Drafts and future-dated pages are hidden, matching --no-drafts and a production build."
+    assert preview_control_toggle_label(state) == "Switch to draft preview"
+    assert preview_control_status_summary(state) == "Production-equivalent preview - Drafts and future-dated pages are hidden, matching --no-drafts and a production build. No build overrides."
+    assert preview_control_flags(state) == ["--no-drafts"]
+    assert preview_control_args("/site", "/preview", state) == ["-s", "/site", "-o", "/preview", "--no-drafts"]
+    assert preview_control_args("/site", "/preview", state) == preview_args("/site", "/preview", preview_control_options(state))
+    assert preview_control_args("/site", "/preview", state) == production_args("/site", "/preview", PreviewOptions { include_drafts: true, parallelism: 0u64 })
+
+    PreviewControlState.toggle_mode(mut state)
+    assert state.mode == .DraftPreview
+    PreviewControlState.set_mode(mut state, .ProductionEquivalent)
+    assert state.mode == .ProductionEquivalent
+    PreviewControlState.set_mode(mut state, .DraftPreview)
+    assert state.mode == .DraftPreview
+}
+
+test "preview control validates ISO build dates and preserves invalid input" {
+    let valid_dates: Vec<str> = [
+        "",
+        "   ",
+        "2026-12-31",
+        " 2026-12-31 ",
+        "2024-02-29",
+        "2000-02-29",
+        "2026-01-01",
+        "2026-12-31T09:30",
+        "2026-12-31T09:30:00Z",
+        "2026-12-31T23:59:59.123456789-05:30",
+        "2026-12-31T00:00:00+00:00",
+    ]
+    for date in valid_dates {
+        assert preview_control_date_is_valid(date)
+    }
+
+    let invalid_dates: Vec<str> = [
+        "2026-02-29",
+        "1900-02-29",
+        "2024-02-30",
+        "2026-13-01",
+        "2026-00-10",
+        "2026-12-00",
+        "2026-12-32",
+        "2026-04-31",
+        "2026-1-01",
+        "26-12-31",
+        "2026/12/31",
+        "2026-12-31 09:00:00",
+        "2026-12-31T24:00",
+        "2026-12-31T09:60",
+        "2026-12-31T09:30:60",
+        "2026-12-31T09",
+        "2026-12-31T09:30:00.",
+        "2026-12-31T09:30:00.1234567890Z",
+        "2026-12-31T09:30:00+02",
+        "2026-12-31T09:30:00+25:00",
+        "2026-12-31T09:30:00+02:60",
+        "2026-12-31T09:30:00z",
+        "2026-12-31T09:30:00Zextra",
+        "0000-01-01",
+        "not-a-date",
+    ]
+    for date in invalid_dates {
+        assert !preview_control_date_is_valid(date)
+    }
+
+    let state = PreviewControlState.new()
+    PreviewControlState.set_build_date(mut state, " 2026-12-31 ")
+    assert state.build_date == " 2026-12-31 "
+    assert preview_control_effective_date(state) == "2026-12-31"
+    assert preview_control_validate(state).valid
+    assert preview_control_status_summary(state) == "Draft preview - Drafts and future-dated pages are visible, matching bouze serve. Overrides: build date 2026-12-31."
+
+    PreviewControlState.set_build_date(mut state, "2026-02-29")
+    assert state.build_date == "2026-02-29"
+    assert preview_control_effective_date(state).is_empty()
+    let validation = preview_control_validate(state)
+    assert !validation.valid
+    assert validation.date_error == "Build date must be an ISO date (YYYY-MM-DD) or date-time (YYYY-MM-DDTHH:MM:SSZ)."
+    assert validation.parallelism_error.is_empty()
+    assert preview_control_readiness_label(state) == "Overrides need attention"
+    assert preview_control_status_summary(state) == "Draft preview - Drafts and future-dated pages are visible, matching bouze serve. Fix overrides before rebuilding: Build date must be an ISO date (YYYY-MM-DD) or date-time (YYYY-MM-DDTHH:MM:SSZ)."
+    assert preview_control_override_summary(state) == "No build overrides."
+    assert preview_control_flags(state).is_empty()
+    assert !PreviewControlState.has_overrides(state)
+}
+
+test "preview control validates parallelism defaults and text input" {
+    assert preview_control_parallelism_is_valid(0u64)
+    assert preview_control_parallelism_is_valid(1u64)
+    assert preview_control_parallelism_is_valid(PREVIEW_CONTROL_MAX_PARALLELISM)
+    assert !preview_control_parallelism_is_valid(65u64)
+    assert !preview_control_parallelism_is_valid(1000u64)
+
+    assert preview_control_parse_parallelism("") is .Default
+    assert preview_control_parse_parallelism("  ") is .Default
+    assert preview_control_parse_parallelism("0") is .Default
+    assert preview_control_parse_parallelism("00") is .Default
+    assert preview_control_parse_parallelism(" 4 ") is .Value { parallelism: 4u64 }
+    assert preview_control_parse_parallelism("1") is .Value { parallelism: 1u64 }
+    assert preview_control_parse_parallelism("64") is .Value { parallelism: 64u64 }
+    assert preview_control_parse_parallelism("65") is .Invalid
+    assert preview_control_parse_parallelism("-1") is .Invalid
+    assert preview_control_parse_parallelism("+2") is .Invalid
+    assert preview_control_parse_parallelism("2.5") is .Invalid
+    assert preview_control_parse_parallelism("abc") is .Invalid
+    assert preview_control_parse_parallelism("999999999999999999999999999999") is .Invalid
+
+    let state = PreviewControlState.new()
+    assert PreviewControlState.set_parallelism(mut state, 8u64)
+    assert state.parallelism == 8u64
+    assert !PreviewControlState.set_parallelism(mut state, 65u64)
+    assert state.parallelism == 8u64
+    assert PreviewControlState.set_parallelism(mut state, 0u64)
+    assert state.parallelism == 0u64
+    assert PreviewControlState.apply_parallelism_text(mut state, "4") is .Value { parallelism: 4u64 }
+    assert state.parallelism == 4u64
+    assert PreviewControlState.apply_parallelism_text(mut state, "oops") is .Invalid
+    assert state.parallelism == 4u64
+    assert PreviewControlState.apply_parallelism_text(mut state, "") is .Default
+    assert state.parallelism == 0u64
+    assert PreviewControlState.apply_parallelism_text(mut state, "9") is .Value { parallelism: 9u64 }
+    assert PreviewControlState.apply_parallelism_text(mut state, "0") is .Default
+    assert state.parallelism == 0u64
+
+    assert PreviewControlState.set_parallelism(mut state, 4u64)
+    assert preview_control_flags(state) == ["--parallelism", "4"]
+    assert preview_control_override_summary(state) == "Overrides: parallelism 4."
+    let options = preview_control_options(state)
+    assert options.parallelism == 4u64
+    assert preview_control_args("/site", "/preview", state) == preview_args("/site", "/preview", options)
+
+    let bad = PreviewControlState { mode: .DraftPreview, build_date: "", parallelism: 99u64, workflow_path: "" }
+    let bad_validation = preview_control_validate(bad)
+    assert !bad_validation.valid
+    assert bad_validation.date_error.is_empty()
+    assert bad_validation.parallelism_error == "Parallelism must be 0 for automatic or between 1 and 64."
+    assert preview_control_flags(bad).is_empty()
+    assert preview_control_options(bad).parallelism == 0u64
+    assert preview_control_readiness_label(bad) == "Overrides need attention"
+    assert preview_control_status_summary(bad) == "Draft preview - Drafts and future-dated pages are visible, matching bouze serve. Fix overrides before rebuilding: Parallelism must be 0 for automatic or between 1 and 64."
+    assert !PreviewControlState.has_overrides(bad)
+
+    let both = PreviewControlState { mode: .ProductionEquivalent, build_date: "2026-02-29", parallelism: 99u64, workflow_path: "" }
+    assert !preview_control_validate(both).valid
+    assert preview_control_flags(both) == ["--no-drafts"]
+    assert preview_control_status_summary(both) == "Production-equivalent preview - Drafts and future-dated pages are hidden, matching --no-drafts and a production build. Fix overrides before rebuilding: Build date must be an ISO date (YYYY-MM-DD) or date-time (YYYY-MM-DDTHH:MM:SSZ). Parallelism must be 0 for automatic or between 1 and 64."
+}
+
+test "preview control assembles overrides and clears state without touching configuration" {
+    let state = PreviewControlState.new()
+    PreviewControlState.set_build_date(mut state, " 2026-12-31 ")
+    PreviewControlState.set_parallelism(mut state, 4u64)
+    PreviewControlState.set_workflow(mut state, "custom.yml")
+    assert PreviewControlState.has_overrides(state)
+    assert preview_control_effective_date(state) == "2026-12-31"
+    assert preview_control_override_summary(state) == "Overrides: build date 2026-12-31, parallelism 4."
+    assert preview_control_status_summary(state) == "Draft preview - Drafts and future-dated pages are visible, matching bouze serve. Overrides: build date 2026-12-31, parallelism 4."
+    assert preview_control_flags(state) == ["--date", "2026-12-31", "--parallelism", "4", "-w", "custom.yml"]
+    assert preview_control_args("/site", "/preview", state) == ["-s", "/site", "-o", "/preview", "--date", "2026-12-31", "--parallelism", "4", "-w", "custom.yml"]
+
+    let options = preview_control_options(state)
+    assert options.include_drafts
+    assert options.parallelism == 4u64
+    assert options.workflow_path == "custom.yml"
+    assert preview_args("/site", "/preview", options) == ["-s", "/site", "-o", "/preview", "--parallelism", "4", "-w", "custom.yml"]
+
+    PreviewControlState.toggle_mode(mut state)
+    PreviewControlState.set_build_date(mut state, "2026-12-31T09:30:00Z")
+    PreviewControlState.set_parallelism(mut state, 1u64)
+    assert preview_control_flags(state) == ["--no-drafts", "--date", "2026-12-31T09:30:00Z", "--parallelism", "1", "-w", "custom.yml"]
+    assert preview_control_override_summary(state) == "Overrides: build date 2026-12-31T09:30:00Z, parallelism 1."
+    assert preview_control_status_summary(state) == "Production-equivalent preview - Drafts and future-dated pages are hidden, matching --no-drafts and a production build. Overrides: build date 2026-12-31T09:30:00Z, parallelism 1."
+
+    PreviewControlState.clear_overrides(mut state)
+    assert state.mode == .ProductionEquivalent
+    assert state.build_date.is_empty()
+    assert state.parallelism == 0u64
+    assert state.workflow_path == "custom.yml"
+    assert !PreviewControlState.has_overrides(state)
+    assert preview_control_args("/site", "/preview", state) == preview_args("/site", "/preview", preview_control_options(state))
+    assert preview_control_args("/site", "/preview", state) == production_args("/site", "/preview", PreviewOptions { include_drafts: true, parallelism: 0u64, workflow_path: "custom.yml" })
+}
