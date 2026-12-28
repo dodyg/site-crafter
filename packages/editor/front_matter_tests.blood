@@ -1,0 +1,51 @@
+namespace sitecrafter.editor
+
+priv fn fm_value(option: Option<FrontMatter>) -> FrontMatter {
+    match option {
+        .Some(fm) => fm,
+        .None => {
+            assert false
+            FrontMatter { kind: .Yaml, span: Span.new(0u64, 0u64), content: Span.new(0u64, 0u64) }
+        },
+    }
+}
+
+test "front matter detects yaml after BOM with CRLF line endings" {
+    let bom = "﻿"
+    let text = "${bom}---\r\ntitle: Hi\r\n---\r\n# Body\r\n"
+    let fm = fm_value(detect_front_matter(text))
+    assert fm.kind == .Yaml
+    assert fm.span == Span.new(3u64, 24u64)
+    assert fm.content == Span.new(8u64, 19u64)
+    assert text[fm.content.start..fm.content.end].clone() == "title: Hi\r\n"
+    assert markdown_body_start(text) == 24u64
+    assert text[24u64..text.len()].clone() == "# Body\r\n"
+}
+
+test "front matter detects toml LF and empty content and allows trailing spaces" {
+    let toml = "+++\ntitle = \"Hi\"\n+++\nBody"
+    let fm = fm_value(detect_front_matter(toml))
+    assert fm.kind == .Toml
+    assert fm.span == Span.new(0u64, 21u64)
+    assert fm.content == Span.new(4u64, 17u64)
+    assert markdown_body_start(toml) == 21u64
+
+    let empty = "---\n---\nbody"
+    let empty_fm = fm_value(detect_front_matter(empty))
+    assert empty_fm.span == Span.new(0u64, 8u64)
+    assert empty_fm.content == Span.new(4u64, 4u64)
+    assert markdown_body_start(empty) == 8u64
+
+    let spaced = "---  \nkey: v\n---\t\nbody"
+    let spaced_fm = fm_value(detect_front_matter(spaced))
+    assert spaced_fm.span.end == 18u64
+    assert markdown_body_start(spaced) == 18u64
+}
+
+test "front matter ignores unclosed indented or non-initial delimiters" {
+    assert detect_front_matter("---\ntitle: x\n") is .None
+    assert detect_front_matter("\n---\ntitle: x\n---\n") is .None
+    assert detect_front_matter("  ---\ntitle: x\n---\n") is .None
+    assert detect_front_matter("plain body") is .None
+    assert markdown_body_start("plain body") == 0u64
+}

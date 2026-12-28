@@ -1,0 +1,362 @@
+namespace sitecrafter.editor
+
+/// Kinds of source ranges that Markdown editing must preserve verbatim.
+@derive(Copy, Eq, Show)
+pub enum ProtectedKind {
+    LiquidOutput
+    LiquidTag
+    LiquidRaw
+    Html
+    CodeFence
+    BouzeSyntax
+}
+
+/// A protected range in a Markdown document.
+@derive(Copy, Eq, Show)
+pub struct ProtectedRange {
+    pub span: Span
+    pub kind: ProtectedKind
+}
+
+/// Markdown protection summary: detected front matter and ordered protected ranges.
+pub struct MarkdownProtection {
+    pub front_matter: Option<FrontMatter>
+    pub ranges: Vec<ProtectedRange>
+}
+
+/// Detect front matter, fenced code, Liquid constructs/blocks, and raw HTML tags/comments.
+/// Liquid inside fenced code or HTML comments is covered by the outer protected range and
+/// is not returned as a separate Liquid range.
+pub fn scan_markdown_protection(text: str) -> MarkdownProtection {
+    let front_matter = detect_front_matter(text)
+    let body_start = if front_matter is .Some(fm) { fm.span.end } else { 0u64 }
+    let ranges: Vec<ProtectedRange> = []
+    let i = body_start
+    while i < text.len() {
+        if prot_is_line_start(text, i, body_start) {
+            let fence = prot_scan_fence(text, i, mut ranges)
+            if fence is .Some(end) {
+                i = end
+                continue
+            }
+        }
+        if is_liquid_open_at(text, i) {
+            let end = prot_scan_liquid(text, i, mut ranges)
+            if end > i {
+                i = end
+                continue
+            }
+        }
+        if text.byte(i) == 60u8 {
+            let end = prot_scan_html(text, i, mut ranges)
+            if end > i {
+                i = end
+                continue
+            }
+        }
+        i += 1u64
+    }
+    MarkdownProtection { front_matter, ranges }
+}
+
+/// Merge extension-level unsupported spans into the protected list as BouzeSyntax ranges.
+pub fn merge_unsupported_protected(base: Vec<ProtectedRange>, extra: Vec<Span>) -> Vec<ProtectedRange> {
+    let merged: Vec<ProtectedRange> = []
+    for i in 0..base.len() { merged.push(base[i]) }
+    for i in 0..extra.len() {
+        if !extra[i].is_empty() {
+            merged.push(ProtectedRange { span: extra[i], kind: .BouzeSyntax })
+        }
+    }
+    let i = 1u64
+    while i < merged.len() {
+        let current = merged[i]
+        let j = i
+        while j > 0u64 && merged[j - 1u64].span.start > current.span.start {
+            merged[j] = merged[j - 1u64]
+            j -= 1u64
+        }
+        merged[j] = current
+        i += 1u64
+    }
+    merged
+}
+
+/// First protected range containing offset (half-open), if any.
+pub fn protected_at(protection: MarkdownProtection, offset: u64) -> Option<ProtectedRange> {
+    for i in 0..protection.ranges.len() {
+        let range = protection.ranges[i]
+        if range.span.contains(offset) { return .Some(range) }
+    }
+    .None
+}
+
+priv fn prot_is_line_start(text: str, at: u64, body_start: u64) -> bool {
+    if at == 0u64 || at == body_start { return true }
+    let previous = text.byte(at - 1u64)
+    previous == 10u8 || previous == 13u8
+}
+
+priv fn prot_scan_fence(text: str, line_start: u64, mut ranges: Vec<ProtectedRange>) -> Option<u64> {
+    let marker_start = line_start
+    let i = marker_start
+    if i < text.len() && text.byte(i) == 32u8 {
+        let spaces = 0u64
+        let j = i
+        while j < text.len() && j < i + 3u64 && text.byte(j) == 32u8 {
+            spaces += 1u64
+            j += 1u64
+        }
+        if spaces > 0u64 { marker_start = j }
+    }
+    if marker_start >= text.len() { return .None }
+    let fence_char = text.byte(marker_start)
+    if fence_char != 96u8 && fence_char != 126u8 { return .None }
+    let marker_end = marker_start
+    while marker_end < text.len() && text.byte(marker_end) == fence_char {
+        marker_end += 1u64
+    }
+    let marker_len = marker_end - marker_start
+    if marker_len < 3u64 { return .None }
+
+    let line = prot_next_line_start(text, line_start)
+    while line < text.len() {
+        if prot_fence_closes(text, line, fence_char, marker_len) {
+            let end = prot_next_line_start(text, line)
+            ranges.push(ProtectedRange { span: Span.new(line_start, end), kind: .CodeFence })
+            return .Some(end)
+        }
+        let next = prot_next_line_start(text, line)
+        if next <= line { break }
+        line = next
+    }
+    ranges.push(ProtectedRange { span: Span.new(line_start, text.len()), kind: .CodeFence })
+    .Some(text.len())
+}
+
+priv fn prot_fence_closes(text: str, line_start: u64, fence_char: u8, min_len: u64) -> bool {
+    let i = line_start
+    let spaces = 0u64
+    while i < text.len() && spaces < 3u64 && text.byte(i) == 32u8 {
+        i += 1u64
+        spaces += 1u64
+    }
+    let start = i
+    while i < text.len() && text.byte(i) == fence_char {
+        i += 1u64
+    }
+    if i - start < min_len { return false }
+    let end = prot_line_content_end(text, i)
+    while i < end {
+        let b = text.byte(i)
+        if b != 32u8 && b != 9u8 { return false }
+        i += 1u64
+    }
+    i <= end
+}
+
+priv fn prot_scan_liquid(text: str, start: u64, mut ranges: Vec<ProtectedRange>) -> u64 {
+    let output = start + 1u64 < text.len() && text.byte(start + 1u64) == 123u8
+    let close_a: u8 = if output { 125u8 } else { 37u8 }
+    let close = prot_find_liquid_close(text, start + 2u64, close_a, 125u8)
+    if close is .None {
+        ranges.push(ProtectedRange {
+            span: Span.new(start, text.len()),
+            kind: if output { .LiquidOutput } else { .LiquidTag },
+        })
+        return text.len()
+    }
+    let close_pos = if close is .Some(pos) { pos } else { text.len() }
+    let end = close_pos + 2u64
+    if !output {
+        if prot_tag_name_matches(text, start, close_pos, "raw")
+            || prot_tag_name_matches(text, start, close_pos, "comment") {
+            let end_name = if prot_tag_name_matches(text, start, close_pos, "raw") { "endraw" } else { "endcomment" }
+            let block_end = prot_find_end_tag(text, end, end_name)
+            let final_end = if block_end is .Some(pos) { pos } else { text.len() }
+            ranges.push(ProtectedRange { span: Span.new(start, final_end), kind: .LiquidRaw })
+            return final_end
+        }
+        ranges.push(ProtectedRange { span: Span.new(start, end), kind: .LiquidTag })
+        return end
+    }
+    ranges.push(ProtectedRange { span: Span.new(start, end), kind: .LiquidOutput })
+    end
+}
+
+priv fn prot_tag_name_matches(text: str, open_at: u64, close_pos: u64, name: str) -> bool {
+    let i = open_at + 2u64
+    if i < close_pos && text.byte(i) == 45u8 { i += 1u64 }
+    while i < close_pos && prot_is_space(text.byte(i)) { i += 1u64 }
+    let start = i
+    while i < close_pos && prot_is_name_byte(text.byte(i)) { i += 1u64 }
+    if i - start != name.len() { return false }
+    for j in 0..name.len() {
+        if text.byte(start + j) != name.byte(j) { return false }
+    }
+    if i == close_pos { return true }
+    let next = text.byte(i)
+    prot_is_space(next) || next == 45u8
+}
+
+priv fn prot_find_end_tag(text: str, from: u64, end_name: str) -> Option<u64> {
+    let i = from
+    while i < text.len() {
+        if i + 1u64 < text.len() && text.byte(i) == 123u8 && text.byte(i + 1u64) == 37u8 {
+            let close = prot_find_liquid_close(text, i + 2u64, 37u8, 125u8)
+            if close is .Some(close_pos) {
+                if prot_tag_name_matches(text, i, close_pos, end_name) {
+                    return .Some(close_pos + 2u64)
+                }
+                i = close_pos + 2u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn prot_find_liquid_close(text: str, from: u64, close_a: u8, close_b: u8) -> Option<u64> {
+    let quote: u8 = 0u8
+    let i = from
+    while i < text.len() {
+        let b = text.byte(i)
+        if quote != 0u8 {
+            if b == 92u8 {
+                i += if i + 1u64 < text.len() { 2u64 } else { 1u64 }
+                continue
+            }
+            if b == quote { quote = 0u8 }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            quote = b
+            i += 1u64
+            continue
+        }
+        if b == close_a && i + 1u64 < text.len() && text.byte(i + 1u64) == close_b {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn prot_scan_html(text: str, start: u64, mut ranges: Vec<ProtectedRange>) -> u64 {
+    if start + 1u64 >= text.len() { return start }
+    if prot_starts(text, start, "<!--") {
+        let close = prot_find(text, start + 4u64, "-->", text.len())
+        let end = if close is .Some(pos) { pos + 3u64 } else { text.len() }
+        ranges.push(ProtectedRange { span: Span.new(start, end), kind: .Html })
+        return end
+    }
+    if prot_starts(text, start, "<![CDATA[") {
+        let close = prot_find(text, start + 9u64, "]]>", text.len())
+        let end = if close is .Some(pos) { pos + 3u64 } else { text.len() }
+        ranges.push(ProtectedRange { span: Span.new(start, end), kind: .Html })
+        return end
+    }
+    if prot_starts(text, start, "<!") {
+        let close = prot_find_byte(text, start + 2u64, text.len(), 62u8)
+        let end = if close is .Some(pos) { pos + 1u64 } else { text.len() }
+        ranges.push(ProtectedRange { span: Span.new(start, end), kind: .Html })
+        return end
+    }
+    if prot_starts(text, start, "<?") {
+        let close = prot_find(text, start + 2u64, "?>", text.len())
+        let end = if close is .Some(pos) { pos + 2u64 } else { text.len() }
+        ranges.push(ProtectedRange { span: Span.new(start, end), kind: .Html })
+        return end
+    }
+    let next = text.byte(start + 1u64)
+    let closing = next == 47u8
+    let name_at = if closing { start + 2u64 } else { start + 1u64 }
+    if name_at >= text.len() || !prot_is_letter(text.byte(name_at)) { return start }
+    let i = name_at
+    let quote: u8 = 0u8
+    while i < text.len() {
+        let b = text.byte(i)
+        if quote != 0u8 {
+            if b == 92u8 && i + 1u64 < text.len() {
+                i += 2u64
+                continue
+            }
+            if b == quote { quote = 0u8 }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            quote = b
+            i += 1u64
+            continue
+        }
+        if b == 62u8 {
+            let end = i + 1u64
+            ranges.push(ProtectedRange { span: Span.new(start, end), kind: .Html })
+            return end
+        }
+        i += 1u64
+    }
+    start
+}
+
+priv fn prot_starts(text: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > text.len() { return false }
+    for i in 0..needle.len() {
+        if text.byte(at + i) != needle.byte(i) { return false }
+    }
+    true
+}
+
+priv fn prot_find(text: str, from: u64, needle: str, limit: u64) -> Option<u64> {
+    if needle.is_empty() || from > limit || needle.len() > limit { return .None }
+    let i = from
+    while i + needle.len() <= limit {
+        let ok = for j in 0..needle.len() {
+            if text.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn prot_find_byte(text: str, from: u64, limit: u64, target: u8) -> Option<u64> {
+    let i = from
+    while i < limit {
+        if text.byte(i) == target { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn prot_line_content_end(text: str, line_start: u64) -> u64 {
+    let i = line_start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return i }
+        i += 1u64
+    }
+    i
+}
+
+priv fn prot_next_line_start(text: str, line_start: u64) -> u64 {
+    let end = prot_line_content_end(text, line_start)
+    if end >= text.len() { return end }
+    if text.byte(end) == 10u8 { return end + 1u64 }
+    if end + 1u64 < text.len() && text.byte(end + 1u64) == 10u8 { end + 2u64 } else { end + 1u64 }
+}
+
+priv fn prot_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn prot_is_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn prot_is_name_byte(b: u8) -> bool {
+    prot_is_letter(b) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}

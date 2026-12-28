@@ -1,0 +1,93 @@
+namespace sitecrafter.editor
+
+/// Front matter delimiter style supported by Markdown files.
+@derive(Copy, Eq, Show)
+pub enum FrontMatterKind {
+    Yaml
+    Toml
+}
+
+/// A closed front matter region. Span includes both delimiter lines and line endings;
+/// content covers everything between the opening and closing delimiter lines verbatim.
+@derive(Copy, Eq, Show)
+pub struct FrontMatter {
+    pub kind: FrontMatterKind
+    pub span: Span
+    pub content: Span
+}
+
+/// Detect YAML (---) or TOML (+++) front matter at the first line, after an optional UTF-8 BOM.
+/// Unclosed or indented delimiter lines are not front matter.
+pub fn detect_front_matter(text: str) -> Option<FrontMatter> {
+    let start = if fm_has_bom(text) { 3u64 } else { 0u64 }
+    let kind = fm_kind_at(text, start)
+    if kind is .None { return .None }
+    let delimiter = if kind == .Some(.Yaml) { "---" } else { "+++" }
+    let content_start = fm_next_line_start(text, start)
+    let line = content_start
+    while line < text.len() {
+        if fm_line_matches(text, line, delimiter) {
+            let end = fm_next_line_start(text, line)
+            return .Some(FrontMatter {
+                kind: if kind == .Some(.Yaml) { .Yaml } else { .Toml },
+                span: Span.new(start, end),
+                content: Span.new(content_start, line),
+            })
+        }
+        let next = fm_next_line_start(text, line)
+        if next <= line { break }
+        line = next
+    }
+    .None
+}
+
+/// Byte offset where the Markdown body starts after front matter (0 when absent).
+pub fn markdown_body_start(text: str) -> u64 {
+    let fm = detect_front_matter(text)
+    if fm is .Some(found) { found.span.end } else { 0u64 }
+}
+
+priv fn fm_kind_at(text: str, line_start: u64) -> Option<FrontMatterKind> {
+    if fm_line_matches(text, line_start, "---") { return .Some(.Yaml) }
+    if fm_line_matches(text, line_start, "+++") { return .Some(.Toml) }
+    .None
+}
+
+priv fn fm_line_matches(text: str, line_start: u64, delimiter: str) -> bool {
+    let line_end = fm_line_content_end(text, line_start)
+    if line_end < line_start + 3u64 { return false }
+    for i in 0..3u64 {
+        if text.byte(line_start + i) != delimiter.byte(i) { return false }
+    }
+    let i = line_start + 3u64
+    while i < line_end {
+        let b = text.byte(i)
+        if b != 32u8 && b != 9u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn fm_line_content_end(text: str, line_start: u64) -> u64 {
+    let i = line_start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return i }
+        i += 1u64
+    }
+    i
+}
+
+priv fn fm_next_line_start(text: str, line_start: u64) -> u64 {
+    let end = fm_line_content_end(text, line_start)
+    if end >= text.len() { return end }
+    if text.byte(end) == 10u8 { return end + 1u64 }
+    if end + 1u64 < text.len() && text.byte(end + 1u64) == 10u8 { end + 2u64 } else { end + 1u64 }
+}
+
+priv fn fm_has_bom(text: str) -> bool {
+    text.len() >= 3u64
+        && text.byte(0u64) == 239u8
+        && text.byte(1u64) == 187u8
+        && text.byte(2u64) == 191u8
+}
