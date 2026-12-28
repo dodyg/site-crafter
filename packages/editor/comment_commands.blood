@@ -1,0 +1,111 @@
+namespace sitecrafter.editor
+
+/// Toggle comments according to a language's comment tokens.
+pub fn toggle_comment(text: str, selection: Span, spec: LanguageSpec) -> Option<EditPlan> {
+    if !spec.line_comment.is_empty() {
+        return toggle_line_comment(text, selection, spec.line_comment)
+    }
+    if !spec.block_comment_open.is_empty() && !spec.block_comment_close.is_empty() {
+        return toggle_wrap(text, selection, spec.block_comment_open, spec.block_comment_close)
+    }
+    .None
+}
+
+/// Add or remove a line-comment prefix on every non-empty line touched by the selection.
+pub fn toggle_line_comment(text: str, selection: Span, prefix: str) -> Option<EditPlan> {
+    if prefix.is_empty() || !lc_valid_selection(text, selection) { return .None }
+    let first_line = lc_line_start(text, selection.start)
+    let scan_offset = if selection.end > selection.start { selection.end - 1u64 } else { selection.start }
+    let last_line = lc_line_start(text, scan_offset)
+
+    let non_empty = 0u64
+    let commented = 0u64
+    let line = first_line
+    while true {
+        let line_end = lc_line_content_end(text, line)
+        let indent_end = lc_indent_end(text, line, line_end)
+        if indent_end < line_end {
+            non_empty += 1u64
+            if lc_starts_at(text, indent_end, prefix) { commented += 1u64 }
+        }
+        if line == last_line { break }
+        let next = lc_next_line_start(text, line)
+        if next <= line || next > last_line { break }
+        line = next
+    }
+    if non_empty == 0u64 { return .None }
+
+    let all_commented = commented == non_empty
+    let edits: Vec<Edit> = []
+    let cursor = first_line
+    while true {
+        let line_end = lc_line_content_end(text, cursor)
+        let indent_end = lc_indent_end(text, cursor, line_end)
+        if indent_end < line_end {
+            if all_commented {
+                if lc_starts_at(text, indent_end, prefix) {
+                    let remove_end = indent_end + prefix.len() + if indent_end + prefix.len() < line_end && text.byte(indent_end + prefix.len()) == 32u8 { 1u64 } else { 0u64 }
+                    edits.push(Edit.delete(Span.new(indent_end, remove_end)))
+                }
+            } else {
+                edits.push(Edit.insert(indent_end, "${prefix} "))
+            }
+        }
+        if cursor == last_line { break }
+        let next = lc_next_line_start(text, cursor)
+        if next <= cursor || next > last_line { break }
+        cursor = next
+    }
+    if edits.is_empty() { return .None }
+    let mapped_start = map_offset(selection.start, edits)
+    let mapped_end = map_offset(selection.end, edits)
+    .Some(EditPlan { edits, selection: Span.new(mapped_start, mapped_end) })
+}
+
+priv fn lc_valid_selection(text: str, selection: Span) -> bool {
+    selection.start <= selection.end
+        && selection.end <= text.len()
+        && is_utf8_boundary(text, selection.start)
+        && is_utf8_boundary(text, selection.end)
+}
+
+priv fn lc_line_start(text: str, offset: u64) -> u64 {
+    let i = offset
+    while i > 0u64 {
+        let b = text.byte(i - 1u64)
+        if b == 10u8 || b == 13u8 { return i }
+        i -= 1u64
+    }
+    0u64
+}
+
+priv fn lc_line_content_end(text: str, line_start: u64) -> u64 {
+    let i = line_start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return i }
+        i += 1u64
+    }
+    i
+}
+
+priv fn lc_next_line_start(text: str, line_start: u64) -> u64 {
+    let end = lc_line_content_end(text, line_start)
+    if end >= text.len() { return end }
+    if text.byte(end) == 10u8 { return end + 1u64 }
+    if end + 1u64 < text.len() && text.byte(end + 1u64) == 10u8 { end + 2u64 } else { end + 1u64 }
+}
+
+priv fn lc_indent_end(text: str, line_start: u64, line_end: u64) -> u64 {
+    let i = line_start
+    while i < line_end && (text.byte(i) == 32u8 || text.byte(i) == 9u8) { i += 1u64 }
+    i
+}
+
+priv fn lc_starts_at(text: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > text.len() { return false }
+    for i in 0..needle.len() {
+        if text.byte(at + i) != needle.byte(i) { return false }
+    }
+    true
+}
