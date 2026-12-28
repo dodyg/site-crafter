@@ -1,0 +1,54 @@
+namespace sitecrafter.app
+
+test "diagnostics parse errors warnings paths and stripped messages" {
+    let stderr = "error: _content/page.md:12:5: Broken link\nwarning: _content/page.md:3: Deprecated\nraw noise\n"
+    let out = parse_build_output("bouze -s site -o _site", 1i64, "Build failed\n", stderr, "C:\\site")
+    assert out.failed
+    assert !out.parse_fallback
+    assert out.diagnostics.len() == 2u64
+    assert out.diagnostics[0u64].severity == .Error
+    assert out.diagnostics[0u64].path == "_content/page.md"
+    assert out.diagnostics[0u64].line == 12u64
+    assert out.diagnostics[0u64].column == 5u64
+    assert out.diagnostics[0u64].message == "Broken link"
+    assert out.diagnostics[1u64].severity == .Warning
+    assert out.diagnostics[1u64].line == 3u64
+    assert out.diagnostics[1u64].column == 0u64
+    assert out.diagnostics[1u64].message == "Deprecated"
+    assert out.raw_log.contains("Build failed")
+    assert out.raw_log.contains("Broken link")
+    assert out.command == "bouze -s site -o _site"
+}
+
+test "diagnostics normalize windows project paths and support error prefix forms" {
+    let stderr = "error: C:\\site\\_content\\post.md:7: Oops\n_content\\data\\home.yml:2:3: error: Bad value\n"
+    let out = parse_build_output("bouze", 2i64, "", stderr, "C:\\site")
+    assert out.diagnostics.len() == 2u64
+    assert out.diagnostics[0u64].path == "_content/post.md"
+    assert out.diagnostics[0u64].line == 7u64
+    assert out.diagnostics[0u64].message == "Oops"
+    assert out.diagnostics[1u64].path == "_content/data/home.yml"
+    assert out.diagnostics[1u64].line == 2u64
+    assert out.diagnostics[1u64].column == 3u64
+    assert out.diagnostics[1u64].message == "Bad value"
+}
+
+test "diagnostics fallback reports failures without parsed lines" {
+    let out = parse_build_output("bouze", 2i64, "boom\n", "noise\n", "C:\\site")
+    assert out.failed
+    assert out.parse_fallback
+    assert out.diagnostics.len() == 0u64
+    assert out.raw_log.contains("boom")
+    assert out.raw_log.contains("noise")
+}
+
+test "diagnostic offset maps one-based line and column safely" {
+    let text = "line1\nline two\n"
+    let d = Diagnostic { severity: .Error, path: "page.md", line: 2u64, column: 3u64, message: "x" }
+    assert diagnostic_offset(text, d) == .Some(8u64)
+    let line_only = Diagnostic { severity: .Error, path: "page.md", line: 2u64, column: 0u64, message: "x" }
+    assert diagnostic_offset(text, line_only) == .Some(6u64)
+    let missing = Diagnostic { severity: .Error, path: "page.md", line: 20u64, column: 1u64, message: "x" }
+    assert diagnostic_offset(text, missing) is .None
+    assert diagnostic_select_message(d) is .SelectDiagnostic { .. }
+}
