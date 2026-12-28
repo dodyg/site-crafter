@@ -1,0 +1,711 @@
+namespace sitecrafter.app
+
+priv fn startup_state_test_cli(project: str) -> StartupStateCli {
+    let cli = StartupStateCli.default()
+    cli.project = project.clone()
+    cli
+}
+
+priv fn startup_state_test_shape(root: str, has_bouze: bool, has_douze: bool) -> StartupStateProjectShape {
+    StartupStateProjectShape {
+        root: root.clone(),
+        explicit_workflow: "",
+        exists: true,
+        is_directory: true,
+        has_bouze_yml: has_bouze,
+        has_douze_yml: has_douze,
+        explicit_workflow_exists: false,
+    }
+}
+
+priv fn startup_state_test_entry(path: str, name: str, opened_ms: u64) -> PreferencesRecentProject {
+    PreferencesRecentProject {
+        path: path.clone(),
+        name: name.clone(),
+        last_opened_ms: opened_ms,
+    }
+}
+
+priv fn startup_state_test_recent(
+    last_project: str,
+    entries: Vec<PreferencesRecentProject>,
+) -> PreferencesRecentState {
+    PreferencesRecentState {
+        entries: entries.clone(),
+        last_project: last_project.clone(),
+    }
+}
+
+priv fn startup_state_test_target(decision: StartupStateDecision) -> StartupStateTarget {
+    match decision.outcome.clone() {
+        .OpenProject { target } => target,
+        .Launcher { .. } => {
+            assert false
+            StartupStateTarget {
+                source: .ExplicitCli,
+                project_root: "",
+                name: "",
+                config_kind: .InferredDefault,
+                workflow_path: "",
+                explicit_workflow: "",
+            }
+        },
+    }
+}
+
+priv fn startup_state_test_launcher(decision: StartupStateDecision) -> (StartupStateLauncherReason, Vec<StartupStateLauncherEntry>) {
+    match decision.outcome.clone() {
+        .Launcher { reason, entries } => (reason, entries),
+        .OpenProject { .. } => {
+            assert false
+            let empty: Vec<StartupStateLauncherEntry> = []
+            (.NoRecentProjects, empty)
+        },
+    }
+}
+
+test "startup state parses CLI-like inputs and resolves project paths" {
+    let cli = startup_state_parse_cli(["-s", "C:\\Work\\Site", "-w", "flows/custom.yml"])
+    assert cli.project == "C:\\Work\\Site"
+    assert cli.workflow == "flows/custom.yml"
+    assert !cli.launcher
+    assert cli.cwd == ""
+
+    let positional = startup_state_parse_cli(["--unknown", "site", "--launcher"])
+    assert positional.project == "site"
+    assert positional.launcher
+
+    let literal = startup_state_parse_cli(["--", "-weird"])
+    assert literal.project == "-weird"
+
+    let overrides = startup_state_parse_cli(["--project", "C:/A", "--site", "C:/B", "-w", "one.yml", "--workflow", "two.yml"])
+    assert overrides.project == "C:/B"
+    assert overrides.workflow == "two.yml"
+
+    let missing_value = startup_state_parse_cli(["-s"])
+    assert missing_value == StartupStateCli.default()
+
+    assert startup_state_resolve_project_path("C:\\Work", "site") == "C:/Work/site"
+    assert startup_state_resolve_project_path("C:\\Work", ".\\site\\..\\blog") == "C:/Work/blog"
+    assert startup_state_resolve_project_path("C:\\Work", "..\\Other") == "C:/Other"
+    assert startup_state_resolve_project_path("C:\\Work", "D:\\Elsewhere") == "D:/Elsewhere"
+    assert startup_state_resolve_project_path("C:\\Work", ".") == "C:/Work"
+    assert startup_state_resolve_project_path("", "site") == "site"
+    assert startup_state_resolve_project_path("C:\\Work", "  ") == ""
+
+    assert startup_state_path_is_absolute("C:\\Work")
+    assert startup_state_path_is_absolute("\\\\server\\share\\site")
+    assert startup_state_path_is_absolute("/home/me")
+    assert !startup_state_path_is_absolute("site")
+    assert startup_state_path_key("C:\\Work\\Site") == "c:/work/site"
+    assert startup_state_path_key("/home/me/Site") == "/home/me/Site"
+    assert startup_state_project_key("C:\\Work\\Site") == startup_state_project_key("c:/work/site")
+    assert startup_state_project_key("C:\\Work\\Site") != startup_state_project_key("C:\\Work\\Other")
+    assert startup_state_project_key("").is_empty()
+    assert startup_state_project_key("C:\\Work\\Site").len() == 16u64
+}
+
+test "startup state validates project shape and probes read only" {
+    let empty = StartupStateProjectShape.default()
+    let empty_problems = startup_state_validate_project_shape(empty)
+    assert empty_problems.len() == 1u64
+    assert empty_problems[0u64] is .EmptyPath
+
+    let relative = startup_state_test_shape("Work/Site", false, false)
+    let relative_problems = startup_state_validate_project_shape(relative)
+    assert relative_problems.len() == 1u64
+    assert relative_problems[0u64] is .RelativePath
+
+    let missing = StartupStateProjectShape {
+        root: "C:/Work/Missing",
+        explicit_workflow: "",
+        exists: false,
+        is_directory: false,
+        has_bouze_yml: false,
+        has_douze_yml: false,
+        explicit_workflow_exists: false,
+    }
+    let missing_problems = startup_state_validate_project_shape(missing)
+    assert missing_problems.len() == 1u64
+    assert missing_problems[0u64] is .NotFound
+
+    let file = StartupStateProjectShape {
+        root: "C:/Work/File",
+        explicit_workflow: "",
+        exists: true,
+        is_directory: false,
+        has_bouze_yml: false,
+        has_douze_yml: false,
+        explicit_workflow_exists: false,
+    }
+    let file_problems = startup_state_validate_project_shape(file)
+    assert file_problems.len() == 1u64
+    assert file_problems[0u64] is .NotDirectory
+
+    let inferred = startup_state_test_shape("C:/Work/Site", false, false)
+    assert startup_state_project_shape_valid(inferred)
+    let bouze = startup_state_test_shape("C:/Work/Site", true, false)
+    assert startup_state_project_shape_valid(bouze)
+    let both = startup_state_test_shape("C:/Work/Site", true, true)
+    assert startup_state_project_shape_valid(both)
+
+    let absent_workflow = startup_state_test_shape("C:/Work/Site", false, false)
+    absent_workflow.explicit_workflow = "flows/custom.yml"
+    let workflow_problems = startup_state_validate_project_shape(absent_workflow)
+    assert workflow_problems.len() == 1u64
+    assert workflow_problems[0u64] is .ExplicitWorkflowMissing
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/Work/Site")?
+        std.sys.Fs.make_dir_all("C:/Work/Other")?
+        assert write_text_atomic("C:/Work/Site/douze.yml", "site:\n  content: pages\n")
+        assert write_text_atomic("C:/Work/Site/flow.yml", "site:\n  output: out\n")
+        assert write_text_atomic("C:/Work/NotDir", "file")
+
+        let shape = startup_state_probe_project("C:\\Work\\Site\\", "flow.yml")
+        assert shape.root == "C:/Work/Site"
+        assert shape.exists
+        assert shape.is_directory
+        assert shape.has_douze_yml
+        assert !shape.has_bouze_yml
+        assert shape.explicit_workflow == "flow.yml"
+        assert shape.explicit_workflow_exists
+        assert startup_state_project_shape_valid(shape)
+
+        let missing_workflow = startup_state_probe_project("C:/Work/Site", "missing.yml")
+        assert !missing_workflow.explicit_workflow_exists
+        assert startup_state_validate_project_shape(missing_workflow).contains(StartupStateProjectProblem.ExplicitWorkflowMissing)
+
+        let not_dir = startup_state_probe_project("C:/Work/NotDir", "")
+        assert not_dir.exists
+        assert !not_dir.is_directory
+        assert startup_state_validate_project_shape(not_dir).contains(StartupStateProjectProblem.NotDirectory)
+
+        let gone = startup_state_probe_project("C:/Work/Gone", "")
+        assert !gone.exists
+        assert startup_state_validate_project_shape(gone).contains(StartupStateProjectProblem.NotFound)
+
+        assert read_text_file("C:/Work/Site/douze.yml") == .Some("site:\n  content: pages\n")
+        assert read_text_file("C:/Work/Site/flow.yml") == .Some("site:\n  output: out\n")
+        assert read_text_file("C:/Work/Site/bouze.yml") is .None
+        assert read_text_file("C:/Work/Site/_site/index.html") is .None
+    }
+}
+
+test "startup state follows explicit previous recent launcher precedence" {
+    let alpha_shape = startup_state_test_shape("C:/Work/Alpha", true, false)
+    let beta_shape = startup_state_test_shape("C:/Work/Beta", false, true)
+    let recent = startup_state_test_recent(
+        "C:/Work/Alpha",
+        [
+            startup_state_test_entry("C:/Work/Beta", "Beta Site", 200u64),
+            startup_state_test_entry("C:/Work/Alpha", "Alpha", 100u64),
+        ],
+    )
+
+    let explicit_cli = startup_state_test_cli("C:\\Work\\Beta")
+    let explicit_decision = startup_state_decide(StartupStateRequest {
+        cli: explicit_cli,
+        recent: recent.clone(),
+        projects: [alpha_shape.clone(), beta_shape.clone()],
+        recovery_tabs: [],
+    })
+    let explicit_target = startup_state_test_target(explicit_decision)
+    assert explicit_target.source is .ExplicitCli
+    assert explicit_target.project_root == "C:/Work/Beta"
+    assert explicit_target.name == "Beta"
+    assert explicit_target.config_kind is .DouzeYml
+    assert explicit_target.workflow_path == "C:/Work/Beta/douze.yml"
+    assert explicit_decision.missing.is_empty()
+    assert !explicit_decision.recovery.available
+
+    let missing_explicit_cli = startup_state_test_cli("C:/Work/Gone")
+    let last_decision = startup_state_decide(StartupStateRequest {
+        cli: missing_explicit_cli,
+        recent: recent.clone(),
+        projects: [alpha_shape.clone(), beta_shape.clone()],
+        recovery_tabs: [],
+    })
+    let last_target = startup_state_test_target(last_decision)
+    assert last_target.source is .LastProject
+    assert last_target.project_root == "C:/Work/Alpha"
+    assert last_target.name == "Alpha"
+    assert last_target.config_kind is .BouzeYml
+    assert last_target.workflow_path == "C:/Work/Alpha/bouze.yml"
+    assert last_decision.missing.len() == 1u64
+    assert last_decision.missing[0u64].source is .ExplicitCli
+    assert last_decision.missing[0u64].path == "C:/Work/Gone"
+    assert last_decision.missing[0u64].problem is .NotFound
+
+    let recent_state = startup_state_test_recent(
+        "C:/Work/Gone",
+        [
+            startup_state_test_entry("C:/Work/Beta", "Beta Site", 200u64),
+            startup_state_test_entry("C:/Work/Alpha", "Alpha", 100u64),
+        ],
+    )
+    let recent_cli = startup_state_test_cli("")
+    let recent_decision = startup_state_decide(StartupStateRequest {
+        cli: recent_cli,
+        recent: recent_state,
+        projects: [alpha_shape.clone(), beta_shape.clone()],
+        recovery_tabs: [],
+    })
+    let recent_target = startup_state_test_target(recent_decision)
+    assert recent_target.source is .RecentProject
+    assert recent_target.project_root == "C:/Work/Beta"
+    assert recent_target.name == "Beta Site"
+    assert recent_target.config_kind is .DouzeYml
+    assert recent_decision.missing.len() == 1u64
+    assert recent_decision.missing[0u64].source is .LastProject
+
+    let skip_missing_recent = startup_state_test_recent(
+        "C:/Work/Gone",
+        [
+            startup_state_test_entry("C:/Work/Missing", "Missing", 300u64),
+            startup_state_test_entry("C:/Work/Beta", "Beta Site", 200u64),
+            startup_state_test_entry("C:/Work/Alpha", "Alpha", 100u64),
+        ],
+    )
+    let skipped_decision = startup_state_decide(StartupStateRequest {
+        cli: StartupStateCli.default(),
+        recent: skip_missing_recent,
+        projects: [alpha_shape.clone(), beta_shape.clone()],
+        recovery_tabs: [],
+    })
+    let skipped_target = startup_state_test_target(skipped_decision)
+    assert skipped_target.source is .RecentProject
+    assert skipped_target.project_root == "C:/Work/Beta"
+    assert skipped_decision.missing.len() == 2u64
+    assert skipped_decision.missing[0u64].source is .LastProject
+    assert skipped_decision.missing[1u64].source is .RecentProject
+    assert skipped_decision.missing[1u64].path == "C:/Work/Missing"
+
+    let all_missing = startup_state_test_recent(
+        "C:/Work/Gone",
+        [
+            startup_state_test_entry("C:/Work/Missing", "Missing", 300u64),
+            startup_state_test_entry("C:/Work/OtherGone", "Other Gone", 200u64),
+        ],
+    )
+    let launcher_decision = startup_state_decide(StartupStateRequest {
+        cli: StartupStateCli.default(),
+        recent: all_missing,
+        projects: [alpha_shape.clone(), beta_shape.clone()],
+        recovery_tabs: [],
+    })
+    let (reason, entries) = startup_state_test_launcher(launcher_decision)
+    assert reason is .AllProjectsMissing
+    assert entries.len() == 2u64
+    assert !entries[0u64].available
+    assert !entries[1u64].available
+    assert launcher_decision.missing.len() == 3u64
+    assert launcher_decision.missing[0u64].source is .LastProject
+    assert launcher_decision.missing[1u64].source is .RecentProject
+    assert !launcher_decision.recovery.available
+
+    let empty_decision = startup_state_decide(StartupStateRequest.default())
+    let (empty_reason, empty_entries) = startup_state_test_launcher(empty_decision)
+    assert empty_reason is .NoRecentProjects
+    assert empty_entries.is_empty()
+    assert empty_decision.missing.is_empty()
+
+    let launcher_cli = StartupStateCli.default()
+    launcher_cli.launcher = true
+    launcher_cli.project = "C:/Work/Beta"
+    let forced_launcher = startup_state_decide(StartupStateRequest {
+        cli: launcher_cli,
+        recent: recent.clone(),
+        projects: [alpha_shape.clone(), beta_shape.clone()],
+        recovery_tabs: [],
+    })
+    let (forced_reason, forced_entries) = startup_state_test_launcher(forced_launcher)
+    assert forced_reason is .Requested
+    assert forced_entries.len() == 2u64
+    assert forced_entries[0u64].path == "C:/Work/Beta"
+    assert forced_entries[0u64].available
+    assert forced_entries[1u64].path == "C:/Work/Alpha"
+    assert forced_entries[1u64].available
+    assert forced_launcher.missing.is_empty()
+
+    let relative_cli = StartupStateCli {
+        project: "site",
+        workflow: "",
+        launcher: false,
+        cwd: "C:\\Work",
+    }
+    let relative_shape = startup_state_test_shape("C:/Work/site", false, false)
+    let relative_decision = startup_state_decide(StartupStateRequest {
+        cli: relative_cli,
+        recent: PreferencesRecentState.default(),
+        projects: [relative_shape],
+        recovery_tabs: [],
+    })
+    let relative_target = startup_state_test_target(relative_decision)
+    assert relative_target.source is .ExplicitCli
+    assert relative_target.project_root == "C:/Work/site"
+    assert relative_target.config_kind is .InferredDefault
+    assert relative_target.workflow_path == ""
+}
+
+test "startup state applies explicit workflow and validates candidate failures" {
+    let shape = startup_state_test_shape("C:/Work/Site", true, true)
+    shape.explicit_workflow = "flows/custom.yml"
+    shape.explicit_workflow_exists = true
+    let cli = startup_state_test_cli("C:/Work/Site")
+    cli.workflow = "flows/custom.yml"
+    let decision = startup_state_decide(StartupStateRequest {
+        cli,
+        recent: PreferencesRecentState.default(),
+        projects: [shape],
+        recovery_tabs: [],
+    })
+    let target = startup_state_test_target(decision)
+    assert target.source is .ExplicitCli
+    assert target.config_kind is .ExplicitWorkflow
+    assert target.workflow_path == "C:/Work/Site/flows/custom.yml"
+    assert target.explicit_workflow == "flows/custom.yml"
+
+    let missing_workflow_cli = startup_state_test_cli("C:/Work/Site")
+    missing_workflow_cli.workflow = "flows/custom.yml"
+    let missing_workflow_shape = startup_state_test_shape("C:/Work/Site", true, true)
+    missing_workflow_shape.explicit_workflow = "flows/custom.yml"
+    let failed = startup_state_decide(StartupStateRequest {
+        cli: missing_workflow_cli,
+        recent: PreferencesRecentState.default(),
+        projects: [missing_workflow_shape],
+        recovery_tabs: [],
+    })
+    let (reason, entries) = startup_state_test_launcher(failed)
+    assert reason is .AllProjectsMissing
+    assert entries.is_empty()
+    assert failed.missing.len() == 1u64
+    assert failed.missing[0u64].problem is .ExplicitWorkflowMissing
+
+    let file_cli = startup_state_test_cli("C:/Work/File")
+    let file_shape = StartupStateProjectShape {
+        root: "C:/Work/File",
+        explicit_workflow: "",
+        exists: true,
+        is_directory: false,
+        has_bouze_yml: false,
+        has_douze_yml: false,
+        explicit_workflow_exists: false,
+    }
+    let file_decision = startup_state_decide(StartupStateRequest {
+        cli: file_cli,
+        recent: PreferencesRecentState.default(),
+        projects: [file_shape],
+        recovery_tabs: [],
+    })
+    let (file_reason, _) = startup_state_test_launcher(file_decision)
+    assert file_reason is .AllProjectsMissing
+    assert file_decision.missing.len() == 1u64
+    assert file_decision.missing[0u64].problem is .NotDirectory
+
+    let duplicate_recent = startup_state_test_recent(
+        "C:/Work/Gone",
+        [
+            startup_state_test_entry("C:/Work/Gone", "Gone", 200u64),
+            startup_state_test_entry("Work/Relative", "Relative", 100u64),
+        ],
+    )
+    let duplicate_decision = startup_state_decide(StartupStateRequest {
+        cli: StartupStateCli.default(),
+        recent: duplicate_recent,
+        projects: [],
+        recovery_tabs: [],
+    })
+    let (duplicate_reason, duplicate_entries) = startup_state_test_launcher(duplicate_decision)
+    assert duplicate_reason is .AllProjectsMissing
+    assert duplicate_entries.len() == 2u64
+    assert !duplicate_entries[0u64].available
+    assert !duplicate_entries[1u64].available
+    assert duplicate_decision.missing.len() == 2u64
+    assert duplicate_decision.missing[0u64].source is .LastProject
+    assert duplicate_decision.missing[0u64].path == "C:/Work/Gone"
+    assert duplicate_decision.missing[1u64].source is .RecentProject
+    assert duplicate_decision.missing[1u64].path == "Work/Relative"
+    assert duplicate_decision.missing[1u64].problem is .RelativePath
+}
+
+test "startup state summarizes and filters recovery drafts per project" {
+    let tabs: Vec<RecoveryTab> = [
+        RecoveryTab { path: "_content/a.md", text: "draft a", revision: 3u64 },
+        RecoveryTab { path: "C:\\Work\\Site\\_content\\b.md", text: "draft b", revision: 1u64 },
+        RecoveryTab { path: "C:/Work/Other/c.md", text: "other", revision: 1u64 },
+        RecoveryTab { path: "../escape.md", text: "escape", revision: 1u64 },
+        RecoveryTab { path: "", text: "empty", revision: 1u64 },
+        RecoveryTab { path: "C:/Work/Site", text: "root", revision: 1u64 },
+        RecoveryTab { path: "_content/A.md", text: "newer", revision: 5u64 },
+        RecoveryTab { path: "_content/a.md", text: "older", revision: 2u64 },
+    ]
+    let summary = startup_state_recovery_summary("C:\\Work\\Site", tabs)
+    assert summary.project_root == "C:/Work/Site"
+    assert summary.available
+    assert summary.drafts.len() == 2u64
+    assert summary.skipped == 6u64
+    assert summary.drafts[0u64].path == "_content/A.md"
+    assert summary.drafts[0u64].revision == 5u64
+    assert summary.drafts[0u64].text_len == 5u64
+    assert summary.drafts[1u64].path == "_content/b.md"
+    assert summary.drafts[1u64].revision == 1u64
+    assert summary.drafts[1u64].text_len == 7u64
+
+    let empty_tabs: Vec<RecoveryTab> = []
+    let empty_summary = startup_state_recovery_summary("C:/Work/Site", empty_tabs)
+    assert !empty_summary.available
+    assert empty_summary.drafts.is_empty()
+    assert empty_summary.skipped == 0u64
+
+    let no_root = startup_state_recovery_summary("", tabs)
+    assert !no_root.available
+    assert no_root.project_root == ""
+    assert no_root.drafts.is_empty()
+    assert no_root.skipped == 8u64
+
+    let posix_tabs: Vec<RecoveryTab> = [
+        RecoveryTab { path: "A.md", text: "A", revision: 1u64 },
+        RecoveryTab { path: "a.md", text: "a", revision: 2u64 },
+        RecoveryTab { path: "/home/me/other/x.md", text: "x", revision: 1u64 },
+    ]
+    let posix_summary = startup_state_recovery_summary("/home/me/site", posix_tabs)
+    assert posix_summary.available
+    assert posix_summary.drafts.len() == 2u64
+    assert posix_summary.skipped == 1u64
+    assert posix_summary.drafts[0u64].path == "A.md"
+    assert posix_summary.drafts[1u64].path == "a.md"
+}
+
+test "startup state decision attaches recovery only for opened projects" {
+    let cli = startup_state_test_cli("C:/Work/Site")
+    let tabs: Vec<RecoveryTab> = [
+        RecoveryTab { path: "_content/a.md", text: "draft", revision: 2u64 },
+        RecoveryTab { path: "C:/Work/Other/b.md", text: "other", revision: 1u64 },
+    ]
+    let decision = startup_state_decide(StartupStateRequest {
+        cli,
+        recent: PreferencesRecentState.default(),
+        projects: [startup_state_test_shape("C:/Work/Site", false, false)],
+        recovery_tabs: tabs.clone(),
+    })
+    let target = startup_state_test_target(decision)
+    assert target.project_root == "C:/Work/Site"
+    assert decision.recovery.available
+    assert decision.recovery.project_root == "C:/Work/Site"
+    assert decision.recovery.drafts.len() == 1u64
+    assert decision.recovery.drafts[0u64].path == "_content/a.md"
+    assert decision.recovery.skipped == 1u64
+
+    let launcher_cli = StartupStateCli.default()
+    launcher_cli.launcher = true
+    let launcher = startup_state_decide(StartupStateRequest {
+        cli: launcher_cli,
+        recent: PreferencesRecentState.default(),
+        projects: [startup_state_test_shape("C:/Work/Site", false, false)],
+        recovery_tabs: tabs,
+    })
+    let (reason, entries) = startup_state_test_launcher(launcher)
+    assert reason is .Requested
+    assert entries.is_empty()
+    assert !launcher.recovery.available
+    assert launcher.recovery.project_root == ""
+    assert launcher.recovery.drafts.is_empty()
+}
+
+test "startup state recovery persistence stays in app data and never writes project source" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/Work/Site/_content")?
+        let config_text = "site:\n  content: _content\n"
+        let source_text = "# Source\n"
+        assert write_text_atomic("C:/Work/Site/bouze.yml", config_text)
+        assert write_text_atomic("C:/Work/Site/_content/a.md", source_text)
+
+        let data_dir = "C:/Users/me/AppData/Local/SiteCrafter"
+        let recovery_path = startup_state_recovery_file(data_dir, "C:\\Work\\Site")
+        assert !recovery_path.is_empty()
+        assert recovery_path.starts_with("C:/Users/me/AppData/Local/SiteCrafter/recovery/")
+        assert recovery_path.ends_with(".recovery")
+        assert startup_state_recovery_file(data_dir, "c:/work/site") == recovery_path
+        assert startup_state_recovery_file(data_dir, "C:/Work/Other") != recovery_path
+        assert startup_state_recovery_file("", "C:/Work/Site") == ""
+        assert startup_state_recovery_file(data_dir, "") == ""
+
+        assert startup_state_load_project_recovery(data_dir, "C:/Work/Site") is .None
+        let missing_summary = startup_state_load_recovery_summary(data_dir, "C:/Work/Site")
+        assert !missing_summary.available
+        assert missing_summary.project_root == "C:/Work/Site"
+        assert read_text_file(recovery_path) is .None
+
+        let tabs: Vec<RecoveryTab> = [
+            RecoveryTab { path: "_content/a.md", text: "unsaved\r\n", revision: 4u64 },
+            RecoveryTab { path: "C:/Work/Other/x.md", text: "other", revision: 1u64 },
+        ]
+        assert startup_state_save_project_recovery(data_dir, "C:/Work/Site", tabs)
+        let loaded = startup_state_load_project_recovery(data_dir, "C:/Work/Site") ?? []
+        assert loaded.len() == 2u64
+        assert loaded[0u64].path == "_content/a.md"
+        assert loaded[0u64].text == "unsaved\r\n"
+        let summary = startup_state_load_recovery_summary(data_dir, "C:/Work/Site")
+        assert summary.available
+        assert summary.drafts.len() == 1u64
+        assert summary.drafts[0u64].path == "_content/a.md"
+        assert summary.drafts[0u64].revision == 4u64
+        assert summary.skipped == 1u64
+
+        assert read_text_file("C:/Work/Site/_content/a.md") == .Some(source_text.clone())
+        assert read_text_file("C:/Work/Site/bouze.yml") == .Some(config_text.clone())
+
+        let before = read_text_file(recovery_path)
+        assert !startup_state_save_project_recovery("C:/Work/Site", "C:/Work/Site", tabs)
+        assert !startup_state_save_project_recovery("C:/Work/Site/_content", "C:/Work/Site", tabs)
+        assert read_text_file(recovery_path) == before
+        let inside_path = startup_state_recovery_file("C:/Work/Site", "C:/Work/Site")
+        assert read_text_file(inside_path) is .None
+        assert read_text_file("C:/Work/Site/_content/a.md") == .Some(source_text)
+
+        assert write_text_atomic(recovery_path, "corrupt")
+        assert startup_state_load_project_recovery(data_dir, "C:/Work/Site") is .None
+        let corrupt_summary = startup_state_load_recovery_summary(data_dir, "C:/Work/Site")
+        assert !corrupt_summary.available
+        assert read_text_file(recovery_path) == .Some("corrupt")
+    }
+}
+
+test "startup state classifies external edits and resolves conflict choices purely" {
+    assert startup_state_external_edit_action(false, "same", "same") is .Unchanged
+    assert startup_state_external_edit_action(true, "same", "same") is .Unchanged
+    assert startup_state_external_edit_action(false, "disk", "saved") is .AutoReload
+    assert startup_state_external_edit_action(true, "disk", "saved") is .Conflict
+
+    let choices = startup_state_conflict_choices()
+    assert choices.len() == 3u64
+    assert choices[0u64] is .ReloadDisk
+    assert choices[1u64] is .KeepLocal
+    assert choices[2u64] is .Cancel
+
+    let reload = startup_state_resolve_conflict(.ReloadDisk, "local", "disk", true)
+    assert reload.choice is .ReloadDisk
+    assert reload.buffer_text == "disk"
+    assert !reload.dirty
+    assert reload.acknowledge_disk
+
+    let keep = startup_state_resolve_conflict(.KeepLocal, "local", "disk", true)
+    assert keep.choice is .KeepLocal
+    assert keep.buffer_text == "local"
+    assert keep.dirty
+    assert keep.acknowledge_disk
+
+    let cancel = startup_state_resolve_conflict(.Cancel, "local", "disk", true)
+    assert cancel.choice is .Cancel
+    assert cancel.buffer_text == "local"
+    assert cancel.dirty
+    assert !cancel.acknowledge_disk
+
+    let cancel_clean = startup_state_resolve_conflict(.Cancel, "local", "disk", false)
+    assert !cancel_clean.dirty
+    assert !cancel_clean.acknowledge_disk
+}
+
+test "startup state host decision probes candidates without writing source" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/Work/Alpha/_content")?
+        std.sys.Fs.make_dir_all("C:/Work/Beta")?
+        std.sys.Fs.make_dir_all("C:/Work/Empty")?
+        let alpha_config = "site:\n  content: _content\n"
+        let alpha_page = "# Alpha\n"
+        let beta_config = "site: {}\n"
+        assert write_text_atomic("C:/Work/Alpha/bouze.yml", alpha_config)
+        assert write_text_atomic("C:/Work/Alpha/_content/index.md", alpha_page)
+        assert write_text_atomic("C:/Work/Beta/douze.yml", beta_config)
+
+        let state = PreferencesRecentState.default()
+        let s1 = preferences_recent_record(state, "C:/Work/Alpha", "Alpha", 100u64, 10u64)
+        let s2 = preferences_recent_record(s1, "C:/Work/Beta", "Beta", 200u64, 10u64)
+
+        let decision = startup_state_decide_host(StartupStateCli.default(), s2, [])
+        let target = startup_state_test_target(decision)
+        assert target.source is .LastProject
+        assert target.project_root == "C:/Work/Beta"
+        assert target.name == "Beta"
+        assert target.config_kind is .DouzeYml
+        assert target.workflow_path == "C:/Work/Beta/douze.yml"
+        assert decision.missing.is_empty()
+
+        let missing_cli = startup_state_test_cli("C:/Work/Gone")
+        let fallback = startup_state_decide_host(missing_cli, s2, [])
+        let fallback_target = startup_state_test_target(fallback)
+        assert fallback_target.source is .LastProject
+        assert fallback_target.project_root == "C:/Work/Beta"
+        assert fallback.missing.len() == 1u64
+        assert fallback.missing[0u64].source is .ExplicitCli
+        assert fallback.missing[0u64].path == "C:/Work/Gone"
+        assert fallback.missing[0u64].problem is .NotFound
+
+        let launcher_cli = StartupStateCli.default()
+        launcher_cli.launcher = true
+        let launcher = startup_state_decide_host(launcher_cli, s2, [])
+        let (reason, entries) = startup_state_test_launcher(launcher)
+        assert reason is .Requested
+        assert entries.len() == 2u64
+        assert entries[0u64].path == "C:/Work/Beta"
+        assert entries[0u64].available
+        assert entries[1u64].path == "C:/Work/Alpha"
+        assert entries[1u64].available
+        assert launcher.missing.is_empty()
+
+        let s3 = preferences_recent_record(s2, "C:/Work/Gone", "Gone", 300u64, 10u64)
+        let launcher_missing = startup_state_decide_host(launcher_cli, s3, [])
+        let (missing_reason, missing_entries) = startup_state_test_launcher(launcher_missing)
+        assert missing_reason is .Requested
+        assert missing_entries.len() == 3u64
+        assert missing_entries[0u64].path == "C:/Work/Gone"
+        assert !missing_entries[0u64].available
+        assert missing_entries[1u64].available
+        assert missing_entries[2u64].available
+        assert launcher_missing.missing.len() == 1u64
+        assert launcher_missing.missing[0u64].path == "C:/Work/Gone"
+        assert launcher_missing.missing[0u64].problem is .NotFound
+
+        let empty_cli = startup_state_test_cli("C:/Work/Empty")
+        let inferred = startup_state_decide_host(empty_cli, PreferencesRecentState.default(), [])
+        let inferred_target = startup_state_test_target(inferred)
+        assert inferred_target.source is .ExplicitCli
+        assert inferred_target.project_root == "C:/Work/Empty"
+        assert inferred_target.config_kind is .InferredDefault
+        assert inferred_target.workflow_path == ""
+
+        assert read_text_file("C:/Work/Alpha/bouze.yml") == .Some(alpha_config)
+        assert read_text_file("C:/Work/Alpha/_content/index.md") == .Some(alpha_page)
+        assert read_text_file("C:/Work/Beta/douze.yml") == .Some(beta_config)
+        assert read_text_file("C:/Work/Empty/bouze.yml") is .None
+        assert read_text_file("C:/Work/Empty/recovery") is .None
+        let data_dir = "C:/Users/me/AppData/Local/SiteCrafter"
+        assert read_text_file(startup_state_recovery_file(data_dir, "C:/Work/Beta")) is .None
+    }
+}
+
+test "startup state summaries and conflict resolutions never write files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/Work/Site/_content")?
+        let page = "# Page\n"
+        assert write_text_atomic("C:/Work/Site/_content/a.md", page)
+
+        let tabs: Vec<RecoveryTab> = [
+            RecoveryTab { path: "_content/a.md", text: "unsaved", revision: 1u64 },
+        ]
+        let summary = startup_state_recovery_summary("C:/Work/Site", tabs)
+        assert summary.available
+        assert startup_state_external_edit_action(true, "disk", "saved") is .Conflict
+        let _ = startup_state_resolve_conflict(.ReloadDisk, "local", "disk", true)
+        let _ = startup_state_resolve_conflict(.KeepLocal, "local", "disk", true)
+        let _ = startup_state_resolve_conflict(.Cancel, "local", "disk", true)
+
+        assert read_text_file("C:/Work/Site/_content/a.md") == .Some(page)
+        assert read_text_file("C:/Work/Site/recovery") is .None
+        let data_dir = "C:/Users/me/AppData/Local/SiteCrafter"
+        let recovery_path = startup_state_recovery_file(data_dir, "C:/Work/Site")
+        assert read_text_file(recovery_path) is .None
+        assert recovery_path.starts_with("C:/Users/me/AppData/Local/SiteCrafter/recovery/")
+    }
+}
