@@ -118,7 +118,24 @@ priv fn language_for_extension(name: str) -> Language {
         .PlainText
     }
 }
-/// Full language metadata used by editor commands and future folding/bracket support.
+/// Fold-range strategy for a language.
+@derive(Copy, Eq, Show)
+pub enum FoldStyle {
+    None
+    Markdown
+    Markup
+    Braces
+    Indent
+}
+
+/// One bracket pair used for matching and auto-indent metadata.
+@derive(Eq, Show)
+pub struct BracketPair {
+    pub open: str
+    pub close: str
+}
+
+/// Full language metadata used by editor commands, highlighting, brackets, and folding.
 @derive(Eq, Show)
 pub struct LanguageSpec {
     pub language: Language
@@ -127,19 +144,22 @@ pub struct LanguageSpec {
     pub block_comment_close: str
     pub liquid_overlay: bool
     pub visual_mode: bool
+    pub brackets: Vec<BracketPair>
+    pub fold_style: FoldStyle
 }
 
 /// Base language metadata for a language, independent of file path overlay rules.
 pub fn language_spec(lang: Language) -> LanguageSpec {
     match lang {
-        .Markdown => LanguageSpec { language: lang, line_comment: "", block_comment_open: "<!--", block_comment_close: "-->", liquid_overlay: false, visual_mode: true },
-        .Html => LanguageSpec { language: lang, line_comment: "", block_comment_open: "<!--", block_comment_close: "-->", liquid_overlay: false, visual_mode: false },
-        .Xml => LanguageSpec { language: lang, line_comment: "", block_comment_open: "<!--", block_comment_close: "-->", liquid_overlay: false, visual_mode: false },
-        .Css => LanguageSpec { language: lang, line_comment: "", block_comment_open: "/*", block_comment_close: "*/", liquid_overlay: false, visual_mode: false },
-        .JavaScript => LanguageSpec { language: lang, line_comment: "//", block_comment_open: "/*", block_comment_close: "*/", liquid_overlay: false, visual_mode: false },
-        .Yaml => LanguageSpec { language: lang, line_comment: "#", block_comment_open: "", block_comment_close: "", liquid_overlay: false, visual_mode: false },
-        .Toml => LanguageSpec { language: lang, line_comment: "#", block_comment_open: "", block_comment_close: "", liquid_overlay: false, visual_mode: false },
-        _ => LanguageSpec { language: lang, line_comment: "", block_comment_open: "", block_comment_close: "", liquid_overlay: false, visual_mode: false },
+        .Markdown => LanguageSpec { language: lang, line_comment: "", block_comment_open: "<!--", block_comment_close: "-->", liquid_overlay: false, visual_mode: true, brackets: lang_brackets(lang), fold_style: .Markdown },
+        .Html => LanguageSpec { language: lang, line_comment: "", block_comment_open: "<!--", block_comment_close: "-->", liquid_overlay: false, visual_mode: false, brackets: lang_brackets(lang), fold_style: .Markup },
+        .Xml => LanguageSpec { language: lang, line_comment: "", block_comment_open: "<!--", block_comment_close: "-->", liquid_overlay: false, visual_mode: false, brackets: lang_brackets(lang), fold_style: .Markup },
+        .Css => LanguageSpec { language: lang, line_comment: "", block_comment_open: "/*", block_comment_close: "*/", liquid_overlay: false, visual_mode: false, brackets: lang_brackets(lang), fold_style: .Braces },
+        .JavaScript => LanguageSpec { language: lang, line_comment: "//", block_comment_open: "/*", block_comment_close: "*/", liquid_overlay: false, visual_mode: false, brackets: lang_brackets(lang), fold_style: .Braces },
+        .Yaml => LanguageSpec { language: lang, line_comment: "#", block_comment_open: "", block_comment_close: "", liquid_overlay: false, visual_mode: false, brackets: lang_brackets(lang), fold_style: .Indent },
+        .Toml => LanguageSpec { language: lang, line_comment: "#", block_comment_open: "", block_comment_close: "", liquid_overlay: false, visual_mode: false, brackets: lang_brackets(lang), fold_style: .Braces },
+        .Json => LanguageSpec { language: lang, line_comment: "", block_comment_open: "", block_comment_close: "", liquid_overlay: false, visual_mode: false, brackets: lang_brackets(lang), fold_style: .Braces },
+        _ => LanguageSpec { language: lang, line_comment: "", block_comment_open: "", block_comment_close: "", liquid_overlay: false, visual_mode: false, brackets: lang_brackets(lang), fold_style: .None },
     }
 }
 
@@ -154,5 +174,20 @@ pub fn language_spec_for_path(path: str) -> LanguageSpec {
         block_comment_close: base.block_comment_close.clone(),
         liquid_overlay: liquid_overlay_for_path(path),
         visual_mode: base.visual_mode,
+        brackets: base.brackets.clone(),
+        fold_style: base.fold_style,
+    }
+}
+
+priv fn lang_brackets(lang: Language) -> Vec<BracketPair> {
+    match lang {
+        .Markdown => [BracketPair { open: "[", close: "]" }, BracketPair { open: "(", close: ")" }],
+        .Html | .Xml | .Css | .JavaScript | .Json | .Toml => [
+            BracketPair { open: "{", close: "}" },
+            BracketPair { open: "(", close: ")" },
+            BracketPair { open: "[", close: "]" },
+        ],
+        .Yaml => [BracketPair { open: "[", close: "]" }, BracketPair { open: "{", close: "}" }],
+        _ => [],
     }
 }
