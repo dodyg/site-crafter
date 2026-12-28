@@ -1,0 +1,836 @@
+namespace sitecrafter.app
+
+priv fn site_config_test_find_issue(
+    doc: SiteConfigDocument,
+    kind: SiteConfigIssueKind,
+    key: str,
+) -> Option<SiteConfigIssue> {
+    for i in 0..doc.issues.len() {
+        if doc.issues[i].kind == kind && doc.issues[i].key == key {
+            return .Some(doc.issues[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn site_config_test_has_inert(doc: SiteConfigDocument, key: str) -> bool {
+    for i in 0..doc.inert_keys.len() {
+        if doc.inert_keys[i].key == key { return true }
+    }
+    false
+}
+
+priv fn site_config_test_error_count(doc: SiteConfigDocument) -> u64 {
+    let count = 0u64
+    for i in 0..doc.issues.len() {
+        if doc.issues[i].severity == .Error { count += 1u64 }
+    }
+    count
+}
+
+priv fn site_config_test_site(content: str, data: str, includes: str, output: str) -> SiteConfigSite {
+    SiteConfigSite {
+        content: content.clone(),
+        data: data.clone(),
+        includes: includes.clone(),
+        output: output.clone(),
+        url: "",
+        sitemap: true,
+        parallelism: 0u64,
+    }
+}
+
+priv fn site_config_test_single_edit(text: str, key: str, value: SiteConfigEditValue) -> SiteConfigEditPlan {
+    let edits: Vec<SiteConfigEdit> = [SiteConfigEdit { key: key.clone(), value: value.clone() }]
+    site_config_plan_edits(text, "C:\\Work\\Site", edits)
+}
+
+test "site config defaults resolve paths and apply Bouze defaults" {
+    let doc = site_config_parse("", "C:\\Work\\Site")
+    assert doc.site == site_config_default_site()
+    assert doc.markdown == site_config_default_markdown()
+    assert doc.site.content == "_content"
+    assert doc.site.data == "_data"
+    assert doc.site.includes == "_includes"
+    assert doc.site.output == "_site"
+    assert doc.site.url == ""
+    assert doc.site.sitemap
+    assert doc.site.parallelism == 0u64
+    assert doc.markdown.extensions == ["pipetables", "footnotes", "tasklists", "autolinks"]
+    assert doc.markdown.aside_tag == "aside"
+    assert doc.markdown.aside_class == "aside"
+    assert doc.markdown.aside_kinds.len() == 0u64
+    assert doc.markdown.code_class_prefix == "language-"
+    assert doc.markdown.tabs_enabled == false
+    assert doc.markdown.math_enabled == false
+    assert doc.markdown.mermaid == false
+    assert doc.markdown.graphviz == false
+    assert doc.markdown.charts == false
+    assert doc.markdown.links == "auto"
+    assert doc.markdown.broken_links == "warn"
+    assert doc.paths.project_root == "C:/Work/Site"
+    assert doc.paths.content_root == "C:/Work/Site/_content"
+    assert doc.paths.data_root == "C:/Work/Site/_data"
+    assert doc.paths.includes_root == "C:/Work/Site/_includes"
+    assert doc.paths.output_root == "C:/Work/Site/_site"
+    assert doc.output_check.safe
+    assert doc.output_check.problem is .None
+    assert doc.publication.url.status == .Empty
+    assert doc.publication.base_path == ""
+    assert doc.publication.needs_base_path_rewrite == false
+    assert doc.issues.len() == 0u64
+    assert doc.inert_keys.len() == 0u64
+    assert doc.present_keys.len() == 0u64
+
+    let comments = site_config_parse("# comment only\n---\n", "C:\\Work\\Site")
+    assert comments.site == site_config_default_site()
+    assert comments.markdown == site_config_default_markdown()
+    assert comments.issues.len() == 0u64
+
+    let empty_flow = site_config_parse("site: {}\nmarkdown: {}\n", "C:\\Work\\Site")
+    assert empty_flow.site == site_config_default_site()
+    assert empty_flow.markdown == site_config_default_markdown()
+    assert empty_flow.issues.len() == 0u64
+}
+
+test "site config parses custom directories and resolves roots" {
+    let yaml = "site:\n  content: ./pages/\n  data: 'data files'\n  includes: layouts\n  output: dist\\\\site\n"
+    let doc = site_config_parse(yaml, "C:\\Work\\Site")
+    assert doc.site.content == "pages"
+    assert doc.site.data == "data files"
+    assert doc.site.includes == "layouts"
+    assert doc.site.output == "dist/site"
+    assert doc.paths.content_root == "C:/Work/Site/pages"
+    assert doc.paths.data_root == "C:/Work/Site/data files"
+    assert doc.paths.includes_root == "C:/Work/Site/layouts"
+    assert doc.paths.output_root == "C:/Work/Site/dist/site"
+    assert doc.issues.len() == 0u64
+    assert doc.output_check.safe
+
+    let absolute = site_config_parse("site:\n  output: D:\\\\Builds\\\\site-out\n  content: content\n", "C:\\Work\\Site")
+    assert absolute.site.output == "D:/Builds/site-out"
+    assert absolute.paths.output_root == "D:/Builds/site-out"
+    assert absolute.paths.content_root == "C:/Work/Site/content"
+    assert absolute.output_check.safe
+}
+
+test "site config parses documented site keys with type and range validation" {
+    let valid = site_config_parse(
+        "site:\n  url: https://example.com/docs/\n  sitemap: false\n  parallelism: 6\n  output: public\n",
+        "C:\\Work\\Site",
+    )
+    assert valid.site.url == "https://example.com/docs/"
+    assert valid.site.sitemap == false
+    assert valid.site.parallelism == 6u64
+    assert valid.issues.len() == 0u64
+    assert valid.publication.url.status == .Valid
+    assert valid.publication.base_path == "/docs"
+    assert valid.publication.needs_base_path_rewrite
+
+    let bad_bool = site_config_parse("site:\n  sitemap: \"true\"\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(bad_bool, .InvalidType, "site.sitemap") is .Some(_)
+    assert bad_bool.site.sitemap == true
+
+    let bad_yes = site_config_parse("site:\n  sitemap: yes\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(bad_yes, .InvalidType, "site.sitemap") is .Some(_)
+
+    let zero = site_config_parse("site:\n  parallelism: 0\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(zero, .InvalidValue, "site.parallelism") is .Some(_)
+    let negative = site_config_parse("site:\n  parallelism: -2\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(negative, .InvalidValue, "site.parallelism") is .Some(_)
+    let quoted_int = site_config_parse("site:\n  parallelism: \"4\"\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(quoted_int, .InvalidValue, "site.parallelism") is .Some(_)
+    assert quoted_int.site.parallelism == 0u64
+
+    let wrong_folder = site_config_parse("site:\n  output: [dist]\n  content: 123\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(wrong_folder, .InvalidType, "site.output") is .Some(_)
+    assert site_config_test_find_issue(wrong_folder, .InvalidType, "site.content") is .Some(_)
+
+    let empty_folder = site_config_parse("site:\n  output: \"\"\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(empty_folder, .InvalidValue, "site.output") is .Some(_)
+    assert empty_folder.site.output == "_site"
+}
+
+test "site config URL validation and publication base path" {
+    let root = site_config_parse_url("https://example.com")
+    assert root.status == .Valid
+    assert root.origin == "https://example.com"
+    assert root.scheme == "https"
+    assert root.host == "example.com"
+    assert root.base_path == ""
+
+    let slash = site_config_parse_url("https://example.com/")
+    assert slash.status == .Valid
+    assert slash.base_path == ""
+    assert slash.origin == "https://example.com"
+
+    let docs = site_config_parse_url("  https://example.com/docs/  ")
+    assert docs.status == .Valid
+    assert docs.raw == "https://example.com/docs/"
+    assert docs.origin == "https://example.com"
+    assert docs.base_path == "/docs"
+
+    let pages = site_config_parse_url("HTTPS://User.GitHub.io/project")
+    assert pages.status == .Valid
+    assert pages.scheme == "https"
+    assert pages.origin == "https://User.GitHub.io"
+    assert pages.base_path == "/project"
+
+    let nested = site_config_parse_url("https://example.com/a//b/")
+    assert nested.status == .Valid
+    assert nested.base_path == "/a/b"
+
+    let empty = site_config_parse_url("   ")
+    assert empty.status == .Empty
+    assert empty.base_path == ""
+
+    let no_scheme = site_config_parse_url("example.com/docs")
+    assert no_scheme.status == .Invalid
+    assert no_scheme.message.contains("http://")
+    let ftp = site_config_parse_url("ftp://example.com/site")
+    assert ftp.status == .Invalid
+    let no_host = site_config_parse_url("https://")
+    assert no_host.status == .Invalid
+    let query = site_config_parse_url("https://example.com/docs?x=1")
+    assert query.status == .Invalid
+    assert query.message.contains("query string")
+    let fragment = site_config_parse_url("https://example.com/docs#top")
+    assert fragment.status == .Invalid
+    let parent = site_config_parse_url("https://example.com/../etc")
+    assert parent.status == .Invalid
+    let spaces = site_config_parse_url("https://example.com/my docs")
+    assert spaces.status == .Invalid
+    let backslash = site_config_parse_url("https://example.com\\docs")
+    assert backslash.status == .Invalid
+
+    assert site_config_base_path_join("/docs", "/guide/") == "/docs/guide/"
+    assert site_config_base_path_join("/docs/", "/") == "/docs/"
+    assert site_config_base_path_join("/docs", "") == "/docs"
+    assert site_config_base_path_join("", "/guide/") == "/guide/"
+    assert site_config_base_path_join("", "/") == "/"
+    assert site_config_base_path_join("", "") == ""
+
+    let invalid = site_config_parse("site:\n  url: not-a-url\n", "C:\\Work\\Site")
+    let url_issue = site_config_test_find_issue(invalid, .InvalidUrl, "site.url") ?? SiteConfigIssue {
+        severity: .Error,
+        kind: .InvalidUrl,
+        key: "",
+        line: 0u64,
+        message: "",
+        guidance: "",
+    }
+    assert url_issue.line == 2u64
+    assert url_issue.message.contains("Invalid site.url")
+    assert url_issue.guidance.contains("https://example.com")
+    assert invalid.publication.url.status == .Invalid
+    assert invalid.publication.message.contains("invalid")
+
+    let wrong_type = site_config_parse("site:\n  url: 123\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(wrong_type, .InvalidType, "site.url") is .Some(_)
+}
+
+test "site config publication base-path guidance detects links step option" {
+    let no_links = site_config_parse("site:\n  url: https://example.com/docs/\n", "C:\\Work\\Site")
+    assert no_links.publication.links_base_path_enabled == false
+    assert no_links.publication.message.contains("base-path: true")
+    assert no_links.publication.message.contains("/docs")
+
+    let flow_links = "site:\n  url: https://example.com/docs\nsteps:\n  scan:\n    uses: links\n    with: { base-path: true }\n  write:\n    uses: write\n"
+    let doc = site_config_parse(flow_links, "C:\\Work\\Site")
+    assert doc.publication.links_base_path_enabled
+    assert doc.publication.needs_base_path_rewrite
+    assert doc.publication.message.contains("links step has base-path: true")
+    assert site_config_links_base_path_enabled(flow_links)
+
+    let block_links = "steps:\n  links:\n    uses: links\n    with:\n      base-path: true\n"
+    assert site_config_links_base_path_enabled(block_links)
+
+    let false_links = "steps:\n  links:\n    uses: links\n    with:\n      base-path: false\n"
+    assert !site_config_links_base_path_enabled(false_links)
+
+    let no_base = "steps:\n  links:\n    uses: links\n    with:\n      base-path: true\n  markdown:\n    uses: markdown\n"
+    assert site_config_links_base_path_enabled(no_base)
+
+    let root = site_config_parse("site:\n  url: https://example.com\nsteps:\n  links:\n    uses: links\n    with:\n      base-path: true\n", "C:\\Work\\Site")
+    assert root.publication.needs_base_path_rewrite == false
+    assert root.publication.message.contains("domain root")
+}
+
+test "site config output safety rejects project root source data includes and scanned paths" {
+    let root = "C:\\Work\\Site"
+    let safe = site_config_check_output(site_config_test_site("_content", "_data", "_includes", "_site"), root)
+    assert safe.safe
+    assert safe.problem is .None
+    assert safe.resolved == "C:/Work/Site/_site"
+    assert safe.guidance.contains("safe")
+
+    let safe_sibling = site_config_check_output(site_config_test_site("_content", "_data", "_includes", "..\\out"), root)
+    assert safe_sibling.safe
+    assert safe_sibling.resolved == "C:/Work/out"
+
+    let absolute = site_config_check_output(site_config_test_site("_content", "_data", "_includes", "D:\\Other\\out"), root)
+    assert absolute.safe
+
+    let empty = site_config_check_output(site_config_test_site("_content", "_data", "_includes", ""), root)
+    assert !empty.safe
+    assert empty.problem is .Some(.Empty)
+    assert empty.guidance.contains("_site")
+
+    let project = site_config_check_output(site_config_test_site("_content", "_data", "_includes", "."), root)
+    assert !project.safe
+    assert project.problem is .Some(.ProjectRoot)
+    assert project.guidance.contains("project root")
+    assert project.guidance.contains("_site")
+
+    let ancestor = site_config_check_output(site_config_test_site("_content", "_data", "_includes", ".."), root)
+    assert !ancestor.safe
+    assert ancestor.problem is .Some(.AncestorOfProject)
+    assert ancestor.guidance.contains("contains the project root")
+
+    let drive_root = site_config_check_output(site_config_test_site("_content", "_data", "_includes", "C:\\"), root)
+    assert !drive_root.safe
+    assert drive_root.problem is .Some(.AncestorOfProject)
+
+    let source = site_config_check_output(site_config_test_site("_content", "_data", "_includes", "_content"), root)
+    assert !source.safe
+    assert source.problem is .Some(.SourceRoot)
+    assert source.guidance.contains("content/source directory")
+
+    let source_custom = site_config_check_output(site_config_test_site("pages", "_data", "_includes", "pages"), root)
+    assert !source_custom.safe
+    assert source_custom.problem is .Some(.SourceRoot)
+
+    let ancestor_source = site_config_check_output(site_config_test_site("sub/pages", "_data", "_includes", "sub"), root)
+    assert !ancestor_source.safe
+    assert ancestor_source.problem is .Some(.AncestorOfSource)
+    assert ancestor_source.guidance.contains("contains the content directory")
+
+    let inside_source = site_config_check_output(site_config_test_site("_content", "_data", "_includes", "_content/out"), root)
+    assert !inside_source.safe
+    assert inside_source.problem is .Some(.InsideSource)
+    assert inside_source.guidance.contains("scans as source")
+    assert inside_source.guidance.contains("outside source inputs")
+
+    let data = site_config_check_output(site_config_test_site("_content", "_data", "_includes", "_data"), root)
+    assert !data.safe
+    assert data.problem is .Some(.DataRoot)
+
+    let ancestor_data = site_config_check_output(site_config_test_site("_content", "shared/data", "_includes", "shared"), root)
+    assert !ancestor_data.safe
+    assert ancestor_data.problem is .Some(.AncestorOfData)
+
+    let inside_data = site_config_check_output(site_config_test_site("_content", "_data", "_includes", "_data/out"), root)
+    assert !inside_data.safe
+    assert inside_data.problem is .Some(.InsideData)
+    assert inside_data.guidance.contains("site-data")
+
+    let includes = site_config_check_output(site_config_test_site("_content", "_data", "layouts", "layouts"), root)
+    assert !includes.safe
+    assert includes.problem is .Some(.IncludesRoot)
+
+    let inside_includes = site_config_check_output(site_config_test_site("_content", "_data", "layouts", "layouts/out"), root)
+    assert !inside_includes.safe
+    assert inside_includes.problem is .Some(.InsideIncludes)
+
+    let dist = site_config_check_output(site_config_test_site("_content", "_data", "_includes", "dist"), root)
+    assert dist.safe
+
+    let doc = site_config_parse("site:\n  output: _content/out\n", root)
+    let issue = site_config_test_find_issue(doc, .UnsafeOutput, "site.output") ?? SiteConfigIssue {
+        severity: .Error,
+        kind: .UnsafeOutput,
+        key: "",
+        line: 0u64,
+        message: "",
+        guidance: "",
+    }
+    assert issue.severity == .Error
+    assert issue.line == 2u64
+    assert issue.guidance.contains("scans as source")
+    assert doc.output_check.problem is .Some(.InsideSource)
+}
+
+test "site config reports malformed YAML and option errors with specific guidance" {
+    let quote = site_config_parse("site:\n  output: \"dist\n", "C:\\Work\\Site")
+    let quote_issue = site_config_test_find_issue(quote, .MalformedYaml, "site.output") ?? SiteConfigIssue {
+        severity: .Error,
+        kind: .MalformedYaml,
+        key: "",
+        line: 0u64,
+        message: "",
+        guidance: "",
+    }
+    assert quote_issue.line == 2u64
+    assert quote_issue.message.contains("Malformed")
+    assert quote_issue.guidance.len() > 0u64
+
+    let tabs = site_config_parse("site:\n\tcontent: pages\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(tabs, .MalformedYaml, "") is .Some(_)
+    assert tabs.site.content == "_content"
+
+    let not_mapping = site_config_parse("site: pages\n", "C:\\Work\\Site")
+    let shape = site_config_test_find_issue(not_mapping, .WrongSectionShape, "site") ?? SiteConfigIssue {
+        severity: .Error,
+        kind: .WrongSectionShape,
+        key: "",
+        line: 0u64,
+        message: "",
+        guidance: "",
+    }
+    assert shape.line == 1u64
+    assert shape.message.contains("must be a mapping")
+
+    let unknown_top = site_config_parse("theme: dark\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(unknown_top, .UnknownTopLevelKey, "theme") is .Some(_)
+
+    let unknown_site = site_config_parse("site:\n  nav: value\n", "C:\\Work\\Site")
+    let site_unknown = site_config_test_find_issue(unknown_site, .UnknownKey, "site.nav") ?? SiteConfigIssue {
+        severity: .Error,
+        kind: .UnknownKey,
+        key: "",
+        line: 0u64,
+        message: "",
+        guidance: "",
+    }
+    assert site_unknown.line == 2u64
+    assert site_unknown.message.contains("Unknown key 'nav'")
+    assert site_unknown.guidance.contains("content, data, includes, output, url, sitemap, and parallelism")
+
+    let unknown_md = site_config_parse("markdown:\n  bogus: true\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(unknown_md, .UnknownKey, "markdown.bogus") is .Some(_)
+
+    let unknown_nested = site_config_parse("markdown:\n  aside:\n    bogus: x\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(unknown_nested, .UnknownKey, "markdown.aside.bogus") is .Some(_)
+
+    let duplicate = site_config_parse("site:\n  output: first\n  output: second\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(duplicate, .DuplicateKey, "site.output") is .Some(_)
+    assert duplicate.site.output == "first"
+
+    let malformed_flow = site_config_parse("markdown: {\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(malformed_flow, .MalformedYaml, "markdown") is .Some(_)
+
+    let block_scalar = site_config_parse("site:\n  content: |\n    pages\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(block_scalar, .UnsupportedValue, "site.content") is .Some(_)
+
+    let extra_indent = site_config_parse("  stray: value\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(extra_indent, .MalformedYaml, "") is .Some(_)
+}
+
+test "site config parses markdown settings defaults and nested mappings" {
+    let yaml = "markdown:\n  extensions: [pipetables, FOOTNOTES, alerts] # keep\n  aside:\n    tag: div\n    class: callout\n    kinds: [note, tip]\n    titles:\n      note: Heads up\n  code:\n    class-prefix: lang-\n  tabs:\n    output: assets/tabs\n    url: /static/tabs/\n  math: { output: assets/math }\n  mermaid: true\n  graphviz: True\n  charts: TRUE\n  links: warn\n  broken-links: error\n"
+    let doc = site_config_parse(yaml, "C:\\Work\\Site")
+    assert doc.issues.len() == 0u64
+    assert doc.markdown.extensions == ["pipetables", "footnotes", "alerts"]
+    assert doc.markdown.aside_tag == "div"
+    assert doc.markdown.aside_class == "callout"
+    assert doc.markdown.aside_kinds == ["note", "tip"]
+    assert doc.markdown.aside_titles.len() == 1u64
+    assert doc.markdown.aside_titles[0].key == "note"
+    assert doc.markdown.aside_titles[0].value == "Heads up"
+    assert doc.markdown.code_class_prefix == "lang-"
+    assert doc.markdown.tabs_enabled
+    assert doc.markdown.tabs_output == "assets/tabs"
+    assert doc.markdown.tabs_url == "/static/tabs/"
+    assert doc.markdown.math_enabled
+    assert doc.markdown.math_output == "assets/math"
+    assert doc.markdown.mermaid
+    assert doc.markdown.graphviz
+    assert doc.markdown.charts
+    assert doc.markdown.links == "warn"
+    assert doc.markdown.broken_links == "error"
+
+    let scalar = site_config_parse("markdown:\n  extensions: pipetables\n  tabs: true\n  math: false\n  aside: { tag: section }\n", "C:\\Work\\Site")
+    assert scalar.issues.len() == 0u64
+    assert scalar.markdown.extensions == ["pipetables"]
+    assert scalar.markdown.tabs_enabled
+    assert scalar.markdown.math_enabled == false
+    assert scalar.markdown.aside_tag == "section"
+
+    let block_list = site_config_parse("markdown:\n  extensions:\n    - pipetables\n    - footnotes\n  aside:\n    kinds:\n      - note\n      - tip\n", "C:\\Work\\Site")
+    assert block_list.issues.len() == 0u64
+    assert block_list.markdown.extensions == ["pipetables", "footnotes"]
+    assert block_list.markdown.aside_kinds == ["note", "tip"]
+
+    let bool_error = site_config_parse("markdown:\n  mermaid: yes\n", "C:\\Work\\Site")
+    let mermaid = site_config_test_find_issue(bool_error, .InvalidType, "markdown.mermaid") ?? SiteConfigIssue {
+        severity: .Error,
+        kind: .InvalidType,
+        key: "",
+        line: 0u64,
+        message: "",
+        guidance: "",
+    }
+    assert mermaid.line == 2u64
+    assert mermaid.message == "'mermaid' must be true or false."
+
+    let quoted_bool = site_config_parse("markdown:\n  graphviz: \"true\"\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(quoted_bool, .InvalidType, "markdown.graphviz") is .Some(_)
+
+    let list_error = site_config_parse("markdown:\n  extensions: [pipetables, 5]\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(list_error, .InvalidType, "markdown.extensions") is .Some(_)
+
+    let kinds_error = site_config_parse("markdown:\n  aside:\n    kinds: note\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(kinds_error, .InvalidType, "markdown.aside.kinds") is .Some(_)
+
+    let tag_error = site_config_parse("markdown:\n  aside:\n    tag: 5\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(tag_error, .InvalidType, "markdown.aside.tag") is .Some(_)
+
+    let tabs_error = site_config_parse("markdown:\n  tabs: maybe\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(tabs_error, .InvalidType, "markdown.tabs") is .Some(_)
+
+    let math_error = site_config_parse("markdown:\n  math: []\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(math_error, .InvalidType, "markdown.math") is .Some(_)
+}
+
+test "site config identifies accepted but inert keys without presenting them as working" {
+    let yaml = "site:\n  output: dist\n  theme: solarized\n  shortcodes: _shortcodes\n  locales:\n    en: English\n  liquid-tag: false\nmarkdown:\n  images: true\n  aside:\n    icons: true\n    titles-from: heading\n  code:\n    passthrough: true\n  math:\n    macros:\n      RR: R\n"
+    let doc = site_config_parse(yaml, "C:\\Work\\Site")
+    assert site_config_test_error_count(doc) == 0u64
+    assert doc.site.output == "dist"
+    assert doc.markdown.math_macros_present
+    assert site_config_test_has_inert(doc, "site.theme")
+    assert site_config_test_has_inert(doc, "site.shortcodes")
+    assert site_config_test_has_inert(doc, "site.locales")
+    assert site_config_test_has_inert(doc, "site.liquid-tag")
+    assert site_config_test_has_inert(doc, "markdown.images")
+    assert site_config_test_has_inert(doc, "markdown.aside.icons")
+    assert site_config_test_has_inert(doc, "markdown.aside.titles-from")
+    assert site_config_test_has_inert(doc, "markdown.code.passthrough")
+    assert site_config_test_has_inert(doc, "markdown.math.macros")
+    assert !site_config_test_has_inert(doc, "site.output")
+    for i in 0..doc.inert_keys.len() {
+        assert doc.inert_keys[i].label.contains("no documented effect")
+        assert doc.inert_keys[i].label.contains("not offered")
+    }
+    let warning = site_config_test_find_issue(doc, .InertKey, "site.theme") ?? SiteConfigIssue {
+        severity: .Error,
+        kind: .UnknownKey,
+        key: "",
+        line: 0u64,
+        message: "",
+        guidance: "",
+    }
+    assert warning.severity == .Warning
+    assert warning.line == 3u64
+    assert warning.message.contains("preserves it")
+    assert warning.guidance.contains("no documented effect")
+
+    assert site_config_key_is_inert("site.theme")
+    assert site_config_key_is_inert("site.locales")
+    assert site_config_key_is_inert("markdown.code.passthrough")
+    assert !site_config_key_is_inert("site.output")
+    assert !site_config_key_is_inert("markdown.mermaid")
+
+    let catalog = site_config_key_catalog()
+    let found_output = false
+    let found_theme = false
+    for i in 0..catalog.len() {
+        if catalog[i].path == "output" && catalog[i].section == "site" {
+            found_output = catalog[i].status == .Working
+        }
+        if catalog[i].path == "theme" && catalog[i].section == "site" {
+            found_theme = catalog[i].status == .Inert
+        }
+    }
+    assert found_output
+    assert found_theme
+    assert site_config_key_info("markdown.aside.titles.note") is .Some(_)
+
+    let unknown = site_config_parse("site:\n  theme: dark\n  nav: x\n", "C:\\Work\\Site")
+    assert site_config_test_find_issue(unknown, .UnknownKey, "site.nav") is .Some(_)
+    assert site_config_test_has_inert(unknown, "site.theme")
+}
+
+test "site config plans lossless single-key edits preserving comments CRLF and unknown keys" {
+    let original = "# Site configuration comment\r\nsite:\r\n  # keep this comment\r\n  output: old_site   # output comment\r\n  unknown-extra: keep-me\r\n  theme: solarized\r\n  url: https://example.com/base/\r\n\r\nmarkdown:\r\n  mermaid: false\r\n  tabs: true # inline comment\r\n  extensions: [pipetables, footnotes]\r\n\r\nvars:\r\n  name: Keep\r\nsteps:\r\n  links:\r\n    uses: links\r\n    with:\r\n      base-path: true\r\n"
+    let plan = site_config_test_single_edit(original, "site.output", .Text { value: "public" })
+    assert plan.ok
+    assert plan.changed
+    assert plan.applied_keys == ["site.output"]
+    assert plan.errors.len() == 0u64
+    assert plan.requires_confirmation
+    assert plan.directory_changes.len() == 1u64
+    assert plan.directory_changes[0].key == "site.output"
+    assert plan.directory_changes[0].old_value == "old_site"
+    assert plan.directory_changes[0].new_value == "public"
+    assert plan.directory_changes[0].old_root == "C:/Work/Site/old_site"
+    assert plan.directory_changes[0].new_root == "C:/Work/Site/public"
+    assert plan.directory_changes[0].message.contains("affects files under")
+    assert plan.text.contains("  output: public   # output comment\r\n")
+    assert plan.text.contains("# Site configuration comment\r\n")
+    assert plan.text.contains("  # keep this comment\r\n")
+    assert plan.text.contains("  unknown-extra: keep-me\r\n")
+    assert plan.text.contains("  theme: solarized\r\n")
+    assert plan.text.contains("  url: https://example.com/base/\r\n")
+    assert plan.text.contains("  tabs: true # inline comment\r\n")
+    assert plan.text.contains("  extensions: [pipetables, footnotes]\r\n")
+    assert plan.text.contains("vars:\r\n  name: Keep\r\n")
+    assert plan.text.contains("steps:\r\n  links:\r\n    uses: links\r\n    with:\r\n      base-path: true\r\n")
+    assert !plan.text.replace("\r\n", "").contains("\n")
+    assert plan.document.site.output == "public"
+    assert plan.document.paths.output_root == "C:/Work/Site/public"
+    assert site_config_test_find_issue(plan.document, .UnknownKey, "site.unknown-extra") is .Some(_)
+    assert site_config_test_has_inert(plan.document, "site.theme")
+
+    let no_op = site_config_test_single_edit(original, "site.output", .Text { value: "old_site" })
+    assert no_op.ok
+    assert !no_op.changed
+    assert no_op.applied_keys.len() == 0u64
+    assert no_op.text == original
+
+    let url_edit = site_config_test_single_edit(original, "site.url", .Text { value: "https://example.com/docs/" })
+    assert url_edit.ok
+    assert url_edit.document.publication.base_path == "/docs"
+    assert url_edit.document.publication.links_base_path_enabled
+    assert url_edit.text.contains("  url: https://example.com/docs/\r\n")
+    assert !url_edit.text.replace("\r\n", "").contains("\n")
+}
+
+test "site config edit plan rejects inert unknown invalid and malformed changes atomically" {
+    let base = "# comment\nsite:\n  output: _site\n  theme: dark\nmarkdown:\n  mermaid: false\n"
+    let inert = site_config_test_single_edit(base, "site.theme", .Text { value: "light" })
+    assert !inert.ok
+    assert inert.text == base
+    assert inert.errors.len() == 1u64
+    assert inert.errors[0].kind == .InertKey
+    assert inert.errors[0].key == "site.theme"
+    assert inert.errors[0].message.contains("no documented effect")
+
+    let unknown = site_config_test_single_edit(base, "site.nav", .Text { value: "x" })
+    assert !unknown.ok
+    assert unknown.errors[0].kind == .UnknownKey
+    let outside = site_config_test_single_edit(base, "steps.links.uses", .Text { value: "links" })
+    assert !outside.ok
+    assert outside.errors[0].kind == .InvalidKey
+
+    let wrong_kind = site_config_test_single_edit(base, "site.sitemap", .Text { value: "false" })
+    assert !wrong_kind.ok
+    assert wrong_kind.errors[0].kind == .WrongValueKind
+
+    let bad_int = site_config_test_single_edit(base, "site.parallelism", .Integer { value: 0u64 })
+    assert !bad_int.ok
+    assert bad_int.errors[0].kind == .InvalidValue
+
+    let bad_folder = site_config_test_single_edit(base, "site.output", .Text { value: "  " })
+    assert !bad_folder.ok
+    assert bad_folder.errors[0].kind == .InvalidValue
+
+    let bad_url = site_config_test_single_edit(base, "site.url", .Text { value: "example.com" })
+    assert !bad_url.ok
+    assert bad_url.errors[0].kind == .InvalidValue
+    assert bad_url.errors[0].message.contains("Invalid site.url")
+
+    let project_root = site_config_test_single_edit(base, "site.output", .Text { value: "." })
+    assert !project_root.ok
+    assert project_root.text == base
+
+    let scanned = site_config_test_single_edit(base, "site.output", .Text { value: "_content/out" })
+    assert !scanned.ok
+    assert scanned.text == base
+    assert scanned.errors.len() == 1u64
+    assert scanned.errors[0].kind == .UnsafeOutput
+    assert scanned.errors[0].key == "site.output"
+    assert scanned.errors[0].guidance.contains("scans as source")
+    assert scanned.errors[0].guidance.contains("outside source inputs")
+
+    let source = site_config_test_single_edit(base, "site.output", .Text { value: "_content" })
+    assert !source.ok
+    assert source.errors[0].kind == .UnsafeOutput
+    assert source.errors[0].guidance.contains("content/source directory")
+
+    let atomic_edits: Vec<SiteConfigEdit> = [
+        SiteConfigEdit { key: "markdown.mermaid", value: .Bool { value: true } },
+        SiteConfigEdit { key: "site.theme", value: .Text { value: "light" } },
+        SiteConfigEdit { key: "site.output", value: .Text { value: "public" } },
+    ]
+    let atomic = site_config_plan_edits(base, "C:\\Work\\Site", atomic_edits)
+    assert !atomic.ok
+    assert atomic.text == base
+    assert atomic.applied_keys.len() == 0u64
+    assert atomic.errors.len() == 1u64
+    assert atomic.errors[0].kind == .InertKey
+
+    let duplicate_edit: Vec<SiteConfigEdit> = [
+        SiteConfigEdit { key: "markdown.mermaid", value: .Bool { value: true } },
+        SiteConfigEdit { key: "markdown.mermaid", value: .Bool { value: false } },
+    ]
+    let dup = site_config_plan_edits(base, "C:\\Work\\Site", duplicate_edit)
+    assert !dup.ok
+    assert dup.errors[0].kind == .DuplicateEdit
+
+    let malformed = "site:\n  output: \"unterminated\n"
+    let malformed_plan = site_config_test_single_edit(malformed, "markdown.mermaid", .Bool { value: true })
+    assert !malformed_plan.ok
+    assert malformed_plan.text == malformed
+    assert malformed_plan.errors[0].kind == .MalformedYaml
+
+    let duplicate_key = "site:\n  output: first\n  output: second\n"
+    let dup_key_plan = site_config_test_single_edit(duplicate_key, "site.output", .Text { value: "public" })
+    assert !dup_key_plan.ok
+    assert dup_key_plan.text == duplicate_key
+    assert dup_key_plan.errors[0].kind == .DuplicateKey
+}
+
+test "site config edit plan adds missing sections and nested keys losslessly" {
+    let base = "site:\n  output: _site\n\nsteps:\n  write:\n    uses: write\n"
+    let plan = site_config_test_single_edit(base, "markdown.extensions", .List { items: ["pipetables", "alerts"] })
+    assert plan.ok
+    assert plan.changed
+    assert plan.text.contains("steps:\n  write:\n    uses: write\nmarkdown:\n  extensions: [pipetables, alerts]\n")
+    assert plan.document.markdown.extensions == ["pipetables", "alerts"]
+    assert plan.document.site.output == "_site"
+
+    let md = "markdown:\n  mermaid: true\n"
+    let nested = site_config_test_single_edit(md, "markdown.aside.tag", .Text { value: "div" })
+    assert nested.ok
+    assert nested.text == "markdown:\n  mermaid: true\n  aside:\n    tag: div\n"
+    assert nested.document.markdown.aside_tag == "div"
+    assert nested.document.markdown.mermaid
+
+    let titles_base = "markdown:\n  aside:\n    tag: div\n"
+    let title = site_config_test_single_edit(titles_base, "markdown.aside.titles.note", .Text { value: "Heads up" })
+    assert title.ok
+    assert title.text == "markdown:\n  aside:\n    tag: div\n    titles:\n      note: Heads up\n"
+    assert title.document.markdown.aside_titles.len() == 1u64
+    assert title.document.markdown.aside_titles[0].key == "note"
+    assert title.document.markdown.aside_titles[0].value == "Heads up"
+
+    let bool_to_map = "markdown:\n  tabs: true # keep\n"
+    let map = site_config_test_single_edit(bool_to_map, "markdown.tabs.output", .Text { value: "assets/tabs" })
+    assert map.ok
+    assert map.text.contains("  tabs: # keep\n")
+    assert map.text.contains("    output: assets/tabs\n")
+    assert map.document.markdown.tabs_enabled
+    assert map.document.markdown.tabs_output == "assets/tabs"
+    assert map.document.issues.len() == 0u64
+
+    let map_to_bool = "markdown:\n  tabs:\n    output: assets/tabs # old\n"
+    let off = site_config_test_single_edit(map_to_bool, "markdown.tabs", .Bool { value: false })
+    assert off.ok
+    assert !off.text.contains("assets/tabs")
+    assert off.text.contains("  tabs: false\n")
+    assert off.document.markdown.tabs_enabled == false
+    assert off.document.issues.len() == 0u64
+
+    let flow = "markdown:\r\n  math: { output: assets/math } # keep\r\n  mermaid: false\r\n"
+    let flow_edit = site_config_test_single_edit(flow, "markdown.math.output", .Text { value: "static/math" })
+    assert flow_edit.ok
+    assert flow_edit.text.contains("  math: { output: static/math } # keep\r\n")
+    assert flow_edit.text.contains("  mermaid: false\r\n")
+    assert !flow_edit.text.replace("\r\n", "").contains("\n")
+    assert flow_edit.document.markdown.math_enabled
+    assert flow_edit.document.markdown.math_output == "static/math"
+    assert flow_edit.document.issues.len() == 0u64
+}
+
+test "site config edit plan preserves comments in flow and block lists" {
+    let flow_text = "markdown:\r\n  extensions: [pipetables, footnotes] # keep list\r\n  mermaid: false\r\n"
+    let flow_plan = site_config_test_single_edit(flow_text, "markdown.extensions", .List { items: ["pipetables", "alerts", "customcontainers"] })
+    assert flow_plan.ok
+    assert flow_plan.text.contains("  extensions: [pipetables, alerts, customcontainers] # keep list\r\n")
+    assert flow_plan.document.markdown.extensions == ["pipetables", "alerts", "customcontainers"]
+    assert !flow_plan.text.replace("\r\n", "").contains("\n")
+
+    let block_text = "markdown:\n  extensions:\n    # keep item comment\n    - pipetables\n    - old # item comment\n  mermaid: true\n"
+    let block_plan = site_config_test_single_edit(block_text, "markdown.extensions", .List { items: ["pipetables", "footnotes", "alerts"] })
+    assert block_plan.ok
+    assert block_plan.text.contains("    # keep item comment\n")
+    assert block_plan.text.contains("    - pipetables\n")
+    assert block_plan.text.contains("    - footnotes # item comment\n")
+    assert block_plan.text.contains("    - alerts\n")
+    assert block_plan.text.contains("  mermaid: true\n")
+    assert block_plan.document.markdown.extensions == ["pipetables", "footnotes", "alerts"]
+    assert block_plan.document.issues.len() == 0u64
+
+    let shrink_text = "markdown:\n  extensions:\n    - pipetables\n    - footnotes\n    # trailing comment\n    - alerts\n  mermaid: true\n"
+    let shrink = site_config_test_single_edit(shrink_text, "markdown.extensions", .List { items: ["pipetables"] })
+    assert shrink.ok
+    assert shrink.text.contains("    - pipetables\n")
+    assert !shrink.text.contains("- footnotes\n")
+    assert !shrink.text.contains("- alerts\n")
+    assert shrink.text.contains("    # trailing comment\n")
+    assert shrink.text.contains("  mermaid: true\n")
+    assert shrink.document.markdown.extensions == ["pipetables"]
+    assert shrink.document.issues.len() == 0u64
+
+    let scalar_text = "markdown:\n  extensions:\n    - pipetables\n    - footnotes\n  mermaid: true\n"
+    let scalar = site_config_test_single_edit(scalar_text, "markdown.extensions", .Text { value: "pipetables" })
+    assert scalar.ok
+    assert scalar.text.contains("  extensions: pipetables\n")
+    assert !scalar.text.contains("- footnotes")
+    assert scalar.document.markdown.extensions == ["pipetables"]
+    assert scalar.document.issues.len() == 0u64
+}
+
+test "site config edit plan updates bool integer and string values plus partial flow sections" {
+    let base = "site:\r\n  output: _site\r\n  sitemap: true\r\n  parallelism: 2\r\n  url: https://example.com\r\n"
+    let edits: Vec<SiteConfigEdit> = [
+        SiteConfigEdit { key: "site.sitemap", value: .Bool { value: false } },
+        SiteConfigEdit { key: "site.parallelism", value: .Integer { value: 8u64 } },
+        SiteConfigEdit { key: "site.url", value: .Text { value: "https://example.com/docs/" } },
+    ]
+    let plan = site_config_plan_edits(base, "C:\\Work\\Site", edits)
+    assert plan.ok
+    assert plan.changed
+    assert plan.applied_keys == ["site.sitemap", "site.parallelism", "site.url"]
+    assert plan.requires_confirmation == false
+    assert plan.directory_changes.len() == 0u64
+    assert plan.text.contains("  sitemap: false\r\n")
+    assert plan.text.contains("  parallelism: 8\r\n")
+    assert plan.text.contains("  url: https://example.com/docs/\r\n")
+    assert plan.document.site.sitemap == false
+    assert plan.document.site.parallelism == 8u64
+    assert plan.document.publication.base_path == "/docs"
+    assert plan.document.issues.len() == 0u64
+    assert !plan.text.replace("\r\n", "").contains("\n")
+
+    let flow_site = "site: { output: _site, content: pages } # keep\nmarkdown:\n  mermaid: false\n"
+    let flow_edit = site_config_test_single_edit(flow_site, "site.output", .Text { value: "public" })
+    assert flow_edit.ok
+    assert flow_edit.text.contains("site: { output: public, content: pages } # keep\n")
+    assert flow_edit.text.contains("markdown:\n  mermaid: false\n")
+    assert flow_edit.document.site.output == "public"
+    assert flow_edit.document.site.content == "pages"
+    assert flow_edit.requires_confirmation
+    assert flow_edit.document.issues.len() == 0u64
+
+    let add_flow_member = site_config_test_single_edit("site: { output: public }\n", "site.content", .Text { value: "pages" })
+    assert add_flow_member.ok
+    assert add_flow_member.text.contains("site: { output: public, content: pages }\n")
+    assert add_flow_member.document.site.content == "pages"
+
+    let directory = site_config_plan_edits(
+        "site:\n  content: _content\n  output: _site\n",
+        "C:\\Work\\Site",
+        [SiteConfigEdit { key: "site.content", value: .Text { value: "pages" } }],
+    )
+    assert directory.ok
+    assert directory.requires_confirmation
+    assert directory.directory_changes.len() == 1u64
+    assert directory.directory_changes[0].key == "site.content"
+    assert directory.directory_changes[0].old_root == "C:/Work/Site/_content"
+    assert directory.directory_changes[0].new_root == "C:/Work/Site/pages"
+    assert directory.document.paths.content_root == "C:/Work/Site/pages"
+}
+
+test "site config edit plan handles missing empty values and existing quotes" {
+    let empty_val = "site:\n  output:\n  url: \n"
+    let plan = site_config_test_single_edit(empty_val, "site.output", .Text { value: "public" })
+    assert plan.ok
+    assert plan.text.contains("  output: public\n")
+    assert plan.document.site.output == "public"
+
+    let quoted = "site:\n  output: \"old out\" # keep\n  content: 'pages'\n"
+    let changed = site_config_test_single_edit(quoted, "site.output", .Text { value: "new out" })
+    assert changed.ok
+    assert changed.text.contains("  output: new out # keep\n")
+    assert changed.text.contains("  content: 'pages'\n")
+    assert changed.document.site.output == "new out"
+
+    let clear_url = "site:\n  url: https://example.com/docs\n"
+    let cleared = site_config_test_single_edit(clear_url, "site.url", .Text { value: "" })
+    assert cleared.ok
+    assert cleared.text.contains("  url: \"\"\n")
+    assert cleared.document.site.url == ""
+    assert cleared.document.publication.url.status == .Empty
+}
