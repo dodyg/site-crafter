@@ -1,0 +1,236 @@
+namespace sitecrafter.editor
+
+/// Tokenize an HTML document, delegating <style> content to the CSS lexer.
+pub fn tokenize_html(text: str, liquid_overlay: bool) -> Vec<Token> {
+    tokenize_markup(text, liquid_overlay, false)
+}
+
+/// Tokenize an XML document with markup, comments, CDATA and processing instructions.
+pub fn tokenize_xml(text: str, liquid_overlay: bool) -> Vec<Token> {
+    tokenize_markup(text, liquid_overlay, true)
+}
+
+priv struct MarkupTag {
+    end: u64
+    name: str
+    closing: bool
+    self_closing: bool
+}
+
+priv fn tokenize_markup(text: str, liquid_overlay: bool, xml: bool) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let i = 0u64
+    while i < text.len() {
+        if liquid_overlay && is_liquid_open_at(text, i) {
+            i = scan_liquid(text, i, mut out)
+            continue
+        }
+        if text.byte(i) == 60u8 {
+            if markup_starts(text, i, "<!--") {
+                let start = i
+                let close = markup_find(text, i + 4u64, text.len(), "-->")
+                let end = if close is .Some(pos) { pos + 3u64 } else { text.len() }
+                out.push(Token.new(start, end, .Comment))
+                i = end
+                continue
+            }
+            if xml && markup_starts(text, i, "<![CDATA[") {
+                let start = i
+                let close = markup_find(text, i + 9u64, text.len(), "]]>")
+                let end = if close is .Some(pos) { pos + 3u64 } else { text.len() }
+                out.push(Token.new(start, end, .String))
+                i = end
+                continue
+            }
+            if markup_starts(text, i, "<!") {
+                let start = i
+                let close = markup_find_byte(text, i + 2u64, text.len(), 62u8)
+                let end = if close is .Some(pos) { pos + 1u64 } else { text.len() }
+                out.push(Token.new(start, end, .Keyword))
+                i = end
+                continue
+            }
+            if markup_starts(text, i, "<?") {
+                let start = i
+                let close = markup_find(text, i + 2u64, text.len(), "?>")
+                let end = if close is .Some(pos) { pos + 2u64 } else { text.len() }
+                out.push(Token.new(start, end, .Keyword))
+                i = end
+                continue
+            }
+            let tag_opt = parse_markup_tag(text, i, liquid_overlay, mut out)
+            if tag_opt is .Some(tag) {
+                i = tag.end
+                if !xml && !tag.closing && !tag.self_closing {
+                    if tag.name == "style" {
+                        let close_opt = markup_find_ci(text, i, text.len(), "</style")
+                        let content_end = if close_opt is .Some(pos) { pos } else { text.len() }
+                        if i < content_end {
+                            let _ = tokenize_css_range(text, i, content_end, liquid_overlay, mut out)
+                        }
+                        i = content_end
+                        continue
+                    }
+                    if tag.name == "script" {
+                        let close_opt = markup_find_ci(text, i, text.len(), "</script")
+                        i = if close_opt is .Some(pos) { pos } else { text.len() }
+                        continue
+                    }
+                }
+                continue
+            }
+        }
+        i += 1u64
+    }
+    move out
+}
+
+priv fn parse_markup_tag(text: str, start: u64, liquid_overlay: bool, mut out: Vec<Token>) -> Option<MarkupTag> {
+    let i = start
+    if i >= text.len() || text.byte(i) != 60u8 { return .None }
+    i += 1u64
+    let closing = i < text.len() && text.byte(i) == 47u8
+    if closing { i += 1u64 }
+    let name_start = i
+    while i < text.len() && markup_is_tag_name(text.byte(i)) { i += 1u64 }
+    if i == name_start { return .None }
+    let name = markup_lower(text[name_start..i].clone())
+    out.push(Token.new(start, name_start, .Delimiter))
+    out.push(Token.new(name_start, i, .Tag))
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 62u8 {
+            out.push(Token.new(i, i + 1u64, .Delimiter))
+            return .Some(MarkupTag { end: i + 1u64, name, closing, self_closing: false })
+        }
+        if b == 47u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 62u8 {
+            out.push(Token.new(i, i + 2u64, .Delimiter))
+            return .Some(MarkupTag { end: i + 2u64, name, closing, self_closing: true })
+        }
+        if markup_is_space(b) { i += 1u64; continue }
+        if liquid_overlay && is_liquid_open_at(text, i) {
+            i = scan_liquid(text, i, mut out)
+            continue
+        }
+        if b == 61u8 {
+            out.push(Token.new(i, i + 1u64, .Operator))
+            i += 1u64
+            continue
+        }
+        let attr_start = i
+        while i < text.len() {
+            let c = text.byte(i)
+            if markup_is_space(c) || c == 61u8 || c == 62u8 || c == 47u8 { break }
+            i += 1u64
+        }
+        if i == attr_start {
+            i += 1u64
+            continue
+        }
+        out.push(Token.new(attr_start, i, .Attribute))
+        while i < text.len() && markup_is_space(text.byte(i)) { i += 1u64 }
+        if i < text.len() && text.byte(i) == 61u8 {
+            out.push(Token.new(i, i + 1u64, .Operator))
+            i += 1u64
+            while i < text.len() && markup_is_space(text.byte(i)) { i += 1u64 }
+            if i < text.len() {
+                let value_start = i
+                let q = text.byte(i)
+                if q == 34u8 || q == 39u8 {
+                    i += 1u64
+                    while i < text.len() {
+                        let c = text.byte(i)
+                        if c == 92u8 && i + 1u64 < text.len() {
+                            i += 2u64
+                            continue
+                        }
+                        i += 1u64
+                        if c == q { break }
+                    }
+                } else {
+                    while i < text.len() {
+                        let c = text.byte(i)
+                        if markup_is_space(c) || c == 62u8 { break }
+                        i += 1u64
+                    }
+                }
+                if i > value_start {
+                    out.push(Token.new(value_start, i, .String))
+                }
+            }
+        }
+    }
+    .Some(MarkupTag { end: text.len(), name, closing, self_closing: false })
+}
+
+priv fn markup_starts(text: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > text.len() { return false }
+    for j in 0..needle.len() {
+        if text.byte(at + j) != needle.byte(j) { return false }
+    }
+    true
+}
+
+priv fn markup_find(text: str, from: u64, to: u64, needle: str) -> Option<u64> {
+    if needle.is_empty() || from > to || needle.len() > to { return .None }
+    let i = from
+    while i + needle.len() <= to {
+        let ok = true
+        for j in 0..needle.len() {
+            if text.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn markup_find_byte(text: str, from: u64, to: u64, target: u8) -> Option<u64> {
+    let i = from
+    while i < to {
+        if text.byte(i) == target { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn markup_find_ci(text: str, from: u64, to: u64, needle_lower: str) -> Option<u64> {
+    if needle_lower.is_empty() || from > to || needle_lower.len() > to { return .None }
+    let i = from
+    while i + needle_lower.len() <= to {
+        let ok = true
+        for j in 0..needle_lower.len() {
+            if markup_lower_byte(text.byte(i + j)) != needle_lower.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn markup_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn markup_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(markup_lower_byte(s.byte(i)))
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn markup_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn markup_is_tag_name(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 58u8 || b == 46u8
+}

@@ -1,0 +1,53 @@
+namespace sitecrafter.editor
+
+priv fn styles(tokens: Vec<Token>) -> Vec<TokenStyle> {
+    let out: Vec<TokenStyle> = []
+    for t in tokens { out.push(t.style) }
+    out
+}
+
+test "liquid output tokenizes variables, filters and delimiters" {
+    let text = "Hello {{ title | upcase }}!"
+    let tokens = tokenize_liquid(text)
+    assert tokens.len() == 5u64
+    assert tokens[0u64] == Token.new(6u64, 8u64, .Delimiter)
+    assert tokens[1u64] == Token.new(9u64, 14u64, .Variable)
+    assert tokens[2u64] == Token.new(15u64, 16u64, .Operator)
+    assert tokens[3u64] == Token.new(17u64, 23u64, .Filter)
+    assert tokens[4u64] == Token.new(24u64, 26u64, .Delimiter)
+}
+
+test "liquid tags tokenize keywords, properties, comparisons and literals" {
+    let tokens = tokenize_liquid("{% if page.draft == true and count > 2 %}")
+    assert styles(tokens) == [
+        .Delimiter, .Keyword, .Variable, .Punctuation, .Variable,
+        .Operator, .Keyword, .Operator, .Variable, .Operator, .Number,
+        .Delimiter,
+    ]
+}
+
+test "liquid trims whitespace markers and keeps strings containing closers" {
+    let trim = tokenize_liquid("{{- title -}}")
+    assert trim.len() == 3u64
+    assert trim[0u64] == Token.new(0u64, 3u64, .Delimiter)
+    assert trim[1u64] == Token.new(4u64, 9u64, .Variable)
+    assert trim[2u64] == Token.new(10u64, 13u64, .Delimiter)
+
+    let text = "{{ \"a }} b\" | append: 'c' }}"
+    let tokens = tokenize_liquid(text)
+    assert tokens.len() == 7u64
+    assert tokens[1u64] == Token.new(3u64, 11u64, .String)
+    assert tokens[2u64] == Token.new(12u64, 13u64, .Operator)
+    assert tokens[3u64] == Token.new(14u64, 20u64, .Filter)
+    assert tokens[4u64] == Token.new(20u64, 21u64, .Punctuation)
+    assert tokens[5u64] == Token.new(22u64, 25u64, .String)
+    assert tokens[6u64] == Token.new(26u64, 28u64, .Delimiter)
+}
+
+test "liquid leaves plain text untouched and marks an unclosed construct invalid" {
+    assert tokenize_liquid("plain text {{not closed").len() == 2u64
+    let unclosed = tokenize_liquid("prefix {% if x")
+    assert unclosed.len() == 2u64
+    assert unclosed[1u64].style == .Invalid
+    assert unclosed[1u64] == Token.new(9u64, 14u64, .Invalid)
+}
