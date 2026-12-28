@@ -1,0 +1,1121 @@
+namespace sitecrafter.app
+
+// ---------------------------------------------------------------------------
+// App-global preferences and machine-local recent projects (PRJ-03 / PRJ-05)
+// ---------------------------------------------------------------------------
+//
+// Preferences live in the OS user configuration directory as a small,
+// schema-versioned `preferences.json`; recent projects live in OS local app
+// data (Section 8.5). Both formats preserve unknown top-level fields so a
+// newer app version can add settings without an older version destroying them.
+// Nothing here reads project source files or the process environment: callers
+// supply env values and timestamps explicitly, keeping this module pure except
+// for the explicit Fs persistence helpers.
+
+pub const PREFERENCES_SCHEMA_VERSION: u64 = 1u64
+pub const PREFERENCES_RECENT_HARD_CAP: u64 = 100u64
+
+@derive(Copy, Eq, Show)
+pub enum PreferencesUiTheme {
+    System
+    Light
+    Dark
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreferencesUpdateChannel {
+    Stable
+    Beta
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreferencesTelemetryConsent {
+    Unasked
+    Denied
+    Granted
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreferencesBouzeVerificationPolicy {
+    PinnedBundle
+    UserSelected
+}
+
+/// Unknown top-level preference field kept verbatim for forward compatibility.
+@derive(Eq, Show)
+pub struct PreferencesUnknownField {
+    pub key: str
+    pub raw_json: str
+}
+
+/// Versioned app-global preferences. Project-specific settings are intentionally
+/// absent; they belong in `<project>/.bouze/site-crafter/` or Bouze source files.
+@derive(Eq, Show)
+pub struct Preferences {
+    pub ui_theme: PreferencesUiTheme = .System
+    pub editor_theme: str = "light"
+    pub editor_font_family: str = "Consolas"
+    pub editor_font_size: u64 = 14u64
+    pub default_starter: str = "landing"
+    pub preview_port: u64 = 0u64
+    pub preview_include_drafts: bool = true
+    pub preview_open_browser: bool = true
+    pub update_channel: PreferencesUpdateChannel = .Stable
+    pub telemetry_consent: PreferencesTelemetryConsent = .Unasked
+    pub bouze_verification: PreferencesBouzeVerificationPolicy = .PinnedBundle
+    pub unknown_fields: Vec<PreferencesUnknownField>
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreferencesLoadStatus {
+    Loaded
+    Missing
+    Malformed
+    UnsupportedVersion
+}
+
+@derive(Eq, Show)
+pub struct PreferencesLoadResult {
+    pub preferences: Preferences
+    pub status: PreferencesLoadStatus
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreferencesValidationError {
+    EditorTheme
+    EditorFontFamily
+    EditorFontSize
+    DefaultStarter
+    PreviewPort
+    UnknownField
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreferencesPlatform {
+    Windows
+    MacOs
+    Linux
+}
+
+/// Environment inputs used for pure storage-path resolution. Empty values mean
+/// the variable is unset.
+@derive(Eq, Show)
+pub struct PreferencesEnv {
+    pub appdata: str = ""
+    pub local_appdata: str = ""
+    pub home: str = ""
+    pub xdg_config_home: str = ""
+    pub xdg_data_home: str = ""
+    pub xdg_cache_home: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PreferencesStoragePaths {
+    pub config_dir: str
+    pub data_dir: str
+    pub cache_dir: str
+    pub preferences_file: str
+    pub recent_projects_file: str
+}
+
+@derive(Eq, Show)
+pub struct PreferencesRecentProject {
+    pub path: str
+    pub name: str
+    pub last_opened_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct PreferencesRecentState {
+    pub entries: Vec<PreferencesRecentProject>
+    pub last_project: str
+}
+
+pub fn Preferences.default() -> Preferences {
+    Preferences {
+        ui_theme: .System,
+        editor_theme: "light",
+        editor_font_family: "Consolas",
+        editor_font_size: 14u64,
+        default_starter: "landing",
+        preview_port: 0u64,
+        preview_include_drafts: true,
+        preview_open_browser: true,
+        update_channel: .Stable,
+        telemetry_consent: .Unasked,
+        bouze_verification: .PinnedBundle,
+        unknown_fields: [],
+    }
+}
+
+pub fn PreferencesEnv.default() -> PreferencesEnv {
+    PreferencesEnv {
+        appdata: "",
+        local_appdata: "",
+        home: "",
+        xdg_config_home: "",
+        xdg_data_home: "",
+        xdg_cache_home: "",
+    }
+}
+
+pub fn PreferencesRecentState.default() -> PreferencesRecentState {
+    PreferencesRecentState { entries: [], last_project: "" }
+}
+
+pub fn preferences_ui_theme_name(theme: PreferencesUiTheme) -> str {
+    match theme {
+        .System => "system",
+        .Light => "light",
+        .Dark => "dark",
+    }
+}
+
+pub fn preferences_ui_theme_from_name(name: str) -> Option<PreferencesUiTheme> {
+    if name == "system" { return .Some(.System) }
+    if name == "light" { return .Some(.Light) }
+    if name == "dark" { return .Some(.Dark) }
+    .None
+}
+
+pub fn preferences_update_channel_name(channel: PreferencesUpdateChannel) -> str {
+    match channel {
+        .Stable => "stable",
+        .Beta => "beta",
+    }
+}
+
+pub fn preferences_update_channel_from_name(name: str) -> Option<PreferencesUpdateChannel> {
+    if name == "stable" { return .Some(.Stable) }
+    if name == "beta" { return .Some(.Beta) }
+    .None
+}
+
+pub fn preferences_telemetry_consent_name(consent: PreferencesTelemetryConsent) -> str {
+    match consent {
+        .Unasked => "unasked",
+        .Denied => "denied",
+        .Granted => "granted",
+    }
+}
+
+pub fn preferences_telemetry_consent_from_name(name: str) -> Option<PreferencesTelemetryConsent> {
+    if name == "unasked" { return .Some(.Unasked) }
+    if name == "denied" { return .Some(.Denied) }
+    if name == "granted" { return .Some(.Granted) }
+    .None
+}
+
+pub fn preferences_telemetry_enabled(consent: PreferencesTelemetryConsent) -> bool {
+    consent is .Granted
+}
+
+pub fn preferences_bouze_verification_name(policy: PreferencesBouzeVerificationPolicy) -> str {
+    match policy {
+        .PinnedBundle => "pinned_bundle",
+        .UserSelected => "user_selected",
+    }
+}
+
+pub fn preferences_bouze_verification_from_name(name: str) -> Option<PreferencesBouzeVerificationPolicy> {
+    if name == "pinned_bundle" { return .Some(.PinnedBundle) }
+    if name == "user_selected" { return .Some(.UserSelected) }
+    .None
+}
+
+pub fn preferences_validate(prefs: Preferences) -> Vec<PreferencesValidationError> {
+    let errors: Vec<PreferencesValidationError> = []
+    if !preferences_valid_text(prefs.editor_theme, 64u64) { errors.push(.EditorTheme) }
+    if !preferences_valid_text(prefs.editor_font_family, 128u64) { errors.push(.EditorFontFamily) }
+    if prefs.editor_font_size < 8u64 || prefs.editor_font_size > 96u64 { errors.push(.EditorFontSize) }
+    if !preferences_valid_identifier(prefs.default_starter) { errors.push(.DefaultStarter) }
+    if prefs.preview_port > 65535u64 { errors.push(.PreviewPort) }
+    if !preferences_valid_unknown_fields(prefs.unknown_fields) { errors.push(.UnknownField) }
+    errors
+}
+
+pub fn preferences_is_valid(prefs: Preferences) -> bool {
+    preferences_validate(prefs).is_empty()
+}
+
+/// Encode preferences as compact, deterministic RFC 8259 JSON.
+pub fn preferences_encode(prefs: Preferences) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte(123u8)
+    preferences_json_key(mut out, "schema_version")
+    out.push_u64(PREFERENCES_SCHEMA_VERSION)
+    out.push_byte(44u8)
+    preferences_json_key(mut out, "ui_theme")
+    preferences_json_string(mut out, preferences_ui_theme_name(prefs.ui_theme))
+    out.push_byte(44u8)
+    preferences_json_key(mut out, "editor_theme")
+    preferences_json_string(mut out, prefs.editor_theme)
+    out.push_byte(44u8)
+    preferences_json_key(mut out, "editor_font_family")
+    preferences_json_string(mut out, prefs.editor_font_family)
+    out.push_byte(44u8)
+    preferences_json_key(mut out, "editor_font_size")
+    out.push_u64(prefs.editor_font_size)
+    out.push_byte(44u8)
+    preferences_json_key(mut out, "default_starter")
+    preferences_json_string(mut out, prefs.default_starter)
+    out.push_byte(44u8)
+    preferences_json_key(mut out, "preview_port")
+    out.push_u64(prefs.preview_port)
+    out.push_byte(44u8)
+    preferences_json_key(mut out, "preview_include_drafts")
+    preferences_json_bool(mut out, prefs.preview_include_drafts)
+    out.push_byte(44u8)
+    preferences_json_key(mut out, "preview_open_browser")
+    preferences_json_bool(mut out, prefs.preview_open_browser)
+    out.push_byte(44u8)
+    preferences_json_key(mut out, "update_channel")
+    preferences_json_string(mut out, preferences_update_channel_name(prefs.update_channel))
+    out.push_byte(44u8)
+    preferences_json_key(mut out, "telemetry_consent")
+    preferences_json_string(mut out, preferences_telemetry_consent_name(prefs.telemetry_consent))
+    out.push_byte(44u8)
+    preferences_json_key(mut out, "bouze_verification")
+    preferences_json_string(mut out, preferences_bouze_verification_name(prefs.bouze_verification))
+    for field in prefs.unknown_fields {
+        out.push_byte(44u8)
+        preferences_json_key(mut out, field.key)
+        out.push_str(field.raw_json)
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? ""
+}
+
+/// Strict decode. Returns `.Loaded`, `.Malformed`, or `.UnsupportedVersion`.
+pub fn preferences_decode_result(text: str) -> PreferencesLoadResult {
+    let bytes = std.bytes.of_str(text)
+    let result: PreferencesLoadResult = try {
+        preferences_parse_document(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => preferences_malformed_result(),
+    }
+    result
+}
+
+/// Strict decode returning None for malformed JSON, invalid values, or a
+/// different schema version.
+pub fn preferences_decode(text: str) -> Option<Preferences> {
+    let result = preferences_decode_result(text)
+    if result.status is .Loaded { .Some(result.preferences) } else { .None }
+}
+
+/// Load preferences from disk, falling back to defaults without modifying the
+/// file when it is missing, corrupt, or from an unsupported schema version.
+pub fn preferences_load_result(path: str) -> PreferencesLoadResult needs { std.sys.Fs } {
+    if !preferences_fs_exists(path) {
+        return PreferencesLoadResult { preferences: Preferences.default(), status: .Missing }
+    }
+    let text_opt = read_text_file(path)
+    if text_opt is .None {
+        return PreferencesLoadResult { preferences: Preferences.default(), status: .Malformed }
+    }
+    preferences_decode_result(text_opt ?? "")
+}
+
+pub fn preferences_load(path: str) -> Preferences needs { std.sys.Fs } {
+    let result = preferences_load_result(path)
+    result.preferences
+}
+
+/// Validate and atomically persist preferences; returns false without touching
+/// the file when validation fails or the write fails.
+pub fn preferences_save(path: str, prefs: Preferences) -> bool needs { std.sys.Fs } {
+    if !preferences_is_valid(prefs) { return false }
+    if !preferences_ensure_parent_dir(path) { return false }
+    write_text_atomic(path, preferences_encode(prefs))
+}
+
+// ---------------------------------------------------------------------------
+// Recent projects state (machine-local, never stored in preferences.json)
+// ---------------------------------------------------------------------------
+
+/// Normalize separators, dots, and parent segments while preserving drive/UNC
+/// prefixes. Returns forward-slash paths.
+pub fn preferences_normalize_path(path: str) -> str {
+    let raw = path.trim()
+    if raw.is_empty() { return "" }
+    let unified = raw.replace("\\", "/")
+    let len = unified.len()
+    let is_unc = unified.starts_with("//")
+    let first_sep = unified.byte(0u64) == 47u8
+    let has_drive = !is_unc && len >= 2u64 && preferences_ascii_alpha(unified.byte(0u64)) && unified.byte(1u64) == 58u8
+    let drive_absolute = has_drive && len >= 3u64 && unified.byte(2u64) == 47u8
+    let absolute_root = !is_unc && !has_drive && first_sep
+    let start = if is_unc {
+        2u64
+    } else if has_drive {
+        if drive_absolute { 3u64 } else { 2u64 }
+    } else if absolute_root {
+        1u64
+    } else {
+        0u64
+    }
+    let drive = if has_drive {
+        let drive_bytes = std.bytes.Bytes.with_capacity(2u64)
+        let first = unified.byte(0u64)
+        if first >= 97u8 && first <= 122u8 {
+            drive_bytes.push_byte(first - 32u8)
+        } else {
+            drive_bytes.push_byte(first)
+        }
+        drive_bytes.push_byte(58u8)
+        drive_bytes.to_str() ?? ""
+    } else {
+        ""
+    }
+    let segments: Vec<str> = []
+    if start < len {
+        let rest = unified[start..len].clone()
+        for segment in rest.split("/") {
+            if segment.is_empty() || segment == "." {
+                continue
+            }
+            if segment == ".." {
+                let count = segments.len()
+                if count > 0u64 && segments[count - 1u64] != ".." {
+                    let kept: Vec<str> = []
+                    for i in 0..count - 1u64 { kept.push(segments[i].clone()) }
+                    segments = kept
+                } else if !is_unc && !has_drive && !absolute_root {
+                    segments.push(segment.clone())
+                } else if has_drive && !drive_absolute {
+                    segments.push(segment.clone())
+                }
+                continue
+            }
+            segments.push(segment.clone())
+        }
+    }
+    let joined = std.text.join(segments, "/")
+    if is_unc {
+        if joined.is_empty() { return "//" }
+        return "//${joined}"
+    }
+    if has_drive {
+        if drive_absolute {
+            if joined.is_empty() { return "${drive}/" }
+            return "${drive}/${joined}"
+        }
+        return "${drive}${joined}"
+    }
+    if absolute_root {
+        if joined.is_empty() { return "/" }
+        return "/${joined}"
+    }
+    if joined.is_empty() { return "." }
+    joined
+}
+
+/// Join a normalized relative name onto a supplied base directory.
+pub fn preferences_join_path(base: str, name: str) -> str {
+    let root = preferences_normalize_path(base)
+    let child = preferences_normalize_path(name)
+    if child.is_empty() { return root }
+    if root.is_empty() || preferences_absolute_path(child) { return child }
+    if root == "/" || root.ends_with("/") { return "${root}${child}" }
+    "${root}/${child}"
+}
+
+pub fn preferences_config_dir(platform: PreferencesPlatform, env: PreferencesEnv) -> Option<str> {
+    match platform {
+        .Windows => {
+            let base = preferences_env_value(env.appdata)
+            if base is .None { return .None }
+            .Some(preferences_join_path(base ?? "", "SiteCrafter"))
+        },
+        .MacOs => {
+            let home = preferences_env_value(env.home)
+            if home is .None { return .None }
+            .Some(preferences_join_path(home ?? "", "Library/Application Support/SiteCrafter"))
+        },
+        .Linux => {
+            let xdg = preferences_env_value(env.xdg_config_home)
+            if xdg is .Some(_) {
+                return .Some(preferences_join_path(xdg ?? "", "site-crafter"))
+            }
+            let home = preferences_env_value(env.home)
+            if home is .None { return .None }
+            .Some(preferences_join_path(preferences_join_path(home ?? "", ".config"), "site-crafter"))
+        },
+    }
+}
+
+pub fn preferences_data_dir(platform: PreferencesPlatform, env: PreferencesEnv) -> Option<str> {
+    match platform {
+        .Windows => {
+            let base = preferences_env_value(env.local_appdata)
+            if base is .None { return .None }
+            .Some(preferences_join_path(base ?? "", "SiteCrafter"))
+        },
+        .MacOs => {
+            let home = preferences_env_value(env.home)
+            if home is .None { return .None }
+            .Some(preferences_join_path(home ?? "", "Library/Application Support/SiteCrafter"))
+        },
+        .Linux => {
+            let xdg = preferences_env_value(env.xdg_data_home)
+            if xdg is .Some(_) {
+                return .Some(preferences_join_path(xdg ?? "", "site-crafter"))
+            }
+            let home = preferences_env_value(env.home)
+            if home is .None { return .None }
+            .Some(preferences_join_path(preferences_join_path(home ?? "", ".local/share"), "site-crafter"))
+        },
+    }
+}
+
+pub fn preferences_cache_dir(platform: PreferencesPlatform, env: PreferencesEnv) -> Option<str> {
+    match platform {
+        .Windows => {
+            let base = preferences_env_value(env.local_appdata)
+            if base is .None { return .None }
+            .Some(preferences_join_path(base ?? "", "SiteCrafter"))
+        },
+        .MacOs => {
+            let home = preferences_env_value(env.home)
+            if home is .None { return .None }
+            .Some(preferences_join_path(home ?? "", "Library/Caches/SiteCrafter"))
+        },
+        .Linux => {
+            let xdg = preferences_env_value(env.xdg_cache_home)
+            if xdg is .Some(_) {
+                return .Some(preferences_join_path(xdg ?? "", "site-crafter"))
+            }
+            let home = preferences_env_value(env.home)
+            if home is .None { return .None }
+            .Some(preferences_join_path(preferences_join_path(home ?? "", ".cache"), "site-crafter"))
+        },
+    }
+}
+
+pub fn preferences_config_file_path(platform: PreferencesPlatform, env: PreferencesEnv) -> Option<str> {
+    let dir = preferences_config_dir(platform, env)
+    if dir is .None { return .None }
+    .Some(preferences_join_path(dir ?? "", "preferences.json"))
+}
+
+pub fn preferences_recent_file_path(platform: PreferencesPlatform, env: PreferencesEnv) -> Option<str> {
+    let dir = preferences_data_dir(platform, env)
+    if dir is .None { return .None }
+    .Some(preferences_join_path(dir ?? "", "recent_projects.json"))
+}
+
+pub fn preferences_storage_paths(platform: PreferencesPlatform, env: PreferencesEnv) -> Option<PreferencesStoragePaths> {
+    let config_opt = preferences_config_dir(platform, env)
+    let data_opt = preferences_data_dir(platform, env)
+    let cache_opt = preferences_cache_dir(platform, env)
+    if config_opt is .None || data_opt is .None || cache_opt is .None { return .None }
+    let config_dir = config_opt ?? ""
+    let data_dir = data_opt ?? ""
+    let cache_dir = cache_opt ?? ""
+    .Some(PreferencesStoragePaths {
+        config_dir: config_dir.clone(),
+        data_dir: data_dir.clone(),
+        cache_dir,
+        preferences_file: preferences_join_path(config_dir, "preferences.json"),
+        recent_projects_file: preferences_join_path(data_dir, "recent_projects.json"),
+    })
+}
+
+/// Record a project-open event: normalize and deduplicate by canonical path,
+/// keep newest-first ordering, cap the list, and update `last_project`.
+pub fn preferences_recent_record(
+    state: PreferencesRecentState,
+    path: str,
+    name: str,
+    opened_ms: u64,
+    cap: u64,
+) -> PreferencesRecentState {
+    let normalized = preferences_normalize_path(path)
+    if normalized.is_empty() {
+        return preferences_recent_limit_state(state, cap)
+    }
+    let key = preferences_path_key(normalized)
+    let canonical_path = normalized.clone()
+    for entry in state.entries {
+        let entry_path = preferences_normalize_path(entry.path)
+        if !entry_path.is_empty() && preferences_path_key(entry_path) == key {
+            canonical_path = entry_path.clone()
+            break
+        }
+    }
+    let trimmed_name = name.trim()
+    let display_name = if trimmed_name.is_empty() {
+        preferences_recent_name_from_path(canonical_path)
+    } else {
+        trimmed_name.clone()
+    }
+    let entries: Vec<PreferencesRecentProject> = []
+    let inserted = false
+    for entry in state.entries {
+        let entry_path = preferences_normalize_path(entry.path)
+        if !entry_path.is_empty() && preferences_path_key(entry_path) == key {
+            continue
+        }
+        if !inserted && entry.last_opened_ms <= opened_ms {
+            entries.push(PreferencesRecentProject {
+                path: canonical_path.clone(),
+                name: display_name.clone(),
+                last_opened_ms: opened_ms,
+            })
+            inserted = true
+        }
+        entries.push(PreferencesRecentProject {
+            path: entry_path,
+            name: entry.name.clone(),
+            last_opened_ms: entry.last_opened_ms,
+        })
+    }
+    if !inserted {
+        entries.push(PreferencesRecentProject {
+            path: canonical_path.clone(),
+            name: display_name,
+            last_opened_ms: opened_ms,
+        })
+    }
+    let limited = preferences_recent_limit_entries(entries, cap)
+    PreferencesRecentState { entries: limited, last_project: canonical_path }
+}
+
+pub fn preferences_recent_remove(state: PreferencesRecentState, path: str) -> PreferencesRecentState {
+    let normalized = preferences_normalize_path(path)
+    if normalized.is_empty() {
+        return preferences_recent_clone_state(state)
+    }
+    let key = preferences_path_key(normalized)
+    let entries: Vec<PreferencesRecentProject> = []
+    for entry in state.entries {
+        let entry_path = preferences_normalize_path(entry.path)
+        if !entry_path.is_empty() && preferences_path_key(entry_path) == key {
+            continue
+        }
+        entries.push(PreferencesRecentProject {
+            path: entry_path,
+            name: entry.name.clone(),
+            last_opened_ms: entry.last_opened_ms,
+        })
+    }
+    let last_removed = !state.last_project.is_empty()
+        && preferences_path_key(preferences_normalize_path(state.last_project)) == key
+    let last = if last_removed {
+        if !entries.is_empty() { entries[0u64].path.clone() } else { "" }
+    } else {
+        state.last_project.clone()
+    }
+    PreferencesRecentState { entries, last_project: last }
+}
+
+/// Drop recent entries whose project folder no longer exists and repair
+/// `last_project` to the newest surviving entry when its folder is gone.
+pub fn preferences_recent_prune_missing(state: PreferencesRecentState) -> PreferencesRecentState needs { std.sys.Fs } {
+    let entries: Vec<PreferencesRecentProject> = []
+    for entry in state.entries {
+        let entry_path = preferences_normalize_path(entry.path)
+        if !entry_path.is_empty() && preferences_fs_exists(entry_path) {
+            entries.push(PreferencesRecentProject {
+                path: entry_path,
+                name: entry.name.clone(),
+                last_opened_ms: entry.last_opened_ms,
+            })
+        }
+    }
+    let last_normalized = preferences_normalize_path(state.last_project)
+    let last_project = if !last_normalized.is_empty() && preferences_fs_exists(last_normalized) {
+        last_normalized
+    } else if !entries.is_empty() {
+        entries[0u64].path.clone()
+    } else {
+        ""
+    }
+    PreferencesRecentState { entries, last_project }
+}
+
+pub fn preferences_recent_name_from_path(path: str) -> str {
+    let normalized = preferences_normalize_path(path)
+    if normalized.is_empty() { return "" }
+    let last_slash = 0u64
+    let found = false
+    for i in 0..normalized.len() {
+        if normalized.byte(i) == 47u8 {
+            last_slash = i
+            found = true
+        }
+    }
+    if found && last_slash + 1u64 < normalized.len() {
+        return normalized[last_slash + 1u64..normalized.len()].clone()
+    }
+    normalized
+}
+
+pub fn preferences_recent_is_valid(state: PreferencesRecentState) -> bool {
+    if state.entries.len() > PREFERENCES_RECENT_HARD_CAP { return false }
+    let seen: Vec<str> = []
+    for entry in state.entries {
+        let normalized = preferences_normalize_path(entry.path)
+        if normalized.is_empty() { return false }
+        let key = preferences_path_key(normalized)
+        if preferences_str_list_contains(seen, key) { return false }
+        seen.push(key)
+        if !preferences_valid_text(entry.name, 256u64) { return false }
+    }
+    if !state.last_project.is_empty() && preferences_normalize_path(state.last_project).is_empty() {
+        return false
+    }
+    true
+}
+
+pub fn preferences_recent_encode(state: PreferencesRecentState) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte(123u8)
+    preferences_json_key(mut out, "schema_version")
+    out.push_u64(PREFERENCES_SCHEMA_VERSION)
+    out.push_byte(44u8)
+    preferences_json_key(mut out, "last_project")
+    preferences_json_string(mut out, state.last_project)
+    out.push_byte(44u8)
+    preferences_json_key(mut out, "entries")
+    out.push_byte(91u8)
+    let first = true
+    for entry in state.entries {
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_byte(123u8)
+        preferences_json_key(mut out, "path")
+        preferences_json_string(mut out, entry.path)
+        out.push_byte(44u8)
+        preferences_json_key(mut out, "name")
+        preferences_json_string(mut out, entry.name)
+        out.push_byte(44u8)
+        preferences_json_key(mut out, "last_opened_ms")
+        out.push_u64(entry.last_opened_ms)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+    out.push_byte(125u8)
+    out.to_str() ?? ""
+}
+
+pub fn preferences_recent_decode(text: str) -> Option<PreferencesRecentState> {
+    let bytes = std.bytes.of_str(text)
+    let parsed: Option<PreferencesRecentState> = try {
+        preferences_parse_recent_document(bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parsed
+}
+
+pub fn preferences_recent_load(path: str) -> PreferencesRecentState needs { std.sys.Fs } {
+    let text_opt = read_text_file(path)
+    if text_opt is .None { return PreferencesRecentState.default() }
+    let decoded = preferences_recent_decode(text_opt ?? "")
+    match decoded {
+        .Some(state) => state,
+        .None => PreferencesRecentState.default(),
+    }
+}
+
+pub fn preferences_recent_save(path: str, state: PreferencesRecentState) -> bool needs { std.sys.Fs } {
+    if !preferences_recent_is_valid(state) { return false }
+    if !preferences_ensure_parent_dir(path) { return false }
+    write_text_atomic(path, preferences_recent_encode(state))
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers (all names prefixed to keep the shared package namespace clean)
+// ---------------------------------------------------------------------------
+
+priv fn preferences_parse_document(bytes: [u8]) -> PreferencesLoadResult fails { std.json.Bad } {
+    let p = std.json.Pull.new(bytes)
+    if p.next_doc()? is .None { return preferences_malformed_result() }
+    p.enter_object()?
+    let version = 0u64
+    let ui_theme = PreferencesUiTheme.System
+    let editor_theme = "light"
+    let editor_font_family = "Consolas"
+    let editor_font_size = 14u64
+    let default_starter = "landing"
+    let preview_port = 0u64
+    let preview_include_drafts = true
+    let preview_open_browser = true
+    let update_channel = PreferencesUpdateChannel.Stable
+    let telemetry_consent = PreferencesTelemetryConsent.Unasked
+    let bouze_verification = PreferencesBouzeVerificationPolicy.PinnedBundle
+    let unknown_fields: Vec<PreferencesUnknownField> = []
+    let seen: Vec<str> = []
+    while p.next_field_key()? is .Some(key_raw) {
+        let key = std.json.key_str(key_raw)?
+        if preferences_str_list_contains(seen, key) { return preferences_malformed_result() }
+        seen.push(key.clone())
+        if key == "schema_version" {
+            version = p.read_u64()?
+        } else if key == "ui_theme" {
+            let value = p.read_str()?
+            let parsed = preferences_ui_theme_from_name(value)
+            if parsed is .None { return preferences_malformed_result() }
+            ui_theme = parsed ?? PreferencesUiTheme.System
+        } else if key == "editor_theme" {
+            editor_theme = p.read_str()?
+        } else if key == "editor_font_family" {
+            editor_font_family = p.read_str()?
+        } else if key == "editor_font_size" {
+            editor_font_size = p.read_u64()?
+        } else if key == "default_starter" {
+            default_starter = p.read_str()?
+        } else if key == "preview_port" {
+            preview_port = p.read_u64()?
+        } else if key == "preview_include_drafts" {
+            preview_include_drafts = p.read_bool()?
+        } else if key == "preview_open_browser" {
+            preview_open_browser = p.read_bool()?
+        } else if key == "update_channel" {
+            let value = p.read_str()?
+            let parsed = preferences_update_channel_from_name(value)
+            if parsed is .None { return preferences_malformed_result() }
+            update_channel = parsed ?? PreferencesUpdateChannel.Stable
+        } else if key == "telemetry_consent" {
+            let value = p.read_str()?
+            let parsed = preferences_telemetry_consent_from_name(value)
+            if parsed is .None { return preferences_malformed_result() }
+            telemetry_consent = parsed ?? PreferencesTelemetryConsent.Unasked
+        } else if key == "bouze_verification" {
+            let value = p.read_str()?
+            let parsed = preferences_bouze_verification_from_name(value)
+            if parsed is .None { return preferences_malformed_result() }
+            bouze_verification = parsed ?? PreferencesBouzeVerificationPolicy.PinnedBundle
+        } else {
+            let raw_bytes = p.read_raw()?
+            let raw_json = preferences_copy_bytes(raw_bytes)
+            unknown_fields.push(PreferencesUnknownField { key: key.clone(), raw_json })
+        }
+    }
+    if p.next_doc()? is .Some { return preferences_malformed_result() }
+    if version != PREFERENCES_SCHEMA_VERSION {
+        return PreferencesLoadResult {
+            preferences: Preferences.default(),
+            status: .UnsupportedVersion,
+        }
+    }
+    let prefs = Preferences {
+        ui_theme,
+        editor_theme,
+        editor_font_family,
+        editor_font_size,
+        default_starter,
+        preview_port,
+        preview_include_drafts,
+        preview_open_browser,
+        update_channel,
+        telemetry_consent,
+        bouze_verification,
+        unknown_fields,
+    }
+    if !preferences_is_valid(prefs) { return preferences_malformed_result() }
+    PreferencesLoadResult { preferences: prefs, status: .Loaded }
+}
+
+priv fn preferences_parse_recent_document(bytes: [u8]) -> Option<PreferencesRecentState> fails { std.json.Bad } {
+    let p = std.json.Pull.new(bytes)
+    if p.next_doc()? is .None { return .None }
+    p.enter_object()?
+    let version = 0u64
+    let last_project = ""
+    let entries: Vec<PreferencesRecentProject> = []
+    let seen: Vec<str> = []
+    while p.next_field_key()? is .Some(key_raw) {
+        let key = std.json.key_str(key_raw)?
+        if preferences_str_list_contains(seen, key) { return .None }
+        seen.push(key.clone())
+        if key == "schema_version" {
+            version = p.read_u64()?
+        } else if key == "last_project" {
+            let raw = p.read_str()?
+            last_project = preferences_normalize_path(raw)
+        } else if key == "entries" {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                p.enter_object()?
+                let entry_path_raw = ""
+                let entry_name = ""
+                let entry_opened = 0u64
+                let entry_seen: Vec<str> = []
+                while p.next_field_key()? is .Some(entry_key_raw) {
+                    let entry_key = std.json.key_str(entry_key_raw)?
+                    if preferences_str_list_contains(entry_seen, entry_key) { return .None }
+                    entry_seen.push(entry_key.clone())
+                    if entry_key == "path" {
+                        entry_path_raw = p.read_str()?
+                    } else if entry_key == "name" {
+                        entry_name = p.read_str()?
+                    } else if entry_key == "last_opened_ms" {
+                        entry_opened = p.read_u64()?
+                    } else {
+                        return .None
+                    }
+                }
+                let entry_path = preferences_normalize_path(entry_path_raw)
+                if entry_path.is_empty() { return .None }
+                let entry_display = if preferences_valid_text(entry_name, 256u64) {
+                    entry_name.clone()
+                } else {
+                    preferences_recent_name_from_path(entry_path)
+                }
+                entries.push(PreferencesRecentProject {
+                    path: entry_path,
+                    name: entry_display,
+                    last_opened_ms: entry_opened,
+                })
+            }
+        } else {
+            return .None
+        }
+    }
+    if p.next_doc()? is .Some { return .None }
+    if version != PREFERENCES_SCHEMA_VERSION { return .None }
+    let state = PreferencesRecentState { entries, last_project }
+    if !preferences_recent_is_valid(state) { return .None }
+    .Some(state)
+}
+
+priv fn preferences_malformed_result() -> PreferencesLoadResult {
+    PreferencesLoadResult { preferences: Preferences.default(), status: .Malformed }
+}
+
+priv fn preferences_json_string(mut out: std.bytes.Bytes, value: str) {
+    out.push_byte(34u8)
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(preferences_hex_digit(b / 16u8))
+            out.push_byte(preferences_hex_digit(b % 16u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn preferences_json_key(mut out: std.bytes.Bytes, key: str) {
+    preferences_json_string(mut out, key)
+    out.push_byte(58u8)
+}
+
+priv fn preferences_json_bool(mut out: std.bytes.Bytes, value: bool) {
+    if value { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn preferences_hex_digit(value: u8) -> u8 {
+    if value < 10u8 { 48u8 + value } else { 87u8 + value }
+}
+
+priv fn preferences_copy_bytes(raw: [u8]) -> str {
+    let copy = std.bytes.Bytes.with_capacity(raw.len())
+    copy.push_bytes(raw)
+    copy.to_str() ?? ""
+}
+
+priv fn preferences_known_key(key: str) -> bool {
+    key == "schema_version"
+        || key == "ui_theme"
+        || key == "editor_theme"
+        || key == "editor_font_family"
+        || key == "editor_font_size"
+        || key == "default_starter"
+        || key == "preview_port"
+        || key == "preview_include_drafts"
+        || key == "preview_open_browser"
+        || key == "update_channel"
+        || key == "telemetry_consent"
+        || key == "bouze_verification"
+}
+
+priv fn preferences_valid_text(value: str, max_len: u64) -> bool {
+    if value.is_empty() || value.len() > max_len || value.trim() != value { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+priv fn preferences_valid_identifier(value: str) -> bool {
+    if value.is_empty() || value.len() > 64u64 || value == "." || value == ".." { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit = b >= 48u8 && b <= 57u8
+        if !alpha && !digit && b != 46u8 && b != 45u8 && b != 95u8 { return false }
+    }
+    true
+}
+
+priv fn preferences_valid_unknown_fields(fields: Vec<PreferencesUnknownField>) -> bool {
+    let seen: Vec<str> = []
+    for field in fields {
+        let key = field.key
+        if key.is_empty() || key.trim() != key || preferences_known_key(key) { return false }
+        if preferences_str_list_contains(seen, key) { return false }
+        if !preferences_valid_raw_json(field.raw_json) { return false }
+        seen.push(key.clone())
+    }
+    true
+}
+
+priv fn preferences_valid_raw_json(raw: str) -> bool {
+    if raw.trim().is_empty() { return false }
+    let bytes = std.bytes.of_str(raw)
+    let p = std.json.Pull.new(bytes.view_of())
+    let ok = try {
+        if p.next_doc()? is .None {
+            false
+        } else {
+            p.skip_value()?
+            p.next_doc()? is .None
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    ok
+}
+
+priv fn preferences_str_list_contains(items: Vec<str>, value: str) -> bool {
+    for item in items {
+        if item == value { return true }
+    }
+    false
+}
+
+priv fn preferences_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn preferences_absolute_path(path: str) -> bool {
+    if path.starts_with("/") { return true }
+    path.len() >= 3u64
+        && preferences_ascii_alpha(path.byte(0u64))
+        && path.byte(1u64) == 58u8
+        && path.byte(2u64) == 47u8
+}
+
+priv fn preferences_path_key(normalized: str) -> str {
+    let windows_style = normalized.starts_with("//")
+        || (normalized.len() >= 2u64
+            && preferences_ascii_alpha(normalized.byte(0u64))
+            && normalized.byte(1u64) == 58u8)
+    if !windows_style { return normalized.clone() }
+    let out = std.bytes.Bytes.with_capacity(normalized.len())
+    for i in 0..normalized.len() {
+        let b = normalized.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? normalized.clone()
+}
+
+priv fn preferences_env_value(value: str) -> Option<str> {
+    let trimmed = value.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+}
+
+priv fn preferences_recent_cap(cap: u64) -> u64 {
+    if cap > PREFERENCES_RECENT_HARD_CAP { PREFERENCES_RECENT_HARD_CAP } else { cap }
+}
+
+priv fn preferences_recent_limit_entries(entries: Vec<PreferencesRecentProject>, cap: u64) -> Vec<PreferencesRecentProject> {
+    let limit = preferences_recent_cap(cap)
+    let kept: Vec<PreferencesRecentProject> = []
+    for entry in entries {
+        if kept.len() >= limit { break }
+        kept.push(PreferencesRecentProject {
+            path: entry.path.clone(),
+            name: entry.name.clone(),
+            last_opened_ms: entry.last_opened_ms,
+        })
+    }
+    kept
+}
+
+priv fn preferences_recent_limit_state(state: PreferencesRecentState, cap: u64) -> PreferencesRecentState {
+    let limit = preferences_recent_cap(cap)
+    let entries: Vec<PreferencesRecentProject> = []
+    for entry in state.entries {
+        if entries.len() >= limit { break }
+        entries.push(PreferencesRecentProject {
+            path: entry.path.clone(),
+            name: entry.name.clone(),
+            last_opened_ms: entry.last_opened_ms,
+        })
+    }
+    PreferencesRecentState { entries, last_project: state.last_project.clone() }
+}
+
+priv fn preferences_recent_clone_state(state: PreferencesRecentState) -> PreferencesRecentState {
+    let entries: Vec<PreferencesRecentProject> = []
+    for entry in state.entries {
+        entries.push(PreferencesRecentProject {
+            path: entry.path.clone(),
+            name: entry.name.clone(),
+            last_opened_ms: entry.last_opened_ms,
+        })
+    }
+    PreferencesRecentState { entries, last_project: state.last_project.clone() }
+}
+
+priv fn preferences_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn preferences_ensure_parent_dir(path: str) -> bool needs { std.sys.Fs } {
+    let parent = preferences_parent_dir(path)
+    if parent.is_empty() { return true }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn preferences_parent_dir(path: str) -> str {
+    let normalized = preferences_normalize_path(path)
+    if normalized.is_empty() { return "" }
+    let i = normalized.len()
+    while i > 0u64 {
+        if normalized.byte(i - 1u64) == 47u8 {
+            let cut = i - 1u64
+            if cut == 0u64 { return "/" }
+            let parent = normalized[0..cut].clone()
+            if parent.len() == 2u64 && parent.byte(1u64) == 58u8 { return "${parent}/" }
+            return parent
+        }
+        i -= 1u64
+    }
+    ""
+}

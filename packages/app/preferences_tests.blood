@@ -1,0 +1,422 @@
+namespace sitecrafter.app
+
+test "preferences defaults and enum names are stable" {
+    let defaults = Preferences.default()
+    assert defaults.ui_theme is .System
+    assert defaults.editor_theme == "light"
+    assert defaults.editor_font_family == "Consolas"
+    assert defaults.editor_font_size == 14u64
+    assert defaults.default_starter == "landing"
+    assert defaults.preview_port == 0u64
+    assert defaults.preview_include_drafts
+    assert defaults.preview_open_browser
+    assert defaults.update_channel is .Stable
+    assert defaults.telemetry_consent is .Unasked
+    assert !preferences_telemetry_enabled(defaults.telemetry_consent)
+    assert !preferences_telemetry_enabled(.Denied)
+    assert preferences_telemetry_enabled(.Granted)
+    assert defaults.bouze_verification is .PinnedBundle
+    assert defaults.unknown_fields.is_empty()
+    assert preferences_is_valid(defaults)
+
+    assert preferences_ui_theme_name(.Dark) == "dark"
+    assert preferences_ui_theme_from_name("system") == .Some(.System)
+    assert preferences_ui_theme_from_name("solarized") is .None
+    assert preferences_update_channel_name(.Beta) == "beta"
+    assert preferences_update_channel_from_name("stable") == .Some(.Stable)
+    assert preferences_update_channel_from_name("nightly") is .None
+    assert preferences_telemetry_consent_name(.Denied) == "denied"
+    assert preferences_telemetry_consent_from_name("granted") == .Some(.Granted)
+    assert preferences_bouze_verification_name(.UserSelected) == "user_selected"
+    assert preferences_bouze_verification_from_name("pinned_bundle") == .Some(.PinnedBundle)
+}
+
+test "preferences validation rejects unsafe or out of range values" {
+    assert preferences_validate(Preferences.default()).is_empty()
+
+    let invalid = Preferences.default()
+    invalid.editor_theme = ""
+    invalid.editor_font_family = "Bad\nFont"
+    invalid.editor_font_size = 7u64
+    invalid.default_starter = "../escape"
+    invalid.preview_port = 65536u64
+    invalid.unknown_fields.push(PreferencesUnknownField { key: "schema_version", raw_json: "1" })
+    let errors = preferences_validate(invalid)
+    assert errors.len() == 6u64
+    assert errors.contains(PreferencesValidationError.EditorTheme)
+    assert errors.contains(PreferencesValidationError.EditorFontFamily)
+    assert errors.contains(PreferencesValidationError.EditorFontSize)
+    assert errors.contains(PreferencesValidationError.DefaultStarter)
+    assert errors.contains(PreferencesValidationError.PreviewPort)
+    assert errors.contains(PreferencesValidationError.UnknownField)
+    assert !preferences_is_valid(invalid)
+
+    let edge = Preferences.default()
+    edge.editor_theme = "theme"
+    edge.editor_font_family = "Cascadia Mono, \"Courier New\", monospace"
+    edge.editor_font_size = 96u64
+    edge.default_starter = "sitecrafter.landing"
+    edge.preview_port = 65535u64
+    assert preferences_is_valid(edge)
+
+    let bad_unknown = Preferences.default()
+    bad_unknown.unknown_fields.push(PreferencesUnknownField { key: "future", raw_json: "{" })
+    assert !preferences_is_valid(bad_unknown)
+
+    let duplicate_unknown = Preferences.default()
+    duplicate_unknown.unknown_fields.push(PreferencesUnknownField { key: "future", raw_json: "1" })
+    duplicate_unknown.unknown_fields.push(PreferencesUnknownField { key: "future", raw_json: "2" })
+    assert !preferences_is_valid(duplicate_unknown)
+}
+
+test "preferences JSON round trips values and preserves unknown fields" {
+    let prefs = Preferences.default()
+    prefs.ui_theme = .Dark
+    prefs.editor_theme = "sitecrafter.dark"
+    prefs.editor_font_family = "Font \"A\" \\ é"
+    prefs.editor_font_size = 18u64
+    prefs.default_starter = "blog"
+    prefs.preview_port = 4310u64
+    prefs.preview_include_drafts = false
+    prefs.preview_open_browser = false
+    prefs.update_channel = .Beta
+    prefs.telemetry_consent = .Granted
+    prefs.bouze_verification = .UserSelected
+    prefs.unknown_fields.push(PreferencesUnknownField {
+        key: "future_flag",
+        raw_json: "true",
+    })
+    prefs.unknown_fields.push(PreferencesUnknownField {
+        key: "future_obj",
+        raw_json: "{\"n\":[1, 2, {\"x\":\"y\"}]}",
+    })
+
+    let encoded = preferences_encode(prefs)
+    assert !encoded.is_empty()
+    let decoded = preferences_decode(encoded) ?? Preferences.default()
+    assert decoded == prefs
+    assert decoded.unknown_fields.len() == 2u64
+    assert decoded.unknown_fields[0u64].key == "future_flag"
+    assert decoded.unknown_fields[0u64].raw_json == "true"
+    assert decoded.unknown_fields[1u64].key == "future_obj"
+    assert decoded.unknown_fields[1u64].raw_json == "{\"n\":[1, 2, {\"x\":\"y\"}]}"
+    assert preferences_decode_result(encoded).status is .Loaded
+    assert preferences_encode(decoded) == encoded
+}
+
+test "preferences decode applies defaults to missing known fields and keeps escaped unknown keys" {
+    let decoded = preferences_decode(r#"{"schema_version":1,"ui_theme":"light","weird \"key\"":[1,2]}"#) ?? Preferences.default()
+    assert decoded.ui_theme is .Light
+    assert decoded.editor_font_family == "Consolas"
+    assert decoded.preview_include_drafts
+    assert decoded.unknown_fields.len() == 1u64
+    assert decoded.unknown_fields[0u64].key == "weird \"key\""
+    assert decoded.unknown_fields[0u64].raw_json == "[1,2]"
+    let again = preferences_decode(preferences_encode(decoded)) ?? Preferences.default()
+    assert again == decoded
+
+    let minimal = preferences_decode(r#"{"schema_version":1}"#) ?? Preferences.default()
+    assert minimal == Preferences.default()
+}
+
+test "preferences decode rejects malformed JSON duplicate keys and invalid fields" {
+    assert preferences_decode("") is .None
+    assert preferences_decode_result("").status is .Malformed
+    assert preferences_decode("{bad") is .None
+    assert preferences_decode_result(r#"{"schema_version":1} true"#).status is .Malformed
+    assert preferences_decode(r#"{"schema_version":1,"schema_version":1}"#) is .None
+    assert preferences_decode(r#"{"schema_version":1,"ui_theme":"solarized"}"#) is .None
+    assert preferences_decode_result(r#"{"schema_version":1,"editor_font_size":"14"}"#).status is .Malformed
+    assert preferences_decode(r#"{"schema_version":1,"preview_port":70000}"#) is .None
+    assert preferences_decode(r#"{"schema_version":1,"unknown_field":{"unterminated":}"#) is .None
+    assert preferences_decode("[1,2,3]") is .None
+}
+
+test "preferences decode rejects stale future and missing schema versions" {
+    let stale = r#"{"schema_version":2,"ui_theme":"dark"}"#
+    assert preferences_decode(stale) is .None
+    let stale_result = preferences_decode_result(stale)
+    assert stale_result.status is .UnsupportedVersion
+    assert stale_result.preferences == Preferences.default()
+
+    let missing_version = r#"{"ui_theme":"dark"}"#
+    assert preferences_decode(missing_version) is .None
+    assert preferences_decode_result(missing_version).status is .UnsupportedVersion
+
+    let zero_version = r#"{"schema_version":0}"#
+    assert preferences_decode(zero_version) is .None
+    assert preferences_decode_result(zero_version).status is .UnsupportedVersion
+}
+
+test "preferences persistence is atomic and falls back without overwriting invalid files" {
+    provide { std.sys.MemFs } {
+        let path = "C:/Users/me/AppData/Roaming/SiteCrafter/preferences.json"
+        let prefs = Preferences.default()
+        prefs.ui_theme = .Dark
+        prefs.editor_theme = "sitecrafter.dark"
+        prefs.editor_font_family = "Cascadia Mono"
+        prefs.editor_font_size = 16u64
+        prefs.default_starter = "docs"
+        prefs.preview_port = 4321u64
+        prefs.preview_include_drafts = false
+        prefs.update_channel = .Beta
+        prefs.telemetry_consent = .Granted
+        prefs.unknown_fields.push(PreferencesUnknownField { key: "future", raw_json: "42" })
+
+        assert preferences_save(path, prefs)
+        assert read_text_file(path) == .Some(preferences_encode(prefs))
+        let loaded = preferences_load(path)
+        assert loaded == prefs
+        let loaded_result = preferences_load_result(path)
+        assert loaded_result.status is .Loaded
+        assert loaded_result.preferences == prefs
+
+        prefs.ui_theme = .Light
+        prefs.editor_font_size = 12u64
+        assert preferences_save(path, prefs)
+        let replaced = preferences_load(path)
+        assert replaced.ui_theme is .Light
+        assert replaced.editor_font_size == 12u64
+        assert read_text_file(path) == .Some(preferences_encode(prefs))
+
+        let invalid = Preferences.default()
+        invalid.editor_font_size = 2u64
+        assert !preferences_save(path, invalid)
+        assert preferences_load(path) == replaced
+
+        let missing_path = "C:/Users/me/AppData/Roaming/SiteCrafter/missing.json"
+        let missing = preferences_load_result(missing_path)
+        assert missing.status is .Missing
+        assert missing.preferences == Preferences.default()
+
+        assert write_text_atomic(path, "{corrupt")
+        let corrupt = preferences_load_result(path)
+        assert corrupt.status is .Malformed
+        assert corrupt.preferences == Preferences.default()
+        assert read_text_file(path) == .Some("{corrupt")
+
+        assert write_text_atomic(path, r#"{"schema_version":2,"ui_theme":"dark"}"#)
+        let stale = preferences_load_result(path)
+        assert stale.status is .UnsupportedVersion
+        assert stale.preferences == Preferences.default()
+        assert read_text_file(path) == .Some(r#"{"schema_version":2,"ui_theme":"dark"}"#)
+
+        assert preferences_save(path, Preferences.default())
+        assert preferences_load(path) == Preferences.default()
+        assert preferences_load_result(path).status is .Loaded
+    }
+}
+
+test "preferences storage paths resolve Windows macOS and Linux from supplied env" {
+    let win_env = PreferencesEnv.default()
+    win_env.appdata = "C:\\Users\\me\\AppData\\Roaming\\"
+    win_env.local_appdata = "C:\\Users\\me\\AppData\\Local"
+    win_env.home = "C:\\Users\\me"
+    win_env.xdg_config_home = "C:\\ignored"
+    assert preferences_config_dir(.Windows, win_env) == .Some("C:/Users/me/AppData/Roaming/SiteCrafter")
+    assert preferences_data_dir(.Windows, win_env) == .Some("C:/Users/me/AppData/Local/SiteCrafter")
+    assert preferences_cache_dir(.Windows, win_env) == .Some("C:/Users/me/AppData/Local/SiteCrafter")
+    assert preferences_config_file_path(.Windows, win_env) == .Some("C:/Users/me/AppData/Roaming/SiteCrafter/preferences.json")
+    assert preferences_recent_file_path(.Windows, win_env) == .Some("C:/Users/me/AppData/Local/SiteCrafter/recent_projects.json")
+    let win_paths = match preferences_storage_paths(.Windows, win_env) {
+        .Some(paths) => paths,
+        .None => PreferencesStoragePaths {
+            config_dir: "",
+            data_dir: "",
+            cache_dir: "",
+            preferences_file: "",
+            recent_projects_file: "",
+        },
+    }
+    assert win_paths.config_dir == "C:/Users/me/AppData/Roaming/SiteCrafter"
+    assert win_paths.preferences_file == "C:/Users/me/AppData/Roaming/SiteCrafter/preferences.json"
+    assert win_paths.recent_projects_file == "C:/Users/me/AppData/Local/SiteCrafter/recent_projects.json"
+
+    let mac_env = PreferencesEnv.default()
+    mac_env.home = "/Users/me/"
+    assert preferences_config_dir(.MacOs, mac_env) == .Some("/Users/me/Library/Application Support/SiteCrafter")
+    assert preferences_data_dir(.MacOs, mac_env) == .Some("/Users/me/Library/Application Support/SiteCrafter")
+    assert preferences_cache_dir(.MacOs, mac_env) == .Some("/Users/me/Library/Caches/SiteCrafter")
+    assert preferences_config_file_path(.MacOs, mac_env) == .Some("/Users/me/Library/Application Support/SiteCrafter/preferences.json")
+    assert preferences_recent_file_path(.MacOs, mac_env) == .Some("/Users/me/Library/Application Support/SiteCrafter/recent_projects.json")
+
+    let linux_xdg = PreferencesEnv.default()
+    linux_xdg.home = "/home/me"
+    linux_xdg.xdg_config_home = "/custom/config"
+    linux_xdg.xdg_data_home = "/custom/data/"
+    linux_xdg.xdg_cache_home = "/custom/cache"
+    assert preferences_config_dir(.Linux, linux_xdg) == .Some("/custom/config/site-crafter")
+    assert preferences_data_dir(.Linux, linux_xdg) == .Some("/custom/data/site-crafter")
+    assert preferences_cache_dir(.Linux, linux_xdg) == .Some("/custom/cache/site-crafter")
+    assert preferences_config_file_path(.Linux, linux_xdg) == .Some("/custom/config/site-crafter/preferences.json")
+
+    let linux_home = PreferencesEnv.default()
+    linux_home.home = "/home/me"
+    linux_home.xdg_config_home = "   "
+    assert preferences_config_dir(.Linux, linux_home) == .Some("/home/me/.config/site-crafter")
+    assert preferences_data_dir(.Linux, linux_home) == .Some("/home/me/.local/share/site-crafter")
+    assert preferences_cache_dir(.Linux, linux_home) == .Some("/home/me/.cache/site-crafter")
+    assert preferences_config_file_path(.Linux, linux_home) == .Some("/home/me/.config/site-crafter/preferences.json")
+    assert preferences_recent_file_path(.Linux, linux_home) == .Some("/home/me/.local/share/site-crafter/recent_projects.json")
+
+    let empty_env = PreferencesEnv.default()
+    assert preferences_config_dir(.Windows, empty_env) is .None
+    assert preferences_data_dir(.Windows, empty_env) is .None
+    assert preferences_cache_dir(.Windows, empty_env) is .None
+    assert preferences_config_dir(.MacOs, empty_env) is .None
+    assert preferences_data_dir(.MacOs, empty_env) is .None
+    assert preferences_config_dir(.Linux, empty_env) is .None
+    assert preferences_data_dir(.Linux, empty_env) is .None
+    assert preferences_cache_dir(.Linux, empty_env) is .None
+    assert preferences_storage_paths(.Linux, empty_env) is .None
+    assert preferences_config_file_path(.Linux, empty_env) is .None
+    assert preferences_recent_file_path(.Linux, empty_env) is .None
+}
+
+test "preferences paths normalize separators dots parent segments and roots" {
+    assert preferences_normalize_path("") == ""
+    assert preferences_normalize_path("   ") == ""
+    assert preferences_normalize_path(".") == "."
+    assert preferences_normalize_path(".\\Projects//My Site\\") == "Projects/My Site"
+    assert preferences_normalize_path("a/./b") == "a/b"
+    assert preferences_normalize_path("a/../b") == "b"
+    assert preferences_normalize_path("a/..") == "."
+    assert preferences_normalize_path("../a/../b") == "../b"
+    assert preferences_normalize_path("C:\\Work\\.\\My Site\\..\\Other\\") == "C:/Work/Other"
+    assert preferences_normalize_path("c:\\Work\\Site") == "C:/Work/Site"
+    assert preferences_normalize_path("C:\\") == "C:/"
+    assert preferences_normalize_path("/home/me/./site/../blog/") == "/home/me/blog"
+    assert preferences_normalize_path("/../../etc") == "/etc"
+    assert preferences_normalize_path("/") == "/"
+    assert preferences_normalize_path("\\\\server\\share\\site\\") == "//server/share/site"
+    assert preferences_normalize_path("//server/share/../other") == "//server/other"
+    assert preferences_join_path("C:\\Work", "Site\\Sub") == "C:/Work/Site/Sub"
+    assert preferences_join_path("C:\\", "Site") == "C:/Site"
+    assert preferences_join_path("/", "Site") == "/Site"
+    assert preferences_join_path("", "Site") == "Site"
+    assert preferences_join_path("C:\\Work", "D:\\Other") == "D:/Other"
+}
+
+test "recent projects normalize deduplicate order cap and track last project" {
+    let state = PreferencesRecentState.default()
+    assert state.entries.is_empty()
+    assert state.last_project == ""
+
+    let s1 = preferences_recent_record(state, "C:\\Work\\Alpha\\", "", 100u64, 3u64)
+    assert s1.entries.len() == 1u64
+    assert s1.entries[0u64].path == "C:/Work/Alpha"
+    assert s1.entries[0u64].name == "Alpha"
+    assert s1.entries[0u64].last_opened_ms == 100u64
+    assert s1.last_project == "C:/Work/Alpha"
+
+    let s2 = preferences_recent_record(s1, "C:/Work/Beta", "Beta Site", 200u64, 3u64)
+    assert s2.entries.len() == 2u64
+    assert s2.entries[0u64].path == "C:/Work/Beta"
+    assert s2.entries[1u64].path == "C:/Work/Alpha"
+    assert s2.entries[0u64].name == "Beta Site"
+    assert s2.last_project == "C:/Work/Beta"
+
+    let s3 = preferences_recent_record(s2, "c:\\work\\alpha\\", "Alpha Again", 300u64, 3u64)
+    assert s3.entries.len() == 2u64
+    assert s3.entries[0u64].path == "C:/Work/Alpha"
+    assert s3.entries[0u64].name == "Alpha Again"
+    assert s3.entries[0u64].last_opened_ms == 300u64
+    assert s3.entries[1u64].path == "C:/Work/Beta"
+    assert s3.last_project == "C:/Work/Alpha"
+
+    let s4 = preferences_recent_record(s3, "C:/Work/Gamma", "", 250u64, 2u64)
+    assert s4.entries.len() == 2u64
+    assert s4.entries[0u64].path == "C:/Work/Alpha"
+    assert s4.entries[1u64].path == "C:/Work/Gamma"
+    assert s4.entries[1u64].name == "Gamma"
+    assert s4.last_project == "C:/Work/Gamma"
+
+    let capped = preferences_recent_record(s4, "C:/Work/Delta", "", 400u64, 2u64)
+    assert capped.entries.len() == 2u64
+    assert capped.entries[0u64].path == "C:/Work/Delta"
+    assert capped.entries[1u64].path == "C:/Work/Alpha"
+
+    let ignored = preferences_recent_record(capped, "   ", "ignored", 500u64, 2u64)
+    assert ignored.entries.len() == 2u64
+    assert ignored.entries[0u64].path == "C:/Work/Delta"
+    assert ignored.last_project == "C:/Work/Delta"
+
+    let removed = preferences_recent_remove(capped, "c:/work/delta")
+    assert removed.entries.len() == 1u64
+    assert removed.entries[0u64].path == "C:/Work/Alpha"
+    assert removed.last_project == "C:/Work/Alpha"
+    let removed_last = preferences_recent_remove(removed, "C:/Work/Alpha")
+    assert removed_last.entries.is_empty()
+    assert removed_last.last_project == ""
+}
+
+test "recent projects JSON round trips and rejects stale or duplicate state" {
+    let state = PreferencesRecentState.default()
+    let s1 = preferences_recent_record(state, "C:\\Work\\Café", "Café \"Site\"", 1700000000000u64, 10u64)
+    let s2 = preferences_recent_record(s1, "/home/me/blog", "", 1700000001000u64, 10u64)
+    let encoded = preferences_recent_encode(s2)
+    let decoded = preferences_recent_decode(encoded) ?? PreferencesRecentState.default()
+    assert decoded == s2
+    assert decoded.entries.len() == 2u64
+    assert decoded.entries[0u64].name == "blog"
+    assert decoded.entries[1u64].name == "Café \"Site\""
+    assert decoded.last_project == "/home/me/blog"
+    assert preferences_recent_encode(decoded) == encoded
+
+    assert preferences_recent_decode("") is .None
+    assert preferences_recent_decode("not json") is .None
+    assert preferences_recent_decode(r#"{"schema_version":2,"last_project":"","entries":[]}"#) is .None
+    assert preferences_recent_decode(r#"{"schema_version":1,"last_project":"","entries":[{"path":"","name":"x","last_opened_ms":1}]}"#) is .None
+    assert preferences_recent_decode(r#"{"schema_version":1,"last_project":"","entries":[{"path":"C:/A","name":"A","last_opened_ms":1},{"path":"c:/a","name":"A2","last_opened_ms":2}]}"#) is .None
+    assert preferences_recent_decode(r#"{"schema_version":1,"last_project":"","entries":[{"path":"C:/A","name":"A","last_opened_ms":1,"extra":true}]}"#) is .None
+    assert preferences_recent_decode(r#"{"schema_version":1,"last_project":"","entries":[{"path":"C:/A","name":"A","last_opened_ms":1}]} true"#) is .None
+}
+
+test "recent projects persist atomically and prune missing project paths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/Work/Alpha")?
+        std.sys.Fs.make_dir_all("C:/Work/Beta")?
+        let path = "C:/Users/me/AppData/Local/SiteCrafter/recent_projects.json"
+        let state = PreferencesRecentState.default()
+        let s1 = preferences_recent_record(state, "C:/Work/Alpha", "Alpha", 100u64, 5u64)
+        let s2 = preferences_recent_record(s1, "C:/Work/Beta", "", 200u64, 5u64)
+        assert preferences_recent_save(path, s2)
+        assert read_text_file(path) == .Some(preferences_recent_encode(s2))
+        let loaded = preferences_recent_load(path)
+        assert loaded == s2
+
+        let with_missing = preferences_recent_record(s2, "C:/Work/Missing", "Missing", 300u64, 5u64)
+        assert with_missing.entries.len() == 3u64
+        assert with_missing.last_project == "C:/Work/Missing"
+        let pruned = preferences_recent_prune_missing(with_missing)
+        assert pruned.entries.len() == 2u64
+        assert pruned.entries[0u64].path == "C:/Work/Beta"
+        assert pruned.entries[1u64].path == "C:/Work/Alpha"
+        assert pruned.last_project == "C:/Work/Beta"
+
+        let only_missing = preferences_recent_record(state, "C:/Work/Gone", "Gone", 400u64, 5u64)
+        let emptied = preferences_recent_prune_missing(only_missing)
+        assert emptied.entries.is_empty()
+        assert emptied.last_project == ""
+
+        assert preferences_recent_save(path, pruned)
+        assert preferences_recent_load(path) == pruned
+
+        let duplicate = PreferencesRecentState {
+            entries: [
+                PreferencesRecentProject { path: "C:/Work/Alpha", name: "Alpha", last_opened_ms: 1u64 },
+                PreferencesRecentProject { path: "c:/work/alpha", name: "Alpha 2", last_opened_ms: 2u64 },
+            ],
+            last_project: "C:/Work/Alpha",
+        }
+        assert !preferences_recent_is_valid(duplicate)
+        assert !preferences_recent_save(path, duplicate)
+        assert preferences_recent_load(path) == pruned
+
+        assert preferences_recent_load("C:/Users/me/AppData/Local/SiteCrafter/missing.json") == PreferencesRecentState.default()
+        assert write_text_atomic(path, "{corrupt")
+        assert preferences_recent_load(path) == PreferencesRecentState.default()
+        assert write_text_atomic(path, r#"{"schema_version":2,"last_project":"","entries":[]}"#)
+        assert preferences_recent_load(path) == PreferencesRecentState.default()
+    }
+}
