@@ -1,0 +1,752 @@
+namespace sitecrafter.app
+
+@derive(Eq, Show)
+struct ExportZipTestParsedEntry {
+    name: str
+    directory: bool
+    crc32: u32
+    size: u64
+    local_offset: u64
+    time: u16
+    date: u16
+    flags: u16
+    method: u16
+    external_attrs: u32
+    data: Vec<u8>
+}
+
+@derive(Eq, Show)
+struct ExportZipTestParsedArchive {
+    entries: Vec<ExportZipTestParsedEntry>
+    central_offset: u64
+    central_size: u64
+    entry_count: u64
+}
+
+priv fn export_zip_test_u16(bytes: Vec<u8>, at: u64) -> u16 {
+    bytes.byte(at).to_u16() + (bytes.byte(at + 1u64).to_u16() * 256u16)
+}
+
+priv fn export_zip_test_u32(bytes: Vec<u8>, at: u64) -> u32 {
+    let b0 = bytes.byte(at).to_u32()
+    let b1 = bytes.byte(at + 1u64).to_u32()
+    let b2 = bytes.byte(at + 2u64).to_u32()
+    let b3 = bytes.byte(at + 3u64).to_u32()
+    b0 + (b1 * 256u32) + (b2 * 65536u32) + (b3 * 16777216u32)
+}
+
+priv fn export_zip_test_str(bytes: Vec<u8>, start: u64, len: u64) -> str {
+    std.text.from_utf8_lossy(bytes.view_range(start, start + len))
+}
+
+priv fn export_zip_test_eq_text(bytes: [u8], text: str) -> bool {
+    let expected = std.bytes.of_str(text)
+    std.bytes.eq(bytes, expected.view_of())
+}
+
+priv fn export_zip_test_archive(move result: Result<ExportZipArchive, ExportZipError>) -> ExportZipArchive {
+    match move result {
+        .Ok(archive) => archive,
+        .Err(error) => {
+            assert false
+            ExportZipArchive {
+                bytes: Vec<u8>.new(),
+                manifest: Vec<ExportZipManifestEntry>.new(),
+                metadata: export_zip_test_zero_metadata(),
+            }
+        },
+    }
+}
+
+priv fn export_zip_test_error(move result: Result<ExportZipArchive, ExportZipError>) -> ExportZipError {
+    match move result {
+        .Ok(_) => {
+            assert false
+            ExportZipError { problem: .EmptyName, entry: "", message: "" }
+        },
+        .Err(error) => error,
+    }
+}
+
+priv fn export_zip_test_plan_ok(move result: Result<ExportZipPlan, ExportZipError>) -> ExportZipPlan {
+    match move result {
+        .Ok(plan) => plan,
+        .Err(_) => {
+            assert false
+            ExportZipPlan {
+                entries: Vec<ExportZipEntry>.new(),
+                manifest: Vec<ExportZipManifestEntry>.new(),
+                metadata: export_zip_test_zero_metadata(),
+            }
+        },
+    }
+}
+
+priv fn export_zip_test_zero_metadata() -> ExportZipMetadata {
+    ExportZipMetadata {
+        entry_count: 0u64,
+        file_count: 0u64,
+        directory_count: 0u64,
+        raw_size: 0u64,
+        encoded_size: 0u64,
+        central_directory_offset: 0u64,
+        central_directory_size: 0u64,
+    }
+}
+
+priv fn export_zip_test_parse(bytes: Vec<u8>) -> ExportZipTestParsedArchive {
+    assert bytes.len() >= 22u64
+    let eocd = bytes.len() - 22u64
+    assert export_zip_test_u32(bytes, eocd) == 0x06054b50u32
+    assert export_zip_test_u16(bytes, eocd + 4u64) == 0u16
+    assert export_zip_test_u16(bytes, eocd + 6u64) == 0u16
+    let disk_entries = export_zip_test_u16(bytes, eocd + 8u64).to_u64()
+    let total_entries = export_zip_test_u16(bytes, eocd + 10u64).to_u64()
+    assert disk_entries == total_entries
+    let central_size = export_zip_test_u32(bytes, eocd + 12u64).to_u64()
+    let central_offset = export_zip_test_u32(bytes, eocd + 16u64).to_u64()
+    assert export_zip_test_u16(bytes, eocd + 20u64) == 0u16
+    assert central_offset + central_size == eocd
+    assert central_offset <= bytes.len()
+    let entries = Vec<ExportZipTestParsedEntry>.new()
+    let pos = central_offset
+    let expected_local = 0u64
+    for _ in 0..total_entries {
+        assert pos + 46u64 <= central_offset + central_size
+        assert export_zip_test_u32(bytes, pos) == 0x02014b50u32
+        assert export_zip_test_u16(bytes, pos + 4u64) == 20u16
+        assert export_zip_test_u16(bytes, pos + 6u64) == 20u16
+        let flags = export_zip_test_u16(bytes, pos + 8u64)
+        let method = export_zip_test_u16(bytes, pos + 10u64)
+        let time = export_zip_test_u16(bytes, pos + 12u64)
+        let date = export_zip_test_u16(bytes, pos + 14u64)
+        let crc = export_zip_test_u32(bytes, pos + 16u64)
+        let compressed = export_zip_test_u32(bytes, pos + 20u64).to_u64()
+        let uncompressed = export_zip_test_u32(bytes, pos + 24u64).to_u64()
+        let name_len = export_zip_test_u16(bytes, pos + 28u64).to_u64()
+        let extra_len = export_zip_test_u16(bytes, pos + 30u64).to_u64()
+        let comment_len = export_zip_test_u16(bytes, pos + 32u64).to_u64()
+        let disk_start = export_zip_test_u16(bytes, pos + 34u64)
+        let internal_attrs = export_zip_test_u16(bytes, pos + 36u64)
+        let external_attrs = export_zip_test_u32(bytes, pos + 38u64)
+        let local_offset = export_zip_test_u32(bytes, pos + 42u64).to_u64()
+        assert flags == 0x0800u16
+        assert method == 0u16
+        assert extra_len == 0u64
+        assert comment_len == 0u64
+        assert disk_start == 0u16
+        assert internal_attrs == 0u16
+        assert compressed == uncompressed
+        assert pos + 46u64 + name_len <= central_offset + central_size
+        let name = export_zip_test_str(bytes, pos + 46u64, name_len)
+        let directory = name.ends_with("/")
+        if directory {
+            assert external_attrs == 0x10u32
+            assert uncompressed == 0u64
+            assert crc == 0u32
+        } else {
+            assert external_attrs == 0u32
+        }
+        assert local_offset == expected_local
+        assert local_offset + 30u64 + name_len <= central_offset
+        assert export_zip_test_u32(bytes, local_offset) == 0x04034b50u32
+        assert export_zip_test_u16(bytes, local_offset + 4u64) == 20u16
+        assert export_zip_test_u16(bytes, local_offset + 6u64) == flags
+        assert export_zip_test_u16(bytes, local_offset + 8u64) == method
+        assert export_zip_test_u16(bytes, local_offset + 10u64) == time
+        assert export_zip_test_u16(bytes, local_offset + 12u64) == date
+        assert export_zip_test_u32(bytes, local_offset + 14u64) == crc
+        assert export_zip_test_u32(bytes, local_offset + 18u64).to_u64() == compressed
+        assert export_zip_test_u32(bytes, local_offset + 22u64).to_u64() == uncompressed
+        let local_name_len = export_zip_test_u16(bytes, local_offset + 26u64).to_u64()
+        assert local_name_len == name_len
+        assert export_zip_test_u16(bytes, local_offset + 28u64) == 0u16
+        let local_name = export_zip_test_str(bytes, local_offset + 30u64, local_name_len)
+        assert local_name == name
+        let data_start = local_offset + 30u64 + local_name_len
+        let data_end = data_start + uncompressed
+        assert data_end <= central_offset
+        let data = bytes.slice(data_start, data_end)
+        assert export_zip_crc32(data.view_of()) == crc
+        entries.push(ExportZipTestParsedEntry {
+            name: name,
+            directory: directory,
+            crc32: crc,
+            size: uncompressed,
+            local_offset: local_offset,
+            time: time,
+            date: date,
+            flags: flags,
+            method: method,
+            external_attrs: external_attrs,
+            data: data,
+        })
+        expected_local = data_end
+        pos += 46u64 + name_len + extra_len + comment_len
+    }
+    assert expected_local == central_offset
+    assert pos == central_offset + central_size
+    ExportZipTestParsedArchive {
+        entries: entries,
+        central_offset: central_offset,
+        central_size: central_size,
+        entry_count: total_entries,
+    }
+}
+
+priv fn export_zip_test_sample_entries() -> Vec<ExportZipEntry> {
+    let entries = Vec<ExportZipEntry>.new()
+    entries.push(export_zip_text_entry("index.html", "<h1>Home</h1>"))
+    entries.push(export_zip_text_entry("assets/site.css", "body{margin:0}"))
+    entries.push(export_zip_directory_entry("assets"))
+    entries.push(export_zip_text_entry("about/index.html", "<p>About</p>"))
+    entries.push(export_zip_text_entry("pages/café/index.html", "<p>Café</p>"))
+    entries.push(export_zip_text_entry("my file.txt", "hello"))
+    entries.push(export_zip_text_entry("日本語/ページ.html", "<p>日本語</p>"))
+    entries.push(export_zip_text_entry(".well-known/security.txt", "Contact: mailto:test@example.com"))
+    entries
+}
+
+priv fn export_zip_test_sample_entries_reversed() -> Vec<ExportZipEntry> {
+    let entries = Vec<ExportZipEntry>.new()
+    entries.push(export_zip_text_entry(".well-known/security.txt", "Contact: mailto:test@example.com"))
+    entries.push(export_zip_text_entry("日本語/ページ.html", "<p>日本語</p>"))
+    entries.push(export_zip_text_entry("my file.txt", "hello"))
+    entries.push(export_zip_text_entry("pages/café/index.html", "<p>Café</p>"))
+    entries.push(export_zip_text_entry("about/index.html", "<p>About</p>"))
+    entries.push(export_zip_directory_entry("assets"))
+    entries.push(export_zip_text_entry("assets/site.css", "body{margin:0}"))
+    entries.push(export_zip_text_entry("index.html", "<h1>Home</h1>"))
+    entries
+}
+
+priv fn export_zip_test_sample_names() -> Vec<str> {
+    [
+        ".well-known/security.txt",
+        "about/index.html",
+        "assets/",
+        "assets/site.css",
+        "index.html",
+        "my file.txt",
+        "pages/café/index.html",
+        "日本語/ページ.html",
+    ]
+}
+
+priv fn export_zip_test_long_name(len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..len {
+        out.push_byte(97u8)
+    }
+    out.into_str_lossy()
+}
+
+test "export zip crc32 matches standard ieee vectors" {
+    let empty = Vec<u8>.new()
+    assert export_zip_crc32(empty.view_of()) == 0u32
+    let digits = std.bytes.of_str("123456789")
+    assert export_zip_crc32(digits.view_of()) == 0xCBF43926u32
+    let hello = std.bytes.of_str("hello")
+    assert export_zip_crc32(hello.view_of()) == 0x3610A686u32
+    let fox = std.bytes.of_str("The quick brown fox jumps over the lazy dog")
+    assert export_zip_crc32(fox.view_of()) == 0x414FA339u32
+}
+
+test "export zip timestamps validate dos ranges and encode dates" {
+    let epoch = export_zip_timestamp_dos_epoch()
+    assert epoch == ExportZipTimestamp { year: 1980u16, month: 1u8, day: 1u8, hour: 0u8, minute: 0u8, second: 0u8 }
+    assert export_zip_timestamp_problem(epoch) is .None
+    assert export_zip_timestamp_problem(export_zip_timestamp(2024u16, 2u8, 29u8, 23u8, 59u8, 59u8)) is .None
+    assert export_zip_timestamp_problem(export_zip_timestamp(2000u16, 2u8, 29u8, 0u8, 0u8, 0u8)) is .None
+    assert export_zip_timestamp_problem(export_zip_timestamp(2026u16, 12u8, 28u8, 13u8, 45u8, 30u8)) is .None
+    assert export_zip_timestamp_problem(export_zip_timestamp(2026u16, 4u8, 30u8, 0u8, 0u8, 0u8)) is .None
+
+    assert export_zip_timestamp_problem(export_zip_timestamp(1979u16, 12u8, 31u8, 0u8, 0u8, 0u8)) == .Some(.InvalidTimestamp)
+    assert export_zip_timestamp_problem(export_zip_timestamp(2108u16, 1u8, 1u8, 0u8, 0u8, 0u8)) == .Some(.InvalidTimestamp)
+    assert export_zip_timestamp_problem(export_zip_timestamp(2026u16, 0u8, 1u8, 0u8, 0u8, 0u8)) == .Some(.InvalidTimestamp)
+    assert export_zip_timestamp_problem(export_zip_timestamp(2026u16, 13u8, 1u8, 0u8, 0u8, 0u8)) == .Some(.InvalidTimestamp)
+    assert export_zip_timestamp_problem(export_zip_timestamp(2026u16, 1u8, 0u8, 0u8, 0u8, 0u8)) == .Some(.InvalidTimestamp)
+    assert export_zip_timestamp_problem(export_zip_timestamp(2026u16, 1u8, 32u8, 0u8, 0u8, 0u8)) == .Some(.InvalidTimestamp)
+    assert export_zip_timestamp_problem(export_zip_timestamp(2023u16, 2u8, 29u8, 0u8, 0u8, 0u8)) == .Some(.InvalidTimestamp)
+    assert export_zip_timestamp_problem(export_zip_timestamp(2100u16, 2u8, 29u8, 0u8, 0u8, 0u8)) == .Some(.InvalidTimestamp)
+    assert export_zip_timestamp_problem(export_zip_timestamp(2026u16, 4u8, 31u8, 0u8, 0u8, 0u8)) == .Some(.InvalidTimestamp)
+    assert export_zip_timestamp_problem(export_zip_timestamp(2026u16, 1u8, 1u8, 24u8, 0u8, 0u8)) == .Some(.InvalidTimestamp)
+    assert export_zip_timestamp_problem(export_zip_timestamp(2026u16, 1u8, 1u8, 0u8, 60u8, 0u8)) == .Some(.InvalidTimestamp)
+    assert export_zip_timestamp_problem(export_zip_timestamp(2026u16, 1u8, 1u8, 0u8, 0u8, 60u8)) == .Some(.InvalidTimestamp)
+
+    let ts = export_zip_timestamp(2026u16, 12u8, 28u8, 13u8, 45u8, 30u8)
+    let entries: Vec<ExportZipEntry> = [export_zip_text_entry_at("when.txt", "x", ts)]
+    let archive = export_zip_test_archive(export_zip_build(move entries, export_zip_default_limits()))
+    let parsed = export_zip_test_parse(archive.bytes)
+    assert parsed.entries[0].time == 28079u16
+    assert parsed.entries[0].date == 23964u16
+    assert archive.manifest[0].modified == ts
+
+    let odd_ts = export_zip_timestamp(2026u16, 12u8, 28u8, 13u8, 45u8, 59u8)
+    let odd_entries: Vec<ExportZipEntry> = [export_zip_text_entry_at("odd.txt", "x", odd_ts)]
+    let odd_archive = export_zip_test_archive(export_zip_build(move odd_entries, export_zip_default_limits()))
+    let odd_parsed = export_zip_test_parse(odd_archive.bytes)
+    assert odd_parsed.entries[0].time == 28093u16
+    assert odd_parsed.entries[0].date == 23964u16
+
+    let epoch_entries: Vec<ExportZipEntry> = [export_zip_text_entry("epoch.txt", "")]
+    let epoch_archive = export_zip_test_archive(export_zip_build(move epoch_entries, export_zip_default_limits()))
+    let epoch_parsed = export_zip_test_parse(epoch_archive.bytes)
+    assert epoch_parsed.entries[0].time == 0u16
+    assert epoch_parsed.entries[0].date == 33u16
+}
+
+test "export zip constructors preserve names data and timestamps" {
+    let ts = export_zip_timestamp(2026u16, 12u8, 28u8, 13u8, 45u8, 30u8)
+    let epoch = export_zip_timestamp_dos_epoch()
+    let file = export_zip_text_entry("a.txt", "hi")
+    assert file.name == "a.txt"
+    assert export_zip_test_eq_text(file.data.view_of(), "hi")
+    assert file.modified == epoch
+    let file_at = export_zip_text_entry_at("b.txt", "hello", ts)
+    assert file_at.name == "b.txt"
+    assert export_zip_test_eq_text(file_at.data.view_of(), "hello")
+    assert file_at.modified == ts
+    let raw: Vec<u8> = [1u8, 2u8, 3u8]
+    let binary = export_zip_entry("raw.bin", move raw)
+    assert binary.name == "raw.bin"
+    assert binary.data.len() == 3u64
+    assert binary.data.byte(0u64) == 1u8
+    assert binary.data.byte(1u64) == 2u8
+    assert binary.data.byte(2u64) == 3u8
+    assert binary.modified == epoch
+    let raw_at: Vec<u8> = [9u8]
+    let binary_at = export_zip_entry_at("raw2.bin", move raw_at, ts)
+    assert binary_at.modified == ts
+    assert binary_at.data.byte(0u64) == 9u8
+    let directory = export_zip_directory_entry("assets")
+    assert directory.name == "assets/"
+    assert directory.data.is_empty()
+    assert directory.modified == epoch
+    let directory_at = export_zip_directory_entry_at("assets/", ts)
+    assert directory_at.name == "assets/"
+    assert directory_at.data.is_empty()
+    assert directory_at.modified == ts
+}
+
+test "export zip stores binary data unchanged without compression" {
+    let expected: Vec<u8> = [0u8, 1u8, 127u8, 128u8, 255u8, 0u8]
+    let entries: Vec<ExportZipEntry> = [export_zip_entry("bytes.bin", expected.clone())]
+    let archive = export_zip_test_archive(export_zip_build(move entries, export_zip_default_limits()))
+    assert archive.metadata.raw_size == 6u64
+    assert archive.manifest[0].size == 6u64
+    assert archive.manifest[0].crc32 == export_zip_crc32(expected.view_of())
+    let parsed = export_zip_test_parse(archive.bytes)
+    assert parsed.entries[0].size == 6u64
+    assert parsed.entries[0].crc32 == archive.manifest[0].crc32
+    assert std.bytes.eq(parsed.entries[0].data.view_of(), expected.view_of())
+}
+
+test "export zip builds empty archive with exact end-of-central-directory bytes" {
+    let entries = Vec<ExportZipEntry>.new()
+    let archive = export_zip_test_archive(export_zip_build(move entries, export_zip_default_limits()))
+    assert archive.manifest.len() == 0u64
+    assert archive.metadata.entry_count == 0u64
+    assert archive.metadata.file_count == 0u64
+    assert archive.metadata.directory_count == 0u64
+    assert archive.metadata.raw_size == 0u64
+    assert archive.metadata.encoded_size == 22u64
+    assert archive.metadata.central_directory_offset == 0u64
+    assert archive.metadata.central_directory_size == 0u64
+    assert archive.bytes.len() == 22u64
+    let expected: Vec<u8> = [
+        0x50u8, 0x4Bu8, 0x05u8, 0x06u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    assert std.bytes.eq(archive.bytes.view_of(), expected.view_of())
+    let parsed = export_zip_test_parse(archive.bytes)
+    assert parsed.entry_count == 0u64
+    assert parsed.entries.len() == 0u64
+    assert parsed.central_offset == 0u64
+    assert parsed.central_size == 0u64
+}
+
+test "export zip builds multiple entries with utf8 names directories and deterministic sorted bytes" {
+    let limits = export_zip_default_limits()
+    let entries = export_zip_test_sample_entries()
+    let archive = export_zip_test_archive(export_zip_build(move entries, limits))
+    let names = export_zip_test_sample_names()
+    assert archive.metadata.entry_count == 8u64
+    assert archive.metadata.file_count == 7u64
+    assert archive.metadata.directory_count == 1u64
+    assert archive.metadata.raw_size == 104u64
+    assert archive.metadata.encoded_size == archive.bytes.len()
+    assert archive.manifest.len() == 8u64
+
+    let expected_offset = 0u64
+    for i in 0..archive.manifest.len() {
+        let item = archive.manifest[i]
+        assert item.name == names[i]
+        assert item.local_header_offset == expected_offset
+        if item.directory {
+            assert item.size == 0u64
+            assert item.crc32 == 0u32
+        }
+        expected_offset += 30u64 + item.name.len() + item.size
+    }
+    assert archive.metadata.central_directory_offset == 473u64
+    assert archive.metadata.central_directory_size == 497u64
+    assert archive.metadata.encoded_size == 992u64
+    assert archive.bytes.len() == 992u64
+    assert expected_offset == archive.metadata.central_directory_offset
+    assert archive.manifest[2].name == "assets/"
+    assert archive.manifest[2].directory
+    assert archive.manifest[2].local_header_offset == 144u64
+    assert archive.manifest[6].name == "pages/café/index.html"
+    assert archive.manifest[6].name.len() == 22u64
+    assert archive.manifest[7].name == "日本語/ページ.html"
+    assert archive.manifest[7].name.len() == 24u64
+
+    let parsed = export_zip_test_parse(archive.bytes)
+    assert parsed.entry_count == 8u64
+    assert parsed.central_offset == archive.metadata.central_directory_offset
+    assert parsed.central_size == archive.metadata.central_directory_size
+    for i in 0..parsed.entries.len() {
+        let entry = parsed.entries[i]
+        let item = archive.manifest[i]
+        assert entry.name == item.name
+        assert entry.directory == item.directory
+        assert entry.crc32 == item.crc32
+        assert entry.size == item.size
+        assert entry.local_offset == item.local_header_offset
+        assert entry.flags == 0x0800u16
+        assert entry.method == 0u16
+        assert export_zip_crc32(entry.data.view_of()) == entry.crc32
+    }
+    assert export_zip_test_eq_text(parsed.entries[0].data.view_of(), "Contact: mailto:test@example.com")
+    assert export_zip_test_eq_text(parsed.entries[1].data.view_of(), "<p>About</p>")
+    assert parsed.entries[2].directory
+    assert parsed.entries[2].size == 0u64
+    assert parsed.entries[2].external_attrs == 0x10u32
+    assert export_zip_test_eq_text(parsed.entries[3].data.view_of(), "body{margin:0}")
+    assert export_zip_test_eq_text(parsed.entries[4].data.view_of(), "<h1>Home</h1>")
+    assert export_zip_test_eq_text(parsed.entries[5].data.view_of(), "hello")
+    assert export_zip_test_eq_text(parsed.entries[6].data.view_of(), "<p>Café</p>")
+    assert export_zip_test_eq_text(parsed.entries[7].data.view_of(), "<p>日本語</p>")
+    for i in 0..parsed.entries.len() {
+        if !parsed.entries[i].directory {
+            assert parsed.entries[i].external_attrs == 0u32
+        }
+    }
+
+    let reversed = export_zip_test_sample_entries_reversed()
+    let archive_reversed = export_zip_test_archive(export_zip_build(move reversed, limits))
+    assert std.bytes.eq(archive.bytes.view_of(), archive_reversed.bytes.view_of())
+    assert archive.metadata == archive_reversed.metadata
+
+    let repeated = export_zip_test_sample_entries()
+    let archive_repeated = export_zip_test_archive(export_zip_build(move repeated, limits))
+    assert std.bytes.eq(archive.bytes.view_of(), archive_repeated.bytes.view_of())
+}
+
+test "export zip writes explicit central directory and local header offsets" {
+    let entries: Vec<ExportZipEntry> = [
+        export_zip_directory_entry("dir"),
+        export_zip_text_entry("b.txt", "BB"),
+        export_zip_text_entry("a.txt", "A"),
+    ]
+    let archive = export_zip_test_archive(export_zip_build(move entries, export_zip_default_limits()))
+    assert archive.metadata.entry_count == 3u64
+    assert archive.metadata.file_count == 2u64
+    assert archive.metadata.directory_count == 1u64
+    assert archive.metadata.raw_size == 3u64
+    assert archive.manifest[0].name == "a.txt"
+    assert archive.manifest[0].local_header_offset == 0u64
+    assert archive.manifest[0].size == 1u64
+    assert archive.manifest[1].name == "b.txt"
+    assert archive.manifest[1].local_header_offset == 36u64
+    assert archive.manifest[1].size == 2u64
+    assert archive.manifest[2].name == "dir/"
+    assert archive.manifest[2].local_header_offset == 73u64
+    assert archive.manifest[2].size == 0u64
+    assert archive.metadata.central_directory_offset == 107u64
+    assert archive.metadata.central_directory_size == 152u64
+    assert archive.metadata.encoded_size == 281u64
+    assert archive.bytes.len() == 281u64
+
+    assert export_zip_test_u32(archive.bytes, 0u64) == 0x04034b50u32
+    assert export_zip_test_u32(archive.bytes, 36u64) == 0x04034b50u32
+    assert export_zip_test_u32(archive.bytes, 73u64) == 0x04034b50u32
+    assert export_zip_test_u32(archive.bytes, 107u64) == 0x02014b50u32
+    assert archive.bytes.byte(35u64) == 65u8
+    assert archive.bytes.byte(71u64) == 66u8
+    assert archive.bytes.byte(72u64) == 66u8
+    let eocd = 259u64
+    assert export_zip_test_u32(archive.bytes, eocd) == 0x06054b50u32
+    assert export_zip_test_u16(archive.bytes, eocd + 8u64) == 3u16
+    assert export_zip_test_u16(archive.bytes, eocd + 10u64) == 3u16
+    assert export_zip_test_u32(archive.bytes, eocd + 12u64) == 152u32
+    assert export_zip_test_u32(archive.bytes, eocd + 16u64) == 107u32
+    assert export_zip_test_u16(archive.bytes, eocd + 20u64) == 0u16
+
+    let parsed = export_zip_test_parse(archive.bytes)
+    assert parsed.central_offset == 107u64
+    assert parsed.central_size == 152u64
+    assert parsed.entries[0].local_offset == 0u64
+    assert parsed.entries[1].local_offset == 36u64
+    assert parsed.entries[2].local_offset == 73u64
+}
+
+test "export zip validates safe relative forward-slash names" {
+    assert export_zip_name_problem("index.html") is .None
+    assert export_zip_name_problem("assets/site.css") is .None
+    assert export_zip_name_problem("assets/") is .None
+    assert export_zip_name_problem("a/b/c/") is .None
+    assert export_zip_name_problem(".well-known/security.txt") is .None
+    assert export_zip_name_problem("a..b") is .None
+    assert export_zip_name_problem("my file.txt") is .None
+    assert export_zip_name_problem("café/ページ.html") is .None
+    assert export_zip_name_problem("a-b_c.d/e") is .None
+
+    assert export_zip_name_problem("") == .Some(.EmptyName)
+    assert export_zip_name_problem("a\\b") == .Some(.BackslashNotAllowed)
+    assert export_zip_name_problem("\\a") == .Some(.BackslashNotAllowed)
+    assert export_zip_name_problem("/abs") == .Some(.AbsoluteName)
+    assert export_zip_name_problem("/") == .Some(.AbsoluteName)
+    assert export_zip_name_problem("..") == .Some(.ParentSegment)
+    assert export_zip_name_problem("../a") == .Some(.ParentSegment)
+    assert export_zip_name_problem("a/../b") == .Some(.ParentSegment)
+    assert export_zip_name_problem("a/..") == .Some(.ParentSegment)
+    assert export_zip_name_problem(".") == .Some(.CurrentSegment)
+    assert export_zip_name_problem("a/./b") == .Some(.CurrentSegment)
+    assert export_zip_name_problem("a//b") == .Some(.EmptySegment)
+    assert export_zip_name_problem("a//") == .Some(.EmptySegment)
+    assert export_zip_name_problem("a:b") == .Some(.ForbiddenCharacter)
+    assert export_zip_name_problem("C:/site.txt") == .Some(.ForbiddenCharacter)
+    assert export_zip_name_problem("a?b") == .Some(.ForbiddenCharacter)
+    assert export_zip_name_problem("a*b") == .Some(.ForbiddenCharacter)
+    assert export_zip_name_problem("a<b") == .Some(.ForbiddenCharacter)
+    assert export_zip_name_problem("a>b") == .Some(.ForbiddenCharacter)
+    assert export_zip_name_problem("a|b") == .Some(.ForbiddenCharacter)
+    assert export_zip_name_problem("a\"b") == .Some(.ForbiddenCharacter)
+    assert export_zip_name_problem("a\nb") == .Some(.ForbiddenCharacter)
+    assert export_zip_name_problem("a\tb") == .Some(.ForbiddenCharacter)
+    assert export_zip_name_problem("a.") == .Some(.TrailingDotOrSpace)
+    assert export_zip_name_problem("a /b") == .Some(.TrailingDotOrSpace)
+    assert export_zip_name_problem("a/b ") == .Some(.TrailingDotOrSpace)
+}
+
+test "export zip rejects traversal invalid names directory data and invalid timestamps" {
+    let limits = export_zip_default_limits()
+    let parent: Vec<ExportZipEntry> = [export_zip_text_entry("../evil.txt", "x")]
+    let parent_error = export_zip_test_error(export_zip_build(move parent, limits))
+    assert parent_error.problem == .ParentSegment
+    assert parent_error.entry == "../evil.txt"
+    assert parent_error.message.contains("../evil.txt")
+    assert parent_error.message.contains("parent")
+
+    let backslash: Vec<ExportZipEntry> = [export_zip_text_entry("a\\b.txt", "x")]
+    let backslash_error = export_zip_test_error(export_zip_build(move backslash, limits))
+    assert backslash_error.problem == .BackslashNotAllowed
+    assert backslash_error.entry == "a\\b.txt"
+
+    let absolute: Vec<ExportZipEntry> = [export_zip_text_entry("/abs.txt", "x")]
+    let absolute_error = export_zip_test_error(export_zip_build(move absolute, limits))
+    assert absolute_error.problem == .AbsoluteName
+    assert absolute_error.entry == "/abs.txt"
+
+    let current: Vec<ExportZipEntry> = [export_zip_text_entry("a/./b.txt", "x")]
+    assert export_zip_test_error(export_zip_build(move current, limits)).problem == .CurrentSegment
+
+    let empty_segment: Vec<ExportZipEntry> = [export_zip_text_entry("a//b.txt", "x")]
+    assert export_zip_test_error(export_zip_build(move empty_segment, limits)).problem == .EmptySegment
+
+    let forbidden: Vec<ExportZipEntry> = [export_zip_text_entry("bad:name.txt", "x")]
+    let forbidden_error = export_zip_test_error(export_zip_build(move forbidden, limits))
+    assert forbidden_error.problem == .ForbiddenCharacter
+    assert forbidden_error.entry == "bad:name.txt"
+
+    let trailing: Vec<ExportZipEntry> = [export_zip_text_entry("trail./x.txt", "x")]
+    assert export_zip_test_error(export_zip_build(move trailing, limits)).problem == .TrailingDotOrSpace
+
+    let directory_data: Vec<ExportZipEntry> = [export_zip_entry("dir/", std.bytes.of_str("x"))]
+    let directory_error = export_zip_test_error(export_zip_build(move directory_data, limits))
+    assert directory_error.problem == .DirectoryHasData
+    assert directory_error.entry == "dir/"
+
+    let bad_time = export_zip_timestamp(1979u16, 12u8, 31u8, 0u8, 0u8, 0u8)
+    let timed: Vec<ExportZipEntry> = [export_zip_text_entry_at("bad-time.txt", "x", bad_time)]
+    let time_error = export_zip_test_error(export_zip_build(move timed, limits))
+    assert time_error.problem == .InvalidTimestamp
+    assert time_error.entry == "bad-time.txt"
+
+    let empty_name: Vec<ExportZipEntry> = [export_zip_text_entry("", "x")]
+    let empty_error = export_zip_test_error(export_zip_build(move empty_name, limits))
+    assert empty_error.problem == .EmptyName
+    assert empty_error.entry == ""
+
+    let plan_entries: Vec<ExportZipEntry> = [export_zip_text_entry("../plan.txt", "x")]
+    match export_zip_plan(move plan_entries, limits) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error.problem == .ParentSegment,
+    }
+}
+
+test "export zip rejects duplicate names and file directory path conflicts" {
+    let limits = export_zip_default_limits()
+    let duplicate: Vec<ExportZipEntry> = [
+        export_zip_text_entry("dup.txt", "a"),
+        export_zip_text_entry("dup.txt", "b"),
+    ]
+    let duplicate_error = export_zip_test_error(export_zip_build(move duplicate, limits))
+    assert duplicate_error.problem == .DuplicateName
+    assert duplicate_error.entry == "dup.txt"
+
+    let duplicate_dirs: Vec<ExportZipEntry> = [
+        export_zip_directory_entry("assets"),
+        export_zip_directory_entry("assets/"),
+    ]
+    let duplicate_dir_error = export_zip_test_error(export_zip_build(move duplicate_dirs, limits))
+    assert duplicate_dir_error.problem == .DuplicateName
+    assert duplicate_dir_error.entry == "assets/"
+
+    let file_and_dir: Vec<ExportZipEntry> = [
+        export_zip_text_entry("assets", "x"),
+        export_zip_directory_entry("assets"),
+    ]
+    let file_dir_error = export_zip_test_error(export_zip_build(move file_and_dir, limits))
+    assert file_dir_error.problem == .PathConflict
+    assert file_dir_error.entry == "assets/"
+
+    let implicit_parent: Vec<ExportZipEntry> = [
+        export_zip_text_entry("assets", "x"),
+        export_zip_text_entry("assets/index.html", "<p>x</p>"),
+    ]
+    let implicit_error = export_zip_test_error(export_zip_build(move implicit_parent, limits))
+    assert implicit_error.problem == .PathConflict
+    assert implicit_error.entry == "assets"
+
+    let deep_parent: Vec<ExportZipEntry> = [
+        export_zip_text_entry("a/b", "x"),
+        export_zip_text_entry("a/b/c.txt", "y"),
+    ]
+    let deep_error = export_zip_test_error(export_zip_build(move deep_parent, limits))
+    assert deep_error.problem == .PathConflict
+    assert deep_error.entry == "a/b"
+
+    let nested: Vec<ExportZipEntry> = [
+        export_zip_directory_entry("assets"),
+        export_zip_text_entry("assets/site.css", "body{}"),
+        export_zip_text_entry("a/b/c.txt", "ok"),
+    ]
+    let archive = export_zip_test_archive(export_zip_build(move nested, limits))
+    assert archive.metadata.entry_count == 3u64
+    assert archive.manifest[0].name == "a/b/c.txt"
+    let parsed = export_zip_test_parse(archive.bytes)
+    assert parsed.entry_count == 3u64
+}
+
+test "export zip enforces entry count name entry total and archive limits" {
+    let base = export_zip_default_limits()
+    let zero_entries = ExportZipLimits { max_entries: 0u64, ..base }
+    let one: Vec<ExportZipEntry> = [export_zip_text_entry("a.txt", "abc")]
+    let too_many = export_zip_test_error(export_zip_build(move one, zero_entries))
+    assert too_many.problem == .TooManyEntries
+    assert too_many.entry == ""
+    assert too_many.message.contains("too many entries")
+
+    let two: Vec<ExportZipEntry> = [
+        export_zip_text_entry("a.txt", "a"),
+        export_zip_text_entry("b.txt", "b"),
+    ]
+    let one_allowed = ExportZipLimits { max_entries: 1u64, ..base }
+    assert export_zip_test_error(export_zip_build(move two, one_allowed)).problem == .TooManyEntries
+    let two_entries: Vec<ExportZipEntry> = [
+        export_zip_text_entry("a.txt", "a"),
+        export_zip_text_entry("b.txt", "b"),
+    ]
+    let two_allowed = ExportZipLimits { max_entries: 2u64, ..base }
+    assert export_zip_test_archive(export_zip_build(move two_entries, two_allowed)).metadata.entry_count == 2u64
+
+    let short_name: Vec<ExportZipEntry> = [export_zip_text_entry("abcd.txt", "x")]
+    let short_limit = ExportZipLimits { max_name_bytes: 7u64, ..base }
+    let name_error = export_zip_test_error(export_zip_build(move short_name, short_limit))
+    assert name_error.problem == .NameTooLong
+    assert name_error.entry == "abcd.txt"
+    let exact_name: Vec<ExportZipEntry> = [export_zip_text_entry("abcd.txt", "x")]
+    let exact_name_limit = ExportZipLimits { max_name_bytes: 8u64, ..base }
+    assert export_zip_test_archive(export_zip_build(move exact_name, exact_name_limit)).metadata.entry_count == 1u64
+
+    let unicode_name: Vec<ExportZipEntry> = [export_zip_text_entry("café.txt", "x")]
+    let unicode_limit = ExportZipLimits { max_name_bytes: 8u64, ..base }
+    let unicode_error = export_zip_test_error(export_zip_build(move unicode_name, unicode_limit))
+    assert unicode_error.problem == .NameTooLong
+    let unicode_ok: Vec<ExportZipEntry> = [export_zip_text_entry("café.txt", "x")]
+    let unicode_ok_limit = ExportZipLimits { max_name_bytes: 9u64, ..base }
+    assert export_zip_test_archive(export_zip_build(move unicode_ok, unicode_ok_limit)).metadata.entry_count == 1u64
+
+    let entry_data: Vec<ExportZipEntry> = [export_zip_text_entry("data.txt", "abc")]
+    let entry_limit = ExportZipLimits { max_entry_bytes: 2u64, ..base }
+    let entry_error = export_zip_test_error(export_zip_build(move entry_data, entry_limit))
+    assert entry_error.problem == .EntryTooLarge
+    assert entry_error.entry == "data.txt"
+    let entry_exact: Vec<ExportZipEntry> = [export_zip_text_entry("data.txt", "abc")]
+    let entry_exact_limit = ExportZipLimits { max_entry_bytes: 3u64, ..base }
+    assert export_zip_test_archive(export_zip_build(move entry_exact, entry_exact_limit)).metadata.raw_size == 3u64
+
+    let total_entries: Vec<ExportZipEntry> = [
+        export_zip_text_entry("a.txt", "abc"),
+        export_zip_text_entry("b.txt", "defg"),
+    ]
+    let total_limit = ExportZipLimits { max_total_bytes: 6u64, ..base }
+    let total_error = export_zip_test_error(export_zip_build(move total_entries, total_limit))
+    assert total_error.problem == .TotalTooLarge
+    assert total_error.entry == "b.txt"
+    let total_ok: Vec<ExportZipEntry> = [
+        export_zip_text_entry("a.txt", "abc"),
+        export_zip_text_entry("b.txt", "defg"),
+    ]
+    let total_ok_limit = ExportZipLimits { max_total_bytes: 7u64, ..base }
+    assert export_zip_test_archive(export_zip_build(move total_ok, total_ok_limit)).metadata.raw_size == 7u64
+
+    let measured_entries: Vec<ExportZipEntry> = [export_zip_text_entry("a.txt", "12345")]
+    let measured = export_zip_test_archive(export_zip_build(move measured_entries, base))
+    let archive_too_small = ExportZipLimits { max_archive_bytes: measured.metadata.encoded_size - 1u64, ..base }
+    let measured_again: Vec<ExportZipEntry> = [export_zip_text_entry("a.txt", "12345")]
+    let archive_error = export_zip_test_error(export_zip_build(move measured_again, archive_too_small))
+    assert archive_error.problem == .ArchiveTooLarge
+    assert archive_error.entry == ""
+    let archive_exact = ExportZipLimits { max_archive_bytes: measured.metadata.encoded_size, ..base }
+    let measured_exact: Vec<ExportZipEntry> = [export_zip_text_entry("a.txt", "12345")]
+    assert export_zip_test_archive(export_zip_build(move measured_exact, archive_exact)).bytes.len() == measured.metadata.encoded_size
+
+    let empty_limit = ExportZipLimits { max_archive_bytes: 21u64, ..base }
+    let empty_entries = Vec<ExportZipEntry>.new()
+    assert export_zip_test_error(export_zip_build(move empty_entries, empty_limit)).problem == .ArchiveTooLarge
+    let empty_exact_limit = ExportZipLimits { max_archive_bytes: 22u64, ..base }
+    let empty_exact_entries = Vec<ExportZipEntry>.new()
+    assert export_zip_test_archive(export_zip_build(move empty_exact_entries, empty_exact_limit)).bytes.len() == 22u64
+}
+
+test "export zip clamps names to classic zip32 field limits" {
+    let long_name = export_zip_test_long_name(65536u64)
+    let too_long: Vec<ExportZipEntry> = [export_zip_text_entry(long_name, "")]
+    let long_error = export_zip_test_error(export_zip_build(move too_long, export_zip_default_limits()))
+    assert long_error.problem == .NameTooLong
+
+    let clamped_name = export_zip_test_long_name(65536u64)
+    let clamped: Vec<ExportZipEntry> = [export_zip_text_entry(clamped_name, "")]
+    let raised_limit = ExportZipLimits { max_name_bytes: 100000u64, ..export_zip_default_limits() }
+    assert export_zip_test_error(export_zip_build(move clamped, raised_limit)).problem == .NameTooLong
+
+    let max_name = export_zip_test_long_name(65535u64)
+    let max_entries: Vec<ExportZipEntry> = [export_zip_text_entry(max_name, "")]
+    let plan = export_zip_test_plan_ok(export_zip_plan(move max_entries, export_zip_default_limits()))
+    assert plan.manifest.len() == 1u64
+    assert plan.manifest[0].name.len() == 65535u64
+    assert plan.metadata.central_directory_offset == 65565u64
+    assert plan.metadata.central_directory_size == 65581u64
+    assert plan.metadata.encoded_size == 131168u64
+    let archive = export_zip_build_plan(move plan)
+    assert archive.bytes.len() == 131168u64
+    let parsed = export_zip_test_parse(archive.bytes)
+    assert parsed.entry_count == 1u64
+    assert parsed.entries[0].name.len() == 65535u64
+    assert parsed.entries[0].size == 0u64
+}
