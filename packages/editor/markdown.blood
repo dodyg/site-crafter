@@ -47,6 +47,7 @@ pub struct MarkdownDocument {
     pub body_start: u64
     pub source_len: u64
     pub blocks: Vec<MdBlock>
+    pub inlines: Vec<MarkdownInline>
     pub protected: Vec<ProtectedRange>
     pub extensions: BouzeExtensions
 }
@@ -69,12 +70,22 @@ pub fn parse_markdown(text: str) -> MarkdownDocument {
     stream.finish(|batch, mut _inlines| {
         collect_markdown_batch(batch, body_start, mut blocks)
     })
+    let inlines: Vec<MarkdownInline> = []
+    for i in 0..blocks.len() {
+        let block = blocks[i].clone()
+        let inline_block = block.kind is .Paragraph { .. } || block.kind is .Heading { .. }
+        if inline_block && !block.text_span.is_empty() {
+            let found = scan_markdown_inlines(text, block.text_span.start, block.text_span.end, protection)
+            for j in 0..found.len() { inlines.push(found[j]) }
+        }
+    }
     let protected = merge_unsupported_protected(protection.ranges, extensions.unsupported)
     MarkdownDocument {
         front_matter,
         body_start,
         source_len: text.len(),
         blocks,
+        inlines,
         protected,
         extensions,
     }
