@@ -27,6 +27,21 @@ priv fn content_browser_test_entries() -> Vec<sitecrafter.editor.ContentEntry> {
     tree.entries
 }
 
+priv fn content_browser_test_meta_entries() -> Vec<sitecrafter.editor.ContentEntry> {
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        sitecrafter.editor.ContentFileInput.new("_content/blog/collected.md", "---\ntitle: Collected Post\ncollection: [post, news]\ntags: [alpha, \"beta gamma\", post]\ndraft: true\n---\nBody\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/blog/tagged.md", "---\ntitle: Tagged Post\ntags: [notes, alpha, notes]\n---\nBody\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/blog/titled.md", "---\ntitle: Titled Post\n---\nBody\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/blog/plain.md", "# Plain\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/blog/toml.md", "+++\ntitle = \"Toml Post\"\n+++\nBody\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/cascade/cascade.yml", "collection: inherited\ntags: [inherited-tag]\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/cascade/nofront.md", "# No front matter\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/cascade/nested.md", "---\ntitle: Nested Post\n---\nBody\n"),
+    ]
+    let tree = sitecrafter.editor.content_tree_build("D:/site", files, "2026-12-28")
+    tree.entries
+}
+
 priv fn content_browser_test_state() -> ContentBrowserState {
     ContentBrowserState { entries: content_browser_test_entries() }
 }
@@ -300,3 +315,170 @@ test "content browser emits select and refresh messages on pointer activation" {
     assert app.selections == 2u64
     assert app.state.selected == .Some("_content/blog")
 }
+
+test "content browser meta badges follow collection and tag metadata" {
+    let state = ContentBrowserState { entries: content_browser_test_meta_entries() }
+
+    let collected = content_browser_test_index(state, "_content/blog/collected.md")
+    let (collections, tags) = content_browser_meta_badge_names(state.entries[collected])
+    assert collections.len() == 2u64
+    assert collections[0u64] == "post"
+    assert collections[1u64] == "news"
+    assert tags.len() == 2u64
+    assert tags[0u64] == "alpha"
+    assert tags[1u64] == "beta gamma"
+
+    let tagged = content_browser_test_index(state, "_content/blog/tagged.md")
+    let (tagged_collections, tagged_tags) = content_browser_meta_badge_names(state.entries[tagged])
+    assert tagged_collections.len() == 0u64
+    assert tagged_tags.len() == 2u64
+    assert tagged_tags[0u64] == "notes"
+    assert tagged_tags[1u64] == "alpha"
+
+    let titled = content_browser_test_index(state, "_content/blog/titled.md")
+    let (titled_collections, titled_tags) = content_browser_meta_badge_names(state.entries[titled])
+    assert state.entries[titled].metadata_known
+    assert titled_collections.len() == 0u64
+    assert titled_tags.len() == 0u64
+
+    let plain = content_browser_test_index(state, "_content/blog/plain.md")
+    assert !state.entries[plain].metadata_known
+    let (plain_collections, plain_tags) = content_browser_meta_badge_names(state.entries[plain])
+    assert plain_collections.len() == 0u64
+    assert plain_tags.len() == 0u64
+
+    let toml_page = content_browser_test_index(state, "_content/blog/toml.md")
+    assert !state.entries[toml_page].metadata_known
+    let (toml_collections, toml_tags) = content_browser_meta_badge_names(state.entries[toml_page])
+    assert toml_collections.len() == 0u64
+    assert toml_tags.len() == 0u64
+
+    let nofront = content_browser_test_index(state, "_content/cascade/nofront.md")
+    assert !state.entries[nofront].metadata_known
+    assert state.entries[nofront].metadata.collection == .Some("inherited")
+    assert state.entries[nofront].metadata.tags.len() == 1u64
+    let (nofront_collections, nofront_tags) = content_browser_meta_badge_names(state.entries[nofront])
+    assert nofront_collections.len() == 0u64
+    assert nofront_tags.len() == 0u64
+
+    let nested = content_browser_test_index(state, "_content/cascade/nested.md")
+    let (nested_collections, nested_tags) = content_browser_meta_badge_names(state.entries[nested])
+    assert nested_collections.len() == 1u64
+    assert nested_collections[0u64] == "inherited"
+    assert nested_tags.len() == 1u64
+    assert nested_tags[0u64] == "inherited-tag"
+
+    let folder_data = content_browser_test_index(state, "_content/cascade/cascade.yml")
+    let (folder_collections, folder_tags) = content_browser_meta_badge_names(state.entries[folder_data])
+    assert folder_collections.len() == 0u64
+    assert folder_tags.len() == 0u64
+
+    let metadata = sitecrafter.editor.content_parse_metadata("---\ncollection: [post]\ntags: [alpha]\n---\n", "2026-12-28")
+    let section = sitecrafter.editor.ContentEntry {
+        path: "_content/blog"
+        name: "blog"
+        kind: .Section
+        is_dir: true
+        parent: .Some("_content")
+        title: "blog"
+        metadata: metadata
+        metadata_known: true
+        url: .None
+        status: .None
+    }
+    let (section_collections, section_tags) = content_browser_meta_badge_names(section)
+    assert section_collections.len() == 0u64
+    assert section_tags.len() == 0u64
+}
+
+test "content browser renders collection and tag badges for known metadata" {
+    let state = ContentBrowserState { entries: content_browser_test_meta_entries() }
+    let app = ContentBrowserTestApp { state }
+    let w = ui.Scene.open<ContentBrowserMsg>(512u64, 420.0, 1200.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, content_browser_test_draw)
+
+    let collected_id = match content_browser_entry_id(app.state, "_content/blog/collected.md") {
+        .Some(id) => id
+        .None => { assert false; return }
+    }
+    let tagged_id = match content_browser_entry_id(app.state, "_content/blog/tagged.md") {
+        .Some(id) => id
+        .None => { assert false; return }
+    }
+    let titled_id = match content_browser_entry_id(app.state, "_content/blog/titled.md") {
+        .Some(id) => id
+        .None => { assert false; return }
+    }
+    let plain_id = match content_browser_entry_id(app.state, "_content/blog/plain.md") {
+        .Some(id) => id
+        .None => { assert false; return }
+    }
+    let toml_id = match content_browser_entry_id(app.state, "_content/blog/toml.md") {
+        .Some(id) => id
+        .None => { assert false; return }
+    }
+    let nofront_id = match content_browser_entry_id(app.state, "_content/cascade/nofront.md") {
+        .Some(id) => id
+        .None => { assert false; return }
+    }
+    let nested_id = match content_browser_entry_id(app.state, "_content/cascade/nested.md") {
+        .Some(id) => id
+        .None => { assert false; return }
+    }
+    let folder_id = match content_browser_entry_id(app.state, "_content/cascade/cascade.yml") {
+        .Some(id) => id
+        .None => { assert false; return }
+    }
+
+    assert w.rect_of(collected_id.child("headline").child("draft")) is .Some
+    assert w.rect_of(collected_id.child("badges")) is .Some
+    assert w.rect_of(collected_id.child("badges").child("collection_post")) is .Some
+    assert w.rect_of(collected_id.child("badges").child("collection_news")) is .Some
+    assert w.rect_of(collected_id.child("badges").child("tag_alpha")) is .Some
+    assert w.rect_of(collected_id.child("badges").child("tag_beta gamma")) is .Some
+    assert w.rect_of(collected_id.child("badges").child("tag_post")) is .None
+    assert w.rect_of(collected_id.child("badges").child("collection_alpha")) is .None
+
+    assert w.rect_of(tagged_id.child("badges")) is .Some
+    assert w.rect_of(tagged_id.child("badges").child("tag_notes")) is .Some
+    assert w.rect_of(tagged_id.child("badges").child("tag_alpha")) is .Some
+    assert w.rect_of(tagged_id.child("badges").child("collection_notes")) is .None
+
+    assert w.rect_of(titled_id.child("badges")) is .None
+    assert w.rect_of(plain_id.child("headline")) is .Some
+    assert w.rect_of(plain_id.child("badges")) is .None
+    assert w.rect_of(toml_id.child("badges")) is .None
+
+    assert w.rect_of(nofront_id.child("headline")) is .Some
+    assert w.rect_of(nofront_id.child("badges")) is .None
+    assert w.rect_of(nested_id.child("badges")) is .Some
+    assert w.rect_of(nested_id.child("badges").child("collection_inherited")) is .Some
+    assert w.rect_of(nested_id.child("badges").child("tag_inherited-tag")) is .Some
+
+    assert w.rect_of(folder_id.child("badges")) is .None
+}
+
+test "content browser selects rows with collection and tag badges" {
+    let state = ContentBrowserState { entries: content_browser_test_meta_entries() }
+    let collected_id = match content_browser_entry_id(state, "_content/blog/collected.md") {
+        .Some(id) => id
+        .None => { assert false; return }
+    }
+    let app = ContentBrowserTestApp { state }
+    let w = ui.Scene.open<ContentBrowserMsg>(512u64, 420.0, 1200.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, content_browser_test_draw)
+
+    assert w.rect_of(collected_id.child("badges").child("collection_post")) is .Some
+    content_browser_test_click(mut w, mut app, collected_id)
+    assert app.selections == 1u64
+    assert app.last_path == "_content/blog/collected.md"
+    assert app.last_kind == .Some(.Page)
+    assert !app.last_dir
+    assert app.state.selected == .Some("_content/blog/collected.md")
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, content_browser_test_draw)
+}
+

@@ -224,6 +224,7 @@ pub fn draw_content_browser_mapped<Msg>(
                             let title = content_browser_entry_title(s.entries[index])
                             let subtitle = content_browser_entry_subtitle(s.entries[index])
                             let (has_draft, has_future) = content_browser_markers(status)
+                            let (collection_badges, tag_badges) = content_browser_meta_badge_names(s.entries[index])
                             let row_st = if is_selected { row_selected_st } else { row_normal_st }
                             let flags: u8 = if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
                             let select_msg = ContentBrowserMsg.Select { path: path.clone(), kind, is_dir }
@@ -238,6 +239,18 @@ pub fn draw_content_browser_mapped<Msg>(
                                         if has_future { ui.kit.badge(mut v, "future", "Future", .Accent, s.theme) }
                                     }
                                 })
+                                if collection_badges.len() > 0u64 || tag_badges.len() > 0u64 {
+                                    v.row("badges", ui.Box { h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                                        for ci in 0..collection_badges.len() {
+                                            let name = collection_badges[ci].clone()
+                                            ui.kit.badge(mut v, "collection_${name}", name, .Link, s.theme)
+                                        }
+                                        for ti in 0..tag_badges.len() {
+                                            let name = tag_badges[ti].clone()
+                                            ui.kit.badge(mut v, "tag_${name}", "#${name}", .Neutral, s.theme)
+                                        }
+                                    })
+                                }
                                 if !subtitle.is_empty() {
                                     v.text("meta", subtitle, muted_st)
                                 }
@@ -271,6 +284,48 @@ priv fn content_browser_path_less(a: str, b: str) -> bool {
         i += 1u64
     }
     a.len() < b.len()
+}
+
+/// Collection and tag badge names for a page entry when its metadata is known.
+/// Collections come first in declared order, followed by tags not already named
+/// as a collection, matching the content tree's collection membership order.
+priv fn content_browser_meta_badge_names(
+    entry: sitecrafter.editor.ContentEntry,
+) -> (Vec<str>, Vec<str>) {
+    let collections: Vec<str> = []
+    let tags: Vec<str> = []
+    if entry.kind != .Page || !entry.metadata_known {
+        return (collections, tags)
+    }
+    let names = sitecrafter.editor.content_entry_collection_names(entry)
+    for raw in names {
+        let name = raw.trim()
+        if name.is_empty() { continue }
+        if content_browser_meta_has_name(entry.metadata.collections, name) {
+            content_browser_meta_push_unique(mut collections, name)
+        } else {
+            content_browser_meta_push_unique(mut tags, name)
+        }
+    }
+    (collections, tags)
+}
+
+priv fn content_browser_meta_has_name(names: Vec<str>, name: str) -> bool {
+    let i = 0u64
+    while i < names.len() {
+        if names[i].trim() == name { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn content_browser_meta_push_unique(mut list: Vec<str>, name: str) {
+    let i = 0u64
+    while i < list.len() {
+        if list[i] == name { return }
+        i += 1u64
+    }
+    list.push(name.clone())
 }
 
 priv fn content_browser_indices_for_group(
