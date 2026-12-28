@@ -256,6 +256,13 @@ Known platform constraints: Blood `windows-arm64` is experimental/cross-compile 
 - **Verification:** `blood check` passes, `blood lint` reports 0 findings, and `blood test` passes 89 tests. A workspace `blood-lint.json` allows `large_copy_struct` for explicit per-line syntax state snapshots.
 - **Next gate:** M2 source mode and the remaining M0 rich-surface/IME/accessibility validation on Windows ARM64.
 
+### 8.3 M2 progress log (2026-12-28)
+
+- **Editor services:** Added regex-backed find/replace, source-span outline and fold data for all supported languages, and a language/mode-aware toolbar command catalog.
+- **Host services:** Added `sitecrafter.app` tab sessions, revision-checked edits, atomic save, external-change reload/conflict handling, host messages, single-flight preview tracking, Bouze preview/production argument builders, and best-effort build diagnostic parsing/mapping with raw-log fallback.
+- **UI baseline:** Added `sitecrafter.editor.ui` with a headless-tested `v.editor` Source view, language-aware toolbar buttons, and outline pane.
+- **Still open for M2:** real Bouze process execution and preview HTTP serving, host command handling beyond toolbar rendering, session recovery/persistence, and Windows ARM64 UI smoke validation.
+
 ## 9. Milestones
 
 - **M0 — Platform + TextSurface spike.** Minimal Blood `pkg/ui` app on Windows ARM64; `v.editor`/SharedDocument, DirectWrite, IME, `RichLayout`/`paint_text`, and headless lexer smoke test. Go/no-go for rich UI architecture.
