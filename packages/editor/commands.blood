@@ -1,0 +1,86 @@
+namespace sitecrafter.editor
+
+/// A command result: edits to apply as one transaction plus the resulting selection.
+pub struct EditPlan {
+    pub edits: Vec<Edit>
+    pub selection: Span
+}
+
+/// Apply this plan through the revision-checked document transaction.
+pub fn EditPlan.apply(plan: EditPlan, doc: TextDocument, expected_revision: u64) -> EditOutcome {
+    TextDocument.apply(doc, expected_revision, plan.edits)
+}
+
+/// Wrap the selected byte range with prefix and suffix without touching surrounding bytes.
+pub fn wrap_selection(text: str, selection: Span, prefix: str, suffix: str) -> Option<EditPlan> {
+    if !valid_selection(text, selection) { return .None }
+    if prefix.is_empty() && suffix.is_empty() { return .None }
+    let edits: Vec<Edit> = [
+        Edit.insert(selection.start, prefix.clone()),
+        Edit.insert(selection.end, suffix.clone()),
+    ]
+    let shift = prefix.len()
+    .Some(EditPlan { edits, selection: Span.new(selection.start + shift, selection.end + shift) })
+}
+
+/// Remove wrappers either immediately around the selection or inside it.
+/// Returns None when the selection is not wrapped by prefix/suffix.
+pub fn unwrap_selection(text: str, selection: Span, prefix: str, suffix: str) -> Option<EditPlan> {
+    if !valid_selection(text, selection) { return .None }
+    if prefix.is_empty() && suffix.is_empty() { return .None }
+    if selection.start >= prefix.len()
+        && span_matches(text, selection.start - prefix.len(), prefix)
+        && span_matches(text, selection.end, suffix) {
+        let edits: Vec<Edit> = [
+            Edit.delete(Span.new(selection.start - prefix.len(), selection.start)),
+            Edit.delete(Span.new(selection.end, selection.end + suffix.len())),
+        ]
+        let shift = prefix.len()
+        return .Some(EditPlan {
+            edits,
+            selection: Span.new(selection.start - shift, selection.end - shift),
+        })
+    }
+    let selected_len = selection.end - selection.start
+    if selected_len >= prefix.len() + suffix.len()
+        && span_matches(text, selection.start, prefix)
+        && span_matches(text, selection.end - suffix.len(), suffix) {
+        let edits: Vec<Edit> = [
+            Edit.delete(Span.new(selection.start, selection.start + prefix.len())),
+            Edit.delete(Span.new(selection.end - suffix.len(), selection.end)),
+        ]
+        let inner_len = selected_len - prefix.len() - suffix.len()
+        return .Some(EditPlan {
+            edits,
+            selection: Span.new(selection.start, selection.start + inner_len),
+        })
+    }
+    .None
+}
+
+/// Wrap the selection as a Markdown inline link with the given destination.
+pub fn link_selection(text: str, selection: Span, url: str) -> Option<EditPlan> {
+    let suffix = "](${url})"
+    wrap_selection(text, selection, "[", suffix)
+}
+
+pub fn slice_text(text: str, span: Span) -> Option<str> {
+    if span.start > span.end || span.end > text.len() { return .None }
+    if !is_utf8_boundary(text, span.start) || !is_utf8_boundary(text, span.end) { return .None }
+    .Some(text[span.start..span.end].clone())
+}
+
+priv fn valid_selection(text: str, selection: Span) -> bool {
+    selection.start <= selection.end
+        && selection.end <= text.len()
+        && is_utf8_boundary(text, selection.start)
+        && is_utf8_boundary(text, selection.end)
+}
+
+priv fn span_matches(text: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > text.len() { return false }
+    for i in 0..needle.len() {
+        if text.byte(at + i) != needle.byte(i) { return false }
+    }
+    true
+}

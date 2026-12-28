@@ -1,0 +1,121 @@
+namespace sitecrafter.editor
+
+/// One source splice: replace span with text. Insertions have an empty span;
+/// deletions have empty text. Spans are UTF-8 byte offsets.
+@derive(Eq, Show)
+pub struct Edit {
+    pub span: Span
+    pub text: str
+}
+
+pub fn Edit.insert(at: u64, text: str) -> Edit {
+    Edit { span: Span.new(at, at), text: text.clone() }
+}
+
+pub fn Edit.replace(span: Span, text: str) -> Edit {
+    Edit { span, text: text.clone() }
+}
+
+pub fn Edit.delete(span: Span) -> Edit {
+    Edit { span, text: "" }
+}
+
+/// Reasons an edit transaction is rejected without touching the document.
+@derive(Copy, Eq, Show)
+pub enum EditError {
+    StaleRevision
+    SpanOutOfBounds
+    ReversedSpan
+    OutOfOrder
+    NotUtf8Boundary
+}
+
+/// Outcome of applying one revision-checked edit transaction.
+pub enum EditOutcome {
+    Applied(TextDocument)
+    Rejected(EditError)
+}
+
+/// Immutable text plus a monotonically increasing revision for stale-edit checks.
+pub struct TextDocument {
+    priv text: str
+    priv revision: u64 = 0u64
+}
+
+pub fn TextDocument.new(text: str) -> TextDocument {
+    TextDocument { text: text.clone(), revision: 0u64 }
+}
+
+pub fn TextDocument.text(doc: TextDocument) -> str {
+    doc.text.clone()
+}
+
+pub fn TextDocument.revision(doc: TextDocument) -> u64 {
+    doc.revision
+}
+
+/// Apply a group of non-overlapping, ascending edits as one transaction.
+/// The group is rejected atomically when the revision is stale or any edit is invalid.
+pub fn TextDocument.apply(doc: TextDocument, expected_revision: u64, edits: Vec<Edit>) -> EditOutcome {
+    if expected_revision != doc.revision {
+        return .Rejected(.StaleRevision)
+    }
+    let invalid = validate_edits(doc.text, edits)
+    if invalid is .Some(reason) {
+        return .Rejected(reason)
+    }
+    if edits.is_empty() {
+        return .Applied(TextDocument { text: doc.text.clone(), revision: doc.revision })
+    }
+    let updated = build_edited_text(doc.text, edits)
+    .Applied(TextDocument { text: updated, revision: doc.revision + 1u64 })
+}
+
+/// Pure splice helper for callers that only need source-preserving text replacement.
+pub fn apply_edits(text: str, edits: Vec<Edit>) -> Option<str> {
+    let invalid = validate_edits(text, edits)
+    if invalid is .Some(_) { return .None }
+    if edits.is_empty() { return .Some(text.clone()) }
+    .Some(build_edited_text(text, edits))
+}
+
+/// True when a byte offset does not split a UTF-8 code point and lies within text.
+pub fn is_utf8_boundary(text: str, offset: u64) -> bool {
+    if offset > text.len() { return false }
+    if offset == 0u64 || offset == text.len() { return true }
+    (text.byte(offset) & 192u8) != 128u8
+}
+
+priv fn validate_edits(text: str, edits: Vec<Edit>) -> Option<EditError> {
+    let previous_end = 0u64
+    for i in 0..edits.len() {
+        let span = edits[i].span
+        if span.start > span.end { return .Some(.ReversedSpan) }
+        if span.start > text.len() || span.end > text.len() { return .Some(.SpanOutOfBounds) }
+        if span.start < previous_end { return .Some(.OutOfOrder) }
+        if !is_utf8_boundary(text, span.start) || !is_utf8_boundary(text, span.end) {
+            return .Some(.NotUtf8Boundary)
+        }
+        previous_end = span.end
+    }
+    .None
+}
+
+priv fn build_edited_text(text: str, edits: Vec<Edit>) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let cursor = 0u64
+    for i in 0..edits.len() {
+        let edit = edits[i]
+        if edit.span.start > cursor {
+            out.push_str(text[cursor..edit.span.start].clone())
+        }
+        if !edit.text.is_empty() {
+            out.push_str(edit.text.clone())
+        }
+        cursor = edit.span.end
+    }
+    if cursor < text.len() {
+        out.push_str(text[cursor..text.len()].clone())
+    }
+    out.to_str() ?? ""
+}
