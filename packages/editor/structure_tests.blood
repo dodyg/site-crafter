@@ -1,0 +1,99 @@
+namespace sitecrafter.editor
+
+priv fn st_titles(items: Vec<OutlineItem>, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(slice_text(text, items[i].title_span) ?? "") }
+    out
+}
+
+test "structure covers markdown front matter headings and fences" {
+    let text = "---\ntitle: X\n---\n# One\n\nBody\n\n## Two\n\n```js\nx\n```\n"
+    let st = structure_for(text, .Markdown)
+    assert st.outline.len() == 4u64
+    assert st.outline[0u64].kind == .FrontMatter
+    assert st.outline[1u64].kind == .Heading
+    assert st.outline[1u64].level == 1u64
+    assert st.outline[2u64].kind == .Heading
+    assert st.outline[2u64].level == 2u64
+    assert st.outline[3u64].kind == .CodeFence
+    assert slice_text(text, st.outline[1u64].title_span) == .Some("One")
+    assert slice_text(text, st.outline[2u64].title_span) == .Some("Two")
+    assert slice_text(text, st.outline[3u64].title_span) == .Some("js")
+    assert st.folds.len() == 4u64
+    assert st.folds[0u64].kind == .FrontMatter
+}
+
+test "structure covers html element nesting and folds" {
+    let text = "<main>\n<h1>Hi</h1>\n<section>\n<p>Text</p>\n</section>\n</main>"
+    let st = structure_for(text, .Html)
+    assert st.outline.len() == 4u64
+    assert st_titles(st.outline, text) == ["main", "h1", "section", "p"]
+    assert st.outline[0u64].level == 1u64
+    assert st.outline[1u64].level == 2u64
+    assert st.outline[2u64].level == 2u64
+    assert st.outline[3u64].level == 3u64
+    assert st.folds.len() == 2u64
+    assert st_titles_from_folds(st.folds, text) == ["main", "section"]
+}
+
+priv fn st_titles_from_folds(folds: Vec<FoldRange>, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..folds.len() {
+        let s = slice_text(text, folds[i].span) ?? ""
+        if s.starts_with("<main>") { out.push("main") }
+        else if s.starts_with("<section>") { out.push("section") }
+        else { out.push(s) }
+    }
+    out
+}
+
+test "structure covers css rules and nested folds" {
+    let text = ".card {\n  color: red;\n}\n@media screen {\n  .inner { display: block; }\n}"
+    let st = structure_for(text, .Css)
+    assert st.outline.len() == 3u64
+    assert slice_text(text, st.outline[0u64].title_span) == .Some(".card")
+    assert slice_text(text, st.outline[1u64].title_span) == .Some("@media screen")
+    assert slice_text(text, st.outline[2u64].title_span) == .Some(".inner")
+    assert st.outline[2u64].level == 2u64
+    assert st.folds.len() == 2u64
+    assert st.folds[0u64].kind == .CssRule
+}
+
+test "structure covers liquid tag blocks and json delimiter folds" {
+    let liquid = "{% if x %}\nA\n{% endif %}\n{% for a in b %}{{ a }}{% endfor %}"
+    let lst = structure_for(liquid, .Html)
+    let liquid_outline: Vec<OutlineItem> = []
+    for i in 0..lst.outline.len() {
+        if lst.outline[i].kind == .LiquidBlock { liquid_outline.push(lst.outline[i]) }
+    }
+    assert liquid_outline.len() == 2u64
+    assert slice_text(liquid, liquid_outline[0u64].title_span) == .Some("if")
+    assert slice_text(liquid, liquid_outline[1u64].title_span) == .Some("for")
+    let liquid_folds: Vec<FoldRange> = []
+    for i in 0..lst.folds.len() {
+        if lst.folds[i].kind == .LiquidBlock { liquid_folds.push(lst.folds[i]) }
+    }
+    assert liquid_folds.len() == 1u64
+
+    let json = "{\n  \"a\": 1,\n  \"b\": [\n    2,\n    3\n  ]\n}\n"
+    let jst = structure_for(json, .Json)
+    assert jst.folds.len() == 2u64
+    assert jst.folds[0u64].kind == .JsonBlock
+    assert slice_text(json, jst.folds[0u64].span) == .Some("{\n  \"a\": 1,\n  \"b\": [\n    2,\n    3\n  ]\n}")
+}
+
+test "structure covers yaml keys and toml sections" {
+    let yaml = "title: Home\nnav:\n  - name: A\n    url: /a\nfooter: End\n"
+    let yst = structure_for(yaml, .Yaml)
+    assert st_titles(yst.outline, yaml) == ["title", "nav", "name", "url", "footer"]
+    assert yst.outline[1u64].level == 1u64
+    assert yst.outline[2u64].level == 2u64
+    assert yst.folds.len() == 2u64
+    assert slice_text(yaml, yst.folds[0u64].span) == .Some("nav:\n  - name: A\n    url: /a\n")
+
+    let toml = "title = \"x\"\n[site]\nurl = \"https://x\"\n[build]\nminify = true\n"
+    let tst = structure_for(toml, .Toml)
+    assert st_titles(tst.outline, toml) == ["site", "build"]
+    assert tst.folds.len() == 2u64
+    assert tst.folds[0u64].kind == .TomlSection
+}
