@@ -74,6 +74,183 @@ priv fn shell_refresh_view(mut state: ShellState, runtime: sitecrafter.app.Previ
     state.generation = sitecrafter.app.PreviewRuntime.reload_generation(runtime)
 }
 
+@derive(Eq, Show)
+enum BuildPoll {
+    Idle
+    Running
+    Completed { job: sitecrafter.app.PreviewBuildJob, ok: bool }
+}
+
+struct ActiveBuild {
+    job: sitecrafter.app.PreviewBuildJob
+    child: std.sys.IoChild
+    out: std.bytes.Bytes
+    err: std.bytes.Bytes
+}
+
+struct BuildSlot {
+    active: Option<ActiveBuild> = .None
+}
+
+priv fn shell_drain_stdout(mut child: std.sys.IoChild, mut out: std.bytes.Bytes) {
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let reading = true
+    while reading {
+        let read_opt: Option<u64> = try {
+            Option.Some(child.read_stdout_some(mut chunk)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let n = match read_opt {
+            Option.Some(n) => n,
+            Option.None => 0u64,
+        }
+        if n == 0u64 {
+            reading = false
+        } else {
+            let start = chunk.len() - n
+            out.push_bytes(chunk.view_range(start, chunk.len()))
+        }
+    }
+}
+
+priv fn shell_drain_stderr(mut child: std.sys.IoChild, mut out: std.bytes.Bytes) {
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let reading = true
+    while reading {
+        let read_opt: Option<u64> = try {
+            Option.Some(child.read_stderr_some(mut chunk)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let n = match read_opt {
+            Option.Some(n) => n,
+            Option.None => 0u64,
+        }
+        if n == 0u64 {
+            reading = false
+        } else {
+            let start = chunk.len() - n
+            out.push_bytes(chunk.view_range(start, chunk.len()))
+        }
+    }
+}
+
+priv fn shell_exit_ok(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == 0,
+        .Signal { .. } | .Unknown => false,
+    }
+}
+
+priv fn shell_build_poll(mut slot: BuildSlot) -> BuildPoll needs { std.sys.Process } {
+    let current = slot.active
+    match current {
+        Option.None => {
+            slot.active = Option.None
+            .Idle
+        },
+        Option.Some(active) => {
+            shell_drain_stdout(mut active.child, mut active.out)
+            shell_drain_stderr(mut active.child, mut active.err)
+            let exit_opt: Option<std.sys.Exit> = try {
+                active.child.try_wait()?
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            match exit_opt {
+                Option.Some(exit) => {
+                    let ok = shell_exit_ok(exit)
+                    let ActiveBuild { job, child, out: _, err: _ } = active
+                    let _closed: Option<std.sys.Output> = try {
+                        Option.Some(child.close()?)
+                    } catch {
+                        std.sys.IoError { .. } => Option.None,
+                    }
+                    slot.active = Option.None
+                    .Completed { job, ok }
+                },
+                Option.None => {
+                    slot.active = Option.Some(active)
+                    .Running
+                },
+            }
+        },
+    }
+}
+
+priv fn shell_build_start(
+    mut slot: BuildSlot,
+    job: sitecrafter.app.PreviewBuildJob,
+    program: str,
+    project_root: str,
+    options: sitecrafter.app.PreviewOptions,
+) -> bool needs { std.sys.Process } {
+    let child_opt = sitecrafter.app.preview_spawn_build_job(job, program, project_root, options)
+    let previous = slot.active
+    match previous {
+        Option.Some(old) => {
+            let ActiveBuild { job: _, child, out: _, err: _ } = old
+            std.sys.IoChild.abort(move child)
+        },
+        Option.None => (),
+    }
+    match child_opt {
+        Option.Some(child) => {
+            slot.active = Option.Some(ActiveBuild {
+                job: sitecrafter.app.PreviewBuildJob {
+                    generation: job.generation,
+                    staging_root: job.staging_root.clone(),
+                },
+                child,
+                out: std.bytes.Bytes.new(),
+                err: std.bytes.Bytes.new(),
+            })
+            true
+        },
+        Option.None => {
+            slot.active = Option.None
+            false
+        },
+    }
+}
+
+priv fn shell_build_close(move slot: BuildSlot) needs { std.sys.Process } {
+    let BuildSlot { active } = move slot
+    match active {
+        Option.Some(active) => {
+            let ActiveBuild { job: _, child, out: _, err: _ } = active
+            std.sys.IoChild.abort(move child)
+        },
+        Option.None => (),
+    }
+}
+
+priv fn shell_try_start_build(
+    mut slot: BuildSlot,
+    mut runtime: sitecrafter.app.PreviewRuntime,
+    now_ms: u64,
+    program: str,
+    project_root: str,
+    options: sitecrafter.app.PreviewOptions,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Process } {
+    let generation_opt = sitecrafter.app.PreviewRuntime.pump(mut runtime, now_ms)
+    match generation_opt {
+        Option.Some(generation) => {
+            let job_opt = sitecrafter.app.PreviewRuntime.prepare_build_job(mut runtime, generation)
+            match job_opt {
+                Option.Some(job) => {
+                    if !shell_build_start(mut slot, job, program, project_root, options) {
+                        let _ = sitecrafter.app.PreviewRuntime.complete_build(mut runtime, job, false)
+                    }
+                },
+                Option.None => (),
+            }
+        },
+        Option.None => (),
+    }
+}
+
 priv fn shell_draw_title(_s: ShellState, mut sh: ui.app.Shell<Win, Msg>) {
     sh.window(.Main, "Site Crafter", 980.0, 700.0)
     sh.every("preview-tick", std.time.millis(TICK_MS), .Tick)
@@ -112,6 +289,7 @@ pub fn main() -> u8 {
             bouze_program: bouze_program.clone(),
         }
         sitecrafter.app.PreviewRuntime.request_initial_build(mut runtime, std.perf.now_ns() / 1_000_000u64)
+        let build_slot = BuildSlot {}
 
         let runner = ui.app.Runner.open<Win, Msg>()
         defer runner.close()
@@ -127,13 +305,15 @@ pub fn main() -> u8 {
                 match msg {
                     .Tick => {
                         let now_ms = std.perf.now_ns() / 1_000_000u64
-                        let job_opt = sitecrafter.app.PreviewRuntime.begin_build(mut runtime, now_ms)
-                        match job_opt {
-                            Option.Some(job) => {
-                                let ok = sitecrafter.app.preview_run_build_job(job, bouze_program, project_root, options)
+                        match shell_build_poll(mut build_slot) {
+                            .Completed { job, ok } => {
                                 let _ = sitecrafter.app.PreviewRuntime.complete_build(mut runtime, job, ok)
+                                shell_try_start_build(mut build_slot, mut runtime, now_ms, bouze_program, project_root, options)
                             },
-                            Option.None => (),
+                            .Idle => shell_try_start_build(mut build_slot, mut runtime, now_ms, bouze_program, project_root, options),
+                            .Running => {
+                                let _ = sitecrafter.app.PreviewRuntime.pump(mut runtime, now_ms)
+                            },
                         }
                         shell_refresh_view(mut s, runtime)
                     }
@@ -142,6 +322,7 @@ pub fn main() -> u8 {
             },
         ) {}
 
+        shell_build_close(move build_slot)
         sitecrafter.app.PreviewRuntime.stop(move runtime)
         0u8
     }

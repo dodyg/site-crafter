@@ -134,14 +134,8 @@ pub struct PreviewBuildJob {
     pub staging_root: str
 }
 
-/// Pump the runtime and, when a debounced build is due, prepare its fresh isolated
-/// generation directory and return a job the host can run off the UI thread.
-pub fn PreviewRuntime.begin_build(mut runtime: PreviewRuntime, now_ms: u64) -> Option<PreviewBuildJob> needs { std.sys.Net, std.sys.Fs, std.sys.Poll } {
-    let generation_opt = PreviewRuntime.pump(mut runtime, now_ms)
-    let generation = match generation_opt {
-        Option.Some(generation) => generation,
-        Option.None => return Option.None,
-    }
+/// Prepare a fresh isolated staging directory for a due build generation.
+pub fn PreviewRuntime.prepare_build_job(mut runtime: PreviewRuntime, generation: u64) -> Option<PreviewBuildJob> needs { std.sys.Fs } {
     let generation_root = preview_generation_staging_root(runtime.staging_base, generation)
     let cleaned = try {
         std.sys.Fs.remove_tree(generation_root)?
@@ -166,6 +160,17 @@ pub fn PreviewRuntime.begin_build(mut runtime: PreviewRuntime, now_ms: u64) -> O
     Option.Some(PreviewBuildJob { generation, staging_root: generation_root })
 }
 
+/// Pump the runtime and, when a debounced build is due, prepare its fresh isolated
+/// generation directory and return a job the host can run off the UI thread.
+pub fn PreviewRuntime.begin_build(mut runtime: PreviewRuntime, now_ms: u64) -> Option<PreviewBuildJob> needs { std.sys.Net, std.sys.Fs, std.sys.Poll } {
+    let generation_opt = PreviewRuntime.pump(mut runtime, now_ms)
+    let generation = match generation_opt {
+        Option.Some(generation) => generation,
+        Option.None => return Option.None,
+    }
+    PreviewRuntime.prepare_build_job(mut runtime, generation)
+}
+
 /// Complete a build job and publish its snapshot when successful.
 pub fn PreviewRuntime.complete_build(mut runtime: PreviewRuntime, job: PreviewBuildJob, ok: bool) -> BuildFinish needs { std.sys.Fs } {
     PreviewRuntime.finish_build(mut runtime, job.generation, ok, job.staging_root)
@@ -177,6 +182,20 @@ pub fn preview_run_build_job(job: PreviewBuildJob, program: str, project_root: s
         Option.Some(output) => !output.failed,
         Option.None => false,
     }
+}
+
+/// Start one prepared build job without waiting, for polling from the host UI loop.
+pub fn preview_spawn_build_job(job: PreviewBuildJob, program: str, project_root: str, options: PreviewOptions) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = preview_args(project_root, job.staging_root, options)
+    cmd.cwd = project_root.clone()
+    let spawn_options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: false, detached: false }
+    let child_opt: Option<std.sys.IoChild> = try {
+        Option.Some(std.sys.spawn_io(cmd, spawn_options)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    child_opt
 }
 
 /// Host-loop step: pump ready HTTP requests, then when a debounced build is due,
