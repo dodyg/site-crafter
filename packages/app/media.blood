@@ -1,0 +1,508 @@
+namespace sitecrafter.app
+
+/// Broad class of a supported media or static asset.
+/// Images are the common browser formats; Fonts, Audio, Video, Document, and
+/// Static cover other non-executable static assets imported into the content tree.
+@derive(Copy, Eq, Show)
+pub enum MediaKind {
+    Image
+    Font
+    Audio
+    Video
+    Document
+    Static
+}
+
+/// Collision-free destination chosen under an asset folder.
+@derive(Eq, Show)
+pub struct MediaDestination {
+    pub relative_path: str
+    pub file_name: str
+    pub renamed: bool
+}
+
+/// Complete pure plan for importing one media file into the project.
+@derive(Eq, Show)
+pub struct MediaImportPlan {
+    pub source_path: str
+    pub destination_path: str
+    pub file_name: str
+    pub renamed: bool
+    pub reference_path: str
+    pub kind: MediaKind
+}
+
+/// Why a media import cannot be planned.
+@derive(Eq, Show)
+pub enum MediaImportError {
+    EmptySource
+    InvalidFileName
+    UnsupportedExtension { extension: str }
+    InvalidAssetFolder
+    InvalidPagePath
+}
+
+/// Accepted or rejected outcome of planning a media import.
+@derive(Eq, Show)
+pub enum MediaImportOutcome {
+    Planned(MediaImportPlan)
+    Rejected(MediaImportError)
+}
+
+/// Classify a supported image/static asset extension (with or without a leading dot).
+/// Supported extensions: png, jpg, jpeg, gif, webp, svg, avif, ico, bmp, tif, tiff;
+/// woff, woff2, ttf, otf, eot; mp3, wav, ogg, m4a, flac, aac, opus; mp4, webm, mov, m4v, ogv;
+/// pdf; and css, js, mjs, json, xml, txt, csv, wasm, webmanifest.
+/// HTML, Markdown, Liquid, YAML/TOML, executable, archive, and unknown extensions are rejected.
+pub fn media_classify_extension(extension: str) -> Option<MediaKind> {
+    let trimmed = extension.trim()
+    let start = if trimmed.len() > 0u64 && trimmed.byte(0u64) == 46u8 { 1u64 } else { 0u64 }
+    let ext = media_lower_ascii(trimmed[start..trimmed.len()].clone())
+    if ext.is_empty() { return .None }
+    if ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" || ext == "webp"
+        || ext == "svg" || ext == "avif" || ext == "ico" || ext == "bmp" || ext == "tif" || ext == "tiff" {
+        return .Some(.Image)
+    }
+    if ext == "woff" || ext == "woff2" || ext == "ttf" || ext == "otf" || ext == "eot" {
+        return .Some(.Font)
+    }
+    if ext == "mp3" || ext == "wav" || ext == "ogg" || ext == "m4a" || ext == "flac" || ext == "aac" || ext == "opus" {
+        return .Some(.Audio)
+    }
+    if ext == "mp4" || ext == "webm" || ext == "mov" || ext == "m4v" || ext == "ogv" {
+        return .Some(.Video)
+    }
+    if ext == "pdf" { return .Some(.Document) }
+    if ext == "css" || ext == "js" || ext == "mjs" || ext == "json" || ext == "xml"
+        || ext == "txt" || ext == "csv" || ext == "wasm" || ext == "webmanifest" {
+        return .Some(.Static)
+    }
+    .None
+}
+
+/// Classify a source or project path by its final file extension.
+pub fn media_classify_path(path: str) -> Option<MediaKind> {
+    let name_opt = media_source_file_name(path)
+    if name_opt is .None { return .None }
+    let name = name_opt ?? ""
+    media_classify_extension(media_extension_of(name))
+}
+
+/// Normalize a project-relative target path to POSIX separators.
+/// Collapses duplicate separators and '.' segments, but rejects empty paths,
+/// absolute/drive/UNC paths, any '..' segment, control bytes, and characters
+/// that are invalid in Windows file names.
+pub fn media_normalize_relative_path(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.trim().is_empty() { return .None }
+    let posix = media_to_posix(raw)
+    if posix.is_empty() { return .None }
+    if posix.byte(0u64) == 47u8 { return .None }
+    if posix.len() >= 2u64 && posix.byte(1u64) == 58u8 && media_ascii_letter(posix.byte(0u64)) {
+        return .None
+    }
+    let segments = Vec<str>.new()
+    let segment_start = 0u64
+    let i = 0u64
+    while i <= posix.len() {
+        let at_end = i == posix.len()
+        if at_end || posix.byte(i) == 47u8 {
+            let segment = posix[segment_start..i]
+            if segment.len() == 2u64 && segment.byte(0u64) == 46u8 && segment.byte(1u64) == 46u8 {
+                return .None
+            }
+            let is_dot = segment.len() == 1u64 && segment.byte(0u64) == 46u8
+            if segment.len() > 0u64 && !is_dot {
+                if media_segment_invalid(segment) { return .None }
+                segments.push(segment.clone())
+            }
+            segment_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if segments.len() == 0u64 { return .None }
+    .Some(std.text.join(segments, "/"))
+}
+
+/// Choose a unique destination under asset_folder without overwriting any supplied existing path.
+/// Collisions append '-1', '-2', ... to the file stem (photo.png -> photo-1.png -> photo-2.png).
+/// Existing paths are compared project-relative and ASCII case-insensitively so Windows and
+/// case-insensitive filesystems never overwrite a file silently.
+pub fn media_choose_destination(
+    asset_folder: str,
+    file_name: str,
+    existing_paths: Vec<str>,
+) -> Option<MediaDestination> {
+    let folder_opt = media_normalize_relative_path(asset_folder)
+    if folder_opt is .None { return .None }
+    let folder = folder_opt ?? ""
+    if !media_valid_file_name(file_name) { return .None }
+    let dot_opt = media_last_dot(file_name)
+    if dot_opt is .None { return .None }
+    let dot = dot_opt ?? 0u64
+    if dot == 0u64 || dot + 1u64 >= file_name.len() { return .None }
+    let stem = file_name[0u64..dot].clone()
+    let suffix = file_name[dot..file_name.len()].clone()
+
+    let existing = Vec<str>.new()
+    for raw in existing_paths {
+        let normalized_opt = media_normalize_relative_path(raw)
+        if normalized_opt is .Some(normalized) {
+            existing.push(media_lower_ascii(normalized))
+        }
+    }
+
+    let chosen: Option<MediaDestination> = Option.None
+    let counter = 0u64
+    let candidate_name = file_name.clone()
+    while true {
+        let candidate_path = "${folder}/${candidate_name}"
+        let candidate_lower = media_lower_ascii(candidate_path)
+        if !media_list_contains_lower(existing, candidate_lower) {
+            chosen = .Some(MediaDestination {
+                relative_path: candidate_path,
+                file_name: candidate_name,
+                renamed: counter > 0u64,
+            })
+            break
+        }
+        counter += 1u64
+        candidate_name = "${stem}-${counter}${suffix}"
+    }
+    chosen
+}
+
+/// Compute a relative POSIX reference path from a page file to an asset path.
+/// Page paths are files (their containing folder is the base), unless they end
+/// with '/' or '\\', in which case the page path itself is treated as a folder.
+pub fn media_relative_reference(page_path: str, asset_path: str) -> Option<str> {
+    let page_opt = media_normalize_relative_path(page_path)
+    if page_opt is .None { return .None }
+    let page_norm = page_opt ?? ""
+    let asset_opt = media_normalize_relative_path(asset_path)
+    if asset_opt is .None { return .None }
+    let asset_norm = asset_opt ?? ""
+    let page_dir = if page_path.ends_with("/") || page_path.ends_with("\\") {
+        page_norm
+    } else {
+        media_parent_path(page_norm)
+    }
+    let page_segments = media_path_segments(page_dir)
+    let asset_segments = media_path_segments(asset_norm)
+    let common = 0u64
+    let limit = if page_segments.len() < asset_segments.len() { page_segments.len() } else { asset_segments.len() }
+    while common < limit {
+        if page_segments[common] != asset_segments[common] { break }
+        common += 1u64
+    }
+    let out = Vec<str>.new()
+    let up = common
+    while up < page_segments.len() {
+        out.push("..")
+        up += 1u64
+    }
+    let down = common
+    while down < asset_segments.len() {
+        out.push(asset_segments[down].clone())
+        down += 1u64
+    }
+    if out.is_empty() { return .None }
+    .Some(std.text.join(out, "/"))
+}
+
+/// Escape alt text for a Markdown image: backslash-escape inline Markdown
+/// punctuation and fold line breaks and tabs to single spaces.
+pub fn media_escape_markdown_alt(alt: str) -> str {
+    let single = media_single_line(alt)
+    let out = std.bytes.Bytes.with_capacity(single.len() + 8u64)
+    for i in 0..single.len() {
+        let b = single.byte(i)
+        if media_alt_needs_escape(b) { out.push_byte(92u8) }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+/// Percent-encode a relative reference for Markdown link destinations and HTML src attributes.
+/// Keeps POSIX '/' separators and unreserved URL path characters; encodes spaces,
+/// parentheses, percent signs, reserved URL characters, and non-ASCII UTF-8 bytes.
+pub fn media_escape_markdown_reference(reference: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(reference.len())
+    for i in 0..reference.len() {
+        let b = reference.byte(i)
+        if media_reference_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(media_hex_digit(b / 16u8))
+            out.push_byte(media_hex_digit(b % 16u8))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// HTML-escape a text value for a double-quoted attribute.
+pub fn media_escape_html_attribute(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 8u64)
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Render a Markdown image reference with safely escaped alt text and destination.
+pub fn media_markdown_image(alt: str, reference_path: str) -> str {
+    "![${media_escape_markdown_alt(alt)}](${media_escape_markdown_reference(reference_path)})"
+}
+
+/// Render an HTML img tag with safely escaped src and alt attributes.
+pub fn media_html_image(alt: str, reference_path: str) -> str {
+    let src = media_escape_html_attribute(media_escape_markdown_reference(reference_path))
+    let alt_attr = media_escape_html_attribute(media_single_line(alt))
+    "<img src=\"${src}\" alt=\"${alt_attr}\">"
+}
+
+/// Plan a media import without touching the filesystem: validates source file name and
+/// extension, chooses a collision-free destination under asset_folder, computes the
+/// relative reference from page_path, and reports UnsupportedExtension for unknown types.
+pub fn media_plan_import(
+    source_path: str,
+    asset_folder: str,
+    page_path: str,
+    existing_paths: Vec<str>,
+) -> MediaImportOutcome {
+    if source_path.trim().is_empty() { return .Rejected(.EmptySource) }
+    let file_opt = media_source_file_name(source_path)
+    if file_opt is .None { return .Rejected(.InvalidFileName) }
+    let file_name = file_opt ?? ""
+    let folder_opt = media_normalize_relative_path(asset_folder)
+    if folder_opt is .None { return .Rejected(.InvalidAssetFolder) }
+    let folder = folder_opt ?? ""
+    let page_opt = media_normalize_relative_path(page_path)
+    if page_opt is .None { return .Rejected(.InvalidPagePath) }
+
+    let extension = media_extension_of(file_name)
+    let kind_opt = media_classify_extension(extension)
+    if kind_opt is .None {
+        return .Rejected(.UnsupportedExtension { extension })
+    }
+    let kind = kind_opt ?? .Image
+    let destination_opt = media_choose_destination(folder, file_name, existing_paths)
+    if destination_opt is .None { return .Rejected(.InvalidAssetFolder) }
+    let destination = destination_opt ?? MediaDestination {
+        relative_path: "",
+        file_name: "",
+        renamed: false,
+    }
+    let reference_opt = media_relative_reference(page_path, destination.relative_path)
+    if reference_opt is .None { return .Rejected(.InvalidPagePath) }
+    let reference_path = reference_opt ?? ""
+    .Planned(MediaImportPlan {
+        source_path: source_path.clone(),
+        destination_path: destination.relative_path.clone(),
+        file_name: destination.file_name.clone(),
+        renamed: destination.renamed,
+        reference_path,
+        kind,
+    })
+}
+
+/// Build an editor EditPlan that replaces the selection with a Markdown image reference.
+/// A collapsed selection inserts at that offset. Returns None for invalid spans,
+/// split UTF-8 offsets, or an empty reference path.
+pub fn media_insert_markdown_image(
+    text: str,
+    selection: sitecrafter.editor.Span,
+    alt: str,
+    reference_path: str,
+) -> Option<sitecrafter.editor.EditPlan> {
+    if reference_path.trim().is_empty() { return .None }
+    if selection.start > selection.end || selection.end > text.len() { return .None }
+    if !sitecrafter.editor.is_utf8_boundary(text, selection.start)
+        || !sitecrafter.editor.is_utf8_boundary(text, selection.end) {
+        return .None
+    }
+    let image = media_markdown_image(alt, reference_path)
+    let image_len = image.len()
+    let edit = sitecrafter.editor.Edit.replace(selection, image)
+    let caret = selection.start + image_len
+    .Some(sitecrafter.editor.EditPlan {
+        edits: [edit],
+        selection: sitecrafter.editor.Span.new(caret, caret),
+    })
+}
+
+/// Convenience wrapper that inserts a Markdown image reference at a byte offset.
+pub fn media_insert_markdown_image_at(
+    text: str,
+    offset: u64,
+    alt: str,
+    reference_path: str,
+) -> Option<sitecrafter.editor.EditPlan> {
+    media_insert_markdown_image(text, sitecrafter.editor.Span.new(offset, offset), alt, reference_path)
+}
+
+priv fn media_to_posix(path: str) -> str {
+    path.replace("\\", "/")
+}
+
+priv fn media_ascii_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn media_lower_ascii(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn media_segment_invalid(segment: str) -> bool {
+    if segment.is_empty() { return true }
+    for i in 0..segment.len() {
+        let b = segment.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+        if b == 58u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 124u8 || b == 63u8 || b == 42u8 {
+            return true
+        }
+    }
+    let last = segment.byte(segment.len() - 1u64)
+    last == 32u8 || last == 46u8
+}
+
+priv fn media_valid_file_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    if name.len() == 1u64 && name.byte(0u64) == 46u8 { return false }
+    if name.len() == 2u64 && name.byte(0u64) == 46u8 && name.byte(1u64) == 46u8 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 47u8 || b == 92u8 { return false }
+    }
+    !media_segment_invalid(name)
+}
+
+priv fn media_source_file_name(source_path: str) -> Option<str> {
+    if source_path.is_empty() { return .None }
+    for i in 0..source_path.len() {
+        let b = source_path.byte(i)
+        if b < 32u8 || b == 127u8 { return .None }
+    }
+    let start = 0u64
+    let i = source_path.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = source_path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            start = i + 1u64
+            break
+        }
+    }
+    if start >= source_path.len() { return .None }
+    let name = source_path[start..source_path.len()].clone()
+    if !media_valid_file_name(name) { return .None }
+    .Some(name)
+}
+
+priv fn media_last_dot(name: str) -> Option<u64> {
+    let i = name.len()
+    while i > 0u64 {
+        i -= 1u64
+        if name.byte(i) == 46u8 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn media_extension_of(name: str) -> str {
+    let dot_opt = media_last_dot(name)
+    if dot_opt is .None { return "" }
+    let dot = dot_opt ?? 0u64
+    if dot == 0u64 || dot + 1u64 >= name.len() { return "" }
+    media_lower_ascii(name[dot + 1u64..name.len()].clone())
+}
+
+priv fn media_list_contains_lower(list: Vec<str>, lower: str) -> bool {
+    let i = 0u64
+    while i < list.len() {
+        if list[i] == lower { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn media_parent_path(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 { return path[0u64..i].clone() }
+    }
+    ""
+}
+
+priv fn media_path_segments(path: str) -> Vec<str> {
+    let segments = Vec<str>.new()
+    if path.is_empty() { return segments }
+    let start = 0u64
+    let i = 0u64
+    while i <= path.len() {
+        let at_end = i == path.len()
+        if at_end || path.byte(i) == 47u8 {
+            if i > start { segments.push(path[start..i].clone()) }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    segments
+}
+
+priv fn media_single_line(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    let i = 0u64
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 13u8 {
+            out.push_byte(32u8)
+            if i + 1u64 < value.len() && value.byte(i + 1u64) == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if b == 10u8 || b == 9u8 {
+            out.push_byte(32u8)
+            i += 1u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn media_alt_needs_escape(b: u8) -> bool {
+    b == 92u8 || b == 91u8 || b == 93u8 || b == 42u8 || b == 95u8
+        || b == 96u8 || b == 60u8 || b == 62u8 || b == 126u8
+}
+
+priv fn media_reference_unreserved(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8 || b == 47u8
+}
+
+priv fn media_hex_digit(value: u8) -> u8 {
+    if value < 10u8 { 48u8 + value } else { 55u8 + value }
+}
