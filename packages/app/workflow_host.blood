@@ -1,0 +1,443 @@
+namespace sitecrafter.app
+
+// Host-side workflow probe for CFG-02.
+//
+// The probe may run `bouze --print-workflow` against the resolved Bouze executable,
+// but printed output is inspection-only: this module only reads project/workflow
+// source text and never writes configuration or treats printed output as a
+// replacement for source. When the probe is unavailable, times out, exits non-zero,
+// or returns malformed output, it falls back to parsing the source `steps:` section
+// or building the version-aware inferred default workflow, with an explicit reason.
+
+/// Result of running the `--print-workflow` probe.
+@derive(Copy, Eq, Show)
+pub enum WorkflowHostProbeStatus {
+    Succeeded
+    MalformedOutput
+    ExitFailure
+    TimedOut
+    Unavailable
+}
+
+/// Source of the effective workflow model returned by the probe.
+@derive(Copy, Eq, Show)
+pub enum WorkflowHostModelSource {
+    Printed
+    SourceFallback
+    InferredFallback
+}
+
+/// The exact process invocation used for a workflow probe.
+@derive(Eq, Show)
+pub struct WorkflowHostCommand {
+    pub program: str
+    pub args: Vec<str>
+    pub cwd: str
+}
+
+/// Captured outcome of one `--print-workflow` attempt, injectable for tests.
+@derive(Eq, Show)
+pub enum WorkflowHostRun {
+    Completed { exit_code: i64, stdout: str, stderr: str }
+    TimedOut { stdout: str, stderr: str }
+    Unavailable { reason: str }
+}
+
+/// Configuration for a workflow probe: project, active workflow, resolved runtime,
+/// and timeout budget. `workflow_path` is the active config/custom workflow path;
+/// an empty path uses the project's implicit config.
+@derive(Eq, Show)
+pub struct WorkflowHostConfig {
+    pub project_root: str
+    pub workflow_path: str = ""
+    pub config_kind: BouzeConfigKind = .InferredDefault
+    pub runtime: BouzeRuntime
+    pub timeout_ms: u64 = 10_000u64
+}
+
+/// Effective workflow view plus probe diagnostics. `model` is always populated:
+/// printed and merged with source metadata when the probe succeeds, otherwise
+/// source steps or the inferred default. `reason` explains fallback availability or
+/// failure and is empty on success.
+@derive(Eq, Show)
+pub struct WorkflowHostResult {
+    pub model: WorkflowModel
+    pub source: WorkflowHostModelSource
+    pub status: WorkflowHostProbeStatus
+    pub reason: str
+    pub command: str
+    pub exit_code: Option<i64>
+    pub stdout: str
+    pub stderr: str
+    pub config_kind: BouzeConfigKind
+}
+
+/// Default timeout for the workflow probe process.
+pub fn workflow_host_default_timeout_ms() -> u64 { 10_000u64 }
+
+/// Build probe configuration from a detected project and a resolved Bouze runtime.
+pub fn workflow_host_config(project: ProjectDetection, move runtime: BouzeRuntime) -> WorkflowHostConfig {
+    WorkflowHostConfig {
+        project_root: project.project_root.clone(),
+        workflow_path: project.workflow_path.clone(),
+        config_kind: project.config_kind,
+        runtime,
+        timeout_ms: workflow_host_default_timeout_ms(),
+    }
+}
+
+/// Resolved executable program used by the probe.
+pub fn workflow_host_program(config: WorkflowHostConfig) -> str {
+    config.runtime.program.trim().clone()
+}
+
+/// Normalized active workflow path resolved against the project root, or "" when none.
+pub fn workflow_host_workflow_path(config: WorkflowHostConfig) -> str {
+    let normalized = project_normalize_path(config.workflow_path)
+    if normalized.is_empty() { return "" }
+    project_resolve_path(config.project_root, normalized)
+}
+
+/// Build the `--print-workflow` process command with project cwd and active workflow path.
+pub fn workflow_host_probe_command(config: WorkflowHostConfig) -> WorkflowHostCommand {
+    let root = project_normalize_path(config.project_root)
+    let workflow = workflow_host_workflow_path(config)
+    let args: Vec<str> = ["--print-workflow"]
+    if !root.is_empty() {
+        args.push("-s")
+        args.push(root.clone())
+    }
+    if !workflow.is_empty() {
+        args.push("-w")
+        args.push(workflow)
+    }
+    WorkflowHostCommand {
+        program: workflow_host_program(config),
+        args,
+        cwd: root,
+    }
+}
+
+/// Display command line for diagnostics and host UI.
+pub fn workflow_host_command_line(command: WorkflowHostCommand) -> str {
+    let out = std.bytes.Bytes.with_capacity(command.program.len() + command.args.len() * 8u64 + 16u64)
+    workflow_host_append_arg(mut out, command.program)
+    for i in 0..command.args.len() {
+        out.push_byte(32u8)
+        workflow_host_append_arg(mut out, command.args[i])
+    }
+    out.to_str() ?? ""
+}
+
+/// Non-empty reason when the resolved runtime cannot or must not run the probe.
+/// Only a ready runtime is allowed to run `--print-workflow`; unsupported or unknown
+/// versions use the version-aware source/inferred fallback.
+pub fn workflow_host_runtime_reason(config: WorkflowHostConfig) -> str {
+    let program = workflow_host_program(config)
+    let status = config.runtime.status
+    if status is .Ready {
+        if program.is_empty() { return "No Bouze executable is configured." }
+        return ""
+    }
+    let message = config.runtime.message.trim()
+    if !message.is_empty() { return message.clone() }
+    match status {
+        .Missing => {
+            if program.is_empty() {
+                "No Bouze executable is configured."
+            } else {
+                "Could not start the Bouze executable '${program}'."
+            }
+        },
+        .UnrecognizedVersion => "Could not read a supported Bouze version from '${program}'.",
+        .Incompatible => "The Bouze executable '${program}' is older than the minimum supported version.",
+        .Ready => "",
+    }
+}
+
+/// Execute `bouze --print-workflow` and capture exit code, stdout, stderr, and timeout state.
+pub fn workflow_host_run_probe(config: WorkflowHostConfig) -> WorkflowHostRun needs { std.sys.Process } {
+    let command = workflow_host_probe_command(config)
+    if command.program.is_empty() {
+        return WorkflowHostRun.Unavailable { reason: "No Bouze executable is configured." }
+    }
+    let cmd = std.sys.command(command.program)
+    cmd.args = command.args.clone()
+    cmd.cwd = command.cwd.clone()
+    if config.timeout_ms > 0u64 {
+        std.sys.timeout(mut cmd, config.timeout_ms * 1_000_000u64)
+    }
+    let attempt = try {
+        let output = std.sys.Process.run(cmd)?
+        workflow_host_run_from_output(output)
+    } catch {
+        std.sys.Nonzero { output } => workflow_host_run_from_output(output),
+        std.sys.IoError { kind, .. } => {
+            match kind {
+                .TimedOut => WorkflowHostRun.TimedOut { stdout: "", stderr: "" },
+                other => WorkflowHostRun.Unavailable {
+                    reason: "Could not start the Bouze executable '${command.program}': ${std.sys.IoKind.message(other)}.",
+                },
+            }
+        },
+    }
+    attempt
+}
+
+/// Run the host workflow probe and fall back to source or inferred inspection on failure.
+/// Never writes configuration; printed output is inspection-only.
+pub fn workflow_host_probe(config: WorkflowHostConfig) -> WorkflowHostResult needs { std.sys.Fs, std.sys.Process } {
+    let runtime_reason = workflow_host_runtime_reason(config)
+    if !runtime_reason.is_empty() {
+        return workflow_host_probe_with_run(config, WorkflowHostRun.Unavailable { reason: runtime_reason })
+    }
+    let run = workflow_host_run_probe(config)
+    workflow_host_probe_with_run(config, run)
+}
+
+/// Evaluate a workflow probe using an injected process outcome (no spawning).
+pub fn workflow_host_probe_with_run(config: WorkflowHostConfig, move run: WorkflowHostRun) -> WorkflowHostResult needs { std.sys.Fs } {
+    let command = workflow_host_probe_command(config)
+    let command_line = workflow_host_command_line(command)
+    let source_text = workflow_host_source_text(config)
+    let source_model = workflow_model_parse_source_steps(source_text)
+    let runtime_reason = workflow_host_runtime_reason(config)
+    let effective_run = if runtime_reason.is_empty() {
+        run
+    } else {
+        WorkflowHostRun.Unavailable { reason: runtime_reason }
+    }
+    match move effective_run {
+        .Completed { exit_code, stdout, stderr } => {
+            if exit_code == 0i64 {
+                let printed = workflow_model_parse_printed(stdout, source_model.explicit)
+                if printed.parse_issues.len() == 0u64 {
+                    let merged = workflow_model_merge_source(printed, source_model)
+                    return WorkflowHostResult {
+                        model: merged,
+                        source: .Printed,
+                        status: .Succeeded,
+                        reason: "",
+                        command: command_line,
+                        exit_code: Option.Some(0i64),
+                        stdout,
+                        stderr,
+                        config_kind: config.config_kind,
+                    }
+                }
+                let detail = workflow_host_first_parse_message(printed.parse_issues)
+                let fallback_label = workflow_host_fallback_label(source_model)
+                let reason = workflow_host_reason_with_fallback(
+                    "Bouze --print-workflow output could not be parsed: ${detail}",
+                    fallback_label,
+                )
+                return workflow_host_fallback_result(
+                    config,
+                    command_line,
+                    .MalformedOutput,
+                    reason,
+                    Option.Some(exit_code),
+                    stdout,
+                    stderr,
+                    source_text,
+                    source_model,
+                )
+            }
+            let fallback_label = workflow_host_fallback_label(source_model)
+            let stderr_line = workflow_host_first_line(stderr)
+            let base = if stderr_line.is_empty() {
+                "Bouze --print-workflow exited with code ${exit_code}"
+            } else {
+                "Bouze --print-workflow exited with code ${exit_code}: ${stderr_line}"
+            }
+            let reason = workflow_host_reason_with_fallback(base, fallback_label)
+            return workflow_host_fallback_result(
+                config,
+                command_line,
+                .ExitFailure,
+                reason,
+                Option.Some(exit_code),
+                stdout,
+                stderr,
+                source_text,
+                source_model,
+            )
+        },
+        .TimedOut { stdout, stderr } => {
+            let fallback_label = workflow_host_fallback_label(source_model)
+            let base = if config.timeout_ms > 0u64 {
+                "Bouze --print-workflow timed out after ${config.timeout_ms} ms"
+            } else {
+                "Bouze --print-workflow timed out"
+            }
+            let reason = workflow_host_reason_with_fallback(base, fallback_label)
+            workflow_host_fallback_result(
+                config,
+                command_line,
+                .TimedOut,
+                reason,
+                Option.None,
+                stdout,
+                stderr,
+                source_text,
+                source_model,
+            )
+        },
+        .Unavailable { reason } => {
+            let fallback_label = workflow_host_fallback_label(source_model)
+            let trimmed = reason.trim()
+            let base = if trimmed.is_empty() {
+                "The Bouze --print-workflow probe is unavailable"
+            } else {
+                trimmed.clone()
+            }
+            let full_reason = workflow_host_reason_with_fallback(base, fallback_label)
+            workflow_host_fallback_result(
+                config,
+                command_line,
+                .Unavailable,
+                full_reason,
+                Option.None,
+                "",
+                "",
+                source_text,
+                source_model,
+            )
+        },
+    }
+}
+
+/// True when the model came from source or inferred fallback instead of printed output.
+pub fn WorkflowHostResult.used_fallback(result: WorkflowHostResult) -> bool {
+    result.source != .Printed
+}
+
+priv fn workflow_host_source_text(config: WorkflowHostConfig) -> str needs { std.sys.Fs } {
+    let path = workflow_host_workflow_path(config)
+    if path.is_empty() { return "" }
+    read_text_file(path) ?? ""
+}
+
+priv fn workflow_host_fallback_label(source_model: WorkflowModel) -> str {
+    if source_model.explicit { "source" } else { "inferred default" }
+}
+
+priv fn workflow_host_fallback_result(
+    config: WorkflowHostConfig,
+    command: str,
+    status: WorkflowHostProbeStatus,
+    reason: str,
+    exit_code: Option<i64>,
+    stdout: str,
+    stderr: str,
+    source_text: str,
+    source_model: WorkflowModel,
+) -> WorkflowHostResult {
+    let site_doc = site_config_parse(source_text, config.project_root)
+    let site_paths = BouzeSitePaths {
+        content: site_doc.site.content.clone(),
+        data: site_doc.site.data.clone(),
+        includes: site_doc.site.includes.clone(),
+        output: site_doc.site.output.clone(),
+    }
+    let inferred = workflow_model_inferred_default(site_paths, site_doc.site.url, site_doc.site.sitemap)
+    let inferred_issues: Vec<WorkflowModelIssue> = []
+    for issue in inferred.parse_issues {
+        inferred_issues.push(issue.clone())
+    }
+    for issue in source_model.parse_issues {
+        inferred_issues.push(issue.clone())
+    }
+    let inferred_model = WorkflowModel {
+        steps: inferred.steps.clone(),
+        explicit: inferred.explicit,
+        parse_issues: inferred_issues,
+    }
+    let model = if source_model.explicit {
+        source_model.clone()
+    } else {
+        inferred_model
+    }
+    let source: WorkflowHostModelSource = if source_model.explicit {
+        .SourceFallback
+    } else {
+        .InferredFallback
+    }
+    WorkflowHostResult {
+        model,
+        source,
+        status,
+        reason: reason.clone(),
+        command: command.clone(),
+        exit_code,
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+        config_kind: config.config_kind,
+    }
+}
+
+priv fn workflow_host_first_parse_message(issues: Vec<WorkflowModelIssue>) -> str {
+    for issue in issues {
+        let message = issue.message.trim()
+        if !message.is_empty() { return message.clone() }
+    }
+    "Malformed printed workflow output."
+}
+
+priv fn workflow_host_first_line(text: str) -> str {
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() { return trimmed.clone() }
+    }
+    ""
+}
+
+priv fn workflow_host_reason_with_fallback(reason: str, fallback_label: str) -> str {
+    let base = reason.trim()
+    if base.is_empty() {
+        return "The Bouze workflow probe is unavailable; showing the ${fallback_label} workflow instead."
+    }
+    let last = base.byte(base.len() - 1u64)
+    if last == 46u8 || last == 33u8 || last == 63u8 {
+        "${base} Showing the ${fallback_label} workflow instead."
+    } else {
+        "${base}. Showing the ${fallback_label} workflow instead."
+    }
+}
+
+priv fn workflow_host_run_from_output(move output: std.sys.Output) -> WorkflowHostRun {
+    let stdout = output.stdout.clone()
+    let stderr = output.stderr.clone()
+    if output.timed_out {
+        return WorkflowHostRun.TimedOut { stdout, stderr }
+    }
+    let exit_code = workflow_host_exit_code(output.status)
+    WorkflowHostRun.Completed { exit_code, stdout, stderr }
+}
+
+priv fn workflow_host_exit_code(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128i64 + number.to_i64(),
+        .Unknown => -1i64,
+    }
+}
+
+priv fn workflow_host_append_arg(mut out: std.bytes.Bytes, arg: str) {
+    let quote = arg.is_empty()
+    for i in 0..arg.len() {
+        let b = arg.byte(i)
+        if b == 32u8 || b == 9u8 || b == 34u8 { quote = true }
+    }
+    if quote {
+        out.push_byte(34u8)
+        for i in 0..arg.len() {
+            let b = arg.byte(i)
+            if b == 34u8 { out.push_byte(92u8) }
+            out.push_byte(b)
+        }
+        out.push_byte(34u8)
+    } else {
+        out.push_str(arg)
+    }
+}

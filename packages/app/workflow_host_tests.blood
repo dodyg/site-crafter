@@ -1,0 +1,263 @@
+namespace sitecrafter.app
+
+priv fn workflow_host_test_runtime() -> BouzeRuntime {
+    bouze_runtime_select("C:\\App\\bouze.exe", "", .Some("bouze 0.2.0\n"))
+}
+
+test "workflow host builds print-workflow command with project cwd and custom workflow path" {
+    let runtime = bouze_runtime_select("C:\\App\\bouze.exe", "D:\\Tools\\bouze.exe", .Some("bouze 0.2.0\n"))
+    let config = WorkflowHostConfig {
+        project_root: "C:\\My Site\\",
+        workflow_path: ".\\flows\\custom.yml",
+        config_kind: .ExplicitWorkflow,
+        runtime,
+        timeout_ms: 2500u64,
+    }
+    let command = workflow_host_probe_command(config)
+    assert command.program == "D:\\Tools\\bouze.exe"
+    assert command.cwd == "C:/My Site"
+    assert command.args == ["--print-workflow", "-s", "C:/My Site", "-w", "C:/My Site/flows/custom.yml"]
+    assert workflow_host_workflow_path(config) == "C:/My Site/flows/custom.yml"
+
+    let line = workflow_host_command_line(command)
+    assert line.contains("D:\\Tools\\bouze.exe")
+    assert line.contains("--print-workflow")
+    assert line.contains("\"C:/My Site\"")
+    assert line.contains("-w")
+    assert line.contains("C:/My Site/flows/custom.yml")
+
+    let inferred = WorkflowHostConfig {
+        project_root: "C:\\Site\\",
+        workflow_path: "",
+        config_kind: .InferredDefault,
+        runtime: workflow_host_test_runtime(),
+        timeout_ms: 2500u64,
+    }
+    let inferred_command = workflow_host_probe_command(inferred)
+    assert inferred_command.args == ["--print-workflow", "-s", "C:/Site"]
+    assert inferred_command.cwd == "C:/Site"
+    assert workflow_host_runtime_reason(inferred) == ""
+}
+
+test "workflow host parses printed output merges source metadata and never writes config" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/Site")?
+        let source_text = "site:\n  url: https://example.com\nsteps:\n  pages:\n    uses: frontmatter\n  layout:\n    uses: layout\n    needs: pages\n  search:\n    uses: minisearch\n    needs: layout\n    enabled: false\n  write:\n    uses: write\n    needs: [layout, search]\n"
+        let config_path = "C:/Site/bouze.yml"
+        assert write_text_atomic(config_path, source_text)
+        let project = project_detect("C:\\Site", "")
+        assert project.config_kind is .BouzeYml
+        let config = workflow_host_config(project, workflow_host_test_runtime())
+        let printed = "steps:\n  pages: { uses: frontmatter }\n  layout: { needs: \"pages\", uses: layout }\n  search: { needs: \"layout\", uses: minisearch }\n  write: { needs: [\"layout\", \"search\"], uses: write }\n"
+        let result = workflow_host_probe_with_run(config, WorkflowHostRun.Completed {
+            exit_code: 0i64,
+            stdout: printed.clone(),
+            stderr: "",
+        })
+        assert !WorkflowHostResult.used_fallback(result)
+        assert result.status is .Succeeded
+        assert result.source is .Printed
+        assert result.reason == ""
+        assert result.exit_code == Option.Some(0i64)
+        assert result.stdout == printed
+        assert result.stderr == ""
+        assert result.config_kind is .BouzeYml
+        assert result.model.explicit
+        assert result.model.parse_issues.len() == 0u64
+        assert result.model.steps.len() == 4u64
+
+        let pages = result.model.steps[0]
+        assert pages.name == "pages"
+        assert pages.source_line == 4u64
+        assert pages.from_source
+        let search = result.model.steps[2]
+        assert search.name == "search"
+        assert search.uses == "minisearch"
+        assert !search.enabled
+        assert search.enabled_explicit
+        assert search.source_line == 9u64
+        assert search.from_source
+
+        assert result.command.contains("--print-workflow")
+        assert result.command.contains("-w")
+        assert result.command.contains(config_path)
+        assert read_text_file(config_path) == Option.Some(source_text)
+    }
+}
+
+test "workflow host falls back to source steps when printed output is malformed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/Site")?
+        let source_text = "steps:\n  pages:\n    uses: frontmatter\n  write:\n    uses: write\n    needs: pages\n"
+        let config_path = "C:/Site/bouze.yml"
+        assert write_text_atomic(config_path, source_text)
+        let project = project_detect("C:\\Site", "")
+        let config = workflow_host_config(project, workflow_host_test_runtime())
+        let result = workflow_host_probe_with_run(config, WorkflowHostRun.Completed {
+            exit_code: 0i64,
+            stdout: "not: [valid\n",
+            stderr: "",
+        })
+        assert WorkflowHostResult.used_fallback(result)
+        assert result.status is .MalformedOutput
+        assert result.source is .SourceFallback
+        assert result.reason.contains("could not be parsed")
+        assert result.reason.contains("does not contain a 'steps:' section")
+        assert result.reason.contains("Showing the source workflow instead")
+        assert result.exit_code == Option.Some(0i64)
+        assert result.stdout == "not: [valid\n"
+        assert result.model.explicit
+        assert result.model.steps.len() == 2u64
+        assert result.model.steps[0].name == "pages"
+        assert result.model.steps[0].source_line == 2u64
+        assert result.model.steps[1].name == "write"
+        assert read_text_file(config_path) == Option.Some(source_text)
+    }
+}
+
+test "workflow host falls back to source steps on exit failure and captures stderr" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/Site")?
+        let source_text = "steps:\n  pages:\n    uses: frontmatter\n  write:\n    uses: write\n    needs: pages\n"
+        let config_path = "C:/Site/bouze.yml"
+        assert write_text_atomic(config_path, source_text)
+        let project = project_detect("C:\\Site", "")
+        let config = workflow_host_config(project, workflow_host_test_runtime())
+        let result = workflow_host_probe_with_run(config, WorkflowHostRun.Completed {
+            exit_code: 1i64,
+            stdout: "some output",
+            stderr: "error: unknown step type frobnicate\nextra detail\n",
+        })
+        assert result.status is .ExitFailure
+        assert result.source is .SourceFallback
+        assert result.exit_code == Option.Some(1i64)
+        assert result.stdout == "some output"
+        assert result.stderr == "error: unknown step type frobnicate\nextra detail\n"
+        assert result.reason.contains("exited with code 1")
+        assert result.reason.contains("error: unknown step type frobnicate")
+        assert result.reason.contains("Showing the source workflow instead")
+        assert result.model.explicit
+        assert result.model.steps.len() == 2u64
+        assert result.model.steps[0].name == "pages"
+        assert result.model.steps[0].source_line == 2u64
+        assert read_text_file(config_path) == Option.Some(source_text)
+    }
+}
+
+test "workflow host times out and reads the custom workflow path fallback" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/Site/flows")?
+        let custom_path = "C:/Site/flows/custom.yml"
+        let custom_text = "site:\n  content: docs\nsteps:\n  pages:\n    uses: frontmatter\n  write:\n    uses: write\n    needs: pages\n"
+        assert write_text_atomic(custom_path, custom_text)
+        assert write_text_atomic("C:/Site/bouze.yml", "site:\n  content: ignored\n")
+        let project = project_detect("C:\\Site", ".\\flows\\custom.yml")
+        assert project.config_kind is .ExplicitWorkflow
+        let config = workflow_host_config(project, workflow_host_test_runtime())
+        let command = workflow_host_probe_command(config)
+        assert command.args == ["--print-workflow", "-s", "C:/Site", "-w", custom_path.clone()]
+        assert command.cwd == "C:/Site"
+
+        let result = workflow_host_probe_with_run(config, WorkflowHostRun.TimedOut {
+            stdout: "partial",
+            stderr: "still working",
+        })
+        assert result.status is .TimedOut
+        assert result.source is .SourceFallback
+        assert result.exit_code is .None
+        assert result.stdout == "partial"
+        assert result.stderr == "still working"
+        assert result.reason.contains("timed out after 10000 ms")
+        assert result.reason.contains("Showing the source workflow instead")
+        assert result.model.explicit
+        assert result.model.steps.len() == 2u64
+        assert result.model.steps[0].name == "pages"
+        assert result.model.steps[0].source_line == 4u64
+        assert result.command.contains("-w")
+        assert result.command.contains(custom_path)
+        assert read_text_file(custom_path) == Option.Some(custom_text)
+        assert read_text_file("C:/Site/bouze.yml") == Option.Some("site:\n  content: ignored\n")
+    }
+}
+
+test "workflow host falls back with explicit reason when runtime or executable is unavailable" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/Site")?
+        let config_text = "site:\n  content: pages\n  data: data\n  url: https://example.com\n  sitemap: false\n"
+        let config_path = "C:/Site/bouze.yml"
+        assert write_text_atomic(config_path, config_text)
+        let project = project_detect("C:\\Site", "")
+
+        let missing_runtime = bouze_runtime_select("C:\\Missing\\bouze.exe", "", Option.None)
+        assert missing_runtime.status is .Missing
+        let missing_config = workflow_host_config(project, missing_runtime)
+        let missing = workflow_host_probe_with_run(missing_config, WorkflowHostRun.Completed {
+            exit_code: 0i64,
+            stdout: "steps:\n  pages: { uses: frontmatter }\n",
+            stderr: "",
+        })
+        assert missing.status is .Unavailable
+        assert missing.source is .InferredFallback
+        assert missing.exit_code is .None
+        assert missing.reason.contains("C:\\Missing\\bouze.exe")
+        assert missing.reason.contains("Showing the inferred default workflow instead")
+        assert !missing.model.explicit
+        assert missing.model.steps.len() == 10u64
+        assert missing.model.steps[0].name == "site-data"
+        assert missing.model.steps[1].inputs == ["pages/**/*.{yml,yaml,json,xml,toml}"]
+
+        let ready_config = workflow_host_config(project, workflow_host_test_runtime())
+        let failed_start = workflow_host_probe_with_run(ready_config, WorkflowHostRun.Unavailable {
+            reason: "Could not start the Bouze executable 'bouze'.",
+        })
+        assert failed_start.status is .Unavailable
+        assert failed_start.source is .InferredFallback
+        assert failed_start.exit_code is .None
+        assert failed_start.reason.contains("Could not start the Bouze executable 'bouze'.")
+        assert failed_start.reason.contains("Showing the inferred default workflow instead")
+        assert !failed_start.model.explicit
+
+        let old_runtime = bouze_runtime_select("bouze", "", .Some("bouze 0.0.9\n"))
+        assert old_runtime.status is .Incompatible
+        let old_config = workflow_host_config(project, old_runtime)
+        let old = workflow_host_probe_with_run(old_config, WorkflowHostRun.Completed {
+            exit_code: 0i64,
+            stdout: "steps:\n  pages: { uses: frontmatter }\n",
+            stderr: "",
+        })
+        assert old.status is .Unavailable
+        assert old.source is .InferredFallback
+        assert old.reason.contains("0.0.9")
+        assert old.reason.contains("0.1.0")
+        assert !old.model.explicit
+        assert read_text_file(config_path) == Option.Some(config_text)
+    }
+}
+
+test "workflow host probe uses the process runner and blocks missing runtimes without spawning" {
+    provide { std.sys.Process.Test } {
+        let config = WorkflowHostConfig {
+            project_root: "C:/Empty",
+            workflow_path: "",
+            config_kind: .InferredDefault,
+            runtime: workflow_host_test_runtime(),
+            timeout_ms: 250u64,
+        }
+        match workflow_host_run_probe(config) {
+            .Completed { exit_code, .. } => assert exit_code == 0i64,
+            .TimedOut { .. } => assert false,
+            .Unavailable { .. } => assert false,
+        }
+    }
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let project = project_detect("C:\\Empty", "")
+        let missing = bouze_runtime_select("C:\\Missing\\bouze.exe", "", Option.None)
+        let config = workflow_host_config(project, missing)
+        let result = workflow_host_probe(config)
+        assert result.status is .Unavailable
+        assert result.source is .InferredFallback
+        assert result.reason.contains("C:\\Missing\\bouze.exe")
+        assert result.model.steps.len() == 10u64
+        assert !result.model.explicit
+    }
+}
