@@ -1,0 +1,77 @@
+namespace sitecrafter.app
+
+/// Run the configured Bouze preview command and parse its captured output.
+/// Returns None when the process could not start or timed out without output.
+pub fn run_preview_command(program: str, project_root: str, staging_root: str, options: PreviewOptions) -> Option<BuildOutput> needs { std.sys.Process } {
+    let args = preview_args(project_root, staging_root, options)
+    run_bouze_command(program, args, project_root)
+}
+
+/// Run a production Bouze build command (drafts excluded unless overridden by caller options).
+pub fn run_production_command(program: str, project_root: str, staging_root: str, options: PreviewOptions) -> Option<BuildOutput> needs { std.sys.Process } {
+    let args = production_args(project_root, staging_root, options)
+    run_bouze_command(program, args, project_root)
+}
+
+enum ProcessRun {
+    Completed(std.sys.Output)
+    Failed
+}
+
+priv fn run_bouze_command(program: str, args: Vec<str>, project_root: str) -> Option<BuildOutput> needs { std.sys.Process } {
+    let line = process_command_line(program, args)
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.cwd = project_root.clone()
+    let attempt = try {
+        let output = std.sys.Process.run(command)?
+        ProcessRun.Completed(output)
+    } catch {
+        std.sys.Nonzero { output } => ProcessRun.Completed(output),
+        std.sys.IoError { .. } => ProcessRun.Failed,
+    }
+    match move attempt {
+        .Failed => .None,
+        .Completed(output) => {
+            let exit_code = process_exit_code(output.status)
+            .Some(parse_build_output(line, exit_code, output.stdout, output.stderr, project_root))
+        },
+    }
+}
+
+priv fn process_exit_code(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128i64 + number.to_i64(),
+        .Unknown => -1i64,
+    }
+}
+
+priv fn process_command_line(program: str, args: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(program.len() + args.len() * 8u64 + 8u64)
+    process_append_arg(mut out, program)
+    for i in 0..args.len() {
+        out.push_byte(32u8)
+        process_append_arg(mut out, args[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn process_append_arg(mut out: std.bytes.Bytes, arg: str) {
+    let quote = arg.is_empty()
+    for i in 0..arg.len() {
+        let b = arg.byte(i)
+        if b == 32u8 || b == 9u8 || b == 34u8 { quote = true }
+    }
+    if quote {
+        out.push_byte(34u8)
+        for i in 0..arg.len() {
+            let b = arg.byte(i)
+            if b == 34u8 { out.push_byte(92u8) }
+            out.push_byte(b)
+        }
+        out.push_byte(34u8)
+    } else {
+        out.push_str(arg)
+    }
+}
