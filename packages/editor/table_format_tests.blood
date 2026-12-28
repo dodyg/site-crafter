@@ -1,0 +1,39 @@
+namespace sitecrafter.editor
+
+priv fn tf_plan(move option: Option<EditPlan>) -> EditPlan {
+    match move option {
+        .Some(plan) => plan,
+        .None => {
+            assert false
+            EditPlan { edits: [], selection: Span.new(0u64, 0u64) }
+        },
+    }
+}
+
+test "format_table_at aligns cells and preserves alignment markers" {
+    let source = "| Name | Age |\n|---|---:|\n| Alice | 5 |\n| Bob | 30 |\n"
+    let plan = tf_plan(format_table_at(source, 2u64))
+    let updated = apply_edits(source, plan.edits) ?? ""
+    assert updated == "| Name  | Age |\n| ----- | --: |\n| Alice |   5 |\n| Bob   |  30 |\n"
+    assert slice_text(updated, plan.selection) == .Some("| Name  | Age |\n| ----- | --: |\n| Alice |   5 |\n| Bob   |  30 |")
+
+    let centered = "| A | B | C |\n|:---|:---:|---:|\n| x | yy | zzz |\n"
+    let centered_plan = tf_plan(format_table_at(centered, 2u64))
+    let centered_text = apply_edits(centered, centered_plan.edits) ?? ""
+    assert centered_text == "| A   |  B  |   C |\n| :-- | :-: | --: |\n| x   | yy  | zzz |\n"
+}
+
+test "format_table_at preserves CRLF and untouched surrounding lines" {
+    let source = "before\r\n| A | B |\r\n|---|---|\r\n| long | x |\r\nafter\r\n"
+    let plan = tf_plan(format_table_at(source, 10u64))
+    let updated = apply_edits(source, plan.edits) ?? ""
+    assert updated == "before\r\n| A    | B   |\r\n| ---- | --- |\r\n| long | x   |\r\nafter\r\n"
+    assert !updated.contains("\n\n")
+}
+
+test "format_table_at rejects ambiguous or non-table input" {
+    assert format_table_at("plain text", 2u64) is .None
+    assert format_table_at("| A | B |\n| x | y |\n", 2u64) is .None
+    assert format_table_at("| A | B |\n|---|\n| x | y |\n", 2u64) is .None
+    assert format_table_at("| A |\n|---|---|\n| x | y |\n", 2u64) is .None
+}

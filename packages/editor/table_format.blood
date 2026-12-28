@@ -1,0 +1,221 @@
+namespace sitecrafter.editor
+
+/// Column alignment parsed from a Markdown table delimiter row.
+@derive(Copy, Eq, Show)
+pub enum TableAlign {
+    None
+    Left
+    Right
+    Center
+}
+
+/// Format the Markdown table containing offset, preserving cell contents, alignment
+/// markers, line endings, and untouched surrounding text.
+pub fn format_table_at(text: str, offset: u64) -> Option<EditPlan> {
+    if offset > text.len() || !is_utf8_boundary(text, offset) { return .None }
+    let first = tf_block_start(text, offset)
+    let lines: Vec<u64> = []
+    let line = first
+    while line < text.len() {
+        if table_cells(text, line) is .None { break }
+        lines.push(line)
+        let next = tf_next_line_start(text, line)
+        if next <= line { break }
+        line = next
+    }
+    if lines.len() < 2u64 { return .None }
+    let header_opt = table_cells(text, lines[0u64])
+    let delimiter_opt = table_cells(text, lines[1u64])
+    if header_opt is .None || delimiter_opt is .None { return .None }
+    let header = header_opt ?? []
+    let delimiter = delimiter_opt ?? []
+    let columns = header.len()
+    if columns == 0u64 || delimiter.len() != columns { return .None }
+
+    let aligns: Vec<TableAlign> = []
+    for c in 0..columns {
+        let align_opt = tf_align(text, delimiter[c])
+        if align_opt is .None { return .None }
+        aligns.push(align_opt ?? .None)
+    }
+
+    let widths: Vec<u64> = []
+    for c in 0..columns { widths.push(3u64) }
+    for r in 0..lines.len() {
+        if r == 1u64 { continue }
+        let row_opt = table_cells(text, lines[r])
+        if row_opt is .None { return .None }
+        let cells = row_opt ?? []
+        if cells.len() > columns { return .None }
+        for c in 0..cells.len() {
+            let content = slice_text(text, cells[c]) ?? ""
+            let width = tf_width(content)
+            if width > widths[c] { widths[c] = width }
+        }
+    }
+
+    let edits: Vec<Edit> = []
+    for r in 0..lines.len() {
+        let start = lines[r]
+        let end = tf_line_content_end(text, start)
+        let cells = table_cells(text, start) ?? []
+        let formatted = tf_format_row(text, cells, r == 1u64, aligns, widths)
+        if !tf_matches(text, start, end, formatted) {
+            edits.push(Edit.replace(Span.new(start, end), formatted))
+        }
+    }
+    let last_end = tf_line_content_end(text, lines[lines.len() - 1u64])
+    let mapped_end = map_offset(last_end, edits)
+    .Some(EditPlan {
+        edits,
+        selection: Span.new(lines[0u64], mapped_end),
+    })
+}
+
+priv fn tf_block_start(text: str, offset: u64) -> u64 {
+    let current = tf_line_start(text, offset)
+    while current > 0u64 {
+        let previous = tf_prev_line_start(text, current)
+        if previous == current { break }
+        if table_cells(text, previous) is .Some { current = previous } else { break }
+    }
+    current
+}
+
+priv fn tf_align(text: str, span: Span) -> Option<TableAlign> {
+    let len = span.end - span.start
+    if len == 0u64 { return .None }
+    let leading = text.byte(span.start) == 58u8
+    let trailing = text.byte(span.end - 1u64) == 58u8
+    let dash_start = span.start + if leading { 1u64 } else { 0u64 }
+    let dash_end = span.end - if trailing { 1u64 } else { 0u64 }
+    if dash_end <= dash_start { return .None }
+    let i = dash_start
+    while i < dash_end {
+        if text.byte(i) != 45u8 { return .None }
+        i += 1u64
+    }
+    if leading && trailing { return .Some(.Center) }
+    if leading { return .Some(.Left) }
+    if trailing { return .Some(.Right) }
+    .Some(.None)
+}
+
+priv fn tf_format_row(text: str, cells: Vec<Span>, delimiter_row: bool, aligns: Vec<TableAlign>, widths: Vec<u64>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for c in 0..aligns.len() {
+        out.push_str("| ")
+        let align = aligns[c]
+        let width = widths[c]
+        if delimiter_row {
+            out.push_str(tf_delimiter(align, width))
+        } else {
+            let content = if c < cells.len() { slice_text(text, cells[c]) ?? "" } else { "" }
+            let pad = width - tf_width(content)
+            match align {
+                .Right => {
+                    tf_fill(mut out, pad, 32u8)
+                    out.push_str(content)
+                }
+                .Center => {
+                    let left = pad / 2u64
+                    tf_fill(mut out, left, 32u8)
+                    out.push_str(content)
+                    tf_fill(mut out, pad - left, 32u8)
+                }
+                _ => {
+                    out.push_str(content)
+                    tf_fill(mut out, pad, 32u8)
+                }
+            }
+        }
+        out.push_byte(32u8)
+    }
+    out.push_byte(124u8)
+    out.to_str() ?? ""
+}
+
+priv fn tf_delimiter(align: TableAlign, width: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(width)
+    match align {
+        .None => tf_fill(mut out, width, 45u8),
+        .Left => {
+            out.push_byte(58u8)
+            tf_fill(mut out, width - 1u64, 45u8)
+        }
+        .Right => {
+            tf_fill(mut out, width - 1u64, 45u8)
+            out.push_byte(58u8)
+        }
+        .Center => {
+            out.push_byte(58u8)
+            tf_fill(mut out, width - 2u64, 45u8)
+            out.push_byte(58u8)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn tf_fill(mut out: std.bytes.Bytes, count: u64, b: u8) {
+    let i = 0u64
+    while i < count {
+        out.push_byte(b)
+        i += 1u64
+    }
+}
+
+priv fn tf_width(s: str) -> u64 {
+    let width = 0u64
+    for i in 0..s.len() {
+        if (s.byte(i) & 192u8) != 128u8 { width += 1u64 }
+    }
+    width
+}
+
+priv fn tf_matches(text: str, start: u64, end: u64, expected: str) -> bool {
+    if end - start != expected.len() { return false }
+    for i in 0..expected.len() {
+        if text.byte(start + i) != expected.byte(i) { return false }
+    }
+    true
+}
+
+priv fn tf_line_start(text: str, offset: u64) -> u64 {
+    let i = offset
+    while i > 0u64 {
+        let b = text.byte(i - 1u64)
+        if b == 10u8 || b == 13u8 { return i }
+        i -= 1u64
+    }
+    0u64
+}
+
+priv fn tf_prev_line_start(text: str, line_start: u64) -> u64 {
+    if line_start == 0u64 { return 0u64 }
+    let p = line_start - 1u64
+    let end = if text.byte(p) == 10u8 && p > 0u64 && text.byte(p - 1u64) == 13u8 { p - 1u64 } else { p }
+    let s = end
+    while s > 0u64 {
+        let b = text.byte(s - 1u64)
+        if b == 10u8 || b == 13u8 { break }
+        s -= 1u64
+    }
+    s
+}
+
+priv fn tf_line_content_end(text: str, line_start: u64) -> u64 {
+    let i = line_start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return i }
+        i += 1u64
+    }
+    i
+}
+
+priv fn tf_next_line_start(text: str, line_start: u64) -> u64 {
+    let end = tf_line_content_end(text, line_start)
+    if end >= text.len() { return end }
+    if text.byte(end) == 10u8 { return end + 1u64 }
+    if end + 1u64 < text.len() && text.byte(end + 1u64) == 10u8 { end + 2u64 } else { end + 1u64 }
+}
