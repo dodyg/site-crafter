@@ -1,0 +1,68 @@
+namespace sitecrafter.editor.ui
+
+priv enum InlineTestMsg {
+    Block(VisualMsg)
+    Edit(VisctlEditMsg)
+    Inline(VisualInlineMsg)
+}
+
+priv struct InlineTestState {
+    text: str
+    state: VisualInlineState = VisualInlineState {}
+    formatted: bool = false
+    activated: bool = false
+}
+
+priv fn inline_test_draw(s: InlineTestState, mut v: ui.View<InlineTestMsg>) {
+    let doc = sitecrafter.editor.parse_visual(s.text)
+    draw_visual_document(
+        s.text, doc.blocks,
+        |action: VisualMsg| -> InlineTestMsg { .Block(action) },
+        |move edit: VisctlEditMsg| -> InlineTestMsg { .Edit(move edit) },
+        s.state,
+        |move input: VisualInlineMsg| -> Option<InlineTestMsg> { .Some(InlineTestMsg.Inline(move input)) },
+        mut v,
+    )
+}
+
+priv fn inline_test_on(mut s: InlineTestState, move msg: InlineTestMsg, move cmds: ui.Cmds<InlineTestMsg>) -> ui.Cmds<InlineTestMsg> {
+    match move msg {
+        .Block(_) => s.activated = true,
+        .Edit(_) => (),
+        .Inline(input) => match move input {
+            .Begin { index } => visual_inline_begin(mut s.state, index, "Hello"),
+            .Input { change, .. } => { let _ = s.state.field.apply_change(change) },
+            .Format { command, .. } => s.formatted = command == .ToggleStrong,
+            .Finish => s.state.active = .None,
+            .History { .. } => (),
+        },
+    }
+    cmds
+}
+
+test "inline Visual fields handle typing and route formatting without opening Source" {
+    let w = ui.Scene.open<InlineTestMsg>(128u64, 960.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let app = InlineTestState { text: "# **Hello**\n\n{{ content }}\n" }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, inline_test_draw)
+    let scroll = ui.key("visual_root").child("visual_scroll")
+    let block = scroll.child("visual_block_0")
+    assert ui.Scene.rect_of(w, scroll.child("visual_block_1").child("body_1").child("edit")) is .None
+    let .Some(edit) = ui.Scene.rect_of(w, block.child("body_0").child("edit")) else { assert false; return }
+    w.input_with(mut app, .Down { x: edit.x + 4.0, y: edit.y + 4.0 }, inline_test_draw, inline_test_on)
+    w.input_with(mut app, .Up { x: edit.x + 4.0, y: edit.y + 4.0 }, inline_test_draw, inline_test_on)
+    assert app.state.active == .Some(0u64)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, inline_test_draw)
+    let field = block.child("inline_field")
+    assert ui.Scene.rect_of(w, field) is .Some
+    w.input_with(mut app, .Focus { id: field }, inline_test_draw, inline_test_on)
+    w.input_with(mut app, .Key { key: .Char { ch: '!' } }, inline_test_draw, inline_test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, inline_test_draw)
+    assert app.state.field.value == "Hello!"
+    let .Some(bold) = ui.Scene.rect_of(w, block.child("inline_tools").child("format_0")) else { assert false; return }
+    w.input_with(mut app, .Down { x: bold.x + 4.0, y: bold.y + 4.0 }, inline_test_draw, inline_test_on)
+    w.input_with(mut app, .Up { x: bold.x + 4.0, y: bold.y + 4.0 }, inline_test_draw, inline_test_on)
+    assert app.formatted
+    assert !app.activated
+}

@@ -81,3 +81,41 @@ test "command host handles table navigation containers alerts and unsupported co
     assert dispatch_command(mut session, json_id, sitecrafter.editor.Span.new(0u64, 0u64), .ToggleComment, "") is .NotApplicable
     assert dispatch_command(mut session, 999u64, sitecrafter.editor.Span.new(0u64, 0u64), .ToggleStrong, "") is .MissingTab
 }
+
+test "history groups formatting splices across modes and preserves save and revision boundaries" {
+    let session = TabSession.new()
+    let id = cmd_id(TabSession.open(mut session, "a.md", "é!\r\n"))
+    let selection = sitecrafter.editor.Span.new(0u64, 2u64)
+    assert dispatch_command(mut session, id, selection, .ToggleStrong, "") is .Applied { .. }
+    assert TabSession.tab_text(session, id) == .Some("**é**!\r\n")
+    assert TabSession.mark_saved(mut session, id, 1u64)
+    assert dispatch_command(mut session, id, selection, .Undo, "") is .Applied { .. }
+    assert TabSession.tab_text(session, id) == .Some("é!\r\n")
+    assert TabSession.tab_is_dirty(session, id) == .Some(true)
+    assert TabSession.apply_edits(mut session, id, 1u64, [sitecrafter.editor.Edit.insert(0u64, "x")]) == .Rejected(.StaleRevision)
+    assert dispatch_command(mut session, id, selection, .Redo, "") is .Applied { .. }
+    assert TabSession.tab_text(session, id) == .Some("**é**!\r\n")
+    assert TabSession.tab_is_dirty(session, id) == .Some(false)
+    assert TabSession.recovery_tabs(session).is_empty()
+    assert dispatch_command(mut session, id, selection, .Undo, "") is .Applied { .. }
+    assert TabSession.apply_edits(mut session, id, 4u64, [sitecrafter.editor.Edit.insert(0u64, "x")]) is .Applied { .. }
+    assert dispatch_command(mut session, id, selection, .Redo, "") is .NotApplicable
+    assert TabSession.resolve_reload(mut session, id, "external") == .Some(6u64)
+    assert dispatch_command(mut session, id, selection, .Undo, "") is .NotApplicable
+}
+
+test "history undoes a multi-splice table transaction in one step" {
+    let session = TabSession.new()
+    let original = "| A | B |\r\n| --- | --- |\r\n| 1 | 2 |\r\n"
+    let id = cmd_id(TabSession.open(mut session, "table.md", original))
+    let block = sitecrafter.editor.parse_visual(original).blocks[0u64]
+    let .Some(plan) = sitecrafter.editor.visctl_table_column_plan(original, block, 1u64, false) else { assert false; return }
+    assert plan.edits.len() > 1u64
+    assert TabSession.apply_edits(mut session, id, 0u64, plan.edits) is .Applied { .. }
+    let edited = TabSession.tab_text(session, id) ?? ""
+    assert edited != original
+    assert dispatch_command(mut session, id, sitecrafter.editor.Span.new(0u64, 0u64), .Undo, "") is .Applied { .. }
+    assert TabSession.tab_text(session, id) == .Some(original.clone())
+    assert dispatch_command(mut session, id, sitecrafter.editor.Span.new(0u64, 0u64), .Redo, "") is .Applied { .. }
+    assert TabSession.tab_text(session, id) == .Some(edited)
+}

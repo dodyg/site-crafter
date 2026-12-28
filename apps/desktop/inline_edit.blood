@@ -1,0 +1,59 @@
+namespace sitecrafter.desktop
+
+priv fn shell_inline_field_id(index: u64) -> ui.Id {
+    ui.key("shell_root_stack").child("shell_root").child("workspace").child("editor_column").child("editor_host")
+        .child("visual_root").child("visual_scroll").child("visual_block_${index}").child("inline_field")
+}
+
+priv fn shell_inline_input(mut s: ShellState, move input: sitecrafter.editor.ui.VisualInlineMsg, mut cmds: ui.Cmds<Msg>) {
+    match move input {
+        .History { redo } => shell_apply_command(mut s, if redo { .Redo } else { .Undo }),
+        .Finish => s.inline_state.active = .None,
+        .Begin { index } => {
+            if index >= s.visual_doc.blocks.len() { return }
+            let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+            let view = sitecrafter.editor.inline_projection(text, s.visual_doc.blocks[index])
+            if !view.supported { return }
+            sitecrafter.editor.ui.visual_inline_begin(mut s.inline_state, index, view.display)
+            cmds.focus(shell_inline_field_id(index))
+            s.editor_note = "Select text to format it. Use Source for Markdown syntax."
+        },
+        .Input { index, change } => {
+            if index >= s.visual_doc.blocks.len() || s.inline_state.active != .Some(index) { return }
+            let before = s.inline_state.field.value.clone()
+            let start = change.selection.start()
+            let end = change.selection.end()
+            let action = s.inline_state.field.apply_change(change)
+            if !(action is .Changed) { return }
+            let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+            let selection = sitecrafter.editor.Span.new(start, end)
+            let plan = sitecrafter.editor.inline_field_plan(text, s.visual_doc.blocks[index], before, selection, s.inline_state.field.value)
+            match plan {
+                .Some(found) => shell_commit_inline(mut s, index, found),
+                .None => {
+                    s.inline_state.field.set(before)
+                    s.inline_state.field.select(start, end)
+                    s.editor_note = "That edit would change Markdown structure. Open Source to make it."
+                },
+            }
+        },
+        .Format { index, command } => {
+            if index >= s.visual_doc.blocks.len() || s.inline_state.active != .Some(index) { return }
+            let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+            let selection = sitecrafter.editor.ui.visual_inline_selection(s.inline_state)
+            match sitecrafter.editor.inline_selection_plan(text, s.visual_doc.blocks[index], selection, command) {
+                .Some(found) => shell_commit_inline(mut s, index, found),
+                .None => s.editor_note = "Select plain text or one complete formatted span. Links stay protected.",
+            }
+            cmds.focus(shell_inline_field_id(index))
+        },
+    }
+}
+
+priv fn shell_commit_inline(mut s: ShellState, index: u64, plan: sitecrafter.editor.EditPlan) {
+    let generation = s.editor_generation
+    s.selection_anchor = plan.selection.start
+    s.selection_caret = plan.selection.end
+    shell_apply_visual_edits(mut s, plan.edits, "Text updated. Save to refresh preview.")
+    if s.editor_generation != generation { s.inline_state.active = .Some(index) }
+}

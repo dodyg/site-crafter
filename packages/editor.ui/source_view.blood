@@ -43,6 +43,8 @@ pub fn draw_source_mapped<Msg>(
         outline,
         "",
         "",
+        false,
+        |_show: bool| -> Option<Msg> { .None },
         wrap,
         |move _input: SourceInput| -> ui.Reply<Msg> { .Pass },
         mut v,
@@ -61,7 +63,27 @@ pub fn draw_source_editable<Msg>(
     on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
     mut v: ui.View<Msg>,
 ) {
-    draw_source_core(book, pane, path, outline, text, composition, wrap, on_input, mut v)
+    draw_source_core(book, pane, path, outline, text, composition, false,
+        |_show: bool| -> Option<Msg> { .None }, wrap, on_input, mut v)
+}
+
+/// Keep the native editor mounted and offer a read-only syntax projection below it.
+/// The host owns highlighted and handles the requested next value from set_highlighted.
+pub fn draw_source_with_highlights<Msg>(
+    book: ui.SharedDocument,
+    pane: ui.authority.Owner,
+    path: str,
+    outline: Vec<sitecrafter.editor.OutlineItem>,
+    text: str,
+    composition: str,
+    highlighted: bool,
+    set_highlighted: |bool| -> Msg from { set_highlighted },
+    wrap: |SourceMsg| -> Msg from { wrap },
+    on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
+    mut v: ui.View<Msg>,
+) {
+    draw_source_core(book, pane, path, outline, text, composition, highlighted,
+        |show: bool| -> Option<Msg> { .Some(set_highlighted(show)) }, wrap, on_input, mut v)
 }
 
 priv fn draw_source_core<Msg>(
@@ -71,6 +93,8 @@ priv fn draw_source_core<Msg>(
     outline: Vec<sitecrafter.editor.OutlineItem>,
     text: str,
     composition: str,
+    highlighted: bool,
+    toggle: |bool| -> Option<Msg> from { toggle },
     wrap: |SourceMsg| -> Msg from { wrap },
     on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
     mut v: ui.View<Msg>,
@@ -96,6 +120,10 @@ priv fn draw_source_core<Msg>(
         }
         v.row("source_body", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
             v.col("outline_panel", ui.Box { w: .Fixed { pt: 180.0 }, gap: 4.0 }) { mut v =>
+                if toggle(!highlighted) is .Some(msg) {
+                    let label = if highlighted { "Hide highlights" } else { "Show highlights" }
+                    v.button("toggle_highlights", label, move msg)
+                }
                 v.text("outline_title", "Outline", muted)
                 for i in 0..outline.len() {
                     let item = outline[i]
@@ -157,6 +185,10 @@ priv fn draw_source_core<Msg>(
                             }
                         }
                     }
+                }
+                if highlighted {
+                    v.text("highlight_label", "Syntax highlighting (read-only)", muted)
+                    draw_source_projection(path, text, lines, mut v)
                 }
             }
         }

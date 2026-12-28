@@ -13,6 +13,8 @@ enum Msg {
     Quit
     Save
     ToggleMode
+    SetHighlighted(bool)
+    Inline { tab: u64, input: sitecrafter.editor.ui.VisualInlineMsg }
     ActivateBlock { index: u64 }
     ToggleTask { index: u64 }
     ActivateTableCell { index: u64, row: u64, column: u64 }
@@ -59,6 +61,8 @@ struct ShellState {
     outline: Vec<sitecrafter.editor.OutlineItem>
     dirty: bool
     mode: EditorMode
+    highlighted: bool = false
+    inline_state: sitecrafter.editor.ui.VisualInlineState = sitecrafter.editor.ui.VisualInlineState {}
     visual_doc: sitecrafter.editor.VisualDocument
     editor_note: str
     editor_generation: u64
@@ -141,7 +145,7 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
             v.col("editor_column", ui.Box { h: .Fill, w: .Fill, gap: 8.0 }) { mut v =>
                 v.col("editor_host", ui.Box { h: .Fill, w: .Fill }) { mut v =>
                     if s.mode == .Visual && visual_supported {
-                        sitecrafter.editor.ui.visctl_draw_visual_editable(
+                        sitecrafter.editor.ui.draw_visual_document(
                             editor_text,
                             s.visual_doc.blocks.clone(),
                             |msg: sitecrafter.editor.ui.VisualMsg| -> Msg {
@@ -157,16 +161,22 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
                                 }
                             },
                             |move edit: sitecrafter.editor.ui.VisctlEditMsg| -> Msg { .VisctlEdit(move edit) },
+                            s.inline_state,
+                            |move input: sitecrafter.editor.ui.VisualInlineMsg| -> Option<Msg> {
+                                .Some(Msg.Inline { tab: s.active_id, input: move input })
+                            },
                             mut v,
                         )
                     } else {
-                        sitecrafter.editor.ui.draw_source_editable(
+                        sitecrafter.editor.ui.draw_source_with_highlights(
                             s.book,
                             s.pane,
                             s.path,
                             s.outline,
                             editor_text,
                             s.composition_text,
+                            s.highlighted,
+                            |show: bool| -> Msg { .SetHighlighted(show) },
                             |msg: sitecrafter.editor.ui.SourceMsg| -> Msg {
                                 match msg {
                                     .Command(command) => .Command(command),
@@ -913,6 +923,11 @@ priv fn shell_source_input_reply(move input: sitecrafter.editor.ui.SourceInput) 
             .Key { key, .. } => {
                 if event.mods.ctrl || event.mods.cmd {
                     if key is .Char { ch: 115u32 } { return .Send(.Save) }
+                    if key is .Char { ch: 122u32 } {
+                        if event.mods.shift { return .Send(.Command(.Redo)) }
+                        return .Send(.Command(.Undo))
+                    }
+                    if key is .Char { ch: 121u32 } { return .Send(.Command(.Redo)) }
                     return .Pass
                 }
                 let extend = event.mods.shift
@@ -974,6 +989,7 @@ priv fn shell_pointer_release(mut s: ShellState) {
 }
 
 priv fn shell_reload_editor(mut s: ShellState, next_generation: u64) -> bool {
+    s.inline_state.active = .None
     let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
     let text = text_opt ?? ""
     let path_opt = sitecrafter.app.TabSession.tab_path(s.session, s.active_id)
@@ -1011,6 +1027,7 @@ priv fn shell_reload_editor(mut s: ShellState, next_generation: u64) -> bool {
 }
 
 priv fn shell_toggle_mode(mut s: ShellState, mut cmds: ui.Cmds<Msg>) {
+    s.inline_state.active = .None
     let lang = sitecrafter.editor.language_for_path(s.path)
     if !sitecrafter.editor.supports_visual_mode(lang) {
         s.mode = .Source
@@ -1028,7 +1045,7 @@ priv fn shell_toggle_mode(mut s: ShellState, mut cmds: ui.Cmds<Msg>) {
         let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
         s.visual_doc = sitecrafter.editor.parse_visual(text_opt ?? "")
         s.mode = .Visual
-        s.editor_note = "Visual mode. Click a block to edit its source."
+        s.editor_note = "Choose Edit to change text or click the block to open Source."
     }
 }
 
@@ -1156,6 +1173,17 @@ priv fn shell_apply_visctl_edit(mut s: ShellState, move edit: sitecrafter.editor
     let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
     let text = text_opt ?? ""
     match move edit {
+        sitecrafter.editor.ui.VisctlEditMsg.ChangeTableColumn { index, column, remove } => {
+            if index >= s.visual_doc.blocks.len() {
+                s.editor_note = "Table is no longer available."
+                return
+            }
+            let block = s.visual_doc.blocks[index]
+            match sitecrafter.editor.visctl_table_column_plan(text, block, column, remove) {
+                .Some(plan) => shell_apply_visual_edits(mut s, plan.edits, "Table columns updated."),
+                .None => s.editor_note = "Could not change this column safely.",
+            }
+        },
         sitecrafter.editor.ui.VisctlEditMsg.CommitTableCell { index, row, column, value } => {
             if index >= s.visual_doc.blocks.len() {
                 s.editor_note = "Table is no longer available."
@@ -1165,6 +1193,16 @@ priv fn shell_apply_visctl_edit(mut s: ShellState, move edit: sitecrafter.editor
             match sitecrafter.editor.visctl_table_cell_plan(text, block, row, column, value) {
                 .Some(plan) => shell_apply_visual_edits(mut s, plan.edits, "Table cell updated; Save writes the file and triggers preview."),
                 .None => s.editor_note = "Could not update this table cell safely.",
+            }
+        },
+        sitecrafter.editor.ui.VisctlEditMsg.CommitContainerBody { index, span, value } => {
+            if index >= s.visual_doc.blocks.len() {
+                s.editor_note = "Container is no longer available."
+                return
+            }
+            match sitecrafter.editor.visctl_container_body_plan(text, s.visual_doc.blocks[index], span, value) {
+                .Some(plan) => shell_apply_visual_edits(mut s, plan.edits, "Container body updated."),
+                .None => s.editor_note = "Could not update this container body safely.",
             }
         },
         sitecrafter.editor.ui.VisctlEditMsg.CommitContainerTitle { index, value } => {
@@ -1641,7 +1679,7 @@ pub fn main() -> u8 {
             dirty: initial_dirty,
             mode: initial_mode,
             visual_doc: initial_visual,
-            editor_note: if initial_mode == .Visual { "Visual mode. Click a block to edit its source; Save writes the file." } else { "Host-side projection active: typing and toolbar edits update the session; Save writes the file." },
+            editor_note: if initial_mode == .Visual { "Choose Edit to change text or click a block to open Source." } else { "Source mode. Save to refresh preview." },
             editor_generation: 0u64,
             selection_anchor: 0u64,
             selection_caret: 0u64,
@@ -1696,6 +1734,15 @@ pub fn main() -> u8 {
                     }
                     .Quit => cmds.quit(),
                     .ToggleMode => shell_toggle_mode(mut s, mut cmds),
+                    .SetHighlighted(show) => {
+                        s.highlighted = show
+                        cmds.focus(shell_editor_field_key())
+                    },
+                    .Inline { tab, input } => {
+                        if tab == s.active_id && s.mode == .Visual {
+                            shell_inline_input(mut s, move input, mut cmds)
+                        }
+                    },
                     .ActivateBlock { index } => shell_activate_block(mut s, index, mut cmds),
                     .ToggleTask { index } => shell_toggle_visual_task(mut s, index, mut cmds),
                     .ActivateTableCell { index, row, column } => shell_activate_table_cell(mut s, index, row, column, mut cmds),

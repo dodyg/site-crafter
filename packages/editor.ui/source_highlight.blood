@@ -1,0 +1,120 @@
+namespace sitecrafter.editor.ui
+
+priv fn source_tokens(path: str, text: str) -> Vec<sitecrafter.editor.Token> {
+    let tokens = sitecrafter.editor.tokenize_path(path, text)
+    let language = sitecrafter.editor.language_for_path(path)
+    if language is .Markdown {
+        // The Markdown path lexer supplies Liquid. Keep it above the parser's source spans.
+        let md = sitecrafter.editor.parse_markdown(text)
+        let blocks: Vec<sitecrafter.editor.Token> = []
+        let inlines: Vec<sitecrafter.editor.Token> = []
+        if md.front_matter is .Some(fm) {
+            blocks.push(sitecrafter.editor.Token { span: fm.span, style: .Info })
+        }
+        for i in 0..md.blocks.len() {
+            let block = md.blocks[i].clone()
+            let style: sitecrafter.editor.TokenStyle = match block.kind {
+                .Heading { .. } => .Keyword,
+                .Code { .. } => .String,
+                .Rule => .Delimiter,
+                .Html => .Tag,
+                _ => continue,
+            }
+            blocks.push(sitecrafter.editor.Token { span: block.span, style })
+        }
+        for i in 0..md.inlines.len() {
+            let item = md.inlines[i]
+            let style: sitecrafter.editor.TokenStyle = match item.kind {
+                .InlineCode | .MathInline | .MathDisplay => .String,
+                .Link | .Image | .FootnoteReference => .Function,
+                .HardBreak | .SoftBreak => continue,
+                _ => .Keyword,
+            }
+            inlines.push(sitecrafter.editor.Token { span: item.span, style })
+        }
+        return sitecrafter.editor.merge_token_layers(sitecrafter.editor.merge_token_layers(blocks, inlines), tokens)
+    }
+    if language is .Csv || language is .Tsv {
+        // Delimiters in quoted fields are data. Doubled quotes toggle twice.
+        let delimiter = if language is .Csv { 44u8 } else { 9u8 }
+        let fields: Vec<sitecrafter.editor.Token> = []
+        let quoted = false
+        let start = 0u64
+        let alternate = false
+        for i in 0..text.len() {
+            let b = text.byte(i)
+            if b == 34u8 { quoted = !quoted }
+            if quoted || (b != delimiter && b != 10u8 && b != 13u8) { continue }
+            if alternate && start < i { fields.push(sitecrafter.editor.Token.new(start, i, .String)) }
+            if b == delimiter { fields.push(sitecrafter.editor.Token.new(i, i + 1u64, .Delimiter)) }
+            alternate = b == delimiter && !alternate
+            start = i + 1u64
+        }
+        if alternate && start < text.len() { fields.push(sitecrafter.editor.Token.new(start, text.len(), .String)) }
+        return sitecrafter.editor.merge_token_layers(fields, tokens)
+    }
+    tokens
+}
+
+priv fn source_color(style: sitecrafter.editor.TokenStyle) -> ui.Color {
+    match style {
+        .Comment => ui.Color.srgb(150u8, 169u8, 185u8, 1.0),
+        .Keyword | .Operator | .Delimiter => ui.Color.srgb(212u8, 164u8, 255u8, 1.0),
+        .String | .Value | .Inserted => ui.Color.srgb(164u8, 222u8, 152u8, 1.0),
+        .Number | .Unit | .Constant => ui.Color.srgb(255u8, 183u8, 126u8, 1.0),
+        .Tag | .Selector | .Type | .Function | .Filter => ui.Color.srgb(126u8, 195u8, 255u8, 1.0),
+        .Attribute | .Property | .Parameter => ui.Color.srgb(255u8, 217u8, 132u8, 1.0),
+        .Variable | .Info => ui.Color.srgb(118u8, 224u8, 217u8, 1.0),
+        .Deleted | .Invalid => ui.Color.srgb(255u8, 136u8, 146u8, 1.0),
+        .Punctuation => ui.Color.srgb(188u8, 193u8, 215u8, 1.0),
+    }
+}
+
+// Walk ordered spans once. Leave a multiline token in place for the next row.
+priv fn source_run(text: str, tokens: Vec<sitecrafter.editor.Token>, index: u64, start: u64, end: u64) -> (u64, u64, ui.Color) {
+    let i = index
+    let plain = ui.Theme.dark().text
+    while i < tokens.len() {
+        let token = tokens[i]
+        let span = token.span
+        if span.start >= end { break }
+        if span.end <= start || span.is_empty() || span.end > text.len()
+            || !sitecrafter.editor.is_utf8_boundary(text, span.start)
+            || !sitecrafter.editor.is_utf8_boundary(text, span.end) {
+            i += 1u64
+            continue
+        }
+        if span.start > start { return (i, span.start, plain) }
+        return (i, if span.end < end { span.end } else { end }, source_color(token.style))
+    }
+    (i, end, plain)
+}
+
+priv fn draw_source_projection<Msg>(path: str, text: str, lines: Vec<(u64, u64, f32)>, mut v: ui.View<Msg>) {
+    let tokens = source_tokens(path, text)
+    let font = ui.Font.sized(13.0, ui.FACE_MONO)
+    let background = v.style(ui.Style { bg: .Some(ui.Theme.dark().surface) })
+    v.scroll("highlight_scroll", ui.Box { h: .Fill, style: background }) { mut v =>
+        v.col("highlight_text", ui.Box { h: .Fixed { pt: lines.len().to_f32() * 20.0 + 12.0 } }) { mut v =>
+            let index = 0u64
+            for row in 0..lines.len() {
+                let start = lines[row].0
+                let end = lines[row].1
+                let x = 8.0f32
+                while start < end {
+                    let run = source_run(text, tokens, index, start, end)
+                    let part = text[start..run.1]
+                    let width = v.measure_text(part, font)
+                    let _ = v.paint_text(part, ui.PaintText {
+                        at: ui.Rect { x, y: 6.0 + row.to_f32() * 20.0, w: width + 2.0, h: 20.0 }
+                        font
+                        color: run.2
+                    })
+                    x += width
+                    index = run.0
+                    start = run.1
+                }
+            }
+        }
+    }
+}

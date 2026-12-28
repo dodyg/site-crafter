@@ -18,7 +18,9 @@ pub enum VisualMsg {
 /// they are not wired into the desktop shell by this module.
 @derive(Eq)
 pub enum VisctlEditMsg {
+    ChangeTableColumn { index: u64, column: u64, remove: bool }
     CommitTableCell { index: u64, row: u64, column: u64, value: str }
+    CommitContainerBody { index: u64, span: sitecrafter.editor.Span, value: str }
     CommitContainerTitle { index: u64, value: str }
     CommitNestedContainerTitle { index: u64, child: u64, value: str }
     CycleNestedContainer { index: u64, child: u64 }
@@ -148,45 +150,34 @@ priv fn visual_render_block<Msg>(
                     }
                 }
             }
-            let nested = sitecrafter.editor.visctl_nested_containers(text, block)
-            if nested.len() > 0u64 {
-                let loose = sitecrafter.editor.visctl_container_loose_text(text, block)
-                if !loose.is_empty() {
-                    v.text("block_body_${index}", loose, ui.StyleId.none())
+            let sections = sitecrafter.editor.visctl_container_sections(text, block)
+            if sections.len() == 0u64 { v.text("block_body_${index}", body, muted) }
+            for si in 0..sections.len() {
+                let child = sections[si].owner
+                let ci = sections[si].child
+                if child.depth == 0u64 {
+                    for li in 0..sections[si].lines.len() {
+                        let id = if si == 0u64 && li == 0u64 { "block_body_${index}" } else { "block_body_${index}_${si}_${li}" }
+                        v.text(id, sitecrafter.editor.slice_text(text, sections[si].lines[li].span) ?? "", ui.StyleId.none())
+                    }
+                    continue
                 }
-                for ci in 0..nested.len() {
-                    let child = nested[ci]
-                    let child_label = sitecrafter.editor.visual_block_label(child.block)
-                    let child_title = sitecrafter.editor.visual_detail_text(text, child.block)
-                    let child_body = sitecrafter.editor.visctl_container_loose_text(text, child.block)
-                    let indent = 10.0 * child.depth.to_f32()
-                    let nested_card = v.style(ui.Style {
-                        bg: .Some(t.bg)
-                        border_w: 1.0
-                        border: .Some(t.border)
-                        radius: 6.0
-                        pad: ui.Insets { left: indent, top: 6.0, right: 6.0, bottom: 6.0 }
-                    })
-                    v.col("nested_container_${index}_${ci}", ui.Box { h: .Hug, w: .Fill, gap: 4.0, style: nested_card }) { mut v =>
+                let key = if sections[si].header { "nested_container_${index}_${ci}" } else { "nested_resume_${index}_${si}" }
+                let style = visctl_nested_style(child.depth, mut v)
+                v.col(key, ui.Box { h: .Hug, w: .Fill, gap: 4.0, style }) { mut v =>
+                    if sections[si].header {
+                        let title = sitecrafter.editor.visual_detail_text(text, child.block)
                         v.row("nested_container_header_${index}_${ci}", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                            v.text("nested_container_label_${index}_${ci}", child_label, muted)
-                            if !child_title.is_empty() {
-                                v.text("nested_container_detail_${index}_${ci}", child_title, detail_style)
+                            v.text("nested_container_label_${index}_${ci}", sitecrafter.editor.visual_block_label(child.block), muted)
+                            if !title.is_empty() {
+                                v.text("nested_container_detail_${index}_${ci}", title, detail_style)
                             }
                         }
-                        if child_body.is_empty() {
-                            v.text("nested_container_body_${index}_${ci}", "(empty container)", muted)
-                        } else {
-                            v.text("nested_container_body_${index}_${ci}", child_body, ui.StyleId.none())
-                        }
                     }
-                }
-            } else {
-                let body_text = sitecrafter.editor.visual_container_body(text, block)
-                if body_text.is_empty() {
-                    v.text("block_body_${index}", "(empty container)", muted)
-                } else {
-                    v.text("block_body_${index}", body_text, ui.StyleId.none())
+                    for li in 0..sections[si].lines.len() {
+                        let id = if li == 0u64 { "nested_container_body_${index}_${ci}" } else { "nested_line_${li}" }
+                        v.text(id, sitecrafter.editor.slice_text(text, sections[si].lines[li].span) ?? "", ui.StyleId.none())
+                    }
                 }
             }
         },
@@ -260,6 +251,19 @@ pub fn visctl_draw_visual_editable<Msg>(
     on_edit: |move VisctlEditMsg| -> Msg from { on_edit },
     mut v: ui.View<Msg>,
 ) {
+    draw_visual_document(text, blocks, wrap, on_edit, VisualInlineState {},
+        |move _input: VisualInlineMsg| -> Option<Msg> { .None }, mut v)
+}
+
+pub fn draw_visual_document<Msg>(
+    text: str,
+    blocks: Vec<sitecrafter.editor.VisualBlock>,
+    wrap: |VisualMsg| -> Msg from { wrap },
+    on_edit: |move VisctlEditMsg| -> Msg from { on_edit },
+    inline_state: VisualInlineState,
+    inline_msg: |move VisualInlineMsg| -> Option<Msg> from { inline_msg },
+    mut v: ui.View<Msg>,
+) {
     let t = ui.Theme.dark()
     let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(8.0) })
     let muted = v.style(ui.Style { color: .Some(t.muted) })
@@ -282,7 +286,14 @@ pub fn visctl_draw_visual_editable<Msg>(
         v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { ctrl: true }, wrap(VisualMsg.Save))
         v.row("visual_header", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             v.text("visual_title", "Visual", title)
-            v.text("visual_hint", "${blocks.len()} block(s) · edit cells and titles inline", muted)
+            v.text("visual_hint", "${blocks.len()} blocks", muted)
+            v.space()
+            if inline_msg(move VisualInlineMsg.History { redo: false }) is .Some(undo) {
+                v.button("undo", "Undo", move undo)
+            }
+            if inline_msg(move VisualInlineMsg.History { redo: true }) is .Some(redo) {
+                v.button("redo", "Redo", move redo)
+            }
         }
         if blocks.len() == 0u64 {
             v.text("visual_empty", "This Markdown file has no blocks yet. Switch to Source to start writing.", muted)
@@ -293,7 +304,16 @@ pub fn visctl_draw_visual_editable<Msg>(
                     let is_source_card = block.kind is .Protected { .. } || block.kind is .Callout { .. } || block.kind is .Container { .. }
                     let style = if is_source_card { protected_card } else { card }
                     v.col("visual_block_${i}", ui.Box { h: .Hug, w: .Fill, gap: 4.0, style }) { mut v =>
-                        visctl_v_render_block_editable(text, block, i, wrap, on_edit, mut v)
+                        if inline_msg(move VisualInlineMsg.Begin { index: i }) is .Some(_) {
+                            let view = sitecrafter.editor.inline_projection(text, block)
+                            if view.supported {
+                                visual_inline_block(view, block, i, inline_state, wrap, inline_msg, mut v)
+                            } else {
+                                visctl_v_render_block_editable(text, block, i, wrap, on_edit, mut v)
+                            }
+                        } else {
+                            visctl_v_render_block_editable(text, block, i, wrap, on_edit, mut v)
+                        }
                     }
                     v.on_click(wrap(VisualMsg.ActivateBlock { index: i }))
                 }
@@ -340,6 +360,17 @@ priv fn visctl_v_render_table_editable<Msg>(
                 radius: 5.0
                 pad: ui.Insets.xy(6.0, 4.0)
             })
+            v.row("table_columns_${index}", ui.Box { h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                for column in 0..table.columns {
+                    let number = column + 1u64
+                    v.row("column_${column}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.button("insert", "+ before ${number}", on_edit(move VisctlEditMsg.ChangeTableColumn { index, column, remove: false }))
+                        if sitecrafter.editor.visual_table_can_remove(text, table, column) {
+                            v.button("remove", "− ${number}", on_edit(move VisctlEditMsg.ChangeTableColumn { index, column, remove: true }))
+                        }
+                    }
+                }
+            }
             for row in 0..table.row_count {
                 if row == 1u64 { continue }
                 let cell_font = if row == 0u64 { ui.Font.sized(13.0, ui.FACE_SEMIBOLD) } else { ui.Font.body() }
@@ -348,6 +379,11 @@ priv fn visctl_v_render_table_editable<Msg>(
                         match sitecrafter.editor.visual_table_cell(table, row, column) {
                             .Some(found) => {
                                 let raw = sitecrafter.editor.slice_text(text, found.span) ?? ""
+                                let field = sitecrafter.editor.visual_table_field(raw)
+                                if field is .None {
+                                    v.button("table_source_${index}_${row}_${column}", raw, wrap(VisualMsg.ActivateTableCell { index, row, column }))
+                                    continue
+                                }
                                 let spec = ui.FieldSpec {
                                     w: .Fill
                                     h: .Fixed { pt: 28.0 }
@@ -357,7 +393,7 @@ priv fn visctl_v_render_table_editable<Msg>(
                                 v.field(
                                     "table_cell_${index}_${row}_${column}",
                                     "Table cell",
-                                    raw,
+                                    field ?? "",
                                     spec,
                                     |move value| on_edit(move VisctlEditMsg.CommitTableCell { index, row, column, value: move value }),
                                 )
@@ -369,6 +405,7 @@ priv fn visctl_v_render_table_editable<Msg>(
             }
             v.row("table_controls_${index}", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                 v.button("table_format_${index}", "Format table", wrap(VisualMsg.FormatTable { index }))
+                v.button("table_append_${index}", "Add column", on_edit(move VisctlEditMsg.ChangeTableColumn { index, column: table.columns, remove: false }))
                 v.button("table_add_row_${index}", "Add row", wrap(VisualMsg.AddTableRow { index }))
             }
         },
@@ -388,6 +425,11 @@ priv fn visctl_v_render_container_editable<Msg>(
     on_edit: |move VisctlEditMsg| -> Msg from { on_edit },
     mut v: ui.View<Msg>,
 ) {
+    let sections = sitecrafter.editor.visctl_container_sections(text, block)
+    if sections.len() == 0u64 {
+        v.text("block_body_${index}", sitecrafter.editor.visual_source_text(text, block), ui.StyleId.none())
+        return
+    }
     let t = ui.Theme.dark()
     let muted = v.style(ui.Style { color: .Some(t.muted) })
     let label = sitecrafter.editor.visual_block_label(block)
@@ -402,13 +444,17 @@ priv fn visctl_v_render_container_editable<Msg>(
     let title_font = ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
     v.row("container_header_${index}", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
         v.text("block_label_${index}", label, muted)
-        v.field(
-            "container_title_${index}",
-            "Container title",
-            detail,
-            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, font: .Some(title_font), style: title_field_style },
-            |move value| on_edit(move VisctlEditMsg.CommitContainerTitle { index, value: move value }),
-        )
+        if sitecrafter.editor.visctl_safe_title(text, block) {
+            v.field(
+                "container_title_${index}",
+                "Container title",
+                detail,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, font: .Some(title_font), style: title_field_style },
+                |move value| on_edit(move VisctlEditMsg.CommitContainerTitle { index, value: move value }),
+            )
+        } else {
+            v.text("protected_title", detail, muted)
+        }
     }
     let can_cycle = kind is .Note || kind is .Tip || kind is .Caution || kind is .Danger
     if can_cycle {
@@ -416,22 +462,51 @@ priv fn visctl_v_render_container_editable<Msg>(
             v.button("container_cycle_${index}", "Change kind", wrap(VisualMsg.CycleContainer { index }))
         }
     }
-    let nested = sitecrafter.editor.visctl_nested_containers(text, block)
-    if nested.len() > 0u64 {
-        let loose = sitecrafter.editor.visctl_container_loose_text(text, block)
-        if !loose.is_empty() {
-            v.text("block_body_${index}", loose, ui.StyleId.none())
+    for si in 0..sections.len() {
+        let child = sections[si].owner
+        let ci = sections[si].child
+        if child.depth == 0u64 {
+            visctl_body_fields(text, sections[si], "block_body_${index}_${si}", index, on_edit, mut v)
+            continue
         }
-        for ci in 0..nested.len() {
-            let child = nested[ci]
-            visctl_v_render_nested_editable(text, child, index, ci, on_edit, mut v)
+        let key = if sections[si].header { "nested_container_${index}_${ci}" } else { "nested_resume_${index}_${si}" }
+        let style = visctl_nested_style(child.depth, mut v)
+        v.col(key, ui.Box { h: .Hug, w: .Fill, gap: 4.0, style }) { mut v =>
+            if sections[si].header {
+                visctl_v_render_nested_editable(text, child, index, ci, on_edit, mut v)
+            }
+            visctl_body_fields(text, sections[si], "nested_container_body_${index}_${ci}", index, on_edit, mut v)
         }
-    } else {
-        let body_text = sitecrafter.editor.visual_container_body(text, block)
-        if body_text.is_empty() {
-            v.text("block_body_${index}", "(empty container)", muted)
+    }
+}
+
+priv fn visctl_nested_style<Msg>(depth: u64, mut v: ui.View<Msg>) -> ui.StyleId {
+    let t = ui.Theme.dark()
+    let indent = 10.0 * depth.to_f32()
+    v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 6.0
+        pad: ui.Insets { left: indent, top: 6.0, right: 6.0, bottom: 6.0 }
+    })
+}
+
+priv fn visctl_body_fields<Msg>(
+    text: str, section: sitecrafter.editor.VisctlContainerSection, key: str, index: u64,
+    on_edit: |move VisctlEditMsg| -> Msg from { on_edit },
+    mut v: ui.View<Msg>,
+) {
+    for li in 0..section.lines.len() {
+        let line = section.lines[li]
+        let span = line.span
+        let body = sitecrafter.editor.slice_text(text, span) ?? ""
+        let id = if li == 0u64 { key } else { "${key}_${li}" }
+        if line.editable {
+            v.field(id, "Container body", body, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 } },
+                |move value| on_edit(move VisctlEditMsg.CommitContainerBody { index, span, value: move value }))
         } else {
-            v.text("block_body_${index}", body_text, ui.StyleId.none())
+            v.text(id, body, ui.StyleId.none())
         }
     }
 }
@@ -448,7 +523,6 @@ priv fn visctl_v_render_nested_editable<Msg>(
     let muted = v.style(ui.Style { color: .Some(t.muted) })
     let label = sitecrafter.editor.visual_block_label(child.block)
     let detail = sitecrafter.editor.visual_detail_text(text, child.block)
-    let child_body = sitecrafter.editor.visctl_container_loose_text(text, child.block)
     let title_field_style = v.style(ui.Style {
         bg: .Some(t.bg)
         border_w: 1.0
@@ -457,22 +531,14 @@ priv fn visctl_v_render_nested_editable<Msg>(
         pad: ui.Insets.xy(8.0, 4.0)
     })
     let title_font = ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
-    let indent = 10.0 * child.depth.to_f32()
-    let nested_card = v.style(ui.Style {
-        bg: .Some(t.bg)
-        border_w: 1.0
-        border: .Some(t.border)
-        radius: 6.0
-        pad: ui.Insets { left: indent, top: 6.0, right: 6.0, bottom: 6.0 }
-    })
     let child_kind = match child.block.kind {
         .Container { kind } => kind,
         _ => sitecrafter.editor.ContainerKind.Unknown,
     }
     let can_cycle = child_kind is .Note || child_kind is .Tip || child_kind is .Caution || child_kind is .Danger
-    v.col("nested_container_${index}_${ci}", ui.Box { h: .Hug, w: .Fill, gap: 4.0, style: nested_card }) { mut v =>
-        v.row("nested_container_header_${index}_${ci}", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            v.text("nested_container_label_${index}_${ci}", label, muted)
+    v.row("nested_container_header_${index}_${ci}", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.text("nested_container_label_${index}_${ci}", label, muted)
+        if sitecrafter.editor.visctl_safe_title(text, child.block) {
             v.field(
                 "nested_container_title_${index}_${ci}",
                 "Container title",
@@ -480,20 +546,17 @@ priv fn visctl_v_render_nested_editable<Msg>(
                 ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, font: .Some(title_font), style: title_field_style },
                 |move value| on_edit(move VisctlEditMsg.CommitNestedContainerTitle { index, child: ci, value: move value }),
             )
-        }
-        if can_cycle {
-            v.row("nested_container_controls_${index}_${ci}", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                v.button(
-                    "nested_container_cycle_${index}_${ci}",
-                    "Change kind",
-                    on_edit(move VisctlEditMsg.CycleNestedContainer { index, child: ci }),
-                )
-            }
-        }
-        if child_body.is_empty() {
-            v.text("nested_container_body_${index}_${ci}", "(empty container)", muted)
         } else {
-            v.text("nested_container_body_${index}_${ci}", child_body, ui.StyleId.none())
+            v.text("protected_title", detail, muted)
+        }
+    }
+    if can_cycle {
+        v.row("nested_container_controls_${index}_${ci}", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.button(
+                "nested_container_cycle_${index}_${ci}",
+                "Change kind",
+                on_edit(move VisctlEditMsg.CycleNestedContainer { index, child: ci }),
+            )
         }
     }
 }

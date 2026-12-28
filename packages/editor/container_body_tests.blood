@@ -1,0 +1,49 @@
+namespace sitecrafter.editor
+
+test "visctl recursive body preserves ordering spans and protected source" {
+    let before = "::::tabs[G]\r\nBefore\r\n:::tab[A]\r\nIntro\r\n:::note"
+    let after = "\r\n:::\r\nTail\r\n:::\r\nBetween\r\n:::tab[B]\r\n{{ x }}\r\n<b>raw</b>\r\n:::widget\r\nopaque\r\n:::\r\n:::\r\nAfter\r\n::::\r\n"
+    let text = "${before}[N]\r\ncafé${after}"
+    let doc = parse_visual(text)
+    let root = doc.blocks[0u64]
+    let parts = visctl_container_sections(text, root)
+    assert parts.len() == 7u64
+    let expected: Vec<str> = ["Before", "Intro", "café", "Tail", "Between", "{{ x }}", "After"]
+    for i in 0..parts.len() {
+        assert (slice_text(text, parts[i].lines[0u64].span) ?? "") == expected[i]
+    }
+    assert parts[2u64].owner.depth == 2u64
+    assert !parts[3u64].header
+    assert parts[5u64].child == 2u64
+    for j in 0..parts[5u64].lines.len() {
+        assert visctl_container_body_plan(text, root, parts[5u64].lines[j].span, "bad") is .None
+    }
+    let span = parts[2u64].lines[0u64].span
+    assert visctl_container_body_plan(text, root, Span.new(span.start, span.end - 1u64), "bad") is .None
+    assert visctl_container_body_plan(text, root, span, ":::") is .None
+    assert visctl_container_body_plan(text, root, span, "a\nb") is .None
+    let plan = visctl_container_body_plan(text, root, span, "雪")
+    assert plan is .Some
+    if plan is .Some(found) {
+        assert (apply_edits(text, found.edits) ?? "") == "${before}[N]\r\n雪${after}"
+    }
+    let title = visctl_container_title_plan(text, parts[2u64].owner.block, "Deep")
+    assert title is .Some
+    if title is .Some(found) {
+        assert (apply_edits(text, found.edits) ?? "") == "${before}[Deep]\r\ncafé${after}"
+    }
+}
+
+test "visctl recursive body inserts into empty tab and protects liquid title" {
+    let text = "::::tabs\r\n:::tab[{{ name }}]\r\n:::\r\n::::"
+    let doc = parse_visual(text)
+    let root = doc.blocks[0u64]
+    let parts = visctl_container_sections(text, root)
+    assert parts.len() == 2u64
+    assert visctl_container_title_plan(text, parts[1u64].owner.block, "X") is .None
+    let plan = visctl_container_body_plan(text, root, parts[1u64].lines[0u64].span, "First")
+    assert plan is .Some
+    if plan is .Some(found) {
+        assert (apply_edits(text, found.edits) ?? "") == "::::tabs\r\n:::tab[{{ name }}]\r\nFirst\r\n:::\r\n::::"
+    }
+}

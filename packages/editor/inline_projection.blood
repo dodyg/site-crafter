@@ -1,0 +1,278 @@
+namespace sitecrafter.editor
+
+@derive(Copy, Eq, Show)
+pub enum InlineRunKind {
+    Plain
+    Emphasis
+    Strong
+    Strike
+    Highlight
+    InlineCode
+    Link
+}
+
+/// span covers visible source bytes. full_span also includes delimiters and link targets.
+pub struct InlineRun {
+    pub kind: InlineRunKind
+    pub text: str
+    pub span: Span
+    pub full_span: Span
+    pub display_span: Span
+}
+
+pub struct InlineProjection {
+    pub supported: bool
+    pub display: str
+    pub runs: Vec<InlineRun>
+}
+
+/// Map a caret in either direction using the run to disambiguate shared endpoints.
+priv fn inline_map(value: str, from: Span, to: Span, offset: u64) -> Option<u64> {
+    if offset < from.start || offset > from.end || !is_utf8_boundary(value, offset - from.start) {
+        return .None
+    }
+    .Some(to.start + (offset - from.start))
+}
+
+pub fn inline_source_offset(run: InlineRun, display_offset: u64) -> Option<u64> {
+    inline_map(run.text, run.display_span, run.span, display_offset)
+}
+
+pub fn inline_display_offset(run: InlineRun, source_offset: u64) -> Option<u64> {
+    inline_map(run.text, run.span, run.display_span, source_offset)
+}
+
+priv fn inline_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Reject residual markers, escapes, entities and nested syntax the flat scanner cannot represent.
+priv fn inline_literal(value: str, kind: InlineRunKind) -> bool {
+    if value.is_empty() || value.contains("\n") || value.contains("\r") || value.contains("`")
+        || value.contains("{") || value.contains("}") || value.contains("<") || value.contains(">") {
+        return false
+    }
+    if kind == .InlineCode {
+        return !value.starts_with(" ") && !value.ends_with(" ")
+    }
+    !value.contains("*") && !value.contains("_") && !value.contains("~") && !value.contains("==")
+        && !value.contains("[") && !value.contains("]") && !value.contains("$")
+        && !value.contains("\\") && !value.contains("&") && !value.contains("|")
+}
+
+priv fn inline_style(text: str, item: MarkdownInline) -> Option<InlineRunKind> {
+    match item.kind {
+        .Strong => .Some(.Strong),
+        .Emphasis => .Some(.Emphasis),
+        .Highlight => .Some(.Highlight),
+        .Strike => .Some(.Strike),
+        .InlineCode => .Some(.InlineCode),
+        .Link => {
+            let target = slice_text(text, item.aux_span) ?? ""
+            if !target.is_empty() && text.byte(item.aux_span.start - 1u64) == 40u8
+                && !target.contains("(") && !target.contains(")") && !target.contains("\\")
+                && !target.contains("<") && !target.contains(">") && !target.contains("{")
+                && !target.contains("}") && !target.contains(" ") && !target.contains("\t")
+                && !target.contains("\n") && !target.contains("\r") {
+                return .Some(.Link)
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn inline_append(mut projection: InlineProjection, text: str, kind: InlineRunKind, span: Span, full_span: Span) -> bool {
+    let value = slice_text(text, span) ?? ""
+    if !inline_literal(value, kind) { return false }
+    let start = projection.display.len()
+    projection.display.push(value)
+    projection.runs.push(InlineRun {
+        kind, text: value, span, full_span, display_span: Span.new(start, projection.display.len())
+    })
+    true
+}
+
+/// Project a block from parse_visual for this source snapshot. Fall back as a unit.
+pub fn inline_projection(text: str, block: VisualBlock) -> InlineProjection {
+    let body = block.content_span
+    let fallback = InlineProjection { supported: false, display: slice_text(text, body) ?? "", runs: [] }
+    match block.kind {
+        .Paragraph | .Heading { .. } | .ListItem { .. } | .Task { .. } | .Quote { .. } => (),
+        _ => return fallback,
+    }
+    if fallback.display.is_empty() || body.start < block.span.start || body.end > block.span.end
+        || block.span.end > text.len() { return fallback }
+    let start = body.start
+    let end = body.end
+    while start < end && inline_space(text.byte(start)) { start += 1u64 }
+    while start < end && inline_space(text.byte(end - 1u64)) { end -= 1u64 }
+    if block.kind is .Task { .. } && end - start >= 3u64 {
+        let marker = slice_text(text, Span.new(start, start + 3u64)) ?? ""
+        if marker == "[ ]" || marker == "[x]" || marker == "[X]" {
+            start += 3u64
+            while start < end && inline_space(text.byte(start)) { start += 1u64 }
+        }
+    }
+    if start == end { return fallback }
+
+    // Visual blocks already classify protected ranges. Remaining raw markers fail inline_literal.
+    let protection = MarkdownProtection { front_matter: .None, ranges: [] }
+    let items = scan_markdown_inlines(text, start, end, protection)
+    let result = InlineProjection { supported: true, display: "", runs: [] }
+    let cursor = start
+    for i in 0..items.len() {
+        let item = items[i]
+        let gap = Span.new(cursor, item.span.start)
+        if !gap.is_empty() && !inline_append(mut result, text, .Plain, gap, gap) { return fallback }
+        let style = inline_style(text, item)
+        if style is .Some(kind) {
+            if !inline_append(mut result, text, kind, item.content_span, item.span) { return fallback }
+        } else { return fallback }
+        cursor = item.span.end
+    }
+    let tail = Span.new(cursor, end)
+    if !tail.is_empty() && !inline_append(mut result, text, .Plain, tail, tail) { return fallback }
+    result
+}
+
+/// Reparse proposed edits to catch changes to block structure or delimiter binding.
+priv fn inline_checked_plan(text: str, block: VisualBlock, edit: Edit, selection: Span, expected: str, kind: InlineRunKind) -> Option<EditPlan> {
+    let edits: Vec<Edit> = [edit.clone()]
+    let updated = apply_edits(text, edits) ?? ""
+    let doc = parse_visual(updated)
+    for i in 0..doc.blocks.len() {
+        let next = doc.blocks[i]
+        if next.kind != block.kind || next.span.start != block.span.start
+            || updated.len() - next.span.end != text.len() - block.span.end { continue }
+        let view = inline_projection(updated, next)
+        if !view.supported || view.display != expected { return .None }
+        for j in 0..view.runs.len() {
+            let run = view.runs[j]
+            if run.kind == kind && run.span.start <= selection.start && selection.end <= run.span.end {
+                return .Some(EditPlan { edits, selection })
+            }
+        }
+    }
+    .None
+}
+
+pub fn inline_replace_plan(text: str, block: VisualBlock, index: u64, replacement: str) -> Option<EditPlan> {
+    let view = inline_projection(text, block)
+    if index >= view.runs.len() { return .None }
+    let run = view.runs[index]
+    if !inline_literal(replacement, run.kind) || replacement == run.text { return .None }
+    let expected = view.display[0u64..run.display_span.start].clone()
+    expected.push(replacement)
+    expected.push(view.display[run.display_span.end..])
+    let selection = Span.new(run.span.start, run.span.start + replacement.len())
+    inline_checked_plan(text, block, Edit.replace(run.span, replacement), selection, expected, run.kind)
+}
+
+/// Set one whole run's style. Link targets are preserved by replacement only.
+pub fn inline_format_plan(text: str, block: VisualBlock, index: u64, kind: InlineRunKind) -> Option<EditPlan> {
+    let view = inline_projection(text, block)
+    if index >= view.runs.len() { return .None }
+    let run = view.runs[index]
+    if run.kind == kind || run.kind == .Link || !inline_literal(run.text, kind) { return .None }
+    let marker = inline_marker(kind)
+    if kind == .Link { return .None }
+    let start = run.full_span.start + marker.len()
+    let selection = Span.new(start, start + run.text.len())
+    let edit = Edit.replace(run.full_span, "${marker}${run.text}${marker}")
+    inline_checked_plan(text, block, edit, selection, view.display, kind)
+}
+
+priv fn inline_marker(kind: InlineRunKind) -> str {
+    match kind {
+        .Plain => "",
+        .Strong => "**",
+        .Emphasis => "*",
+        .Strike => "~~",
+        .Highlight => "==",
+        .InlineCode => "`",
+        .Link => "",
+    }
+}
+
+/// Apply a single native field change to one contiguous source run. Anchor
+/// the diff at the old selection so repeated characters at style boundaries
+/// retain their original ownership.
+pub fn inline_field_plan(text: str, block: VisualBlock, before: str, selection: Span, after: str) -> Option<EditPlan> {
+    if before == after || after.trim().is_empty() || selection.end > before.len() || selection.start > selection.end { return .None }
+    let view = inline_projection(text, block)
+    if !view.supported || !before.starts_with(view.display) || !before[view.display.len()..].trim().is_empty() { return .None }
+    let start = 0u64
+    while start < selection.start && start < after.len() && before.byte(start) == after.byte(start) { start += 1u64 }
+    while start > 0u64 && !is_utf8_boundary(before, start) { start -= 1u64 }
+    let tail = 0u64
+    while tail < before.len() - selection.end && tail < after.len() - start
+        && before.byte(before.len() - tail - 1u64) == after.byte(after.len() - tail - 1u64) { tail += 1u64 }
+    while tail > 0u64 && !is_utf8_boundary(before, before.len() - tail) { tail -= 1u64 }
+    let end = before.len() - tail
+    let inserted = after[start..after.len() - tail].clone()
+    for i in 0..view.runs.len() {
+        let run = view.runs[i]
+        let last = i + 1u64 == view.runs.len()
+        let limit = if last { before.len() } else { run.display_span.end }
+        if start < run.display_span.start || end > limit { continue }
+        // At a shared endpoint, keep insertions in ordinary text when possible.
+        if start == end && start == limit && !last && view.runs[i + 1u64].kind == .Plain { continue }
+        let source_start = run.span.start + (start - run.display_span.start)
+        let source_end = run.span.start + (end - run.display_span.start)
+        if limit > run.display_span.end {
+            if run.kind != .Plain || slice_text(text, Span.new(run.span.end, run.span.end + (limit - run.display_span.end))) != .Some(before[run.display_span.end..].clone()) { return .None }
+        }
+        let span = Span.new(source_start, source_end)
+        let edit = Edit.replace(span, inserted)
+        let caret = source_start + inserted.len()
+        let edits: Vec<Edit> = [edit]
+        let updated = apply_edits(text, edits) ?? ""
+        let doc = parse_visual(updated)
+        for j in 0..doc.blocks.len() {
+            let next = doc.blocks[j]
+            if next.kind != block.kind || next.span.start != block.span.start || updated.len() - next.span.end != text.len() - block.span.end { continue }
+            let projected = inline_projection(updated, next)
+            if !projected.supported || projected.display != after.trim() { return .None }
+            if projected.runs.len() != view.runs.len() { return .None }
+            for k in 0..view.runs.len() {
+                if view.runs[k].kind != projected.runs[k].kind { return .None }
+            }
+            return .Some(EditPlan { edits, selection: Span.new(caret, caret) })
+        }
+    }
+    .None
+}
+
+/// Formatting only changes visible text in one run. Existing styled runs
+/// can be toggled as a whole; link destinations are never included.
+pub fn inline_selection_plan(text: str, block: VisualBlock, selection: Span, command: EditorCommand) -> Option<EditPlan> {
+    let view = inline_projection(text, block)
+    let kind: InlineRunKind = match command {
+        .ToggleStrong => .Strong,
+        .ToggleEmphasis => .Emphasis,
+        .ToggleStrike => .Strike,
+        .ToggleHighlight => .Highlight,
+        .ToggleInlineCode => .InlineCode,
+        _ => return .None,
+    }
+    for i in 0..view.runs.len() {
+        let run = view.runs[i]
+        if selection.start < run.display_span.start || selection.end > run.display_span.end { continue }
+        if selection.is_empty() || selection == run.display_span {
+            let target = if run.kind == kind { InlineRunKind.Plain } else { kind }
+            return inline_format_plan(text, block, i, target)
+        }
+        if run.kind != .Plain { return .None }
+        let left = inline_source_offset(run, selection.start) ?? text.len()
+        let right = inline_source_offset(run, selection.end) ?? 0u64
+        if left >= right { return .None }
+        let marker = inline_marker(kind)
+        let value = text[left..right].clone()
+        if value.trim() != value { return .None }
+        let edit = Edit.replace(Span.new(left, right), "${marker}${value}${marker}")
+        let selected = Span.new(left + marker.len(), right + marker.len())
+        return inline_checked_plan(text, block, edit, selected, view.display, kind)
+    }
+    .None
+}

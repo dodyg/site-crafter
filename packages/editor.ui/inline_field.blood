@@ -1,0 +1,155 @@
+namespace sitecrafter.editor.ui
+
+/// The active block uses Blood's own field for selection, clipboard and IME.
+/// Only committed changes can modify Markdown. The surrounding view is a
+/// projection and has no independent copy of the document.
+pub struct VisualInlineState {
+    pub active: Option<u64> = .None
+    pub field: ui.TextField = ui.TextField {}
+}
+
+pub enum VisualInlineMsg {
+    Begin { index: u64 }
+    Input { index: u64, change: ui.FieldChange }
+    Format { index: u64, command: sitecrafter.editor.EditorCommand }
+    Finish
+    History { redo: bool }
+}
+
+pub fn visual_inline_begin(mut state: VisualInlineState, index: u64, value: str) {
+    state.active = .Some(index)
+    state.field.set(value)
+}
+
+pub fn visual_inline_selection(state: VisualInlineState) -> sitecrafter.editor.Span {
+    sitecrafter.editor.Span.new(state.field.selection.start(), state.field.selection.end())
+}
+
+priv fn visual_inline_field<Msg>(
+    state: VisualInlineState,
+    index: u64,
+    font: ui.Font,
+    send: |move VisualInlineMsg| -> Option<Msg> from { send },
+    wrap: |VisualMsg| -> Msg from { wrap },
+    mut v: ui.View<Msg>,
+) {
+    let t = ui.Theme.dark()
+    let style = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.accent)
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    v.text_field("inline_field", "Edit block text", state.field,
+        ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, font: .Some(font), style },
+        |move change| send(move VisualInlineMsg.Input { index, change: move change }) ?? wrap(VisualMsg.ActivateBlock { index }))
+    v.row("inline_tools", ui.Box { h: .Hug, w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+        let commands: Vec<sitecrafter.editor.EditorCommand> = [.ToggleStrong, .ToggleEmphasis, .ToggleStrike, .ToggleHighlight, .ToggleInlineCode]
+        let names = ["Bold", "Italic", "Strike", "Mark", "Code"]
+        for i in 0..commands.len() {
+            if send(move VisualInlineMsg.Format { index, command: commands[i] }) is .Some(action) {
+                v.button("format_${i}", names[i], move action)
+            }
+        }
+        v.space()
+        if send(move VisualInlineMsg.Finish) is .Some(done) { v.button("finish", "Done", move done) }
+    }
+}
+
+priv fn visual_run_font(kind: sitecrafter.editor.InlineRunKind, size: f32, heading: bool) -> ui.Font {
+    if kind == .InlineCode { return ui.Font.sized(size, ui.FACE_MONO) }
+    if kind == .Strong { return ui.Font.sized(size, ui.FACE_BOLD) }
+    if heading || kind == .Emphasis { return ui.Font.sized(size, ui.FACE_SEMIBOLD) }
+    ui.Font.sized(size, ui.FACE_REGULAR)
+}
+
+priv fn visual_run_style<Msg>(kind: sitecrafter.editor.InlineRunKind, font: ui.Font, mut v: ui.View<Msg>) -> ui.StyleId {
+    let t = ui.Theme.dark()
+    let color = match kind {
+        .Link => source_color(.Function),
+        .InlineCode => source_color(.String),
+        .Emphasis => source_color(.Info),
+        .Strike => t.muted,
+        _ => t.text,
+    }
+    let background = if kind == .Highlight { ui.Color.srgb(107u8, 77u8, 8u8, 1.0) } else { ui.Color.clear() }
+    v.style(ui.Style { font, color: .Some(color), bg: .Some(background) })
+}
+
+// Keep each run a semantic text node. Wrap groups before long runs and let
+// native text layout wrap a single long run inside the available width.
+priv fn visual_inline_runs<Msg>(view: sitecrafter.editor.InlineProjection, size: f32, heading: bool, mut v: ui.View<Msg>) {
+    let width = v.width()
+    let room = if width > 640.0 { width - 460.0 } else { 180.0 }
+    let first = 0u64
+    while first < view.runs.len() {
+        let end = first
+        let used = 0.0f32
+        while end < view.runs.len() {
+            let run = view.runs[end]
+            let font = visual_run_font(run.kind, size, heading)
+            let advance = v.measure_text(run.text, font)
+            if end > first && used + advance > room { break }
+            used += advance
+            end += 1u64
+        }
+        v.row("line_${first}", ui.Box { h: .Hug, w: .Fill, align: .Center }) { mut v =>
+            for i in first..end {
+                let run = view.runs[i]
+                let font = visual_run_font(run.kind, size, heading)
+                let style = visual_run_style(run.kind, font, mut v)
+                let sizing = if end == first + 1u64 { ui.Sizing.Fill } else { ui.Sizing.Hug }
+                v.text_box("run_${i}", run.text, sizing, .Hug, style)
+            }
+        }
+        first = end
+    }
+}
+
+priv fn visual_inline_block<Msg>(
+    view: sitecrafter.editor.InlineProjection,
+    block: sitecrafter.editor.VisualBlock,
+    index: u64,
+    state: VisualInlineState,
+    wrap: |VisualMsg| -> Msg from { wrap },
+    send: |move VisualInlineMsg| -> Option<Msg> from { send },
+    mut v: ui.View<Msg>,
+) {
+    let size = match block.kind {
+        .Heading { level } => visual_heading_size(level),
+        _ => 14.0f32,
+    }
+    let heading = block.kind is .Heading { .. }
+    let active = state.active == .Some(index)
+    let key = if block.kind is .Task { .. } { "block_task_${index}" } else { "body_${index}" }
+    v.row(key, ui.Box { h: .Hug, w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+        match block.kind {
+            .Task { state: check, .. } => {
+                let mark = if check == .Checked { "[x]" } else { "[ ]" }
+                v.button_box("block_task_toggle_${index}", mark, .Fixed { pt: 36.0 }, .Fixed { pt: 26.0 },
+                    ui.StyleId.none(), wrap(VisualMsg.ToggleTask { index }))
+            },
+            .ListItem { kind } => {
+                let prefix = match kind {
+                    .Bullet => "•",
+                    .Ordered { start } => "${start}.",
+                }
+                v.text("marker", prefix, ui.StyleId.none())
+            },
+            .Quote { .. } => v.text("quote", "❝", ui.StyleId.none()),
+            _ => (),
+        }
+        v.col("runs", ui.Box { h: .Hug, w: .Fill }) { mut v =>
+            visual_inline_runs(view, size, heading, mut v)
+        }
+        if !active {
+            if send(move VisualInlineMsg.Begin { index }) is .Some(begin) {
+                v.button("edit", "Edit", move begin)
+            }
+        }
+    }
+    if active {
+        visual_inline_field(state, index, visual_run_font(.Plain, size, heading), send, wrap, mut v)
+    }
+}

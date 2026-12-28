@@ -1,0 +1,84 @@
+namespace sitecrafter.editor
+
+test "inline projection maps visible UTF-8 bytes and hidden markers" {
+    let text = "# Hi **é** *a* ~~b~~ ==c== `x*y` [go](/a_b)\r\n"
+    let doc = parse_visual(text)
+    let view = inline_projection(text, doc.blocks[0])
+    assert view.supported
+    assert view.display == "Hi é a b c x*y go"
+    assert view.runs.len() == 12u64
+    for i in 0..view.runs.len() {
+        let run = view.runs[i]
+        assert slice_text(text, run.span) == .Some(run.text.clone())
+        assert slice_text(view.display, run.display_span) == .Some(run.text.clone())
+        assert inline_source_offset(run, run.display_span.end) == .Some(run.span.end)
+        assert inline_display_offset(run, run.span.start) == .Some(run.display_span.start)
+    }
+    let bold = view.runs[1]
+    assert bold.kind == .Strong
+    assert inline_source_offset(bold, 4u64) is .None
+    assert inline_display_offset(bold, bold.full_span.start) is .None
+}
+
+test "inline projection plans preserve surrounding bytes" {
+    let text = "# Hi __bold__ [go](/a_b)\r\n"
+    let doc = parse_visual(text)
+    let block = doc.blocks[0]
+    let empty = EditPlan { edits: [], selection: Span.new(0u64, 0u64) }
+    let plan = inline_replace_plan(text, block, 3u64, "é") ?? empty
+    let updated = apply_edits(text, plan.edits) ?? ""
+    assert updated == "# Hi __bold__ [é](/a_b)\r\n"
+    assert slice_text(updated, plan.selection) == .Some("é")
+    let style = inline_format_plan(text, block, 1u64, .Highlight) ?? empty
+    assert apply_edits(text, style.edits) == .Some("# Hi ==bold== [go](/a_b)\r\n")
+    let plain = inline_format_plan(text, block, 1u64, .Plain) ?? empty
+    assert apply_edits(text, plain.edits) == .Some("# Hi bold [go](/a_b)\r\n")
+    assert inline_replace_plan(text, block, 1u64, "a**b") is .None
+    assert inline_replace_plan(text, block, 12u64, "x") is .None
+    assert inline_format_plan(text, block, 3u64, .Plain) is .None
+}
+
+test "inline projection rejects complex and protected syntax as a unit" {
+    let cases: Vec<str> = ["**a *b* c**", "hi {{ name }}", "<b>x</b>", "a ![x](y)", "[x][id]", "$$x$$", "a\nb", "**unclosed", "```\nx\n```"]
+    for i in 0..cases.len() {
+        let text = cases[i]
+        let doc = parse_visual(text)
+        let block = doc.blocks[0]
+        let view = inline_projection(text, block)
+        assert !view.supported
+        assert view.runs.len() == 0u64
+        assert inline_replace_plan(text, block, 0u64, "bad") is .None
+    }
+}
+
+test "inline field edits preserve delimiters, UTF-8, hard boundaries and task markers" {
+    let text = "- [ ] Hi **é** [go](/p)\r\n"
+    let doc = parse_visual(text)
+    let block = doc.blocks[0]
+    let view = inline_projection(text, block)
+    assert view.display == "Hi é go"
+    let .Some(next) = inline_field_plan(text, block, view.display, Span.new(3u64, 5u64), "Hi 雪 go") else { assert false; return }
+    assert apply_edits(text, next.edits) == .Some("- [ ] Hi **雪** [go](/p)\r\n")
+    let .Some(label) = inline_field_plan(text, block, view.display, Span.new(6u64, 8u64), "Hi é here") else { assert false; return }
+    assert apply_edits(text, label.edits) == .Some("- [ ] Hi **é** [here](/p)\r\n")
+    assert inline_field_plan(text, block, view.display, Span.new(0u64, 5u64), "x go") is .None
+    assert inline_field_plan(text, block, view.display, Span.new(0u64, 0u64), "{{ x }}Hi é go") is .None
+}
+
+test "inline edits allow typing a word after a space and styling only the word" {
+    let original = "# Title\r\n\r\n{{ keep }}\r\n"
+    let doc = parse_visual(original)
+    let .Some(space) = inline_field_plan(original, doc.blocks[0], "Title", Span.new(5u64, 5u64), "Title ") else { assert false; return }
+    let spaced = apply_edits(original, space.edits) ?? ""
+    let updated = parse_visual(spaced)
+    let .Some(word) = inline_field_plan(spaced, updated.blocks[0], "Title ", Span.new(6u64, 6u64), "Title extra") else { assert false; return }
+    let final_text = apply_edits(spaced, word.edits) ?? ""
+    let final_doc = parse_visual(final_text)
+    let selected = Span.new(6u64, 11u64)
+    let .Some(bold) = inline_selection_plan(final_text, final_doc.blocks[0], selected, .ToggleStrong) else { assert false; return }
+    let styled = apply_edits(final_text, bold.edits) ?? ""
+    assert styled == "# Title **extra**\r\n\r\n{{ keep }}\r\n"
+    let styled_doc = parse_visual(styled)
+    let .Some(plain) = inline_selection_plan(styled, styled_doc.blocks[0], selected, .ToggleStrong) else { assert false; return }
+    assert apply_edits(styled, plain.edits) == .Some(final_text)
+}

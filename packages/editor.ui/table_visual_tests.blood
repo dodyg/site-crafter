@@ -1,0 +1,35 @@
+namespace sitecrafter.editor.ui
+
+test "table column controls and source fallback route exact positions" {
+    let w = ui.Scene.open<VisctlTestMsg>(64u64, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = "| A | B |\n| --- | --- |\n| [link](url) | a\\|b |\n"
+    let doc = sitecrafter.editor.parse_visual(text)
+    let app = VisctlTestState { text: text.clone(), blocks: doc.blocks.clone() }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, visctl_test_draw)
+    let block = ui.key("visual_root").child("visual_scroll").child("visual_block_0")
+    let columns = block.child("table_columns_0")
+    let row = block.child("table_row_0_2")
+    assert ui.Scene.rect_of(w, columns.child("column_0").child("remove")) is .None
+    assert ui.Scene.rect_of(w, row.child("table_cell_0_2_0")) is .None
+    let targets = [columns.child("column_1").child("insert"), columns.child("column_1").child("remove"),
+        block.child("table_controls_0").child("table_append_0"), row.child("table_source_0_2_0"), row.child("table_cell_0_2_1")]
+    for i in 0..targets.len() {
+        let bounds = ui.Scene.rect_of(w, targets[i])
+        assert bounds is .Some
+        if bounds is .Some(rect) {
+            w.input_with(mut app, .Down { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visctl_test_draw, visctl_test_on)
+            w.input_with(mut app, .Up { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visctl_test_draw, visctl_test_on)
+        }
+    }
+    w.input_with(mut app, .Key { key: .Char { ch: 'x' } }, visctl_test_draw, visctl_test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, visctl_test_draw)
+    assert app.actions.len() == 1u64
+    assert app.actions[0u64] == .ActivateTableCell { index: 0u64, row: 2u64, column: 0u64 }
+    assert app.edits.len() == 4u64
+    assert app.edits[0u64] == .ChangeTableColumn { index: 0u64, column: 1u64, remove: false }
+    assert app.edits[1u64] == .ChangeTableColumn { index: 0u64, column: 1u64, remove: true }
+    assert app.edits[2u64] == .ChangeTableColumn { index: 0u64, column: 2u64, remove: false }
+    assert app.edits[3u64] == .CommitTableCell { index: 0u64, row: 2u64, column: 1u64, value: "a|bx" }
+}
