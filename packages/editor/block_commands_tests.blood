@@ -1,0 +1,71 @@
+namespace sitecrafter.editor
+
+priv fn bc_plan(move option: Option<EditPlan>) -> EditPlan {
+    match move option {
+        .Some(plan) => plan,
+        .None => {
+            assert false
+            EditPlan { edits: [], selection: Span.new(0u64, 0u64) }
+        },
+    }
+}
+
+test "insert_block separates blocks and normalizes line endings" {
+    let source = "before\nafter"
+    let plan = bc_plan(insert_block(source, 7u64, "X\nY"))
+    let updated = apply_edits(source, plan.edits) ?? ""
+    assert updated == "before\n\nX\nY\n\nafter"
+    assert slice_text(updated, plan.selection) == .Some("X\nY")
+
+    let crlf = "a\r\nb"
+    let crlf_plan = bc_plan(insert_block(crlf, 3u64, "X\nY"))
+    assert apply_edits(crlf, crlf_plan.edits) == .Some("a\r\n\r\nX\r\nY\r\n\r\nb")
+
+    let empty = bc_plan(insert_block("", 0u64, "Hello"))
+    assert apply_edits("", empty.edits) == .Some("Hello\n")
+    assert insert_block("abc", 9u64, "x") is .None
+}
+
+test "insert_block appends after an unterminated last line" {
+    let source = "first"
+    let plan = bc_plan(insert_block(source, source.len(), "block"))
+    assert apply_edits(source, plan.edits) == .Some("first\n\nblock\n")
+}
+
+test "toggle_fence wraps selected lines and removes an existing fence" {
+    let source = "alpha\nbeta\nomega"
+    let plan = bc_plan(toggle_fence(source, Span.new(6u64, 10u64), "js"))
+    let wrapped = apply_edits(source, plan.edits) ?? ""
+    assert wrapped == "alpha\n```js\nbeta\n```\nomega"
+    assert slice_text(wrapped, plan.selection) == .Some("beta")
+
+    let unwrapped = bc_plan(toggle_fence(wrapped, plan.selection, ""))
+    let restored = apply_edits(wrapped, unwrapped.edits) ?? ""
+    assert restored == source
+    assert slice_text(restored, unwrapped.selection) == .Some("beta")
+}
+
+test "toggle_fence uses CRLF and handles empty selections" {
+    let source = "line\r\nnext"
+    let plan = bc_plan(toggle_fence(source, Span.new(0u64, 4u64), ""))
+    let wrapped = apply_edits(source, plan.edits) ?? ""
+    assert wrapped == "```\r\nline\r\n```\r\nnext"
+
+    let empty = bc_plan(toggle_fence("", Span.new(0u64, 0u64), "md"))
+    let fenced = apply_edits("", empty.edits) ?? ""
+    assert fenced == "```md\n\n```"
+    assert slice_text(fenced, empty.selection) == .Some("")
+}
+
+test "insert_container and insert_alert build Bouze blocks" {
+    let note = bc_plan(insert_container("", 0u64, .Tip, "Hint", "Body"))
+    assert apply_edits("", note.edits) == .Some(":::tip[Hint]\nBody\n:::\n")
+
+    let plain = bc_plan(insert_container("", 0u64, .Caution, "", "Be careful"))
+    assert apply_edits("", plain.edits) == .Some(":::caution\nBe careful\n:::\n")
+
+    let alert = bc_plan(insert_alert("", 0u64, .Warning, "Watch out\nSecond line"))
+    assert apply_edits("", alert.edits) == .Some("> [!WARNING]\n> Watch out\n> Second line\n")
+
+    assert insert_container("", 0u64, .Unknown, "", "x") is .None
+}
