@@ -262,7 +262,8 @@ Known platform constraints: Blood `windows-arm64` is experimental/cross-compile 
 - **Host services:** Added `sitecrafter.app` tab sessions, revision-checked edits, atomic save, external-change reload/conflict handling, host messages, single-flight preview tracking, Bouze preview/production argument builders, and best-effort build diagnostic parsing/mapping with raw-log fallback.
 - **UI baseline:** Added `sitecrafter.editor.ui` with a headless-tested `v.editor` Source view, language-aware toolbar buttons, and outline pane.
 - **Host execution and recovery:** Added the Bouze preview/production process runner with captured output and diagnostics parsing, a lossless recovery codec with atomic recovery-file persistence, and session-backed dispatch for language-aware toolbar edits, comment toggles, links, fences, tables, containers, and alerts.
-- **Still open for M2:** preview HTTP serving and browser refresh, plus Windows ARM64 UI smoke validation.
+- **Preview HTTP serving core:** Added clean-URL/index/trailing-slash/custom-404/subpath request resolution, MIME mapping, HTML-only polling reload injection with a generation endpoint, file-backed response handling, and HTTP/1.1 HEAD-safe wire serialization. Preview reload generations follow the last successful published build, so failures keep serving the previous preview.
+- **Still open for M2:** loopback socket adapter and watcher/host wiring for preview serving, plus Windows ARM64 UI smoke validation.
 
 ## 9. Milestones
 

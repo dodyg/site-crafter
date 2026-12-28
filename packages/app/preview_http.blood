@@ -1,0 +1,353 @@
+namespace sitecrafter.app
+
+/// Result of resolving a preview HTTP request against a staged output file set.
+@derive(Eq, Show)
+pub enum PreviewAction {
+    Serve { relative_path: str, status: u16 }
+    Redirect { location: str }
+    MethodNotAllowed
+    NotFound
+}
+
+/// Resolve a clean-URL preview request under an optional base-path mount.
+/// files contains staged output paths relative to the output root, using '/'.
+pub fn resolve_preview_request(base_path: str, target: str, files: Vec<str>) -> PreviewAction {
+    for i in 0..target.len() {
+        let b = target.byte(i)
+        if b < 32u8 || b == 127u8 { return .NotFound }
+    }
+    let (request_path, query_suffix) = preview_split_target(target)
+    if !request_path.starts_with("/") { return .NotFound }
+    let base = preview_normalize_base(base_path)
+    let relative_request = if base.is_empty() {
+        request_path.clone()
+    } else if request_path == base {
+        return .Redirect { location: "${base}/${query_suffix}" }
+    } else if request_path.len() > base.len() && request_path.starts_with("${base}/") {
+        request_path[base.len()..request_path.len()].clone()
+    } else {
+        return .NotFound
+    }
+
+    let clean_opt = preview_clean_path(relative_request)
+    if clean_opt is .None { return .NotFound }
+    let (clean, trailing_slash) = clean_opt ?? ("", false)
+    let mount_prefix = if base.is_empty() { "" } else { base }
+
+    if clean.is_empty() {
+        if preview_has_file(files, "index.html") {
+            return .Serve { relative_path: "index.html", status: 200u16 }
+        }
+        return preview_not_found(files)
+    }
+
+    if !trailing_slash && preview_has_file(files, clean) {
+        return .Serve { relative_path: clean.clone(), status: 200u16 }
+    }
+
+    let index_path = preview_join_index(clean)
+    if preview_has_file(files, index_path) {
+        if trailing_slash {
+            return .Serve { relative_path: index_path, status: 200u16 }
+        }
+        let location = if mount_prefix.is_empty() {
+            "/${clean}/${query_suffix}"
+        } else {
+            "${mount_prefix}/${clean}/${query_suffix}"
+        }
+        return .Redirect { location }
+    }
+
+    if !trailing_slash {
+        let html_path = preview_html_fallback(clean)
+        if preview_has_file(files, html_path) {
+            return .Serve { relative_path: html_path, status: 200u16 }
+        }
+    }
+    preview_not_found(files)
+}
+
+/// MIME type for a staged file path.
+pub fn preview_content_type(path: str) -> str {
+    let dot = preview_last_dot(path)
+    if dot < 0i64 { return "application/octet-stream" }
+    let ext = preview_lower(path[dot.to_u64() + 1u64..path.len()].clone())
+    if ext == "html" || ext == "htm" { return "text/html; charset=utf-8" }
+    if ext == "css" { return "text/css; charset=utf-8" }
+    if ext == "js" || ext == "mjs" { return "text/javascript; charset=utf-8" }
+    if ext == "json" { return "application/json; charset=utf-8" }
+    if ext == "svg" { return "image/svg+xml" }
+    if ext == "xml" || ext == "rss" || ext == "atom" { return "application/xml; charset=utf-8" }
+    if ext == "txt" || ext == "md" { return "text/plain; charset=utf-8" }
+    if ext == "png" { return "image/png" }
+    if ext == "jpg" || ext == "jpeg" { return "image/jpeg" }
+    if ext == "gif" { return "image/gif" }
+    if ext == "webp" { return "image/webp" }
+    if ext == "ico" { return "image/x-icon" }
+    if ext == "woff" { return "font/woff" }
+    if ext == "woff2" { return "font/woff2" }
+    if ext == "wasm" { return "application/wasm" }
+    if ext == "pdf" { return "application/pdf" }
+    "application/octet-stream"
+}
+
+pub fn preview_is_html(path: str) -> bool {
+    let dot = preview_last_dot(path)
+    if dot < 0i64 { return false }
+    let ext = preview_lower(path[dot.to_u64() + 1u64..path.len()].clone())
+    ext == "html" || ext == "htm"
+}
+
+/// Inject a polling live-reload client into an HTML response body without touching generated files.
+pub fn inject_live_reload(html: str, endpoint: str) -> str {
+    let script = "<script>(function(){var seen=null;function poll(){fetch(\"${endpoint}\",{cache:\"no-store\"}).then(function(r){return r.text();}).then(function(t){if(seen===null){seen=t;}else if(seen!==t){location.reload();}}).catch(function(){});}poll();setInterval(poll,1000);})();</script>"
+    let body = preview_find_last_ci(html, "</body>")
+    if body < 0i64 { return "${html}${script}" }
+    let at = body.to_u64()
+    "${html[0u64..at].clone()}${script}${html[at..html.len()].clone()}"
+}
+
+pub fn preview_live_reload_endpoint(base_path: str) -> str {
+    let base = preview_normalize_base(base_path)
+    if base.is_empty() { return "/__sitecrafter/reload" }
+    "${base}/__sitecrafter/reload"
+}
+
+@derive(Eq, Show)
+pub struct PreviewHttpResponse {
+    pub status: u16
+    pub content_type: str
+    pub location: str
+    pub body: Vec<u8>
+}
+
+/// Serve one preview request against a staged output tree and current reload generation.
+/// The file tree is expected to come from a successful published staging generation.
+pub fn handle_preview_request(
+    staging_root: str,
+    files: Vec<str>,
+    base_path: str,
+    method: str,
+    target: str,
+    reload_generation: u64,
+) -> PreviewHttpResponse needs { std.sys.Fs } {
+    if method != "GET" && method != "HEAD" {
+        return PreviewHttpResponse { status: 405u16, content_type: "text/plain; charset=utf-8", location: "", body: Vec.new() }
+    }
+    let (path_only, _) = preview_split_target(target)
+    if path_only == preview_live_reload_endpoint(base_path) {
+        return PreviewHttpResponse {
+            status: 200u16,
+            content_type: "text/plain; charset=utf-8",
+            location: "",
+            body: std.bytes.of_str("${reload_generation}"),
+        }
+    }
+    let action = resolve_preview_request(base_path, target, files)
+    match action {
+        .Serve { relative_path, status } => {
+            let path = preview_join_root(staging_root, relative_path)
+            let read_opt: Option<std.bytes.Bytes> = try {
+                Option.Some(std.sys.Fs.read_regular_bounded(path, 268435456u64)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            match read_opt {
+                .Some(bytes) => {
+                    let body = if preview_is_html(relative_path) {
+                        let html = bytes.into_str_lossy()
+                        let injected = inject_live_reload(html, preview_live_reload_endpoint(base_path))
+                        std.bytes.of_str(injected)
+                    } else {
+                        bytes.into_vec()
+                    }
+                    PreviewHttpResponse {
+                        status,
+                        content_type: preview_content_type(relative_path),
+                        location: "",
+                        body,
+                    }
+                },
+                .None => PreviewHttpResponse {
+                    status: 500u16,
+                    content_type: "text/plain; charset=utf-8",
+                    location: "",
+                    body: std.bytes.of_str("Preview file could not be read."),
+                },
+            }
+        },
+        .Redirect { location } => PreviewHttpResponse { status: 301u16, content_type: "text/plain; charset=utf-8", location, body: Vec.new() },
+        .MethodNotAllowed => PreviewHttpResponse { status: 405u16, content_type: "text/plain; charset=utf-8", location: "", body: Vec.new() },
+        .NotFound => {
+            let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>404 Not Found</title></head><body><h1>404 Not Found</h1></body></html>"
+            let injected = inject_live_reload(html, preview_live_reload_endpoint(base_path))
+            PreviewHttpResponse {
+                status: 404u16,
+                content_type: "text/html; charset=utf-8",
+                location: "",
+                body: std.bytes.of_str(injected),
+            }
+        },
+    }
+}
+
+/// Serialize a preview response as an HTTP/1.1 wire response. HEAD omits only the body.
+pub fn preview_response_bytes(response: PreviewHttpResponse, head: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(response.body.len() + 256u64)
+    out.push_str("HTTP/1.1 ${response.status} ${preview_status_reason(response.status)}\r\n")
+    out.push_str("Content-Type: ${response.content_type}\r\n")
+    out.push_str("Content-Length: ${response.body.len()}\r\n")
+    if !response.location.is_empty() {
+        out.push_str("Location: ${response.location}\r\n")
+    }
+    if response.status == 405u16 {
+        out.push_str("Allow: GET, HEAD\r\n")
+    }
+    out.push_str("Cache-Control: no-store\r\nConnection: close\r\n\r\n")
+    if !head { out.push_bytes(response.body.view_of()) }
+    out.into_vec()
+}
+
+priv fn preview_status_reason(status: u16) -> str {
+    if status == 200u16 { return "OK" }
+    if status == 301u16 { return "Moved Permanently" }
+    if status == 404u16 { return "Not Found" }
+    if status == 405u16 { return "Method Not Allowed" }
+    if status == 500u16 { return "Internal Server Error" }
+    "OK"
+}
+
+priv fn preview_join_root(root: str, relative: str) -> str {
+    if root.is_empty() { return relative.clone() }
+    if root.ends_with("/") || root.ends_with("\\") { return "${root}${relative}" }
+    "${root}/${relative}"
+}
+
+priv fn preview_split_target(target: str) -> (str, str) {
+    let i = 0u64
+    while i < target.len() {
+        let b = target.byte(i)
+        if b == 63u8 || b == 35u8 {
+            return (target[0u64..i].clone(), target[i..target.len()].clone())
+        }
+        i += 1u64
+    }
+    (target.clone(), "")
+}
+
+priv fn preview_normalize_base(path: str) -> str {
+    let start = 0u64
+    let end = path.len()
+    while start < end && path.byte(start) == 47u8 { start += 1u64 }
+    while end > start && path.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    if start >= end { return "" }
+    let out = std.bytes.Bytes.with_capacity(end - start + 1u64)
+    out.push_byte(47u8)
+    for i in start..end {
+        let b = path.byte(i)
+        if b == 92u8 { return "" }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn preview_clean_path(path: str) -> Option<(str, bool)> {
+    let trailing = path.ends_with("/")
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    let i = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 92u8 || b == 0u8 { return .None }
+        i += 1u64
+    }
+    let seg_start = 0u64
+    let seg_index = 0u64
+    let seg_count = 0u64
+    while seg_index <= path.len() {
+        let end = seg_index == path.len() || path.byte(seg_index) == 47u8
+        if end {
+            let seg_len = seg_index - seg_start
+            if seg_len > 0u64 {
+                let segment = path[seg_start..seg_index]
+                if preview_segment_is_dotdot(segment) { return .None }
+                if !preview_segment_is_dot(segment) {
+                    if seg_count > 0u64 { out.push_byte(47u8) }
+                    out.push_str(segment)
+                    seg_count += 1u64
+                }
+            }
+            seg_start = seg_index + 1u64
+        }
+        seg_index += 1u64
+    }
+    let clean = out.to_str() ?? ""
+    if clean.is_empty() && !trailing { return .None }
+    .Some((clean, trailing))
+}
+
+priv fn preview_segment_is_dotdot(segment: str) -> bool {
+    segment.len() == 2u64 && segment.byte(0u64) == 46u8 && segment.byte(1u64) == 46u8
+}
+
+priv fn preview_segment_is_dot(segment: str) -> bool {
+    segment.len() == 1u64 && segment.byte(0u64) == 46u8
+}
+
+priv fn preview_has_file(files: Vec<str>, name: str) -> bool {
+    for i in 0..files.len() {
+        if files[i] == name { return true }
+    }
+    false
+}
+
+priv fn preview_join_index(clean: str) -> str {
+    "${clean}/index.html"
+}
+
+priv fn preview_html_fallback(clean: str) -> str {
+    "${clean}.html"
+}
+
+priv fn preview_not_found(files: Vec<str>) -> PreviewAction {
+    if preview_has_file(files, "404.html") {
+        return .Serve { relative_path: "404.html", status: 404u16 }
+    }
+    .NotFound
+}
+
+priv fn preview_last_dot(path: str) -> i64 {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = path.byte(i)
+        if b == 46u8 { return i.to_i64() }
+        if b == 47u8 { return -1i64 }
+    }
+    -1i64
+}
+
+priv fn preview_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn preview_find_last_ci(text: str, needle_lower: str) -> i64 {
+    if needle_lower.len() > text.len() { return -1i64 }
+    let i = text.len() - needle_lower.len() + 1u64
+    while i > 0u64 {
+        i -= 1u64
+        let ok = for j in 0..needle_lower.len() {
+            if preview_lower_byte(text.byte(i + j)) != needle_lower.byte(j) { break false }
+        } else { true }
+        if ok { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn preview_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
