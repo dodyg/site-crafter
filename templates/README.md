@@ -1,6 +1,6 @@
 # Site Crafter starter templates
 
-Three standalone Bouze starter projects that build with the stock `bouze` CLI and stay editable in any text editor. They do not contain Site Crafter files, app-only metadata, or proprietary formats.
+Three standalone Bouze starter projects that build with the stock `bouze` CLI and stay editable in any text editor. Each template also ships an optional, app-side manifest under `.bouze/site-crafter/template-manifest.json`; it is ordinary project metadata, not a build input or a proprietary site format.
 
 | Template | Folder | Use it for |
 | --- | --- | --- |
@@ -24,20 +24,35 @@ Preview one locally instead:
 bouze serve -s templates/docs --port 8080
 ```
 
-Each template is a complete Bouze project: copy its folder elsewhere and run `bouze -s .` to build into `_site/` (each template's `.gitignore` excludes `_site/`). Build output is generated and must not be committed.
+Each template is a complete Bouze project: copy its folder elsewhere and run `bouze -s .` to build into `_site/` (each template's `.gitignore` excludes `_site/` and `.bouze/`). Build output is generated and must not be committed.
 
 ## What each template contains
 
 - **`bouze.yml`** — site settings and, where needed, an explicit stock Bouze workflow. `site.url` is a placeholder (`https://example.com`); change it before deploying.
-- **`_data/site.yml`** — site title, description, tagline, language, author, and contact details used by layouts and metadata.
+- **`_data/site.yml`** — site title, description, tagline, language, author, logo, favicon, and contact details used by layouts and metadata.
 - **`_data/nav.yml`** — header navigation entries (`label` and `url`).
 - **`_data/sidebar.yml`** (docs) — documentation sidebar sections, groups, and links.
 - **`_content/`** — Markdown pages with YAML front matter, folder data, and static assets. Every template includes `404.md` with `permalink: /404.html` and a custom `assets/styles.css`.
-- **`_includes/`** — Liquid layouts (`base.html`, plus `page.html`, `post.html` or `doc.html`) and shared partials (`nav.html`, `footer.html`, `sidebar.html`).
+- **`_includes/`** — Liquid layouts (`base.html`, `home.html`, plus `page.html`, `post.html` or `doc.html`) and shared partials (`nav.html`, `footer.html`, `sidebar.html`).
+- **`.bouze/site-crafter/template-manifest.json`** — optional versioned Site Crafter manifest describing editable settings, navigation source, and structured section schemas for the template.
+
+## Optional Site Crafter manifest
+
+The manifest is format version `1`. It describes:
+
+- **Template identity** — `sitecrafter.landing`, `sitecrafter.blog`, or `sitecrafter.docs`, with the matching template kind.
+- **Editable settings** — site identity keys in `_data/site.yml` and CSS custom properties in `_content/assets/styles.css`, such as `--accent`, `--bg`, `--ink`, and the font stacks.
+- **Navigation source** — `_data/nav.yml` with `label` and `url` keys.
+- **Structured sections** — reusable schemas (`hero`, `features`, `gallery`, `testimonial`, `cta`, `contact`, `rich_text`) and a binding for the template's home page (`_content/index.html` for landing, `_content/index.md` for blog and docs) rendered by `_includes/home.html`.
+
+Structured section values live only in ordinary YAML front matter under `sections:` on the bound page; `_includes/home.html` renders them with Liquid and each template's CSS. Settings edit ordinary top-level scalars in `_data/site.yml` or CSS custom properties in `_content/assets/styles.css`. No proprietary files or keys are placed inside `_content/`, `_data/`, or `_includes/`, and `bouze.yml` contains only stock Bouze keys.
+
+The manifest is optional. Bouze ignores `.bouze/`, removing `.bouze/site-crafter/` leaves the project fully editable as ordinary source, and every template builds with or without the manifest.
 
 ## Editing without Site Crafter
 
-- Change the site name and description in `_data/site.yml`.
+- Change the site name, description, logo, favicon, and contact details in `_data/site.yml`.
+- Edit home page sections in the `sections` YAML front matter of `_content/index.html` (landing) or `_content/index.md` (blog and docs). The allowed section types and fields are described in the manifest; the rendering markup is plain Liquid in `_includes/home.html`.
 - Add a Markdown page under `_content/` with `title`, `description`, and the appropriate `layout` in its front matter.
 - Update header links in `_data/nav.yml`; update documentation sidebar links in `_data/sidebar.yml`.
 - Adjust colors, spacing, and typography in `_content/assets/styles.css`. All templates use system fonts and support light and dark color schemes.

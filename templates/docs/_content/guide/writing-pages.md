@@ -17,6 +17,10 @@ layout: doc.html
 ---
 ```
 
+## Home page sections
+
+The documentation home page uses `layout: home.html` and ordinary YAML front matter under `sections:` (for example a `hero` and a `features` block). Edit those values in source to change the landing content; the section markup lives in `_includes/home.html`.
+
 ## Headings and table of contents
 
 The layout automatically builds the “On this page” list from your `##` and `###` headings. Keep one `#` heading for the page title — the layout prints it from front matter — and use `##` for sections.

@@ -21,9 +21,10 @@ Update `site.url` to the address where the site will be published. It is used fo
 
 | File | Purpose |
 | --- | --- |
-| `_data/site.yml` | Site title, description, tagline, language, and author. |
+| `_data/site.yml` | Site title, description, tagline, language, author, logo, and favicon. |
 | `_data/nav.yml` | Links in the top navigation bar. |
 | `_data/sidebar.yml` | Sections and links in the documentation sidebar. |
+| `_includes/home.html` | Layout that renders the `sections` front matter on the documentation home page. |
 
 ## Build steps
 

@@ -1,14 +1,13 @@
 ---
 title: Home
 description: A personal blog about design, writing, and building thoughtful things on the web.
-layout: base.html
+layout: home.html
+sections:
+  - type: hero
+    eyebrow: Journal
+    title: Field Notes
+    lede: A personal blog about design, writing, and building thoughtful things on the web.
 ---
-<section class="intro container">
-  <p class="eyebrow">Journal</p>
-  <h1>{{ site.title }}</h1>
-  <p class="lede">{{ site.description }}</p>
-</section>
-
 <section class="container post-list-section" aria-labelledby="latest-title">
   <div class="section-head">
     <h2 id="latest-title">Latest writing</h2>
