@@ -54,6 +54,22 @@ priv fn ct_test_same_paths(a: ContentTree, b: ContentTree) -> bool {
     true
 }
 
+priv fn ct_test_same_entries(a: ContentTree, b: ContentTree) -> bool {
+    if a.entries.len() != b.entries.len() { return false }
+    let i = 0u64
+    while i < a.entries.len() {
+        if a.entries[i].path != b.entries[i].path { return false }
+        if a.entries[i].title != b.entries[i].title { return false }
+        if a.entries[i].kind != b.entries[i].kind { return false }
+        if a.entries[i].parent != b.entries[i].parent { return false }
+        if a.entries[i].url != b.entries[i].url { return false }
+        if a.entries[i].status != b.entries[i].status { return false }
+        if a.entries[i].metadata != b.entries[i].metadata { return false }
+        i += 1u64
+    }
+    true
+}
+
 test "content classification covers pages sections assets data includes config and custom roots" {
     assert content_classify_path("_content/index.md") == .Page
     assert content_classify_path("_content/blog/post.html") == .Page
@@ -390,4 +406,404 @@ test "content tree supports custom roots and keeps inputs unchanged" {
     assert meta.title == .Some("CRLF")
     assert crlf == before
     assert crlf.contains("custom: keep\r\n")
+}
+
+test "content metadata parses collection and tags from front matter forms" {
+    let text = "---\ntitle: Post\ncollection: post\ntags: [notes, writing] # comment\n---\nBody\n"
+    let before = text.clone()
+    let meta = content_parse_metadata(text, "2026-12-28")
+    assert meta.state == .Yaml
+    assert meta.title == .Some("Post")
+    assert meta.collection == .Some("post")
+    assert meta.collections.len() == 1u64
+    assert meta.collections[0u64] == "post"
+    assert meta.tags.len() == 2u64
+    assert meta.tags[0u64] == "notes"
+    assert meta.tags[1u64] == "writing"
+    assert text == before
+    assert content_metadata_in_collection(meta, "post")
+    assert content_metadata_in_collection(meta, "notes")
+    assert content_metadata_in_collection(meta, "writing")
+    assert !content_metadata_in_collection(meta, "missing")
+    assert !content_metadata_in_collection(meta, "")
+    let names = content_metadata_collection_names(meta)
+    assert names.len() == 3u64
+    assert names[0u64] == "post"
+    assert names[1u64] == "notes"
+    assert names[2u64] == "writing"
+
+    let list_collection = content_parse_metadata("---\ncollection: [post, news]\ntags: \"single\"\n---\n", "2026-12-28")
+    assert list_collection.collection == .Some("post")
+    assert list_collection.collections.len() == 2u64
+    assert list_collection.collections[1u64] == "news"
+    assert list_collection.tags.len() == 1u64
+    assert list_collection.tags[0u64] == "single"
+    assert content_metadata_in_collection(list_collection, "news")
+
+    let block = content_parse_metadata("---\ntitle: Block\ntags:\n  - alpha\n  - \"beta gamma\"\n  - alpha\ncollection:\n  - docs\n  - guides\n---\nBody\n", "2026-12-28")
+    assert block.state == .Yaml
+    assert block.title == .Some("Block")
+    assert block.tags.len() == 2u64
+    assert block.tags[0u64] == "alpha"
+    assert block.tags[1u64] == "beta gamma"
+    assert block.collections.len() == 2u64
+    assert block.collection == .Some("docs")
+    assert content_metadata_in_collection(block, "guides")
+    let block_names = content_metadata_collection_names(block)
+    assert block_names.len() == 4u64
+
+    let quoted = content_parse_metadata("---\ntags: [\"a, b\", 'c d']\ncollection: 'odd: name'\n---\n", "2026-12-28")
+    assert quoted.tags.len() == 2u64
+    assert quoted.tags[0u64] == "a, b"
+    assert quoted.tags[1u64] == "c d"
+    assert quoted.collection == .Some("odd: name")
+
+    let cleared = content_parse_metadata("---\ncollection: null\ntags: []\n---\n", "2026-12-28")
+    assert cleared.state == .Yaml
+    assert cleared.collection is .None
+    assert cleared.collections.len() == 0u64
+    assert cleared.tags.len() == 0u64
+
+    let plain = content_parse_metadata("---\ntitle: Plain\n---\nBody\n", "2026-12-28")
+    assert plain.collection is .None
+    assert plain.collections.len() == 0u64
+    assert plain.tags.len() == 0u64
+    assert !content_metadata_in_collection(plain, "post")
+}
+
+test "content metadata ignores malformed and non-yaml collection and tags" {
+    let unclosed_list = content_parse_metadata("---\ntitle: Broken\ntags: [one, two\n---\nBody\n", "2026-12-28")
+    assert unclosed_list.state == .Malformed
+    assert unclosed_list.title is .None
+    assert unclosed_list.tags.len() == 0u64
+    assert unclosed_list.collections.len() == 0u64
+
+    let bad_item = content_parse_metadata("---\ntitle: Bad\ntags:\n  - \"unclosed\n---\n", "2026-12-28")
+    assert bad_item.state == .Malformed
+    assert bad_item.tags.len() == 0u64
+
+    let bad_tail = content_parse_metadata("---\ntags: [one] trailing\n---\n", "2026-12-28")
+    assert bad_tail.state == .Malformed
+    assert bad_tail.tags.len() == 0u64
+
+    let nested_other = content_parse_metadata("---\ntitle: Keep\ncustom:\n  nested: true\ntags: [ok]\n---\nBody\n", "2026-12-28")
+    assert nested_other.state == .Yaml
+    assert nested_other.title == .Some("Keep")
+    assert nested_other.tags.len() == 1u64
+    assert nested_other.tags[0u64] == "ok"
+
+    let toml = content_parse_metadata("+++\ntitle = \"Toml\"\ncollection = \"post\"\ntags = [\"a\"]\n+++\nBody\n", "2026-12-28")
+    assert toml.state == .Toml
+    assert toml.collection is .None
+    assert toml.collections.len() == 0u64
+    assert toml.tags.len() == 0u64
+
+    let map_value = content_parse_metadata("---\ntags:\n  key: value\n---\n", "2026-12-28")
+    assert map_value.state == .Yaml
+    assert map_value.tags.len() == 0u64
+
+    let tab = content_parse_metadata("---\ntags:\n\t- alpha\n---\n", "2026-12-28")
+    assert tab.state == .Malformed
+}
+
+test "content tree applies folder data collection and tags cascade" {
+    let files: Vec<ContentFileInput> = [
+        ContentFileInput.new("_content/site.yml", "collection: root\ntags: [root-tag]\n"),
+        ContentFileInput.new("_content/posts/posts.yml", "layout: post.html\ntitle: Ignored Folder Title\ndraft: true\ndate: 2027-01-01\npermalink: /ignored/\ncollection: post\ntags: [blog, notes]\n"),
+        ContentFileInput.new("_content/posts/plain.md", "---\ntitle: Plain Post\n---\nBody\n"),
+        ContentFileInput.new("_content/posts/override.md", "---\ntitle: Override\ncollection: article\ntags: [custom]\n---\nBody\n"),
+        ContentFileInput.new("_content/posts/partial.md", "---\ntitle: Partial\ncollection: guide\n---\nBody\n"),
+        ContentFileInput.new("_content/posts/cleared.md", "---\ntitle: Cleared\ncollection: []\ntags: []\n---\nBody\n"),
+        ContentFileInput.new("_content/posts/2026/2026.yml", "collection: year-2026\n"),
+        ContentFileInput.new("_content/posts/2026/nested.md", "---\ntitle: Nested\n---\nBody\n"),
+        ContentFileInput.new("_content/posts/2026/deep/deep.yml", "tags: [deep]\n"),
+        ContentFileInput.new("_content/posts/2026/deep/page.md", "---\ntitle: Deep\n---\nBody\n"),
+        ContentFileInput.new("_content/posts/toml.md", "+++\ntitle = \"Toml\"\n+++\nBody\n"),
+        ContentFileInput.new("_content/about.md", "---\ntitle: About\n---\nBody\n"),
+        ContentFileInput.new("_content/nofront.md", "# No front matter\n"),
+    ]
+    let tree = content_tree_build("D:/site", files, "2026-12-28")
+    assert ct_test_sorted(tree)
+
+    let plain_idx = ct_test_index(tree, "_content/posts/plain.md")
+    assert tree.entries[plain_idx].metadata.collection == .Some("post")
+    assert tree.entries[plain_idx].metadata.collections.len() == 1u64
+    assert tree.entries[plain_idx].metadata.tags.len() == 2u64
+    assert tree.entries[plain_idx].metadata.tags[0u64] == "blog"
+    assert tree.entries[plain_idx].metadata.tags[1u64] == "notes"
+    assert tree.entries[plain_idx].metadata_known
+    assert tree.entries[plain_idx].title == "Plain Post"
+    assert !tree.entries[plain_idx].metadata.draft
+    assert !tree.entries[plain_idx].metadata.future
+    assert tree.entries[plain_idx].metadata.date is .None
+    assert tree.entries[plain_idx].url == .Some("/posts/plain/")
+    assert tree.entries[plain_idx].status == .Some(.Published)
+    assert content_entry_in_collection(tree.entries[plain_idx].clone(), "post")
+    assert content_entry_in_collection(tree.entries[plain_idx].clone(), "blog")
+    assert content_entry_in_collection(tree.entries[plain_idx].clone(), "notes")
+    let plain_names = content_entry_collection_names(tree.entries[plain_idx].clone())
+    assert plain_names.len() == 3u64
+    assert plain_names[0u64] == "post"
+    assert plain_names[1u64] == "blog"
+    assert plain_names[2u64] == "notes"
+
+    let override_idx = ct_test_index(tree, "_content/posts/override.md")
+    assert tree.entries[override_idx].metadata.collection == .Some("article")
+    assert tree.entries[override_idx].metadata.collections.len() == 1u64
+    assert tree.entries[override_idx].metadata.collections[0u64] == "article"
+    assert tree.entries[override_idx].metadata.tags.len() == 1u64
+    assert tree.entries[override_idx].metadata.tags[0u64] == "custom"
+    assert !content_entry_in_collection(tree.entries[override_idx].clone(), "post")
+
+    let partial_idx = ct_test_index(tree, "_content/posts/partial.md")
+    assert tree.entries[partial_idx].metadata.collection == .Some("guide")
+    assert tree.entries[partial_idx].metadata.collections.len() == 1u64
+    assert tree.entries[partial_idx].metadata.tags.len() == 2u64
+    assert tree.entries[partial_idx].metadata.tags[0u64] == "blog"
+    assert tree.entries[partial_idx].metadata.tags[1u64] == "notes"
+
+    let cleared_idx = ct_test_index(tree, "_content/posts/cleared.md")
+    assert tree.entries[cleared_idx].metadata.collection is .None
+    assert tree.entries[cleared_idx].metadata.collections.len() == 0u64
+    assert tree.entries[cleared_idx].metadata.tags.len() == 0u64
+    assert !content_entry_in_collection(tree.entries[cleared_idx].clone(), "root")
+    assert !content_entry_in_collection(tree.entries[cleared_idx].clone(), "post")
+
+    let nested_idx = ct_test_index(tree, "_content/posts/2026/nested.md")
+    assert tree.entries[nested_idx].metadata.collection == .Some("year-2026")
+    assert tree.entries[nested_idx].metadata.collections.len() == 1u64
+    assert tree.entries[nested_idx].metadata.tags.len() == 2u64
+    assert tree.entries[nested_idx].metadata.tags[0u64] == "blog"
+    assert tree.entries[nested_idx].metadata.tags[1u64] == "notes"
+    assert tree.entries[nested_idx].url == .Some("/posts/2026/nested/")
+
+    let deep_idx = ct_test_index(tree, "_content/posts/2026/deep/page.md")
+    assert tree.entries[deep_idx].metadata.collection == .Some("year-2026")
+    assert tree.entries[deep_idx].metadata.tags.len() == 1u64
+    assert tree.entries[deep_idx].metadata.tags[0u64] == "deep"
+    assert tree.entries[deep_idx].url == .Some("/posts/2026/deep/page/")
+
+    let toml_idx = ct_test_index(tree, "_content/posts/toml.md")
+    assert tree.entries[toml_idx].metadata.state == .Toml
+    assert !tree.entries[toml_idx].metadata_known
+    assert tree.entries[toml_idx].metadata.collection == .Some("post")
+    assert tree.entries[toml_idx].metadata.tags.len() == 2u64
+    assert tree.entries[toml_idx].title == "toml"
+
+    let about_idx = ct_test_index(tree, "_content/about.md")
+    assert tree.entries[about_idx].metadata.collection == .Some("root")
+    assert tree.entries[about_idx].metadata.tags.len() == 1u64
+    assert tree.entries[about_idx].metadata.tags[0u64] == "root-tag"
+    assert tree.entries[about_idx].url == .Some("/about/")
+
+    let nofront_idx = ct_test_index(tree, "_content/nofront.md")
+    assert tree.entries[nofront_idx].metadata.state == .None
+    assert !tree.entries[nofront_idx].metadata_known
+    assert tree.entries[nofront_idx].metadata.collection == .Some("root")
+    assert tree.entries[nofront_idx].metadata.tags[0u64] == "root-tag"
+    assert tree.entries[nofront_idx].title == "nofront"
+    assert tree.entries[nofront_idx].status == .Some(.Published)
+    assert tree.entries[nofront_idx].url == .Some("/nofront/")
+
+    let folder_idx = ct_test_index(tree, "_content/posts/posts.yml")
+    assert tree.entries[folder_idx].kind == .FolderData
+    assert tree.entries[folder_idx].metadata.collection is .None
+    assert tree.entries[folder_idx].metadata.collections.len() == 0u64
+    assert tree.entries[folder_idx].metadata.tags.len() == 0u64
+    assert !tree.entries[folder_idx].metadata_known
+    assert content_entry_collection_names(tree.entries[folder_idx].clone()).len() == 0u64
+    assert !content_entry_in_collection(tree.entries[folder_idx].clone(), "post")
+}
+
+test "content tree folder data cascade honors custom roots and nested sections" {
+    let roots = ContentRoots { content: "pages", data: "data", includes: "templates" }
+    let files: Vec<ContentFileInput> = [
+        ContentFileInput.new("pages/blog/blog.yml", "collection: post\ntags: [journal]\n"),
+        ContentFileInput.new("pages/blog/2026/2026.yml", "collection: year-2026\n"),
+        ContentFileInput.new("pages/blog/2026/post.md", "---\ntitle: Custom Post\n---\nBody\n"),
+        ContentFileInput.new("pages/other.md", "---\ntitle: Other\n---\nBody\n"),
+        ContentFileInput.new("_content/ignored.md", "---\ntitle: Ignored\n---\nBody\n"),
+    ]
+    let tree = content_tree_build_with_roots("D:\\site", files, "2026-12-28", roots)
+    let post_idx = ct_test_index(tree, "pages/blog/2026/post.md")
+    assert tree.entries[post_idx].metadata.collection == .Some("year-2026")
+    assert tree.entries[post_idx].metadata.tags.len() == 1u64
+    assert tree.entries[post_idx].metadata.tags[0u64] == "journal"
+    assert tree.entries[post_idx].url == .Some("/blog/2026/post/")
+    assert tree.entries[post_idx].parent == .Some("pages/blog/2026")
+
+    let other_idx = ct_test_index(tree, "pages/other.md")
+    assert tree.entries[other_idx].metadata.collection is .None
+    assert tree.entries[other_idx].metadata.tags.len() == 0u64
+    assert tree.entries[other_idx].url == .Some("/other/")
+    let ignored_idx = ct_test_index(tree, "_content/ignored.md")
+    assert tree.entries[ignored_idx].kind == .Other
+    assert tree.entries[ignored_idx].metadata.collections.len() == 0u64
+    assert !tree.entries[ignored_idx].metadata_known
+
+    let folder_idx = ct_test_index(tree, "pages/blog/blog.yml")
+    assert tree.entries[folder_idx].kind == .FolderData
+    assert tree.entries[folder_idx].metadata.collections.len() == 0u64
+    let blog_idx = ct_test_index(tree, "pages/blog")
+    assert tree.entries[blog_idx].kind == .Section
+    assert tree.entries[blog_idx].metadata.tags.len() == 0u64
+}
+
+test "content metadata with folder data cascade ignores invalid layers" {
+    let layers: Vec<str> = [
+        "collection: root\ntags: [root]\n",
+        "not yaml at all\n",
+        "collection: post\ntags: [blog]\n",
+        "tags:\n  - late\n",
+    ]
+    let meta = content_parse_metadata_with_folder_data("---\ntitle: Post\ndraft: true\n---\nBody\n", layers, "2026-12-28")
+    assert meta.title == .Some("Post")
+    assert meta.draft
+    assert meta.state == .Yaml
+    assert meta.collection == .Some("post")
+    assert meta.collections.len() == 1u64
+    assert meta.tags.len() == 1u64
+    assert meta.tags[0u64] == "late"
+    assert content_metadata_in_collection(meta, "post")
+    assert !content_metadata_in_collection(meta, "root")
+
+    let override_layers: Vec<str> = ["collection: post\ntags: [blog]\n"]
+    let front_override = content_parse_metadata_with_folder_data("---\ntitle: Override\ncollection: own\n---\n", override_layers, "2026-12-28")
+    assert front_override.collection == .Some("own")
+    assert front_override.tags.len() == 1u64
+    assert front_override.tags[0u64] == "blog"
+
+    let cleared = content_parse_metadata_with_folder_data("---\ntags: []\n---\n", override_layers, "2026-12-28")
+    assert cleared.tags.len() == 0u64
+    assert cleared.collection == .Some("post")
+
+    let toml = content_parse_metadata_with_folder_data("+++\ntitle = \"Toml\"\n+++\nBody\n", override_layers, "2026-12-28")
+    assert toml.state == .Toml
+    assert toml.collection == .Some("post")
+    assert toml.tags.len() == 1u64
+    assert toml.tags[0u64] == "blog"
+
+    let malformed = content_parse_metadata_with_folder_data("---\ntags: [bad\n---\n", override_layers, "2026-12-28")
+    assert malformed.state == .Malformed
+    assert malformed.collection == .Some("post")
+    assert malformed.tags.len() == 1u64
+    assert malformed.tags[0u64] == "blog"
+
+    let none = content_parse_metadata_with_folder_data("# Body only\n", override_layers, "2026-12-28")
+    assert none.state == .None
+    assert none.collection == .Some("post")
+    assert none.tags.len() == 1u64
+}
+
+test "content tree ignores malformed and non-yaml folder data" {
+    let files: Vec<ContentFileInput> = [
+        ContentFileInput.new("_content/posts/posts.json", "{\"collection\":\"post\",\"tags\":[\"json\"]}\n"),
+        ContentFileInput.new("_content/posts/posts.toml", "collection = \"post\"\ntags = [\"toml\"]\n"),
+        ContentFileInput.new("_content/posts/broken.yml", "not yaml at all\n"),
+        ContentFileInput.new("_content/posts/tab.yml", "\tcollection: post\n"),
+        ContentFileInput.new("_content/posts/page.md", "---\ntitle: Page\n---\nBody\n"),
+        ContentFileInput.new("_content/posts/other.md", "---\ntitle: Other\ntags: [own]\n---\nBody\n"),
+    ]
+    let tree = content_tree_build("D:/site", files, "2026-12-28")
+    let page_idx = ct_test_index(tree, "_content/posts/page.md")
+    assert tree.entries[page_idx].metadata.collection is .None
+    assert tree.entries[page_idx].metadata.collections.len() == 0u64
+    assert tree.entries[page_idx].metadata.tags.len() == 0u64
+    let other_idx = ct_test_index(tree, "_content/posts/other.md")
+    assert tree.entries[other_idx].metadata.collection is .None
+    assert tree.entries[other_idx].metadata.tags.len() == 1u64
+    assert tree.entries[other_idx].metadata.tags[0u64] == "own"
+    let json_idx = ct_test_index(tree, "_content/posts/posts.json")
+    assert tree.entries[json_idx].kind == .FolderData
+    assert tree.entries[json_idx].metadata.tags.len() == 0u64
+    let broken_idx = ct_test_index(tree, "_content/posts/broken.yml")
+    assert tree.entries[broken_idx].kind == .FolderData
+    assert tree.entries[broken_idx].metadata.collections.len() == 0u64
+    assert content_tree_collection_paths(tree, "post").len() == 0u64
+    assert content_tree_collection_names(tree).len() == 1u64
+    assert content_tree_collection_names(tree)[0u64] == "own"
+}
+
+test "content tree collection queries mark membership deterministically" {
+    let forward: Vec<ContentFileInput> = [
+        ContentFileInput.new("_content/posts/posts.yml", "collection: post\ntags: [blog]\n"),
+        ContentFileInput.new("_content/posts/a.md", "---\ntitle: A\ntags: [notes]\n---\nBody\n"),
+        ContentFileInput.new("_content/posts/b.md", "---\ntitle: B\ncollection: aside\n---\nBody\n"),
+        ContentFileInput.new("_content/about.md", "---\ntitle: About\ntags: [post]\n---\nBody\n"),
+        ContentFileInput.new("_content/posts/c.md", "---\ntitle: C\n---\nBody\n"),
+    ]
+    let reversed: Vec<ContentFileInput> = [
+        ContentFileInput.new("_content/posts/c.md", "---\ntitle: C\n---\nBody\n"),
+        ContentFileInput.new("_content/about.md", "---\ntitle: About\ntags: [post]\n---\nBody\n"),
+        ContentFileInput.new("_content/posts/b.md", "---\ntitle: B\ncollection: aside\n---\nBody\n"),
+        ContentFileInput.new("_content/posts/a.md", "---\ntitle: A\ntags: [notes]\n---\nBody\n"),
+        ContentFileInput.new("_content/posts/posts.yml", "collection: post\ntags: [blog]\n"),
+    ]
+    let first = content_tree_build("D:/site", forward, "2026-12-28")
+    let second = content_tree_build("D:/site", reversed, "2026-12-28")
+    assert ct_test_sorted(first)
+    assert ct_test_sorted(second)
+    assert ct_test_same_paths(first, second)
+    assert ct_test_same_entries(first, second)
+
+    let post_paths = content_tree_collection_paths(first, "post")
+    assert post_paths.len() == 3u64
+    assert post_paths[0u64] == "_content/about.md"
+    assert post_paths[1u64] == "_content/posts/a.md"
+    assert post_paths[2u64] == "_content/posts/c.md"
+    let blog_paths = content_tree_collection_paths(first, "blog")
+    assert blog_paths.len() == 2u64
+    assert blog_paths[0u64] == "_content/posts/b.md"
+    assert blog_paths[1u64] == "_content/posts/c.md"
+    let aside_paths = content_tree_collection_paths(first, "aside")
+    assert aside_paths.len() == 1u64
+    assert aside_paths[0u64] == "_content/posts/b.md"
+    let notes_paths = content_tree_collection_paths(first, "notes")
+    assert notes_paths.len() == 1u64
+    assert notes_paths[0u64] == "_content/posts/a.md"
+    assert content_tree_collection_paths(first, "missing").len() == 0u64
+    assert content_tree_collection_paths(first, "").len() == 0u64
+
+    let names = content_tree_collection_names(first)
+    assert names.len() == 4u64
+    assert names[0u64] == "aside"
+    assert names[1u64] == "blog"
+    assert names[2u64] == "notes"
+    assert names[3u64] == "post"
+}
+
+test "content tree merges folder data files in deterministic path order" {
+    let forward: Vec<ContentFileInput> = [
+        ContentFileInput.new("_content/docs/a.yml", "collection: alpha\ntags: [a, shared]\n"),
+        ContentFileInput.new("_content/docs/m.yml", "collection: mid\n"),
+        ContentFileInput.new("_content/docs/settings.yaml", "tags: [extra]\n"),
+        ContentFileInput.new("_content/docs/z.yml", "collection: omega\n"),
+        ContentFileInput.new("_content/docs/page.md", "---\ntitle: Docs Page\n---\nBody\n"),
+        ContentFileInput.new("_content/docs/own.md", "---\ntitle: Own\ncollection: own\n---\nBody\n"),
+    ]
+    let reversed: Vec<ContentFileInput> = [
+        ContentFileInput.new("_content/docs/own.md", "---\ntitle: Own\ncollection: own\n---\nBody\n"),
+        ContentFileInput.new("_content/docs/page.md", "---\ntitle: Docs Page\n---\nBody\n"),
+        ContentFileInput.new("_content/docs/z.yml", "collection: omega\n"),
+        ContentFileInput.new("_content/docs/settings.yaml", "tags: [extra]\n"),
+        ContentFileInput.new("_content/docs/m.yml", "collection: mid\n"),
+        ContentFileInput.new("_content/docs/a.yml", "collection: alpha\ntags: [a, shared]\n"),
+    ]
+    let first = content_tree_build("D:/site", forward, "2026-12-28")
+    let second = content_tree_build("D:/site", reversed, "2026-12-28")
+    assert ct_test_sorted(first)
+    assert ct_test_same_entries(first, second)
+
+    let page_idx = ct_test_index(first, "_content/docs/page.md")
+    assert first.entries[page_idx].metadata.collection == .Some("omega")
+    assert first.entries[page_idx].metadata.collections.len() == 1u64
+    assert first.entries[page_idx].metadata.tags.len() == 1u64
+    assert first.entries[page_idx].metadata.tags[0u64] == "extra"
+    assert first.entries[page_idx].url == .Some("/docs/page/")
+
+    let own_idx = ct_test_index(first, "_content/docs/own.md")
+    assert first.entries[own_idx].metadata.collection == .Some("own")
+    assert first.entries[own_idx].metadata.tags.len() == 1u64
+    assert first.entries[own_idx].metadata.tags[0u64] == "extra"
+    assert content_entry_in_collection(first.entries[own_idx].clone(), "extra")
 }

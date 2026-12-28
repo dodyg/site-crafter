@@ -46,7 +46,8 @@ pub struct ContentFileInput {
     pub text: str
 }
 
-/// Simple metadata extracted from YAML front matter. Unknown keys stay untouched in the source text.
+/// Simple metadata extracted from YAML front matter and the collection/tags
+/// folder data cascade. Unknown keys stay untouched in the source text.
 @derive(Eq, Show)
 pub struct ContentMetadata {
     pub state: ContentMetaState
@@ -56,6 +57,12 @@ pub struct ContentMetadata {
     pub future: bool
     pub permalink: Option<str>
     pub permalink_disabled: bool
+    /// Primary `collection` name: the first name when the key holds a list.
+    pub collection: Option<str>
+    /// Every name declared by the `collection` key as a string or list.
+    pub collections: Vec<str>
+    /// Tags declared by the `tags` key as a string or list.
+    pub tags: Vec<str>
 }
 
 /// One sorted content-browser entry. Parent paths describe the tree projection.
@@ -82,6 +89,39 @@ pub struct ContentTree {
     pub entries: Vec<ContentEntry>
 }
 
+@derive(Eq, Show)
+priv struct CtYamlFields {
+    state: ContentMetaState
+    title: Option<str>
+    draft: bool
+    date: Option<str>
+    permalink: Option<str>
+    permalink_disabled: bool
+    collections: Vec<str>
+    has_collection: bool
+    tags: Vec<str>
+    has_tags: bool
+}
+
+@derive(Eq, Show)
+priv struct CtCascade {
+    collections: Vec<str>
+    tags: Vec<str>
+}
+
+@derive(Eq, Show)
+priv struct CtSourceFile {
+    path: str
+    text: str
+}
+
+@derive(Eq, Show)
+priv struct CtFolderDataFile {
+    path: str
+    dir: str
+    fields: CtYamlFields
+}
+
 pub fn ContentRoots.new() -> ContentRoots {
     ContentRoots { content: "_content", data: "_data", includes: "_includes" }
 }
@@ -100,6 +140,76 @@ pub fn ContentFileInput.new(path: str, text: str) -> ContentFileInput {
 
 pub fn ContentMetadata.known(metadata: ContentMetadata) -> bool {
     metadata.state == .Yaml
+}
+
+/// All collection names a page belongs to in Bouze's `collect` step: names from
+/// the `collection` key followed by `tags`, in declared order without duplicates.
+pub fn content_metadata_collection_names(metadata: ContentMetadata) -> Vec<str> {
+    let names: Vec<str> = []
+    for name in metadata.collections {
+        ct_push_unique(mut names, name)
+    }
+    for name in metadata.tags {
+        ct_push_unique(mut names, name)
+    }
+    names
+}
+
+/// Whether metadata places a page in the named collection through `collection` or `tags`.
+pub fn content_metadata_in_collection(metadata: ContentMetadata, name: str) -> bool {
+    let target = name.trim()
+    if target.is_empty() { return false }
+    let names = content_metadata_collection_names(metadata)
+    let i = 0u64
+    while i < names.len() {
+        if names[i] == target { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Collection names for a content entry; non-page entries belong to no collection.
+pub fn content_entry_collection_names(entry: ContentEntry) -> Vec<str> {
+    if entry.kind != .Page {
+        let empty: Vec<str> = []
+        return empty
+    }
+    let names = content_metadata_collection_names(entry.metadata)
+    names
+}
+
+/// Whether a content entry belongs to the named collection; non-page entries never do.
+pub fn content_entry_in_collection(entry: ContentEntry, name: str) -> bool {
+    if entry.kind != .Page { return false }
+    content_metadata_in_collection(entry.metadata, name)
+}
+
+/// Sorted paths of page entries belonging to the named collection.
+pub fn content_tree_collection_paths(tree: ContentTree, name: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    for entry in tree.entries {
+        if entry.kind != .Page { continue }
+        if content_metadata_in_collection(entry.metadata, name) {
+            paths.push(entry.path.clone())
+        }
+    }
+    paths
+}
+
+/// Distinct collection and tag names across page entries, sorted lexicographically.
+pub fn content_tree_collection_names(tree: ContentTree) -> Vec<str> {
+    let names: Vec<str> = []
+    for entry in tree.entries {
+        if entry.kind != .Page { continue }
+        let entry_names = content_metadata_collection_names(entry.metadata)
+        for name in entry_names {
+            ct_push_unique(mut names, name)
+        }
+    }
+    names.sort_by(|a: str, b: str| -> std.Ordering {
+        ct_path_order(a, b)
+    })
+    names
 }
 
 /// Classify a project-relative path using the default Bouze folders.
@@ -123,14 +233,28 @@ pub fn content_classify_path_with_roots(path: str, roots: ContentRoots) -> Conte
 /// Parse simple YAML front matter fields from the protected front matter region only.
 /// Missing, unclosed, TOML, and malformed front matter fall back to empty metadata.
 pub fn content_parse_metadata(text: str, current_date: str) -> ContentMetadata {
-    let fm = match detect_front_matter(text) {
-        .Some(found) => found,
-        .None => return ct_empty_metadata(),
+    let parsed = ct_parse_page_metadata(text, current_date)
+    parsed.0
+}
+
+/// Parse page front matter and apply the collection/tags folder data cascade.
+/// `folder_data_texts` run from the farthest ancestor folder to the page's own
+/// folder; later entries override earlier ones and valid front matter overrides all.
+pub fn content_parse_metadata_with_folder_data(text: str, folder_data_texts: Vec<str>, current_date: str) -> ContentMetadata {
+    let parsed = ct_parse_page_metadata(text, current_date)
+    let meta = parsed.0
+    let fields = parsed.1
+    let cascade = CtCascade { collections: [], tags: [] }
+    for folder_text in folder_data_texts {
+        let folder_fields = ct_parse_yaml_fields(folder_text)
+        if folder_fields.state == .Yaml {
+            ct_cascade_apply(mut cascade, folder_fields)
+        }
     }
-    if fm.kind == .Toml { return ct_metadata_with_state(.Toml) }
-    if fm.content.start > fm.content.end || fm.content.end > text.len() { return ct_metadata_with_state(.Malformed) }
-    let fm_region = text[fm.content.start..fm.content.end].clone()
-    ct_parse_yaml_metadata(fm_region, current_date)
+    if fields.state == .Yaml {
+        ct_cascade_apply(mut cascade, fields)
+    }
+    ct_metadata_with_cascade(meta, cascade)
 }
 
 /// True when a valid ISO date prefix (YYYY-MM-DD) is strictly after current_date's date prefix.
@@ -186,6 +310,9 @@ pub fn content_tree_build(project_root: str, files: Vec<ContentFileInput>, curre
 pub fn content_tree_build_with_roots(project_root: str, files: Vec<ContentFileInput>, current_date: str, roots: ContentRoots) -> ContentTree {
     let root_norm = ct_normalize_any(project_root) ?? ""
     let entries: Vec<ContentEntry> = []
+    let dirs: Vec<str> = []
+    let sources: Vec<CtSourceFile> = []
+    let seen: Vec<str> = []
     for input in files {
         let raw_path = input.path.clone()
         let dir_hint = raw_path.ends_with("/") || raw_path.ends_with("\\")
@@ -198,19 +325,48 @@ pub fn content_tree_build_with_roots(project_root: str, files: Vec<ContentFileIn
         while i < rel.len() {
             if rel.byte(i) == 47u8 {
                 let dir_path = rel[0u64..i].clone()
-                if !dir_path.is_empty() { ct_add_dir(mut entries, dir_path, roots) }
+                if !dir_path.is_empty() && !ct_seen_has(seen, dir_path) {
+                    seen.push(dir_path.clone())
+                    dirs.push(dir_path)
+                }
             }
             i += 1u64
         }
         if dir_hint {
-            ct_add_dir(mut entries, rel, roots)
+            if !ct_seen_has(seen, rel) {
+                seen.push(rel.clone())
+                dirs.push(rel)
+            }
             continue
         }
+        if ct_seen_has(seen, rel) { continue }
+        seen.push(rel.clone())
+        sources.push(CtSourceFile { path: rel.clone(), text: input.text.clone() })
+    }
+    for dir_path in dirs {
+        ct_add_dir(mut entries, dir_path, roots)
+    }
+    let folder_data = ct_collect_folder_data(sources, roots)
+    for source in sources {
+        let rel = source.path.clone()
         if ct_has_path(entries, rel) { continue }
         let kind = ct_classify_rel(rel, false, roots)
         let parent = ct_parent_path(rel)
         let name = ct_base_name(rel)
-        let metadata = if kind == .Page { content_parse_metadata(input.text, current_date) } else { ct_empty_metadata() }
+        let parsed = if kind == .Page {
+            ct_parse_page_metadata(source.text, current_date)
+        } else {
+            (ct_empty_metadata(), ct_empty_fields(.None))
+        }
+        let metadata = parsed.0
+        let fields = parsed.1
+        if kind == .Page {
+            let cascade = ct_folder_cascade_for(folder_data, rel, roots)
+            if fields.state == .Yaml {
+                ct_cascade_apply(mut cascade, fields)
+            }
+            metadata = ct_metadata_with_cascade(metadata, cascade)
+        }
         let title = if kind == .Page {
             if metadata.title is .Some(known_title) { known_title.clone() } else { ct_page_fallback_title(name) }
         } else {
@@ -252,6 +408,9 @@ priv fn ct_empty_metadata() -> ContentMetadata {
         future: false,
         permalink: .None,
         permalink_disabled: false,
+        collection: .None,
+        collections: [],
+        tags: [],
     }
 }
 
@@ -264,21 +423,65 @@ priv fn ct_metadata_with_state(state: ContentMetaState) -> ContentMetadata {
         future: false,
         permalink: .None,
         permalink_disabled: false,
+        collection: .None,
+        collections: [],
+        tags: [],
     }
 }
 
-priv fn ct_parse_yaml_metadata(fm_region: str, current_date: str) -> ContentMetadata {
-    let meta = ContentMetadata {
-        state: .Yaml,
+priv fn ct_empty_fields(state: ContentMetaState) -> CtYamlFields {
+    CtYamlFields {
+        state,
         title: .None,
         draft: false,
         date: .None,
-        future: false,
         permalink: .None,
         permalink_disabled: false,
+        collections: [],
+        has_collection: false,
+        tags: [],
+        has_tags: false,
     }
+}
+
+priv fn ct_parse_page_metadata(text: str, current_date: str) -> (ContentMetadata, CtYamlFields) {
+    let fm = match detect_front_matter(text) {
+        .Some(found) => found,
+        .None => return (ct_empty_metadata(), ct_empty_fields(.None)),
+    }
+    if fm.kind == .Toml { return (ct_metadata_with_state(.Toml), ct_empty_fields(.Toml)) }
+    if fm.content.start > fm.content.end || fm.content.end > text.len() {
+        return (ct_metadata_with_state(.Malformed), ct_empty_fields(.Malformed))
+    }
+    let fm_region = text[fm.content.start..fm.content.end].clone()
+    let fields = ct_parse_yaml_fields(fm_region)
+    let meta = ct_metadata_from_fields(fields, current_date)
+    (meta, fields)
+}
+
+priv fn ct_metadata_from_fields(fields: CtYamlFields, current_date: str) -> ContentMetadata {
+    if fields.state != .Yaml { return ct_metadata_with_state(fields.state) }
+    let meta = ContentMetadata {
+        state: .Yaml,
+        title: fields.title.clone(),
+        draft: fields.draft,
+        date: fields.date.clone(),
+        future: false,
+        permalink: fields.permalink.clone(),
+        permalink_disabled: fields.permalink_disabled,
+        collection: ct_first_name(fields.collections),
+        collections: fields.collections.clone(),
+        tags: fields.tags.clone(),
+    }
+    if meta.date is .Some(raw_date) { meta.future = content_iso_date_is_future(raw_date, current_date) }
+    meta
+}
+
+priv fn ct_parse_yaml_fields(fm_region: str) -> CtYamlFields {
+    let fields = ct_empty_fields(.Yaml)
     let malformed = false
     let seen_top = false
+    let list_key = ""
     let lines = ct_split_lines(fm_region)
     for line in lines {
         let trimmed = line.trim()
@@ -288,10 +491,32 @@ priv fn ct_parse_yaml_metadata(fm_region: str, current_date: str) -> ContentMeta
             continue
         }
         if line.byte(0u64) == 32u8 {
-            if !seen_top { malformed = true }
+            if !seen_top { malformed = true; continue }
+            if list_key.is_empty() { continue }
+            if trimmed.byte(0u64) != 45u8 { continue }
+            if trimmed.len() > 1u64 && trimmed.byte(1u64) != 32u8 && trimmed.byte(1u64) != 9u8 { continue }
+            let item_raw = if trimmed.len() == 1u64 { "" } else { trimmed[1u64..trimmed.len()].clone() }
+            let item = match ct_parse_yaml_scalar(item_raw) {
+                .Some(value) => value,
+                .None => {
+                    malformed = true
+                    continue
+                },
+            }
+            if item is .Some(value) {
+                let clean = value.trim()
+                if !clean.is_empty() {
+                    if list_key == "collection" {
+                        ct_push_unique(mut fields.collections, clean.clone())
+                    } else if list_key == "tags" {
+                        ct_push_unique(mut fields.tags, clean.clone())
+                    }
+                }
+            }
             continue
         }
         seen_top = true
+        list_key = ""
         let colon_at = match ct_find_byte(line, 0u64, 58u8) {
             .Some(pos) => pos,
             .None => {
@@ -305,6 +530,25 @@ priv fn ct_parse_yaml_metadata(fm_region: str, current_date: str) -> ContentMeta
             continue
         }
         let raw_value = line[colon_at + 1u64..line.len()].clone()
+        if key == "collection" || key == "tags" {
+            let values = match ct_parse_yaml_string_list(raw_value) {
+                .Some(value) => value,
+                .None => {
+                    malformed = true
+                    continue
+                },
+            }
+            if key == "collection" {
+                fields.has_collection = true
+                fields.collections = values
+            } else {
+                fields.has_tags = true
+                fields.tags = values
+            }
+            let value_trimmed = raw_value.trim()
+            if value_trimmed.is_empty() || value_trimmed.starts_with("#") { list_key = key.clone() }
+            continue
+        }
         let inner: Option<str> = match ct_parse_yaml_scalar(raw_value) {
             .Some(value) => value,
             .None => {
@@ -313,31 +557,230 @@ priv fn ct_parse_yaml_metadata(fm_region: str, current_date: str) -> ContentMeta
             },
         }
         if key == "title" {
-            meta.title = if inner is .Some(value) { .Some(value.clone()) } else { .None }
+            fields.title = if inner is .Some(value) { .Some(value.clone()) } else { .None }
         } else if key == "draft" {
             if inner is .Some(value) {
                 let flag = ct_parse_yaml_bool(value)
-                if flag is .Some(parsed_flag) { meta.draft = parsed_flag }
+                if flag is .Some(parsed_flag) { fields.draft = parsed_flag }
             }
         } else if key == "date" {
-            meta.date = if inner is .Some(value) { .Some(value.clone()) } else { .None }
+            fields.date = if inner is .Some(value) { .Some(value.clone()) } else { .None }
         } else if key == "permalink" {
             if inner is .Some(value) {
                 if ct_equals_ci(value, "false") {
-                    meta.permalink = .None
-                    meta.permalink_disabled = true
+                    fields.permalink = .None
+                    fields.permalink_disabled = true
                 } else {
-                    meta.permalink = .Some(value.clone())
-                    meta.permalink_disabled = false
+                    fields.permalink = .Some(value.clone())
+                    fields.permalink_disabled = false
                 }
             } else {
-                meta.permalink = .None
+                fields.permalink = .None
             }
         }
     }
-    if malformed { return ct_metadata_with_state(.Malformed) }
-    if meta.date is .Some(raw_date) { meta.future = content_iso_date_is_future(raw_date, current_date) }
-    meta
+    if malformed {
+        let bad = ct_empty_fields(.Malformed)
+        return bad
+    }
+    fields
+}
+
+/// Parse a string or flow/block list value for `collection` or `tags`.
+/// Outer None means malformed; empty lists mean absent/null/empty.
+priv fn ct_parse_yaml_string_list(raw: str) -> Option<Vec<str>> {
+    let s = raw.trim()
+    if s.is_empty() || s.starts_with("#") { return .Some([]) }
+    if s.byte(0u64) == 91u8 { return ct_parse_yaml_flow_list(s) }
+    if s.byte(0u64) == 123u8 {
+        match ct_parse_yaml_scalar(raw) {
+            .Some(_) => return .Some([]),
+            .None => return .None,
+        }
+    }
+    let scalar = match ct_parse_yaml_scalar(raw) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let out: Vec<str> = []
+    if scalar is .Some(value) {
+        let clean = value.trim()
+        if !clean.is_empty() { ct_push_unique(mut out, clean) }
+    }
+    .Some(out)
+}
+
+priv fn ct_parse_yaml_flow_list(s: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let i = 1u64
+    let seg_start = 1u64
+    let quote = 0u8
+    let closed = false
+    let close_at = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if quote != 0u8 {
+            if quote == 34u8 && b == 92u8 {
+                i += 2u64
+                continue
+            }
+            if b == quote {
+                if quote == 39u8 && i + 1u64 < s.len() && s.byte(i + 1u64) == 39u8 {
+                    i += 2u64
+                    continue
+                }
+                quote = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            quote = b
+            i += 1u64
+            continue
+        }
+        if b == 44u8 {
+            let item = match ct_parse_yaml_list_item(s[seg_start..i]) {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            if item is .Some(value) { ct_push_unique(mut out, value) }
+            seg_start = i + 1u64
+            i += 1u64
+            continue
+        }
+        if b == 93u8 {
+            let item = match ct_parse_yaml_list_item(s[seg_start..i]) {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            if item is .Some(value) { ct_push_unique(mut out, value) }
+            closed = true
+            close_at = i
+            break
+        }
+        i += 1u64
+    }
+    if !closed { return .None }
+    let tail = s[close_at + 1u64..s.len()].trim()
+    if !tail.is_empty() && !tail.starts_with("#") { return .None }
+    .Some(out)
+}
+
+priv fn ct_parse_yaml_list_item(raw: str) -> Option<Option<str>> {
+    let s = raw.trim()
+    if s.is_empty() { return .Some(.None) }
+    let scalar = match ct_parse_yaml_scalar(s) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if scalar is .Some(value) {
+        let clean = value.trim()
+        if clean.is_empty() { return .Some(.None) }
+        return .Some(.Some(clean.clone()))
+    }
+    .Some(.None)
+}
+
+priv fn ct_push_unique(mut list: Vec<str>, value: str) {
+    let i = 0u64
+    while i < list.len() {
+        if list[i] == value { return }
+        i += 1u64
+    }
+    list.push(value.clone())
+}
+
+priv fn ct_first_name(list: Vec<str>) -> Option<str> {
+    if list.len() > 0u64 { return .Some(list[0u64].clone()) }
+    .None
+}
+
+priv fn ct_cascade_apply(mut cascade: CtCascade, fields: CtYamlFields) {
+    if fields.state != .Yaml { return }
+    if fields.has_collection {
+        cascade.collections = fields.collections.clone()
+    }
+    if fields.has_tags {
+        cascade.tags = fields.tags.clone()
+    }
+}
+
+priv fn ct_metadata_with_cascade(metadata: ContentMetadata, cascade: CtCascade) -> ContentMetadata {
+    ContentMetadata {
+        state: metadata.state,
+        title: metadata.title.clone(),
+        draft: metadata.draft,
+        date: metadata.date.clone(),
+        future: metadata.future,
+        permalink: metadata.permalink.clone(),
+        permalink_disabled: metadata.permalink_disabled,
+        collection: ct_first_name(cascade.collections),
+        collections: cascade.collections.clone(),
+        tags: cascade.tags.clone(),
+    }
+}
+
+priv fn ct_seen_has(list: Vec<str>, value: str) -> bool {
+    let i = 0u64
+    while i < list.len() {
+        if list[i] == value { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ct_collect_folder_data(sources: Vec<CtSourceFile>, roots: ContentRoots) -> Vec<CtFolderDataFile> {
+    let out: Vec<CtFolderDataFile> = []
+    for source in sources {
+        if ct_classify_rel(source.path, false, roots) != .FolderData { continue }
+        let name = ct_base_name(source.path)
+        if !ct_ends_with_ci(name, ".yml") && !ct_ends_with_ci(name, ".yaml") { continue }
+        let fields = ct_parse_yaml_fields(source.text)
+        if fields.state != .Yaml { continue }
+        let dir = ct_parent_path(source.path) ?? ""
+        out.push(CtFolderDataFile { path: source.path.clone(), dir, fields })
+    }
+    out.sort_by(|a: CtFolderDataFile, b: CtFolderDataFile| -> std.Ordering {
+        ct_path_order(a.path, b.path)
+    })
+    out
+}
+
+priv fn ct_folder_cascade_for(folder_data: Vec<CtFolderDataFile>, page_path: str, roots: ContentRoots) -> CtCascade {
+    let cascade = CtCascade { collections: [], tags: [] }
+    let content_root = ct_clean_folder(roots.content)
+    if content_root.is_empty() { return cascade }
+    let page_dir = ct_parent_path(page_path) ?? ""
+    if page_dir.is_empty() { return cascade }
+    if page_dir != content_root && !ct_is_under_folder(page_dir, content_root) { return cascade }
+    let chain: Vec<str> = []
+    let dir = page_dir
+    let done = false
+    while !done {
+        chain.push(dir.clone())
+        if dir == content_root {
+            done = true
+        } else {
+            let parent = ct_parent_path(dir)
+            if parent is .Some(next) {
+                dir = next.clone()
+            } else {
+                done = true
+            }
+        }
+    }
+    let di = chain.len()
+    while di > 0u64 {
+        di -= 1u64
+        let current_dir = chain[di].clone()
+        for data_file in folder_data {
+            if data_file.dir == current_dir {
+                ct_cascade_apply(mut cascade, data_file.fields)
+            }
+        }
+    }
+    cascade
 }
 
 priv fn ct_split_lines(text: str) -> Vec<str> {
