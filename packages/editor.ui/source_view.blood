@@ -6,6 +6,12 @@ pub enum SourceMsg {
     Command(sitecrafter.editor.EditorCommand)
 }
 
+/// Input surfaced from the Source view editor to a host-owned document projection.
+pub enum SourceInput {
+    Event(ui.InputEvent)
+    Caret { offset: u64 }
+}
+
 /// State supplied by the host to the plain v.editor source baseline.
 pub struct SourceState {
     pub book: ui.SharedDocument
@@ -28,37 +34,40 @@ pub fn draw_source_mapped<Msg>(
     wrap: |SourceMsg| -> Msg from { wrap },
     mut v: ui.View<Msg>,
 ) {
-    draw_source_impl(
+    draw_source_core(
         book,
         pane,
         path,
         outline,
+        "",
         wrap,
-        |move _event: ui.InputEvent| -> ui.Reply<Msg> { .Pass },
+        |move _input: SourceInput| -> ui.Reply<Msg> { .Pass },
         mut v,
     )
 }
 
-/// Draw the Source view with a host input hook, for host-owned text projections.
+/// Draw the Source view with host-projected input, including pointer caret hit-testing.
 pub fn draw_source_editable<Msg>(
     book: ui.SharedDocument,
     pane: ui.authority.Owner,
     path: str,
     outline: Vec<sitecrafter.editor.OutlineItem>,
+    text: str,
     wrap: |SourceMsg| -> Msg from { wrap },
-    on_input: |move ui.InputEvent| -> ui.Reply<Msg> from { on_input },
+    on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
     mut v: ui.View<Msg>,
 ) {
-    draw_source_impl(book, pane, path, outline, wrap, on_input, mut v)
+    draw_source_core(book, pane, path, outline, text, wrap, on_input, mut v)
 }
 
-priv fn draw_source_impl<Msg>(
+priv fn draw_source_core<Msg>(
     book: ui.SharedDocument,
     pane: ui.authority.Owner,
     path: str,
     outline: Vec<sitecrafter.editor.OutlineItem>,
+    text: str,
     wrap: |SourceMsg| -> Msg from { wrap },
-    on_input: |move ui.InputEvent| -> ui.Reply<Msg> from { on_input },
+    on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
     mut v: ui.View<Msg>,
 ) {
     let t = ui.Theme.dark()
@@ -89,9 +98,64 @@ priv fn draw_source_impl<Msg>(
                 }
             }
             v.col("editor_panel", ui.Box { h: .Fill, w: .Fill }) { mut v =>
-                v.editor_in("source_editor", path, .Fill, .Fill, ui.Font.body(), book, pane)
-                v.on_input(on_input)
+                let font = ui.Font.body()
+                let lines = source_measure_lines(mut v, text, font)
+                let line_height = ui.Font.effective_pt(font) * 1.2307692
+                v.editor_in("source_editor", path, .Fill, .Fill, font, book, pane)
+                v.on_input(|move event: ui.InputEvent| -> ui.Reply<Msg> {
+                    if event.kind is .Down { button: .Left, .. } {
+                        let offset = source_hit_caret(text, lines, line_height, event.x, event.y)
+                        return on_input(SourceInput.Caret { offset })
+                    }
+                    on_input(SourceInput.Event(event))
+                })
             }
         }
     }
+}
+
+priv fn source_measure_lines<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font) -> Vec<(u64, u64, f32)> {
+    let lines = Vec<(u64, u64, f32)>.new()
+    let start = 0u64
+    let i = 0u64
+    while i <= text.len() {
+        let at_end = i == text.len()
+        let at_newline = !at_end && text.byte(i) == 10u8
+        if at_end || at_newline {
+            let mut_end = i
+            if mut_end > start && text.byte(mut_end - 1u64) == 13u8 { mut_end -= 1u64 }
+            let width = v.measure_text(text[start..mut_end], font)
+            lines.push((start, mut_end, width))
+            start = i + 1u64
+        }
+        if at_end { break }
+        i += 1u64
+    }
+    lines
+}
+
+priv fn source_hit_caret(text: str, lines: Vec<(u64, u64, f32)>, line_height: f32, x: f32, y: f32) -> u64 {
+    if lines.len() == 0u64 { return 0u64 }
+    let pad_x = 8.0f32
+    let pad_y = 9.0f32
+    let row_f = (y - pad_y) / if line_height > 0.0 { line_height } else { 16.0 }
+    let row = if row_f <= 0.0 { 0u64 } else { row_f.to_u64() }
+    let max_row = lines.len() - 1u64
+    let line = lines[if row < max_row { row } else { max_row }]
+    let start = line.0
+    let end = line.1
+    if end <= start { return start }
+    let width = line.2
+    let x_rel = x - pad_x
+    if x_rel <= 0.0 || width <= 0.0 { return start }
+    if x_rel >= width { return end }
+    let fraction = x_rel / width
+    let byte_len = end - start
+    let raw = start + (fraction * byte_len.to_f32()).to_u64()
+    let bounded = if raw < start { start } else if raw > end { end } else { raw }
+    let snapped = bounded
+    while snapped > start && !sitecrafter.editor.is_utf8_boundary(text, snapped) {
+        snapped -= 1u64
+    }
+    snapped
 }
