@@ -30,6 +30,8 @@ enum Msg {
     Blur
     Composing { text: str, caret: u64 }
     ContentBrowser(sitecrafter.editor.ui.ContentBrowserMsg)
+    VisctlEdit(sitecrafter.editor.ui.VisctlEditMsg)
+    DismissToast
 }
 
 @derive(Copy, Eq, Show)
@@ -67,6 +69,7 @@ struct ShellState {
     content: sitecrafter.editor.ui.ContentBrowserState
     content_roots: sitecrafter.editor.ContentRoots
     content_rules: sitecrafter.app.PreviewWatchRules
+    ui: ShellUiState
 }
 
 priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
@@ -85,7 +88,8 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
         pad: ui.Insets.all(14.0)
     })
 
-    v.col("shell_root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
+    v.stack("shell_root_stack", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+        v.col("shell_root", ui.Box { h: .Fill, w: .Fill, gap: 10.0, style: root }) { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
         let active_lang = sitecrafter.editor.language_for_path(s.path)
         let visual_supported = sitecrafter.editor.supports_visual_mode(active_lang)
@@ -145,7 +149,7 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
             v.col("editor_column", ui.Box { h: .Fill, w: .Fill, gap: 8.0 }) { mut v =>
                 v.col("editor_host", ui.Box { h: .Fill, w: .Fill }) { mut v =>
                     if s.mode == .Visual && visual_supported {
-                        sitecrafter.editor.ui.draw_visual(
+                        sitecrafter.editor.ui.visctl_draw_visual_editable(
                             editor_text,
                             s.visual_doc.blocks.clone(),
                             |msg: sitecrafter.editor.ui.VisualMsg| -> Msg {
@@ -160,6 +164,7 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
                                     .Save => .Save,
                                 }
                             },
+                            |move edit: sitecrafter.editor.ui.VisctlEditMsg| -> Msg { .VisctlEdit(move edit) },
                             mut v,
                         )
                     } else {
@@ -195,6 +200,8 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
                 }
             }
         }
+    }
+        shell_ui_draw_toast(mut v, s.ui, true, Msg.DismissToast)
     }
 }
 
@@ -663,6 +670,61 @@ priv fn shell_visual_cycle_container(mut s: ShellState, index: u64, mut cmds: ui
     }
 }
 
+priv fn shell_apply_visctl_edit(mut s: ShellState, move edit: sitecrafter.editor.ui.VisctlEditMsg) {
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    match move edit {
+        sitecrafter.editor.ui.VisctlEditMsg.CommitTableCell { index, row, column, value } => {
+            if index >= s.visual_doc.blocks.len() {
+                s.editor_note = "Table is no longer available."
+                return
+            }
+            let block = s.visual_doc.blocks[index]
+            match sitecrafter.editor.visctl_table_cell_plan(text, block, row, column, value) {
+                .Some(plan) => shell_apply_visual_edits(mut s, plan.edits, "Table cell updated; Save writes the file and triggers preview."),
+                .None => s.editor_note = "Could not update this table cell safely.",
+            }
+        },
+        sitecrafter.editor.ui.VisctlEditMsg.CommitContainerTitle { index, value } => {
+            if index >= s.visual_doc.blocks.len() {
+                s.editor_note = "Container is no longer available."
+                return
+            }
+            let block = s.visual_doc.blocks[index]
+            match sitecrafter.editor.visctl_container_title_plan(text, block, value) {
+                .Some(plan) => shell_apply_visual_edits(mut s, plan.edits, "Container title updated; Save writes the file and triggers preview."),
+                .None => s.editor_note = "Could not update this container title safely.",
+            }
+        },
+        sitecrafter.editor.ui.VisctlEditMsg.CommitNestedContainerTitle { index, child, value } => {
+            if index >= s.visual_doc.blocks.len() {
+                s.editor_note = "Container is no longer available."
+                return
+            }
+            match sitecrafter.editor.visctl_nested_container(text, s.visual_doc.blocks[index], child) {
+                .Some(nested) => match sitecrafter.editor.visctl_container_title_plan(text, nested, value) {
+                    .Some(plan) => shell_apply_visual_edits(mut s, plan.edits, "Nested container title updated; Save writes the file and triggers preview."),
+                    .None => s.editor_note = "Could not update this nested container title safely.",
+                },
+                .None => s.editor_note = "Nested container is no longer available.",
+            }
+        },
+        sitecrafter.editor.ui.VisctlEditMsg.CycleNestedContainer { index, child } => {
+            if index >= s.visual_doc.blocks.len() {
+                s.editor_note = "Container is no longer available."
+                return
+            }
+            match sitecrafter.editor.visctl_nested_container(text, s.visual_doc.blocks[index], child) {
+                .Some(nested) => match sitecrafter.editor.visual_cycle_container_kind(text, nested) {
+                    .Some(kind_edit) => shell_apply_visual_edits(mut s, [kind_edit], "Nested container kind changed; Save writes the file and triggers preview."),
+                    .None => s.editor_note = "This nested container does not support kind cycling.",
+                },
+                .None => s.editor_note = "Nested container is no longer available.",
+            }
+        },
+    }
+}
+
 priv fn shell_toggle_visual_task(mut s: ShellState, index: u64, mut cmds: ui.Cmds<Msg>) {
     if index >= s.visual_doc.blocks.len() {
         s.editor_note = "Task is no longer available."
@@ -719,7 +781,7 @@ priv fn shell_apply_command(mut s: ShellState, command: sitecrafter.editor.Edito
 }
 
 priv fn shell_editor_field_key() -> ui.Id {
-    ui.key("shell_root").child("editor_host").child("source_root").child("source_body").child("editor_panel").child("editor_stack").child("source_editor")
+    ui.key("shell_root_stack").child("shell_root").child("workspace").child("editor_column").child("editor_host").child("source_root").child("source_body").child("editor_panel").child("editor_stack").child("source_editor")
 }
 
 priv fn shell_apply_document_input(mut s: ShellState, input: sitecrafter.app.DocumentInput, mut cmds: ui.Cmds<Msg>) {
@@ -751,10 +813,17 @@ priv fn shell_save_active(mut s: ShellState) needs { std.sys.Fs } {
         .Saved { .. } => {
             s.dirty = false
             s.editor_note = "Saved; the preview watcher will rebuild."
+            shell_ui_show_toast(mut s.ui, .Success, "Saved", "The preview watcher will rebuild.")
         },
         .Missing => s.editor_note = "No active source tab to save.",
-        .Stale => s.editor_note = "The tab changed during save; try again.",
-        .IoFailed => s.editor_note = "Could not save the source file.",
+        .Stale => {
+            s.editor_note = "The tab changed during save; try again."
+            shell_ui_show_toast(mut s.ui, .Danger, "Save failed", "The tab changed during save; try again.")
+        },
+        .IoFailed => {
+            s.editor_note = "Could not save the source file."
+            shell_ui_show_toast(mut s.ui, .Danger, "Save failed", "Could not write the source file.")
+        },
     }
 }
 
@@ -1121,6 +1190,7 @@ pub fn main() -> u8 {
             },
             content_roots,
             content_rules,
+            ui: ShellUiState {},
         }
         sitecrafter.app.PreviewRuntime.request_initial_build(mut runtime, std.perf.now_ns() / 1_000_000u64)
         let build_slot = BuildSlot {}
@@ -1192,6 +1262,8 @@ pub fn main() -> u8 {
                         s.editor_note = if s.composition_text.is_empty() { "Composition cleared." } else { "IME composition active." }
                     },
                     .ContentBrowser(message) => shell_content_browser_message(mut s, move message, mut cmds),
+                    .DismissToast => shell_ui_dismiss_toast(mut s.ui),
+                    .VisctlEdit(edit) => shell_apply_visctl_edit(mut s, move edit),
                 }
             },
         ) {}

@@ -1,0 +1,90 @@
+namespace sitecrafter.desktop
+
+/// Tone for a transient shell notification.
+@derive(Copy, Eq)
+pub enum ShellUiNoticeKind {
+    Info
+    Success
+    Danger
+}
+
+/// Shared shell UI state for overlays mounted above the workspace.
+@derive(Eq)
+pub struct ShellUiState {
+    pub toast_open: bool = false
+    pub toast_title: str = ""
+    pub toast_description: str = ""
+    pub toast_kind: ShellUiNoticeKind = .Info
+}
+
+/// Adapt Site Crafter's compact `ui.Theme` palette to BloodUI's semantic token set.
+pub fn shell_ui_theme(dark: bool) -> blood_ui.styles.theme.Theme {
+    let base = if dark { ui.Theme.dark() } else { ui.Theme.light() }
+    let hover = ui.Color.over_srgb(base.surface, base.text, 0.08)
+    blood_ui.styles.theme.Theme {
+        mode: if dark { .Dark } else { .Light }
+        background: base.bg
+        foreground: base.text
+        card: base.surface
+        card_foreground: base.text
+        popover: base.surface
+        popover_foreground: base.text
+        primary: base.text
+        primary_foreground: base.bg
+        secondary: base.surface
+        secondary_foreground: base.text
+        muted: base.surface
+        muted_foreground: base.muted
+        accent: hover
+        accent_foreground: base.text
+        destructive: base.accent
+        destructive_foreground: base.bg
+        border: base.border
+        input: base.border
+        ring: base.accent
+    }
+}
+
+pub fn shell_ui_dismiss_toast(mut state: ShellUiState) {
+    state.toast_open = false
+}
+
+pub fn shell_ui_show_toast(
+    mut state: ShellUiState,
+    kind: ShellUiNoticeKind,
+    title: str,
+    description: str,
+) {
+    state.toast_open = true
+    state.toast_kind = kind
+    state.toast_title = title.clone()
+    state.toast_description = description.clone()
+}
+
+/// Draw the shell toast layer. Mount inside the app root overlay stack.
+pub fn shell_ui_draw_toast<Msg>(
+    mut v: ui.View<Msg>,
+    state: ShellUiState,
+    dark: bool,
+    move on_dismiss: Msg,
+) {
+    if !state.toast_open {
+        let _ = move on_dismiss
+        return
+    }
+    let variant = match state.toast_kind {
+        ShellUiNoticeKind.Info => blood_ui.components.toast.ToastVariant.Default,
+        ShellUiNoticeKind.Success => blood_ui.components.toast.ToastVariant.Success,
+        ShellUiNoticeKind.Danger => blood_ui.components.toast.ToastVariant.Destructive,
+    }
+    blood_ui.components.toast.toast_viewport(
+        mut v,
+        "shell_toast",
+        true,
+        state.toast_title,
+        state.toast_description,
+        variant,
+        shell_ui_theme(dark),
+        move on_dismiss,
+    )
+}
