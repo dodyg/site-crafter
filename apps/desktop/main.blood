@@ -41,7 +41,9 @@ struct ShellState {
     status: str
     generation: u64
     project_root: str
-    bouze_program: str
+    config_kind: sitecrafter.app.BouzeConfigKind
+    workflow_display: str
+    bouze_runtime: sitecrafter.app.BouzeRuntime
     session: sitecrafter.app.TabSession
     active_id: u64
     book: ui.SharedDocument
@@ -68,6 +70,8 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
     let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(20.0) })
     let title = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
     let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let runtime_color = if s.bouze_runtime.status is .Ready { t.muted } else { t.accent }
+    let runtime_style = v.style(ui.Style { color: .Some(runtime_color) })
     let card = v.style(ui.Style {
         radius: 10.0
         corners: .Squircle
@@ -100,7 +104,11 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
                 v.text("preview_url", s.url, ui.StyleId.none())
                 v.text("preview_status", s.status, muted)
             }
-            v.text("preview_generation", "Generation ${s.generation} | Project: ${s.project_root} | Bouze: ${s.bouze_program}", muted)
+            v.text("preview_generation", "Generation ${s.generation} | Project: ${s.project_root} | Config: ${shell_config_label(s.config_kind)}", muted)
+            if !s.workflow_display.is_empty() {
+                v.text("preview_workflow", "Workflow: ${s.workflow_display}", muted)
+            }
+            v.text("preview_runtime", "Runtime (${shell_runtime_source_label(s.bouze_runtime.source)}): ${s.bouze_runtime.message}", runtime_style)
         }
         let editor_text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
         if s.diagnostics.len() > 0u64 || !s.raw_log_excerpt.is_empty() {
@@ -187,7 +195,26 @@ priv fn shell_status_label(status: sitecrafter.app.PreviewStatus) -> str {
 
 priv fn shell_refresh_view(mut state: ShellState, runtime: sitecrafter.app.PreviewRuntime) {
     state.status = shell_status_label(sitecrafter.app.PreviewRuntime.status(runtime))
+    if !(state.bouze_runtime.status is .Ready) {
+        state.status = "Bouze runtime not ready"
+    }
     state.generation = sitecrafter.app.PreviewRuntime.reload_generation(runtime)
+}
+
+priv fn shell_config_label(kind: sitecrafter.app.BouzeConfigKind) -> str {
+    match kind {
+        .BouzeYml => "bouze.yml"
+        .DouzeYml => "douze.yml"
+        .InferredDefault => "inferred default workflow"
+        .ExplicitWorkflow => "explicit workflow"
+    }
+}
+
+priv fn shell_runtime_source_label(source: sitecrafter.app.BouzeRuntimeSource) -> str {
+    match source {
+        .Bundled => "bundled"
+        .LocalOverride => "local override"
+    }
 }
 
 priv fn shell_move_reply(key: sitecrafter.app.DocumentInputKey, extend: bool) -> ui.Reply<Msg> {
@@ -727,10 +754,18 @@ priv fn shell_try_start_build(
     program: str,
     project_root: str,
     options: sitecrafter.app.PreviewOptions,
+    runtime_ready: bool,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Process } {
     let generation_opt = sitecrafter.app.PreviewRuntime.pump(mut runtime, now_ms)
     match generation_opt {
         Option.Some(generation) => {
+            if !runtime_ready {
+                let _ = sitecrafter.app.PreviewRuntime.complete_build(mut runtime, sitecrafter.app.PreviewBuildJob {
+                    generation
+                    staging_root: ""
+                }, false)
+                return
+            }
             let job_opt = sitecrafter.app.PreviewRuntime.prepare_build_job(mut runtime, generation)
             match job_opt {
                 Option.Some(job) => {
@@ -745,6 +780,29 @@ priv fn shell_try_start_build(
     }
 }
 
+priv fn shell_bouze_version_probe(program: str) -> Option<str> needs { std.sys.Process } {
+    let trimmed = program.trim()
+    if trimmed.is_empty() { return Option.None }
+    let command = std.sys.command(trimmed)
+    command.args = ["--version"]
+    let output_opt: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run(command)?)
+    } catch {
+        std.sys.Nonzero { output } => Option.Some(output),
+        std.sys.IoError { .. } => Option.None,
+    }
+    match output_opt {
+        Option.Some(output) => {
+            if !output.stdout.is_empty() {
+                .Some(output.stdout.clone())
+            } else {
+                .Some(output.stderr.clone())
+            }
+        },
+        Option.None => .None,
+    }
+}
+
 priv fn shell_draw_title(_s: ShellState, mut sh: ui.app.Shell<Win, Msg>) {
     sh.window(.Main, "Site Crafter", 960.0, 640.0)
     sh.every("preview-tick", std.time.millis(TICK_MS), .Tick)
@@ -752,19 +810,35 @@ priv fn shell_draw_title(_s: ShellState, mut sh: ui.app.Shell<Win, Msg>) {
 
 pub fn main() -> u8 {
     provide { ui.WindowHost, std.sys.SystemEnv, std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemProcess } {
-        let project_root = std.sys.Env.var_non_empty("SITECRAFTER_PROJECT") ?? "."
-        let bouze_program = std.sys.Env.var_non_empty("SITECRAFTER_BOUZE") ?? "bouze"
+        let requested_project_root = std.sys.Env.var_non_empty("SITECRAFTER_PROJECT") ?? "."
+        let explicit_workflow = std.sys.Env.var_non_empty("SITECRAFTER_WORKFLOW") ?? ""
+        let project = sitecrafter.app.project_detect(requested_project_root, explicit_workflow)
+        let project_root = project.project_root.clone()
+        let config_kind = project.config_kind
+        let workflow_display = project.workflow_path.clone()
+        let workflow_arg = match config_kind {
+            .InferredDefault => ""
+            .BouzeYml => "bouze.yml"
+            .DouzeYml => "douze.yml"
+            .ExplicitWorkflow => explicit_workflow.trim().clone()
+        }
         let base_path = std.sys.Env.var_non_empty("SITECRAFTER_BASE_PATH") ?? ""
         let staging_root = std.sys.Env.var_non_empty("SITECRAFTER_STAGING") ?? "${project_root}/.bouze/preview"
-        let output_root = std.sys.Env.var_non_empty("SITECRAFTER_OUTPUT") ?? "${project_root}/_site"
-        let workflow_path = std.sys.Env.var_non_empty("SITECRAFTER_WORKFLOW") ?? ""
+        let output_root = std.sys.Env.var_non_empty("SITECRAFTER_OUTPUT") ?? sitecrafter.app.ProjectDetection.output_root(project)
+        let bundled_program = std.sys.Env.var_non_empty("SITECRAFTER_BOUZE") ?? "bouze"
+        let local_override = std.sys.Env.var_non_empty("SITECRAFTER_BOUZE_LOCAL") ?? ""
+        let probe_program = sitecrafter.app.bouze_runtime_effective_program(bundled_program, local_override)
+        let probe_output = shell_bouze_version_probe(probe_program)
+        let bouze_runtime = sitecrafter.app.bouze_runtime_select(bundled_program, local_override, probe_output)
+        let bouze_program = bouze_runtime.program.clone()
+        let runtime_ready = bouze_runtime.status is .Ready
         let options = sitecrafter.app.PreviewOptions {
             include_drafts: true
             parallelism: 0u64
-            workflow_path: workflow_path.clone()
+            workflow_path: workflow_arg.clone()
         }
 
-        let initial_file = std.sys.Env.var_non_empty("SITECRAFTER_FILE") ?? "${project_root}/_content/page.md"
+        let initial_file = std.sys.Env.var_non_empty("SITECRAFTER_FILE") ?? "${sitecrafter.app.ProjectDetection.content_root(project)}/page.md"
         let session = sitecrafter.app.TabSession.new()
         let open_outcome = sitecrafter.app.open_file_tab(mut session, initial_file)
         let active_id = match open_outcome {
@@ -798,7 +872,7 @@ pub fn main() -> u8 {
             source_root: ".",
             staging_root,
             output_root,
-            workflow_path,
+            workflow_path: workflow_display.clone(),
             base_path,
             port: 0u16,
             debounce_ms: 300u64,
@@ -813,7 +887,9 @@ pub fn main() -> u8 {
             status: "Idle",
             generation: 0u64,
             project_root: project_root.clone(),
-            bouze_program: bouze_program.clone(),
+            config_kind,
+            workflow_display,
+            bouze_runtime,
             session,
             active_id,
             book,
@@ -858,9 +934,9 @@ pub fn main() -> u8 {
                                 let ok = !output.failed
                                 shell_record_build_output(mut s, move output)
                                 let _ = sitecrafter.app.PreviewRuntime.complete_build(mut runtime, job, ok)
-                                shell_try_start_build(mut build_slot, mut runtime, now_ms, bouze_program, project_root, options)
+                                shell_try_start_build(mut build_slot, mut runtime, now_ms, bouze_program, project_root, options, runtime_ready)
                             },
-                            .Idle => shell_try_start_build(mut build_slot, mut runtime, now_ms, bouze_program, project_root, options),
+                            .Idle => shell_try_start_build(mut build_slot, mut runtime, now_ms, bouze_program, project_root, options, runtime_ready),
                             .Running => {
                                 let _ = sitecrafter.app.PreviewRuntime.pump(mut runtime, now_ms)
                             },
