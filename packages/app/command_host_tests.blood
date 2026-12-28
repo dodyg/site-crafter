@@ -1,0 +1,83 @@
+namespace sitecrafter.app
+
+priv fn cmd_id(move outcome: OpenOutcome) -> u64 {
+    match move outcome {
+        .Opened { id } => id,
+        .Existing { id } => { assert false; id },
+    }
+}
+
+priv fn cmd_selection(move outcome: CommandOutcome) -> sitecrafter.editor.Span {
+    match move outcome {
+        .Applied { selection, .. } => selection,
+        .Unchanged { selection, .. } => selection,
+        _ => { assert false; sitecrafter.editor.Span.new(0u64, 0u64) }
+    }
+}
+
+test "command host toggles markdown formatting and comments through session revisions" {
+    let session = TabSession.new()
+    let id = cmd_id(TabSession.open(mut session, "post.md", "word"))
+    let bold = dispatch_command(mut session, id, sitecrafter.editor.Span.new(0u64, 4u64), .ToggleStrong, "")
+    let bold_sel = cmd_selection(move bold)
+    assert TabSession.tab_text(session, id) == .Some("**word**")
+    assert TabSession.tab_revision(session, id) == .Some(1u64)
+    assert bold_sel == sitecrafter.editor.Span.new(2u64, 6u64)
+    let plain = dispatch_command(mut session, id, bold_sel, .ToggleStrong, "")
+    let plain_sel = cmd_selection(move plain)
+    assert TabSession.tab_text(session, id) == .Some("word")
+    assert TabSession.tab_revision(session, id) == .Some(2u64)
+    assert plain_sel == sitecrafter.editor.Span.new(0u64, 4u64)
+
+    let js_id = cmd_id(TabSession.open(mut session, "app.js", "let x = 1;"))
+    let commented = dispatch_command(mut session, js_id, sitecrafter.editor.Span.new(0u64, 10u64), .ToggleComment, "")
+    assert commented is .Applied { .. }
+    assert TabSession.tab_text(session, js_id) == .Some("// let x = 1;")
+}
+
+test "command host continues lists wraps links toggles fences and formats tables" {
+    let session = TabSession.new()
+    let list_id = cmd_id(TabSession.open(mut session, "list.md", "- item\n"))
+    let listed = dispatch_command(mut session, list_id, sitecrafter.editor.Span.new(6u64, 6u64), .ContinueList, "")
+    assert listed is .Applied { .. }
+    assert TabSession.tab_text(session, list_id) == .Some("- item\n- \n")
+
+    let link_id = cmd_id(TabSession.open(mut session, "link.md", "site"))
+    let linked = dispatch_command(mut session, link_id, sitecrafter.editor.Span.new(0u64, 4u64), .WrapLink, "https://example.com")
+    assert linked is .Applied { .. }
+    assert TabSession.tab_text(session, link_id) == .Some("[site](https://example.com)")
+
+    let fence_id = cmd_id(TabSession.open(mut session, "fence.md", "code\n"))
+    let fenced = dispatch_command(mut session, fence_id, sitecrafter.editor.Span.new(0u64, 4u64), .ToggleFence, "js")
+    assert fenced is .Applied { .. }
+    assert TabSession.tab_text(session, fence_id) == .Some("```js\ncode\n```\n")
+
+    let table_id = cmd_id(TabSession.open(mut session, "table.md", "| A | B |\n|---|---|\n| long | x |\n"))
+    let formatted = dispatch_command(mut session, table_id, sitecrafter.editor.Span.new(0u64, 0u64), .FormatTable, "")
+    assert formatted is .Applied { .. }
+    assert TabSession.tab_text(session, table_id) == .Some("| A    | B   |\n| ---- | --- |\n| long | x   |\n")
+}
+
+test "command host handles table navigation containers alerts and unsupported commands" {
+    let session = TabSession.new()
+    let table_id = cmd_id(TabSession.open(mut session, "table.md", "| A | B |"))
+    let moved = dispatch_command(mut session, table_id, sitecrafter.editor.Span.new(2u64, 2u64), .NextTableCell, "")
+    let cell = cmd_selection(move moved)
+    assert TabSession.tab_text(session, table_id) == .Some("| A | B |")
+    assert cell == sitecrafter.editor.Span.new(6u64, 7u64)
+
+    let doc_id = cmd_id(TabSession.open(mut session, "doc.md", ""))
+    let note = dispatch_command(mut session, doc_id, sitecrafter.editor.Span.new(0u64, 0u64), .InsertNote, "Title")
+    assert note is .Applied { .. }
+    assert TabSession.tab_text(session, doc_id) == .Some(":::note[Title]\n:::\n")
+
+    let alert_id = cmd_id(TabSession.open(mut session, "alert.md", ""))
+    let alert = dispatch_command(mut session, alert_id, sitecrafter.editor.Span.new(0u64, 0u64), .InsertAlertWarning, "Watch out")
+    assert alert is .Applied { .. }
+    assert TabSession.tab_text(session, alert_id) == .Some("> [!WARNING]\n> Watch out\n")
+
+    assert dispatch_command(mut session, alert_id, sitecrafter.editor.Span.new(0u64, 0u64), .Save, "") is .Unsupported
+    let json_id = cmd_id(TabSession.open(mut session, "data.json", "{}"))
+    assert dispatch_command(mut session, json_id, sitecrafter.editor.Span.new(0u64, 0u64), .ToggleComment, "") is .NotApplicable
+    assert dispatch_command(mut session, 999u64, sitecrafter.editor.Span.new(0u64, 0u64), .ToggleStrong, "") is .MissingTab
+}
