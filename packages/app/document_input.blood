@@ -1,0 +1,270 @@
+namespace sitecrafter.app
+
+@derive(Copy, Eq, Show)
+pub enum DocumentInputKey {
+    Backspace
+    Delete
+    Enter
+    Tab
+    Space
+    Left
+    Right
+    Up
+    Down
+    Home
+    End
+}
+
+@derive(Eq, Show)
+pub enum DocumentInput {
+    Text { text: str }
+    Key(DocumentInputKey)
+}
+
+@derive(Copy, Eq, Show)
+pub struct DocumentSelection {
+    pub anchor: u64 = 0u64
+    pub caret: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct DocumentInputOutcome {
+    pub selection: DocumentSelection
+    pub changed: bool
+}
+
+/// Apply one host-projected text/key input against the active tab document.
+pub fn document_input_apply(
+    mut session: TabSession,
+    id: u64,
+    selection: DocumentSelection,
+    input: DocumentInput,
+) -> Option<DocumentInputOutcome> {
+    let revision_opt = TabSession.tab_revision(session, id)
+    if revision_opt is .None { return Option.None }
+    let revision = revision_opt ?? 0u64
+    let text_opt = TabSession.tab_text(session, id)
+    if text_opt is .None { return Option.None }
+    let text = text_opt ?? ""
+    let anchor = doc_input_boundary(text, selection.anchor)
+    let caret = doc_input_boundary(text, selection.caret)
+    let start = if anchor < caret { anchor } else { caret }
+    let end = if anchor < caret { caret } else { anchor }
+    let collapsed = start == end
+
+    match input {
+        .Text { text: inserted } => {
+            let normalized = doc_input_normalize_text(text, inserted)
+            let edit = sitecrafter.editor.Edit.replace(sitecrafter.editor.Span.new(start, end), normalized)
+            let next = start + normalized.len()
+            let selection_next = DocumentSelection { anchor: next, caret: next }
+            doc_input_apply_edits(mut session, id, revision, [edit], selection_next)
+        },
+        .Key(.Backspace) => {
+            if !collapsed {
+                let edit = sitecrafter.editor.Edit.delete(sitecrafter.editor.Span.new(start, end))
+                doc_input_apply_edits(mut session, id, revision, [edit], DocumentSelection { anchor: start, caret: start })
+            } else if start > 0u64 {
+                let previous = doc_input_prev_boundary(text, start)
+                let edit = sitecrafter.editor.Edit.delete(sitecrafter.editor.Span.new(previous, start))
+                doc_input_apply_edits(mut session, id, revision, [edit], DocumentSelection { anchor: previous, caret: previous })
+            } else {
+                Option.Some(DocumentInputOutcome { selection: DocumentSelection { anchor: start, caret: start }, changed: false })
+            }
+        },
+        .Key(.Delete) => {
+            if !collapsed {
+                let edit = sitecrafter.editor.Edit.delete(sitecrafter.editor.Span.new(start, end))
+                doc_input_apply_edits(mut session, id, revision, [edit], DocumentSelection { anchor: start, caret: start })
+            } else if end < text.len() {
+                let next = doc_input_next_boundary(text, end)
+                let edit = sitecrafter.editor.Edit.delete(sitecrafter.editor.Span.new(end, next))
+                doc_input_apply_edits(mut session, id, revision, [edit], DocumentSelection { anchor: end, caret: end })
+            } else {
+                Option.Some(DocumentInputOutcome { selection: DocumentSelection { anchor: end, caret: end }, changed: false })
+            }
+        },
+        .Key(.Enter) => {
+            let ending = doc_input_line_ending(text)
+            let edit = sitecrafter.editor.Edit.replace(sitecrafter.editor.Span.new(start, end), ending)
+            let next = start + ending.len()
+            doc_input_apply_edits(mut session, id, revision, [edit], DocumentSelection { anchor: next, caret: next })
+        },
+        .Key(.Tab) => {
+            let edit = sitecrafter.editor.Edit.replace(sitecrafter.editor.Span.new(start, end), "  ")
+            let next = start + 2u64
+            doc_input_apply_edits(mut session, id, revision, [edit], DocumentSelection { anchor: next, caret: next })
+        },
+        .Key(.Space) => {
+            let edit = sitecrafter.editor.Edit.replace(sitecrafter.editor.Span.new(start, end), " ")
+            let next = start + 1u64
+            doc_input_apply_edits(mut session, id, revision, [edit], DocumentSelection { anchor: next, caret: next })
+        },
+        .Key(.Left) => {
+            let next = if !collapsed {
+                start
+            } else if start > 0u64 {
+                doc_input_prev_boundary(text, start)
+            } else {
+                start
+            }
+            Option.Some(DocumentInputOutcome { selection: DocumentSelection { anchor: next, caret: next }, changed: false })
+        },
+        .Key(.Right) => {
+            let next = if !collapsed {
+                end
+            } else if end < text.len() {
+                doc_input_next_boundary(text, end)
+            } else {
+                end
+            }
+            Option.Some(DocumentInputOutcome { selection: DocumentSelection { anchor: next, caret: next }, changed: false })
+        },
+        .Key(.Home) => {
+            let next = doc_input_line_start(text, start)
+            Option.Some(DocumentInputOutcome { selection: DocumentSelection { anchor: next, caret: next }, changed: false })
+        },
+        .Key(.End) => {
+            let next = doc_input_line_end(text, end)
+            Option.Some(DocumentInputOutcome { selection: DocumentSelection { anchor: next, caret: next }, changed: false })
+        },
+        .Key(.Up) => {
+            let next = doc_input_move_line(text, start, true)
+            Option.Some(DocumentInputOutcome { selection: DocumentSelection { anchor: next, caret: next }, changed: false })
+        },
+        .Key(.Down) => {
+            let next = doc_input_move_line(text, end, false)
+            Option.Some(DocumentInputOutcome { selection: DocumentSelection { anchor: next, caret: next }, changed: false })
+        },
+    }
+}
+
+priv fn doc_input_apply_edits(
+    mut session: TabSession,
+    id: u64,
+    revision: u64,
+    edits: Vec<sitecrafter.editor.Edit>,
+    selection: DocumentSelection,
+) -> Option<DocumentInputOutcome> {
+    match TabSession.apply_edits(mut session, id, revision, edits) {
+        .Applied { .. } => Option.Some(DocumentInputOutcome { selection, changed: true }),
+        .Rejected(_) | .MissingTab => Option.None,
+    }
+}
+
+priv fn doc_input_boundary(text: str, offset: u64) -> u64 {
+    let pos = if offset > text.len() { text.len() } else { offset }
+    let clamped = pos
+    while clamped > 0u64 && !sitecrafter.editor.is_utf8_boundary(text, clamped) {
+        clamped -= 1u64
+    }
+    clamped
+}
+
+priv fn doc_input_prev_boundary(text: str, pos: u64) -> u64 {
+    if pos == 0u64 { return 0u64 }
+    let at = doc_input_boundary(text, pos)
+    if at >= 2u64 && text.byte(at - 2u64) == 13u8 && text.byte(at - 1u64) == 10u8 {
+        return at - 2u64
+    }
+    let previous = at - 1u64
+    doc_input_boundary(text, previous)
+}
+
+priv fn doc_input_next_boundary(text: str, pos: u64) -> u64 {
+    let at = doc_input_boundary(text, pos)
+    if at >= text.len() { return text.len() }
+    if at + 1u64 < text.len() && text.byte(at) == 13u8 && text.byte(at + 1u64) == 10u8 {
+        return at + 2u64
+    }
+    let mut_index = at + 1u64
+    while mut_index < text.len() && !sitecrafter.editor.is_utf8_boundary(text, mut_index) {
+        mut_index += 1u64
+    }
+    mut_index
+}
+
+priv fn doc_input_line_ending(text: str) -> str {
+    let i = 0u64
+    while i + 1u64 < text.len() {
+        if text.byte(i) == 13u8 && text.byte(i + 1u64) == 10u8 { return "\r\n" }
+        i += 1u64
+    }
+    "\n"
+}
+
+priv fn doc_input_normalize_text(file_text: str, inserted: str) -> str {
+    let crlf = doc_input_line_ending(file_text) == "\r\n"
+    let out = std.bytes.Bytes.with_capacity(inserted.len())
+    let i = 0u64
+    while i < inserted.len() {
+        let b = inserted.byte(i)
+        if b == 13u8 || b == 10u8 {
+            if b == 13u8 && i + 1u64 < inserted.len() && inserted.byte(i + 1u64) == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            if crlf {
+                out.push_byte(13u8)
+                out.push_byte(10u8)
+            } else {
+                out.push_byte(10u8)
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? inserted.clone()
+}
+
+priv fn doc_input_line_start(text: str, pos: u64) -> u64 {
+    let at = doc_input_boundary(text, pos)
+    let i = at
+    while i > 0u64 {
+        if text.byte(i - 1u64) == 10u8 { return i }
+        i -= 1u64
+    }
+    0u64
+}
+
+priv fn doc_input_line_end(text: str, pos: u64) -> u64 {
+    let at = doc_input_boundary(text, pos)
+    let i = at
+    while i < text.len() {
+        if text.byte(i) == 10u8 {
+            if i > 0u64 && text.byte(i - 1u64) == 13u8 { return i - 1u64 }
+            return i
+        }
+        i += 1u64
+    }
+    text.len()
+}
+
+priv fn doc_input_move_line(text: str, pos: u64, up: bool) -> u64 {
+    let at = doc_input_boundary(text, pos)
+    let start = doc_input_line_start(text, at)
+    let end = doc_input_line_end(text, at)
+    let column = at - start
+    if up {
+        if start == 0u64 { return at }
+        let previous_end_raw = start - 1u64
+        let previous_end = if previous_end_raw > 0u64 && text.byte(previous_end_raw - 1u64) == 13u8 {
+            previous_end_raw - 1u64
+        } else {
+            previous_end_raw
+        }
+        let previous_start = doc_input_line_start(text, previous_end)
+        let previous_len = previous_end - previous_start
+        let target = previous_start + if column < previous_len { column } else { previous_len }
+        doc_input_boundary(text, target)
+    } else {
+        if end >= text.len() { return at }
+        let next_start = doc_input_line_start(text, end + 1u64)
+        let next_end = doc_input_line_end(text, next_start)
+        let next_len = next_end - next_start
+        let target = next_start + if column < next_len { column } else { next_len }
+        doc_input_boundary(text, target)
+    }
+}

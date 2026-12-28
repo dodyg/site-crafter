@@ -2,12 +2,13 @@ namespace sitecrafter.desktop
 
 const TICK_MS: i64 = 50i64
 
-@derive(Copy, Eq)
 enum Msg {
     Tick
     Quit
     Save
     Command(sitecrafter.editor.EditorCommand)
+    Text { text: str }
+    Key(sitecrafter.app.DocumentInputKey)
 }
 
 @derive(Copy, Eq, Show)
@@ -30,6 +31,8 @@ struct ShellState {
     dirty: bool
     editor_note: str
     editor_generation: u64
+    selection_anchor: u64
+    selection_caret: u64
 }
 
 priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
@@ -66,7 +69,7 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
             v.text("preview_generation", "Generation ${s.generation} | Project: ${s.project_root} | Bouze: ${s.bouze_program}", muted)
         }
         v.col("editor_host", ui.Box { h: .Fill, w: .Fill }) { mut v =>
-            sitecrafter.editor.ui.draw_source_mapped(
+            sitecrafter.editor.ui.draw_source_editable(
                 s.book,
                 s.pane,
                 s.path,
@@ -75,6 +78,9 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
                     match msg {
                         .Command(command) => .Command(command),
                     }
+                },
+                |move event: ui.InputEvent| -> ui.Reply<Msg> {
+                    shell_editor_input_reply(move event)
                 },
                 mut v,
             )
@@ -104,17 +110,30 @@ priv fn shell_refresh_view(mut state: ShellState, runtime: sitecrafter.app.Previ
     state.generation = sitecrafter.app.PreviewRuntime.reload_generation(runtime)
 }
 
-priv fn shell_editor_selection(book: ui.SharedDocument, pane: ui.authority.Owner) -> sitecrafter.editor.Span {
-    let session_opt = book.session(pane)
-    match session_opt {
-        Option.Some(session) => {
-            let anchor = session.selection.anchor
-            let caret = session.selection.caret
-            let start = if anchor < caret { anchor } else { caret }
-            let end = if anchor < caret { caret } else { anchor }
-            sitecrafter.editor.Span.new(start, end)
+priv fn shell_editor_input_reply(move event: ui.InputEvent) -> ui.Reply<Msg> {
+    match event.kind {
+        .Text { text } => .Send(.Text { text: text.clone() }),
+        .Key { key, .. } => {
+            if event.mods.ctrl || event.mods.cmd {
+                if key is .Char { ch: 115u32 } { return .Send(.Save) }
+                return .Pass
+            }
+            match key {
+                .Backspace => .Send(.Key(.Backspace)),
+                .Delete => .Send(.Key(.Delete)),
+                .Enter => .Send(.Key(.Enter)),
+                .Tab => .Send(.Key(.Tab)),
+                .Space => .Send(.Key(.Space)),
+                .Left => .Send(.Key(.Left)),
+                .Right => .Send(.Key(.Right)),
+                .Up => .Send(.Key(.Up)),
+                .Down => .Send(.Key(.Down)),
+                .Home => .Send(.Key(.Home)),
+                .End => .Send(.Key(.End)),
+                _ => .Pass,
+            }
         },
-        Option.None => sitecrafter.editor.Span.new(0u64, 0u64),
+        _ => .Pass,
     }
 }
 
@@ -141,15 +160,27 @@ priv fn shell_reload_editor(mut s: ShellState, next_generation: u64) -> bool {
     s.path = path
     s.outline = outline
     s.editor_generation = next_generation
+    let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: s.selection_anchor, caret: s.selection_caret }, 0.0)
+    match s.book.session(s.pane) {
+        Option.Some(session) => {
+            s.selection_anchor = session.selection.anchor
+            s.selection_caret = session.selection.caret
+        },
+        Option.None => (),
+    }
     s.dirty = sitecrafter.app.TabSession.tab_is_dirty(s.session, s.active_id) ?? false
     true
 }
 
 priv fn shell_apply_command(mut s: ShellState, command: sitecrafter.editor.EditorCommand) {
-    let selection = shell_editor_selection(s.book, s.pane)
+    let start = if s.selection_anchor < s.selection_caret { s.selection_anchor } else { s.selection_caret }
+    let end = if s.selection_anchor < s.selection_caret { s.selection_caret } else { s.selection_anchor }
+    let selection = sitecrafter.editor.Span.new(start, end)
     let outcome = sitecrafter.app.dispatch_command(mut s.session, s.active_id, selection, command, "")
     match outcome {
-        .Applied { .. } | .Unchanged { .. } => {
+        .Applied { selection: next, .. } | .Unchanged { selection: next, .. } => {
+            s.selection_anchor = next.start
+            s.selection_caret = next.end
             let next_generation = s.editor_generation + 1u64
             if shell_reload_editor(mut s, next_generation) {
                 s.editor_note = "Command applied to the session; Save writes the file and triggers preview."
@@ -161,6 +192,33 @@ priv fn shell_apply_command(mut s: ShellState, command: sitecrafter.editor.Edito
         .NotApplicable => s.editor_note = "Command is not applicable at the current selection.",
         .Unsupported => s.editor_note = "Command is not supported for this file.",
         .MissingTab => s.editor_note = "No active source tab.",
+    }
+}
+
+priv fn shell_editor_field_key() -> ui.Id {
+    ui.key("shell_root").child("editor_host").child("source_root").child("source_body").child("editor_panel").child("source_editor")
+}
+
+priv fn shell_apply_document_input(mut s: ShellState, input: sitecrafter.app.DocumentInput, mut cmds: ui.Cmds<Msg>) {
+    let selection = sitecrafter.app.DocumentSelection { anchor: s.selection_anchor, caret: s.selection_caret }
+    match sitecrafter.app.document_input_apply(mut s.session, s.active_id, selection, input) {
+        Option.Some(outcome) => {
+            s.selection_anchor = outcome.selection.anchor
+            s.selection_caret = outcome.selection.caret
+            if outcome.changed {
+                let next_generation = s.editor_generation + 1u64
+                if shell_reload_editor(mut s, next_generation) {
+                    cmds.focus(shell_editor_field_key())
+                    s.editor_note = "Edited; Save writes the file and triggers preview."
+                } else {
+                    s.editor_note = "Input applied, but the source view could not refresh."
+                }
+            } else {
+                let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: s.selection_anchor, caret: s.selection_caret }, 0.0)
+                s.editor_note = "Caret moved."
+            }
+        },
+        Option.None => s.editor_note = "Input could not be applied.",
     }
 }
 
@@ -422,8 +480,10 @@ pub fn main() -> u8 {
             path: file_path,
             outline,
             dirty: initial_dirty,
-            editor_note: "Source baseline loaded. Toolbar edits update the session; direct typing projection awaits SharedDocument text accessors.",
+            editor_note: "Host-side projection active: typing and toolbar edits update the session; Save writes the file.",
             editor_generation: 0u64,
+            selection_anchor: 0u64,
+            selection_caret: 0u64,
         }
         sitecrafter.app.PreviewRuntime.request_initial_build(mut runtime, std.perf.now_ns() / 1_000_000u64)
         let build_slot = BuildSlot {}
@@ -457,6 +517,8 @@ pub fn main() -> u8 {
                     .Quit => cmds.quit(),
                     .Command(command) => shell_apply_command(mut s, command),
                     .Save => shell_save_active(mut s),
+                    .Text { text } => shell_apply_document_input(mut s, .Text { text }, mut cmds),
+                    .Key(key) => shell_apply_document_input(mut s, .Key(key), mut cmds),
                 }
             },
         ) {}

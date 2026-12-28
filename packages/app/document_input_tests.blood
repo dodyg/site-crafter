@@ -1,0 +1,76 @@
+namespace sitecrafter.app
+
+priv fn di_session(text: str) -> (TabSession, u64) {
+    let session = TabSession.new()
+    let outcome = TabSession.open(mut session, "page.md", text)
+    let id = match outcome {
+        .Opened { id } => id,
+        .Existing { id } => id,
+    }
+    (session, id)
+}
+
+test "document projection applies text selection edits and preserves line endings" {
+    let (session, id) = di_session("abc")
+    let end = DocumentSelection { anchor: 3u64, caret: 3u64 }
+    let appended = document_input_apply(mut session, id, end, .Text { text: "d" })
+    assert appended is .Some(_)
+    assert TabSession.tab_text(session, id) == .Some("abcd")
+    assert TabSession.tab_is_dirty(session, id) == .Some(true)
+
+    let selected = DocumentSelection { anchor: 1u64, caret: 3u64 }
+    let replaced = document_input_apply(mut session, id, selected, .Text { text: "XY" })
+    assert replaced is .Some(DocumentInputOutcome { selection: DocumentSelection { anchor: 3u64, caret: 3u64 }, changed: true })
+    assert TabSession.tab_text(session, id) == .Some("aXYd")
+
+    let (crlf, crlf_id) = di_session("one")
+    let position = DocumentSelection { anchor: 3u64, caret: 3u64 }
+    let entered = document_input_apply(mut crlf, crlf_id, position, .Key(.Enter))
+    assert entered is .Some(_)
+    assert TabSession.tab_text(crlf, crlf_id) == .Some("one\n")
+
+    let (windows, windows_id) = di_session("one\r\ntwo")
+    let after_line = DocumentSelection { anchor: 8u64, caret: 8u64 }
+    let inserted = document_input_apply(mut windows, windows_id, after_line, .Text { text: "a\nb" })
+    assert inserted is .Some(_)
+    assert TabSession.tab_text(windows, windows_id) == .Some("one\r\ntwoa\r\nb")
+
+    let (paste, paste_id) = di_session("one\r\ntwo")
+    let at_end = DocumentSelection { anchor: 8u64, caret: 8u64 }
+    let pasted = document_input_apply(mut paste, paste_id, at_end, .Key(.Tab))
+    assert pasted is .Some(_)
+    assert TabSession.tab_text(paste, paste_id) == .Some("one\r\ntwo  ")
+}
+
+test "document projection handles backspace delete movement and utf8 boundaries" {
+    let (session, id) = di_session("a\r\nb")
+    let after_b = DocumentSelection { anchor: 4u64, caret: 4u64 }
+    assert document_input_apply(mut session, id, after_b, .Key(.Backspace)) is .Some(_)
+    assert TabSession.tab_text(session, id) == .Some("a\r\n")
+
+    let at_end = DocumentSelection { anchor: 3u64, caret: 3u64 }
+    assert document_input_apply(mut session, id, at_end, .Key(.Backspace)) is .Some(_)
+    assert TabSession.tab_text(session, id) == .Some("a")
+
+    let (utf8, utf8_id) = di_session("aé")
+    let end = DocumentSelection { anchor: 3u64, caret: 3u64 }
+    assert document_input_apply(mut utf8, utf8_id, end, .Key(.Backspace)) is .Some(_)
+    assert TabSession.tab_text(utf8, utf8_id) == .Some("a")
+
+    let (move_session, move_id) = di_session("ab\ncd")
+    let start = DocumentSelection { anchor: 0u64, caret: 0u64 }
+    let right = document_input_apply(mut move_session, move_id, start, .Key(.Right))
+    assert right is .Some(DocumentInputOutcome { selection: DocumentSelection { anchor: 1u64, caret: 1u64 }, changed: false })
+    let down = document_input_apply(mut move_session, move_id, DocumentSelection { anchor: 1u64, caret: 1u64 }, .Key(.Down))
+    assert down is .Some(DocumentInputOutcome { selection: DocumentSelection { anchor: 4u64, caret: 4u64 }, changed: false })
+    let home = document_input_apply(mut move_session, move_id, DocumentSelection { anchor: 4u64, caret: 4u64 }, .Key(.Home))
+    assert home is .Some(DocumentInputOutcome { selection: DocumentSelection { anchor: 3u64, caret: 3u64 }, changed: false })
+    let end = document_input_apply(mut move_session, move_id, DocumentSelection { anchor: 3u64, caret: 3u64 }, .Key(.End))
+    assert end is .Some(DocumentInputOutcome { selection: DocumentSelection { anchor: 5u64, caret: 5u64 }, changed: false })
+    let up = document_input_apply(mut move_session, move_id, DocumentSelection { anchor: 5u64, caret: 5u64 }, .Key(.Up))
+    assert up is .Some(DocumentInputOutcome { selection: DocumentSelection { anchor: 2u64, caret: 2u64 }, changed: false })
+
+    let delete = document_input_apply(mut move_session, move_id, DocumentSelection { anchor: 1u64, caret: 1u64 }, .Key(.Delete))
+    assert delete is .Some(_)
+    assert TabSession.tab_text(move_session, move_id) == .Some("a\ncd")
+}
