@@ -1,0 +1,187 @@
+namespace sitecrafter.editor
+
+/// Toggle inline wrappers: unwrap when already wrapped, otherwise wrap the selection.
+pub fn toggle_wrap(text: str, selection: Span, prefix: str, suffix: str) -> Option<EditPlan> {
+    match unwrap_selection(text, selection, prefix, suffix) {
+        .Some(plan) => .Some(plan),
+        .None => wrap_selection(text, selection, prefix, suffix),
+    }
+}
+
+pub fn toggle_emphasis(text: str, selection: Span) -> Option<EditPlan> {
+    toggle_wrap(text, selection, "*", "*")
+}
+
+pub fn toggle_strong(text: str, selection: Span) -> Option<EditPlan> {
+    toggle_wrap(text, selection, "**", "**")
+}
+
+pub fn toggle_strike(text: str, selection: Span) -> Option<EditPlan> {
+    toggle_wrap(text, selection, "~~", "~~")
+}
+
+pub fn toggle_highlight(text: str, selection: Span) -> Option<EditPlan> {
+    toggle_wrap(text, selection, "==", "==")
+}
+
+pub fn toggle_inline_code(text: str, selection: Span) -> Option<EditPlan> {
+    toggle_wrap(text, selection, "`", "`")
+}
+
+/// Continue a bullet, ordered, or task list item at offset with the same indentation and line ending.
+/// On an empty list item, removes the marker prefix instead.
+pub fn continue_list(text: str, offset: u64) -> Option<EditPlan> {
+    if offset > text.len() || !is_utf8_boundary(text, offset) { return .None }
+    let line_start = mdc_line_start(text, offset)
+    let line_end = mdc_line_content_end(text, line_start)
+    let i = line_start
+    while i < line_end && mdc_hspace(text.byte(i)) { i += 1u64 }
+    if i >= line_end { return .None }
+
+    let leading = text.byte(i)
+    let ordered = mdc_digit(leading)
+    let digits_start = i
+    let digits_end = i
+    let marker_end = i
+    let mut_number = 0u64
+    if ordered {
+        let j = i
+        while j < line_end && mdc_digit(text.byte(j)) { j += 1u64 }
+        if j >= line_end { return .None }
+        let delimiter = text.byte(j)
+        if delimiter != 46u8 && delimiter != 41u8 { return .None }
+        digits_end = j
+        marker_end = j + 1u64
+        if marker_end >= line_end || !mdc_hspace(text.byte(marker_end)) { return .None }
+        let k = digits_start
+        while k < digits_end {
+            mut_number = mut_number * 10u64 + (text.byte(k) - 48u8).to_u64()
+            k += 1u64
+        }
+    } else {
+        if leading != 45u8 && leading != 42u8 && leading != 43u8 { return .None }
+        marker_end = i + 1u64
+        if marker_end >= line_end || !mdc_hspace(text.byte(marker_end)) { return .None }
+    }
+
+    let marker_after = marker_end
+    while marker_after < line_end && mdc_hspace(text.byte(marker_after)) { marker_after += 1u64 }
+    let has_task = false
+    let status_pos = 0u64
+    let content_start = marker_after
+    if marker_after + 2u64 < line_end
+        && text.byte(marker_after) == 91u8
+        && (text.byte(marker_after + 1u64) == 32u8 || text.byte(marker_after + 1u64) == 120u8 || text.byte(marker_after + 1u64) == 88u8)
+        && text.byte(marker_after + 2u64) == 93u8 {
+        let after = marker_after + 3u64
+        if after >= line_end || mdc_hspace(text.byte(after)) {
+            has_task = true
+            status_pos = marker_after + 1u64
+            content_start = after
+            while content_start < line_end && mdc_hspace(text.byte(content_start)) { content_start += 1u64 }
+        }
+    }
+
+    let has_content = false
+    let scan = content_start
+    while scan < line_end {
+        if !mdc_hspace(text.byte(scan)) {
+            has_content = true
+            break
+        }
+        scan += 1u64
+    }
+    if !has_content {
+        return .Some(EditPlan {
+            edits: [Edit.delete(Span.new(line_start, content_start))],
+            selection: Span.new(line_start, line_start),
+        })
+    }
+
+    let ending = mdc_line_ending(text, line_start, line_end)
+    let prefix = mdc_next_list_prefix(text, line_start, digits_start, digits_end, ordered, mut_number, has_task, status_pos, content_start)
+    let inserted = "${ending}${prefix}"
+    let at = if offset > line_end { line_end } else if offset < line_start { line_start } else { offset }
+    let caret = at + ending.len() + prefix.len()
+    .Some(EditPlan {
+        edits: [Edit.insert(at, inserted)],
+        selection: Span.new(caret, caret),
+    })
+}
+
+priv fn mdc_next_list_prefix(
+    text: str,
+    line_start: u64,
+    digits_start: u64,
+    digits_end: u64,
+    ordered: bool,
+    number: u64,
+    has_task: bool,
+    status_pos: u64,
+    content_start: u64,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(content_start - line_start + 4u64)
+    if ordered {
+        out.push_str(text[line_start..digits_start])
+        out.push_u64(number + 1u64)
+        if has_task {
+            out.push_str(text[digits_end..status_pos])
+            out.push_byte(32u8)
+            out.push_str(text[status_pos + 1u64..content_start])
+        } else {
+            out.push_str(text[digits_end..content_start])
+        }
+    } else if has_task {
+        out.push_str(text[line_start..status_pos])
+        out.push_byte(32u8)
+        out.push_str(text[status_pos + 1u64..content_start])
+    } else {
+        out.push_str(text[line_start..content_start])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn mdc_line_start(text: str, offset: u64) -> u64 {
+    let i = offset
+    while i > 0u64 {
+        let b = text.byte(i - 1u64)
+        if b == 10u8 || b == 13u8 { return i }
+        i -= 1u64
+    }
+    0u64
+}
+
+priv fn mdc_line_content_end(text: str, line_start: u64) -> u64 {
+    let i = line_start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return i }
+        i += 1u64
+    }
+    i
+}
+
+priv fn mdc_line_ending(text: str, line_start: u64, line_end: u64) -> str {
+    if line_end < text.len() {
+        let b = text.byte(line_end)
+        if b == 10u8 { return "\n" }
+        if b == 13u8 {
+            if line_end + 1u64 < text.len() && text.byte(line_end + 1u64) == 10u8 { return "\r\n" }
+            return "\r"
+        }
+    }
+    if line_start >= 2u64 && text.byte(line_start - 2u64) == 13u8 && text.byte(line_start - 1u64) == 10u8 {
+        return "\r\n"
+    }
+    if line_start >= 1u64 && text.byte(line_start - 1u64) == 10u8 { return "\n" }
+    if line_start >= 1u64 && text.byte(line_start - 1u64) == 13u8 { return "\r" }
+    "\n"
+}
+
+priv fn mdc_hspace(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn mdc_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
