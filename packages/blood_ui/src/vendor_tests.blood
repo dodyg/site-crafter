@@ -1,0 +1,253 @@
+/// Headless tests for the vendored BloodUI subset used by Site Crafter.
+namespace blood_ui.vendor_tests
+
+@derive(Eq, Show)
+enum VendorTestMsg {
+    Bump
+    SelectTab { index: u64 }
+    ToggleDraft
+    TitleChanged(str)
+    BodyChanged(str)
+    CancelDialog
+    ActionDialog
+    DismissToast
+}
+
+struct VendorTestState {
+    title: str = "Home"
+    body: str = "Welcome"
+    tab: u64 = 0u64
+    draft: bool = false
+    clicks: u64 = 0u64
+    last_action: str = ""
+    confirm_open: bool = true
+    toast_open: bool = true
+}
+
+priv fn vendor_test_on(mut s: VendorTestState, move msg: VendorTestMsg, move cmds: ui.Cmds<VendorTestMsg>) -> ui.Cmds<VendorTestMsg> {
+    match move msg {
+        VendorTestMsg.Bump => {
+            s.clicks += 1u64
+            s.last_action = "bump"
+        },
+        VendorTestMsg.SelectTab { index } => s.tab = index,
+        VendorTestMsg.ToggleDraft => s.draft = !s.draft,
+        VendorTestMsg.TitleChanged(value) => s.title = value,
+        VendorTestMsg.BodyChanged(value) => s.body = value,
+        VendorTestMsg.CancelDialog => {
+            s.confirm_open = false
+            s.last_action = "cancel"
+        },
+        VendorTestMsg.ActionDialog => {
+            s.confirm_open = false
+            s.last_action = "action"
+        },
+        VendorTestMsg.DismissToast => {
+            s.toast_open = false
+            s.last_action = "toast"
+        },
+    }
+    cmds
+}
+
+priv fn vendor_test_draw(s: VendorTestState, mut v: ui.View<VendorTestMsg>) {
+    let theme = blood_ui.styles.theme.tokens(.Dark)
+    let root = v.style(ui.Style {
+        bg: .Some(theme.background)
+        pad: ui.Insets.all(16.0)
+    })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }, |mut v| {
+        v.col("content", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+            blood_ui.components.alert.alert(
+                mut v,
+                "alert",
+                "Bouze runtime",
+                "Ready",
+                .Success,
+                theme,
+            )
+            blood_ui.components.input.input_field(
+                mut v,
+                "title_field",
+                "Title",
+                "Page title",
+                s.title,
+                "",
+                blood_ui.components.input.InputProps {},
+                theme,
+                |move value| -> VendorTestMsg { .TitleChanged(move value) },
+            )
+            blood_ui.components.textarea.textarea_field(
+                mut v,
+                "body_field",
+                "Body",
+                "Write the page",
+                s.body,
+                "",
+                blood_ui.components.textarea.TextareaProps { height: 72.0 },
+                theme,
+                |move value| -> VendorTestMsg { .BodyChanged(move value) },
+            )
+            blood_ui.components.checkbox.checkbox_row(
+                mut v,
+                "draft",
+                "Draft",
+                "Keep out of production",
+                if s.draft { .Checked } else { .Unchecked },
+                false,
+                theme,
+                VendorTestMsg.ToggleDraft,
+            )
+            blood_ui.components.tabs.tabs(mut v, "tabs", |mut v| {
+                blood_ui.components.tabs.tabs_list(mut v, "list", theme, |mut v| {
+                    blood_ui.components.tabs.tabs_trigger(
+                        mut v,
+                        "tab_home",
+                        "Home",
+                        s.tab == 0u64,
+                        theme,
+                        VendorTestMsg.SelectTab { index: 0u64 },
+                    )
+                    blood_ui.components.tabs.tabs_trigger(
+                        mut v,
+                        "tab_about",
+                        "About",
+                        s.tab == 1u64,
+                        theme,
+                        VendorTestMsg.SelectTab { index: 1u64 },
+                    )
+                })
+                blood_ui.components.tabs.tabs_content(mut v, "panel", true, |mut v| {
+                    v.text("body", "Panel body", ui.StyleId.none())
+                })
+            })
+            blood_ui.components.progress.progress(mut v, "progress", 40.0, 160.0, theme)
+            blood_ui.components.spinner.spinner_labeled(mut v, "spinner", "Building", .Sm, theme)
+            blood_ui.components.empty.empty(
+                mut v,
+                "empty",
+                .Inbox,
+                "Nothing here yet",
+                "Add a page to get started.",
+                theme,
+                |mut _v| {},
+            )
+            blood_ui.components.button.button(
+                mut v,
+                "count_button",
+                "Count",
+                blood_ui.components.button.ButtonProps { variant: .Outline, size: .Sm },
+                theme,
+                VendorTestMsg.Bump,
+            )
+        })
+        blood_ui.components.toast.toast_viewport(
+            mut v,
+            "toast",
+            s.toast_open,
+            "Saved",
+            "Project saved.",
+            .Success,
+            theme,
+            VendorTestMsg.DismissToast,
+        )
+        blood_ui.components.alert_dialog.alert_dialog(
+            mut v,
+            "confirm",
+            s.confirm_open,
+            "Delete page?",
+            "This cannot be undone.",
+            "Cancel",
+            "Delete",
+            true,
+            theme,
+            VendorTestMsg.CancelDialog,
+            VendorTestMsg.ActionDialog,
+        )
+    })
+}
+
+test "vendored blood ui theme tokens are complete and mode-aware" {
+    let light = blood_ui.styles.theme.tokens(.Light)
+    let dark = blood_ui.styles.theme.tokens(.Dark)
+    assert light.mode is .Light && dark.mode is .Dark
+    assert light.background != dark.background
+    assert light.foreground != dark.foreground
+    assert light.primary != dark.primary
+    assert light.border != dark.border
+    for c in [
+        light.background, light.foreground, light.card, light.primary,
+        light.destructive, light.border, light.ring,
+        dark.background, dark.foreground, dark.card, dark.primary,
+        dark.destructive, dark.border, dark.ring,
+    ] {
+        assert c.a == 1.0
+    }
+    assert blood_ui.styles.theme.hover_fill(light.primary, light.primary_foreground) != light.primary
+    assert blood_ui.styles.theme.pressed_fill(dark.primary, dark.primary_foreground) != dark.primary
+}
+
+test "vendored form status and feedback widgets render headlessly and dispatch messages" {
+    let state = VendorTestState { confirm_open: false, toast_open: false }
+    let w = ui.Scene.open<VendorTestMsg>(64u64, 900.0, 700.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    w.prefer(.Instant)
+    let _ = w.step_with(state, mut sh, text, vendor_test_draw)
+
+    let root = ui.key("root")
+    let content = root.child("content")
+    assert ui.Scene.rect_of(w, content.child("alert")) is .Some
+    assert ui.Scene.rect_of(w, content.child("title_field")) is .Some
+    assert ui.Scene.rect_of(w, content.child("body_field")) is .Some
+    assert ui.Scene.rect_of(w, content.child("draft")) is .Some
+    assert ui.Scene.rect_of(w, content.child("tabs")) is .Some
+    assert ui.Scene.rect_of(w, content.child("tabs").child("list").child("tab_home")) is .Some
+    assert ui.Scene.rect_of(w, content.child("progress")) is .Some
+    assert ui.Scene.rect_of(w, content.child("spinner")) is .Some
+    assert ui.Scene.rect_of(w, content.child("empty")) is .Some
+    assert ui.Scene.rect_of(w, content.child("count_button")) is .Some
+
+    let button_id = content.child("count_button")
+    let .Some(button_rect) = ui.Scene.rect_of(w, button_id) else { assert false; return }
+    w.input_with(mut state, .Down { x: button_rect.x + button_rect.w * 0.5, y: button_rect.y + button_rect.h * 0.5 }, vendor_test_draw, vendor_test_on)
+    w.input_with(mut state, .Up { x: button_rect.x + button_rect.w * 0.5, y: button_rect.y + button_rect.h * 0.5 }, vendor_test_draw, vendor_test_on)
+    assert state.clicks == 1u64 && state.last_action == "bump"
+
+    let tab_id = content.child("tabs").child("list").child("tab_about")
+    let .Some(tab_rect) = ui.Scene.rect_of(w, tab_id) else { assert false; return }
+    w.input_with(mut state, .Down { x: tab_rect.x + tab_rect.w * 0.5, y: tab_rect.y + tab_rect.h * 0.5 }, vendor_test_draw, vendor_test_on)
+    w.input_with(mut state, .Up { x: tab_rect.x + tab_rect.w * 0.5, y: tab_rect.y + tab_rect.h * 0.5 }, vendor_test_draw, vendor_test_on)
+    assert state.tab == 1u64
+
+    let draft_id = content.child("draft")
+    let .Some(draft_rect) = ui.Scene.rect_of(w, draft_id) else { assert false; return }
+    w.input_with(mut state, .Down { x: draft_rect.x + draft_rect.w * 0.5, y: draft_rect.y + draft_rect.h * 0.5 }, vendor_test_draw, vendor_test_on)
+    w.input_with(mut state, .Up { x: draft_rect.x + draft_rect.w * 0.5, y: draft_rect.y + draft_rect.h * 0.5 }, vendor_test_draw, vendor_test_on)
+    assert state.draft
+}
+
+test "vendored overlays render in a root stack and dispatch actions" {
+    let state = VendorTestState {}
+    let w = ui.Scene.open<VendorTestMsg>(64u64, 900.0, 700.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    w.prefer(.Instant)
+    let _ = w.step_with(state, mut sh, text, vendor_test_draw)
+
+    let root = ui.key("root")
+    assert ui.Scene.rect_of(w, root.child("toast")) is .Some
+    let confirm = root.child("confirm")
+    assert ui.Scene.rect_of(w, confirm) is .Some
+    let panel = confirm.child("center").child("middle").child("panel")
+    assert ui.Scene.rect_of(w, panel) is .Some
+    assert ui.Scene.rect_of(w, panel.child("header")) is .Some
+    let action_id = panel.child("footer").child("action")
+    let .Some(action_rect) = ui.Scene.rect_of(w, action_id) else { assert false; return }
+    w.input_with(mut state, .Down { x: action_rect.x + action_rect.w * 0.5, y: action_rect.y + action_rect.h * 0.5 }, vendor_test_draw, vendor_test_on)
+    w.input_with(mut state, .Up { x: action_rect.x + action_rect.w * 0.5, y: action_rect.y + action_rect.h * 0.5 }, vendor_test_draw, vendor_test_on)
+    assert !state.confirm_open && state.last_action == "action"
+    let _ = w.step_with(state, mut sh, text, vendor_test_draw)
+    assert ui.Scene.rect_of(w, confirm) is .None
+    assert ui.Scene.rect_of(w, root.child("toast")) is .Some
+}
