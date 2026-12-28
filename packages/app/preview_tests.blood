@@ -1,0 +1,36 @@
+namespace sitecrafter.app
+
+test "preview and production argument builders pin source and staging" {
+    let drafts = preview_args("/site", "/preview", PreviewOptions { include_drafts: true, parallelism: 0u64 })
+    assert drafts == ["-s", "/site", "-o", "/preview"]
+    let prod = production_args("/site", "/preview", PreviewOptions { include_drafts: true, parallelism: 4u64 })
+    assert prod == ["-s", "/site", "-o", "/preview", "--no-drafts", "--parallelism", "4"]
+}
+
+test "preview tracker is single flight and preserves last good generation" {
+    let tracker = PreviewTracker.new()
+    assert PreviewTracker.status(tracker) is .Idle
+    assert PreviewTracker.request_build(mut tracker) is .None
+    PreviewTracker.mark_dirty(mut tracker)
+    let g1 = PreviewTracker.request_build(mut tracker) ?? 0u64
+    assert g1 == 1u64
+    assert PreviewTracker.status(tracker) is .Building { generation: 1u64 }
+    assert PreviewTracker.request_build(mut tracker) is .None
+    assert PreviewTracker.finish_build(mut tracker, 1u64, false) is .Failed { generation: 1u64, last_good: .None }
+    assert PreviewTracker.status(tracker) is .Failed { generation: 1u64, last_good: .None }
+
+    PreviewTracker.mark_dirty(mut tracker)
+    let g2 = PreviewTracker.request_build(mut tracker) ?? 0u64
+    assert g2 == 2u64
+    assert PreviewTracker.finish_build(mut tracker, 2u64, true) is .Published { generation: 2u64 }
+    assert PreviewTracker.status(tracker) is .Ready { generation: 2u64 }
+    assert PreviewTracker.last_good(tracker) == .Some(2u64)
+    assert PreviewTracker.finish_build(mut tracker, 2u64, true) is .Stale
+
+    PreviewTracker.mark_dirty(mut tracker)
+    let g3 = PreviewTracker.request_build(mut tracker) ?? 0u64
+    assert g3 == 3u64
+    assert PreviewTracker.finish_build(mut tracker, 3u64, false) is .Failed { generation: 3u64, last_good: .Some(2u64) }
+    assert PreviewTracker.last_good(tracker) == .Some(2u64)
+    assert PreviewTracker.status(tracker) is .Failed { generation: 3u64, last_good: .Some(2u64) }
+}

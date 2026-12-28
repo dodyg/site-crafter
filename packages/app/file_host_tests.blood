@@ -1,0 +1,33 @@
+namespace sitecrafter.app
+
+priv fn file_opened_id(move outcome: FileOpenOutcome) -> u64 {
+    match move outcome {
+        .Opened { id } => id,
+        .Existing { id } => { assert false; id },
+        .ReadFailed => { assert false; 0u64 },
+    }
+}
+
+test "file host opens edits saves atomically and reads back" {
+    provide { std.sys.MemFs } {
+        let path = "page.md"
+        assert write_text_atomic(path, "# Hello\r\n")
+        let session = TabSession.new()
+        let id = file_opened_id(open_file_tab(mut session, path))
+        assert TabSession.tab_text(session, id) == .Some("# Hello\r\n")
+        let edit = sitecrafter.editor.Edit.insert(0u64, "X")
+        let applied = TabSession.apply_edits(mut session, id, 0u64, [edit])
+        assert applied is .Applied { .. }
+        let saved = save_tab(mut session, id)
+        match saved {
+            .Saved { revision, .. } => assert revision == 1u64,
+            _ => assert false,
+        }
+        assert read_text_file(path) == .Some("X# Hello\r\n")
+        assert TabSession.tab_is_dirty(session, id) == .Some(false)
+        assert open_file_tab(mut session, path) is .Existing { .. }
+        assert open_file_tab(mut session, "missing.md") is .ReadFailed
+        assert read_text_file("missing.md") is .None
+        assert save_tab(mut session, 999u64) is .Missing
+    }
+}

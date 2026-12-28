@@ -1,0 +1,95 @@
+namespace sitecrafter.app
+
+priv fn session_opened_id(move outcome: OpenOutcome) -> u64 {
+    match move outcome {
+        .Opened { id } => id,
+        .Existing { id } => { assert false; id },
+    }
+}
+
+priv fn session_edit_revision(move outcome: SessionEditOutcome) -> u64 {
+    match move outcome {
+        .Applied { revision, .. } => revision,
+        .Rejected(_) => { assert false; 0u64 },
+        .MissingTab => { assert false; 0u64 },
+    }
+}
+
+test "tab session opens edits saves and tracks dirty state" {
+    let session = TabSession.new()
+    let first = TabSession.open(mut session, "page.md", "# One\n")
+    let id = session_opened_id(move first)
+    assert TabSession.count(session) == 1u64
+    assert TabSession.active_id(session) == .Some(id)
+    assert TabSession.tab_text(session, id) == .Some("# One\n")
+    assert TabSession.tab_revision(session, id) == .Some(0u64)
+    assert TabSession.tab_is_dirty(session, id) == .Some(false)
+    assert TabSession.tab_language(session, id) == .Some(.Markdown)
+
+    let duplicate = TabSession.open(mut session, "page.md", "ignored")
+    assert duplicate is .Existing { .. }
+    assert TabSession.count(session) == 1u64
+
+    let edit = sitecrafter.editor.Edit.insert(0u64, "!")
+    let revision = session_edit_revision(TabSession.apply_edits(mut session, id, 0u64, [edit]))
+    assert revision == 1u64
+    assert TabSession.tab_text(session, id) == .Some("!# One\n")
+    assert TabSession.tab_is_dirty(session, id) == .Some(true)
+
+    let stale = TabSession.apply_edits(mut session, id, 0u64, [sitecrafter.editor.Edit.insert(0u64, "?")])
+    assert stale is .Rejected { .. }
+
+    let request = TabSession.prepare_save(session, id) ?? SaveRequest { id: 0u64, path: "", revision: 0u64, text: "" }
+    assert request.revision == 1u64
+    assert request.path == "page.md"
+    assert request.text == "!# One\n"
+    assert TabSession.mark_saved(mut session, id, 1u64)
+    assert TabSession.tab_is_dirty(session, id) == .Some(false)
+    assert !TabSession.mark_saved(mut session, id, 0u64)
+}
+
+test "tab session reloads clean files and reports dirty conflicts" {
+    let session = TabSession.new()
+    let id = session_opened_id(TabSession.open(mut session, "page.md", "# Base\n"))
+    assert TabSession.external_changed(mut session, id, "# Base\n") is .Unchanged
+
+    let clean_reload = TabSession.external_changed(mut session, id, "# External\n")
+    assert clean_reload is .Reloaded { revision: 1u64 }
+    assert TabSession.tab_text(session, id) == .Some("# External\n")
+    assert TabSession.tab_is_dirty(session, id) == .Some(false)
+
+    let revision = session_edit_revision(TabSession.apply_edits(mut session, id, 1u64, [sitecrafter.editor.Edit.insert(0u64, "local ")]))
+    assert revision == 2u64
+    let conflict = TabSession.external_changed(mut session, id, "# Other tool\n")
+    assert conflict is .Conflict
+    assert TabSession.tab_text(session, id) == .Some("local # External\n")
+
+    assert TabSession.resolve_keep_local(mut session, id, "# Other tool\n")
+    assert TabSession.tab_is_dirty(session, id) == .Some(true)
+    assert TabSession.external_changed(mut session, id, "# Other tool\n") is .Unchanged
+
+    let forced = TabSession.resolve_reload(mut session, id, "# Disk wins\n")
+    assert forced == .Some(3u64)
+    assert TabSession.tab_text(session, id) == .Some("# Disk wins\n")
+    assert TabSession.tab_is_dirty(session, id) == .Some(false)
+    assert TabSession.external_changed(mut session, 999u64, "x") is .Missing
+}
+
+test "tab session activates and closes tabs selecting a neighbor" {
+    let session = TabSession.new()
+    let a = session_opened_id(TabSession.open(mut session, "a.md", "a"))
+    let b = session_opened_id(TabSession.open(mut session, "b.md", "b"))
+    let c = session_opened_id(TabSession.open(mut session, "c.md", "c"))
+    assert TabSession.active_id(session) == .Some(c)
+    assert TabSession.activate(mut session, b)
+    assert TabSession.active_id(session) == .Some(b)
+    assert TabSession.close(mut session, b)
+    assert TabSession.active_id(session) == .Some(c)
+    assert TabSession.close(mut session, c)
+    assert TabSession.active_id(session) == .Some(a)
+    assert TabSession.close(mut session, a)
+    assert TabSession.active_id(session) is .None
+    assert TabSession.count(session) == 0u64
+    assert !TabSession.close(mut session, a)
+    let _ = a
+}
