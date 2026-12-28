@@ -12,6 +12,9 @@ A desktop-first static site editor built with [Blood](https://github.com/anomaly
 ```text
 workspace.blood          Blood workspace (packages/*, apps/*)
 packages/editor/         sitecrafter.editor: pure Blood editor core
+packages/editor.ui/      sitecrafter.editor.ui: Source view baseline
+packages/app/            sitecrafter.app: host sessions, preview runtime, watcher, diagnostics
+apps/desktop/            sitecrafter.desktop: preview shell host loop
 apps/spike/              sitecrafter.spike: M0 Windows ARM64 platform spike
 ```
 
@@ -23,6 +26,7 @@ Requires Blood 0.0.25, Clang 16 or newer, and the Windows 10/11 SDK. See `AGENTS
 blood test
 blood check
 blood build sitecrafter.spike.main --target windows-arm64 -o .build/spike.exe
+blood build sitecrafter.desktop.main --target windows-arm64 -o .build/desktop.exe
 ```
 
 Blood's Windows ARM64 target and native UI backend are experimental; the project treats the M0 spike as the gate before building the application and editor UI on top of them.
