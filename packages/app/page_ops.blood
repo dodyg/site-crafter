@@ -1,0 +1,2400 @@
+namespace sitecrafter.app
+
+/// Line ending style used when generating a new Markdown page.
+@derive(Copy, Eq, Show)
+pub enum PageOpsNewline {
+    Lf
+    Crlf
+}
+
+/// Fields for creating one Markdown page under the configured content root.
+/// `folder` is the section folder relative to the content root (a project-relative
+/// folder that already starts with the content root is accepted and stripped once).
+/// `slug` may be a bare slug or a filename with a Markdown extension; when empty it is
+/// derived from the title.
+@derive(Eq, Show)
+pub struct PageOpsCreateSpec {
+    pub title: str = ""
+    pub slug: str = ""
+    pub folder: str = ""
+    pub layout: Option<str> = .None
+    pub collection: Option<str> = .None
+    pub tags: Vec<str> = []
+    pub draft: bool = false
+    pub date: Option<str> = .None
+    pub body: str = ""
+    pub newline: PageOpsNewline = .Lf
+}
+
+/// Deterministic result of planning a new page: exact source path, generated text, URL hint, and status.
+@derive(Eq, Show)
+pub struct PageOpsCreatePlan {
+    pub source_path: str
+    pub file_name: str
+    pub slug: str
+    pub title: str
+    pub url: Option<str>
+    pub status: sitecrafter.editor.ContentPageStatus
+    pub text: str
+}
+
+/// Why a page creation request was rejected.
+@derive(Eq, Show)
+pub enum PageOpsCreateError {
+    MissingTitle
+    MissingSlug
+    InvalidSlug
+    InvalidFolder
+    InvalidContentRoot
+    UnsupportedExtension { extension: str }
+    InvalidLayout
+    InvalidCollection
+    InvalidTag
+    InvalidDate
+}
+
+/// Outcome of planning a new page. A collision never overwrites; it reports the requested
+/// path plus a ready-to-use suggestion with a `-1`, `-2`, ... suffix.
+@derive(Eq, Show)
+pub enum PageOpsCreateOutcome {
+    Planned(PageOpsCreatePlan)
+    Collision { requested_path: str, suggestion: PageOpsCreatePlan }
+    Rejected(PageOpsCreateError)
+}
+
+/// Plan for duplicating one page by copying its exact source bytes to a new path.
+@derive(Eq, Show)
+pub struct PageOpsDuplicatePlan {
+    pub source_path: str
+    pub destination_path: str
+    pub url: Option<str>
+    pub text: str
+}
+
+/// Outcome of planning a page duplication.
+@derive(Eq, Show)
+pub enum PageOpsDuplicateOutcome {
+    Planned(PageOpsDuplicatePlan)
+    Rejected(PageOpsPageError)
+}
+
+/// Shared page-path errors for duplicate, rename, move, and delete planning.
+@derive(Eq, Show)
+pub enum PageOpsPageError {
+    InvalidContentRoot
+    InvalidSourcePath
+    SourceNotPage
+    SourceOutsideContentRoot
+    InvalidDestination
+    DestinationNotPage
+    DestinationOutsideContentRoot
+    Unchanged
+    Collision { path: str }
+    UnsupportedExtension { extension: str }
+    InvalidFallbackFolder
+}
+
+/// What kind of Markdown or HTML construct carried a reference.
+@derive(Copy, Eq, Show)
+pub enum PageOpsReferenceKind {
+    MarkdownLink
+    MarkdownImage
+    MarkdownReferenceDefinition
+    HtmlHref
+    HtmlSrc
+}
+
+/// How safely a reference can be resolved without evaluating templates.
+@derive(Copy, Eq, Show)
+pub enum PageOpsReferenceState {
+    SimpleRelative
+    RootRelative
+    Dynamic
+    Unsupported
+}
+
+/// One reference found in a Markdown or HTML source file.
+/// `path_start..path_end` is the byte span of the path portion of the target (before any
+/// `?query` or `#fragment`), excluding surrounding quotes or angle brackets, so rewrites
+/// preserve every other byte of the file. `raw_target` is the complete destination string.
+@derive(Eq, Show)
+pub struct PageOpsReference {
+    pub path: str
+    pub kind: PageOpsReferenceKind
+    pub raw_target: str
+    pub path_part: str
+    pub suffix: str
+    pub path_start: u64
+    pub path_end: u64
+    pub state: PageOpsReferenceState
+    pub resolved_path: Option<str>
+    pub percent_encoded: bool
+}
+
+/// References related to one page, split by whether they can be updated safely.
+@derive(Eq, Show)
+pub struct PageOpsReferenceReport {
+    pub known: Vec<PageOpsReference>
+    pub dynamic: Vec<PageOpsReference>
+    pub unsupported: Vec<PageOpsReference>
+}
+
+/// One byte-preserving source edit produced by link update planning.
+@derive(Eq, Show)
+pub struct PageOpsTextEdit {
+    pub start: u64
+    pub end: u64
+    pub replacement: str
+}
+
+/// All planned edits for one file, sorted by ascending byte offset.
+@derive(Eq, Show)
+pub struct PageOpsFilePatch {
+    pub path: str
+    pub edits: Vec<PageOpsTextEdit>
+}
+
+/// Reference scan plus byte-span edits for a relocating page.
+@derive(Eq, Show)
+pub struct PageOpsLinkUpdatePlan {
+    pub old_url: Option<str>
+    pub new_url: Option<str>
+    pub references: PageOpsReferenceReport
+    pub updates: Vec<PageOpsFilePatch>
+}
+
+/// Whether a relocation changes only the file name or moves the file to another section.
+@derive(Copy, Eq, Show)
+pub enum PageOpsRelocateKind {
+    Rename
+    Move
+}
+
+/// Complete pure plan for renaming or moving a page, including references and link edits.
+@derive(Eq, Show)
+pub struct PageOpsRelocatePlan {
+    pub kind: PageOpsRelocateKind
+    pub source_path: str
+    pub destination_path: str
+    pub old_url: Option<str>
+    pub new_url: Option<str>
+    pub references: PageOpsReferenceReport
+    pub link_updates: Vec<PageOpsFilePatch>
+    pub requires_confirmation: bool
+}
+
+/// Outcome of planning a page rename or move.
+@derive(Eq, Show)
+pub enum PageOpsRelocateOutcome {
+    Planned(PageOpsRelocatePlan)
+    Rejected(PageOpsPageError)
+}
+
+/// Confirmed relocation action to execute on the host filesystem adapter.
+@derive(Eq, Show)
+pub struct PageOpsRelocateAction {
+    pub kind: PageOpsRelocateKind
+    pub source_path: str
+    pub destination_path: str
+    pub link_patches: Vec<PageOpsFilePatch>
+}
+
+/// Trash/fallback strategy described by a delete plan.
+@derive(Copy, Eq, Show)
+pub enum PageOpsDeleteStrategy {
+    OsTrash
+    FallbackTrashFolder
+    PermanentDelete
+}
+
+/// Pure deletion plan. Deletion always requires explicit confirmation; the plan explains
+/// whether the host should use the OS trash, a project trash folder, or a permanent delete.
+@derive(Eq, Show)
+pub struct PageOpsDeletePlan {
+    pub source_path: str
+    pub url: Option<str>
+    pub strategy: PageOpsDeleteStrategy
+    pub fallback_folder: str
+    pub description: str
+    pub references: PageOpsReferenceReport
+    pub requires_confirmation: bool
+}
+
+/// Outcome of planning a page deletion.
+@derive(Eq, Show)
+pub enum PageOpsDeleteOutcome {
+    Planned(PageOpsDeletePlan)
+    Rejected(PageOpsPageError)
+}
+
+/// Confirmed deletion action for the host filesystem adapter.
+@derive(Eq, Show)
+pub struct PageOpsDeleteAction {
+    pub source_path: str
+    pub strategy: PageOpsDeleteStrategy
+    pub fallback_folder: str
+}
+
+/// Turn free text into a URL/file slug: ASCII letters lowercased, Unicode bytes preserved,
+/// runs of spaces/punctuation folded to single hyphens, leading and trailing hyphens dropped.
+pub fn page_ops_slugify(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let pending_dash = false
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 128u8 {
+            if pending_dash && out.len() > 0u64 {
+                out.push_byte(45u8)
+                pending_dash = false
+            }
+            out.push_byte(b)
+        } else if page_ops_ascii_letter(b) || (b >= 48u8 && b <= 57u8) {
+            if pending_dash && out.len() > 0u64 {
+                out.push_byte(45u8)
+                pending_dash = false
+            }
+            out.push_byte(page_ops_lower_byte(b))
+        } else if b >= 32u8 && b < 127u8 {
+            if out.len() > 0u64 { pending_dash = true }
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Normalize a project-relative path to POSIX separators, rejecting traversal, absolute
+/// paths, control characters, and Windows-invalid file name characters.
+pub fn page_ops_normalize_path(raw: str) -> Option<str> {
+    media_normalize_relative_path(raw)
+}
+
+/// Choose a collision-free path by appending `-1`, `-2`, ... before the extension.
+/// Existing paths are compared project-relative with Unicode case folding.
+pub fn page_ops_choose_unique_path(desired_path: str, existing_paths: Vec<str>) -> Option<str> {
+    let norm_opt = page_ops_normalize_path(desired_path)
+    if norm_opt is .None { return .None }
+    let norm = norm_opt ?? ""
+    let folder = page_ops_parent(norm)
+    let name = page_ops_base_name(norm)
+    let split = page_ops_split_extension(name)
+    let stem = split.0
+    let ext = split.1
+    let existing = page_ops_existing_lower(existing_paths)
+    let counter = 0u64
+    while true {
+        let candidate_name = if counter == 0u64 { name.clone() } else { "${stem}-${counter}${ext}" }
+        let candidate_path = if folder.is_empty() { candidate_name } else { "${folder}/${candidate_name}" }
+        if !page_ops_list_has_lower(existing, page_ops_fold_lower(candidate_path)) {
+            return .Some(candidate_path)
+        }
+        counter += 1u64
+    }
+    .None
+}
+
+/// Plan creating one Markdown page. The exact generated front matter and body use the
+/// requested newline style; collisions return a suggestion instead of overwriting.
+pub fn page_ops_plan_create(
+    roots: sitecrafter.editor.ContentRoots,
+    current_date: str,
+    existing_paths: Vec<str>,
+    spec: PageOpsCreateSpec,
+) -> PageOpsCreateOutcome {
+    let content_root_opt = page_ops_content_root(roots)
+    if content_root_opt is .None { return .Rejected(.InvalidContentRoot) }
+    let content_root = content_root_opt ?? ""
+    let title = page_ops_single_line(spec.title)
+    if title.is_empty() { return .Rejected(.MissingTitle) }
+
+    let folder_opt = page_ops_normalize_folder_for_root(spec.folder, content_root)
+    if folder_opt is .None { return .Rejected(.InvalidFolder) }
+    let folder = folder_opt ?? ""
+
+    let slug_raw = spec.slug.trim()
+    let slug_source = if slug_raw.is_empty() { page_ops_slugify(title) } else { slug_raw.clone() }
+    if slug_source.is_empty() { return .Rejected(.MissingSlug) }
+    let slug_norm_opt = page_ops_normalize_slug(slug_source)
+    if slug_norm_opt is .None { return .Rejected(.InvalidSlug) }
+    let slug_norm = slug_norm_opt ?? ""
+
+    let file_name = ""
+    let slug_stem = ""
+    let md_ext_opt = page_ops_markdown_extension(slug_norm)
+    if md_ext_opt is .Some(ext) {
+        let stem = slug_norm[0u64..slug_norm.len() - ext.len()].clone()
+        if stem.is_empty() || stem.starts_with(".") { return .Rejected(.InvalidSlug) }
+        file_name = slug_norm.clone()
+        slug_stem = stem
+    } else if page_ops_page_extension(slug_norm) is .Some(page_ext) {
+        return .Rejected(.UnsupportedExtension { extension: page_ext })
+    } else if page_ops_other_extension(slug_norm) is .Some(other_ext) {
+        return .Rejected(.UnsupportedExtension { extension: other_ext })
+    } else {
+        file_name = "${slug_norm}.md"
+        slug_stem = slug_norm.clone()
+    }
+
+    let layout: Option<str> = .None
+    if spec.layout is .Some(raw_layout) {
+        let trimmed_layout = raw_layout.trim()
+        if !trimmed_layout.is_empty() {
+            if page_ops_has_control(raw_layout) { return .Rejected(.InvalidLayout) }
+            let norm_opt = media_normalize_relative_path(trimmed_layout)
+            if norm_opt is .None { return .Rejected(.InvalidLayout) }
+            layout = .Some(norm_opt ?? "")
+        }
+    }
+    let collection: Option<str> = .None
+    if spec.collection is .Some(raw_collection) {
+        if page_ops_has_control(raw_collection) { return .Rejected(.InvalidCollection) }
+        let trimmed_collection = page_ops_single_line(raw_collection)
+        if !trimmed_collection.is_empty() { collection = .Some(trimmed_collection) }
+    }
+
+    let tags: Vec<str> = []
+    for tag_index in 0..spec.tags.len() {
+        let raw_tag = spec.tags[tag_index].clone()
+        let trimmed = raw_tag.trim()
+        if trimmed.is_empty() { continue }
+        if page_ops_has_control(raw_tag) { return .Rejected(.InvalidTag) }
+        tags.push(trimmed.clone())
+    }
+
+    let date_value: Option<str> = .None
+    if spec.date is .Some(raw_date) {
+        let trimmed_date = raw_date.trim()
+        if !trimmed_date.is_empty() {
+            if !page_ops_valid_iso_date(trimmed_date) { return .Rejected(.InvalidDate) }
+            date_value = .Some(trimmed_date.clone())
+        }
+    }
+
+    let text = page_ops_generate_markdown(title, layout, collection, tags, spec.draft, date_value, spec.body, spec.newline)
+    let source_path = if folder.is_empty() {
+        "${content_root}/${file_name}"
+    } else {
+        "${content_root}/${folder}/${file_name}"
+    }
+    let metadata = sitecrafter.editor.content_parse_metadata(text, current_date)
+    let status = page_ops_page_status(metadata.draft, metadata.future)
+    let url = sitecrafter.editor.content_output_url_with_roots(source_path, metadata, roots)
+    let plan = PageOpsCreatePlan {
+        source_path: source_path.clone(),
+        file_name: file_name.clone(),
+        slug: slug_stem.clone(),
+        title: title.clone(),
+        url: url.clone(),
+        status,
+        text: text.clone(),
+    }
+
+    let existing = page_ops_existing_lower(existing_paths)
+    if !page_ops_list_has_lower(existing, page_ops_fold_lower(source_path)) {
+        return .Planned(plan)
+    }
+    let suggested_opt = page_ops_choose_unique_path(source_path, existing_paths)
+    if suggested_opt is .None { return .Planned(plan) }
+    let suggested_path = suggested_opt ?? source_path.clone()
+    let suggested_name = page_ops_base_name(suggested_path)
+    let suggested_meta = sitecrafter.editor.content_parse_metadata(text, current_date)
+    let suggested_url = sitecrafter.editor.content_output_url_with_roots(suggested_path, suggested_meta, roots)
+    let suggestion = PageOpsCreatePlan {
+        source_path: suggested_path,
+        file_name: suggested_name,
+        slug: slug_stem,
+        title,
+        url: suggested_url,
+        status,
+        text,
+    }
+    .Collision { requested_path: source_path, suggestion }
+}
+
+/// Plan duplicating a page in the same folder with a collision-free `-copy`, `-copy-2`, ...
+/// name. Source text is copied byte-for-byte.
+pub fn page_ops_plan_duplicate(
+    roots: sitecrafter.editor.ContentRoots,
+    existing_paths: Vec<str>,
+    source_path: str,
+    source_text: str,
+) -> PageOpsDuplicateOutcome {
+    let content_root_opt = page_ops_content_root(roots)
+    if content_root_opt is .None { return .Rejected(.InvalidContentRoot) }
+    let content_root = content_root_opt ?? ""
+    let source_norm_opt = page_ops_normalize_path(source_path)
+    if source_norm_opt is .None { return .Rejected(.InvalidSourcePath) }
+    let source_norm = source_norm_opt ?? ""
+    if page_ops_sub_path(source_norm, content_root) is .None { return .Rejected(.SourceOutsideContentRoot) }
+    if sitecrafter.editor.content_classify_path_with_roots(source_norm, roots) != .Page {
+        return .Rejected(.SourceNotPage)
+    }
+    let folder = page_ops_parent(source_norm)
+    let name = page_ops_base_name(source_norm)
+    let split = page_ops_split_extension(name)
+    let stem = split.0
+    let ext = split.1
+    if stem.is_empty() { return .Rejected(.SourceNotPage) }
+
+    let existing = page_ops_existing_lower(existing_paths)
+    existing.push(page_ops_fold_lower(source_norm))
+    let counter = 0u64
+    let destination_path = ""
+    while true {
+        let suffix = if counter == 0u64 { "-copy" } else { "-copy-${counter + 1u64}" }
+        let candidate_name = "${stem}${suffix}${ext}"
+        let candidate_path = if folder.is_empty() { candidate_name } else { "${folder}/${candidate_name}" }
+        if !page_ops_list_has_lower(existing, page_ops_fold_lower(candidate_path)) {
+            destination_path = candidate_path
+            break
+        }
+        counter += 1u64
+    }
+    let metadata = sitecrafter.editor.content_parse_metadata(source_text, "")
+    let url = sitecrafter.editor.content_output_url_with_roots(destination_path, metadata, roots)
+    .Planned(PageOpsDuplicatePlan {
+        source_path: source_norm,
+        destination_path,
+        url,
+        text: source_text.clone(),
+    })
+}
+
+/// Rename a page inside its current folder. `new_name` may be a bare stem (the source
+/// extension is kept) or a full file name with the same page extension.
+pub fn page_ops_plan_rename(
+    roots: sitecrafter.editor.ContentRoots,
+    files: Vec<sitecrafter.editor.ContentFileInput>,
+    source_path: str,
+    new_name: str,
+) -> PageOpsRelocateOutcome {
+    let content_root_opt = page_ops_content_root(roots)
+    if content_root_opt is .None { return .Rejected(.InvalidContentRoot) }
+    let content_root = content_root_opt ?? ""
+    let source_norm_opt = page_ops_normalize_path(source_path)
+    if source_norm_opt is .None { return .Rejected(.InvalidSourcePath) }
+    let source_norm = source_norm_opt ?? ""
+    if page_ops_sub_path(source_norm, content_root) is .None { return .Rejected(.SourceOutsideContentRoot) }
+    if sitecrafter.editor.content_classify_path_with_roots(source_norm, roots) != .Page {
+        return .Rejected(.SourceNotPage)
+    }
+    let trimmed = new_name.trim()
+    if trimmed.is_empty() { return .Rejected(.InvalidDestination) }
+    if trimmed.contains("/") || trimmed.contains("\\") { return .Rejected(.InvalidDestination) }
+    let new_opt = page_ops_normalize_path(trimmed)
+    if new_opt is .None { return .Rejected(.InvalidDestination) }
+    let new_norm = new_opt ?? ""
+    if new_norm.contains("/") || new_norm.starts_with(".") { return .Rejected(.InvalidDestination) }
+
+    let folder = page_ops_parent(source_norm)
+    let source_name = page_ops_base_name(source_norm)
+    let source_split = page_ops_split_extension(source_name)
+    let source_ext = source_split.1
+    let fallback_ext = if source_ext.is_empty() { ".md" } else { source_ext }
+
+    let page_ext_opt = page_ops_page_extension(new_norm)
+    let file_name = if page_ext_opt is .Some(found_ext) {
+        if !page_ops_equals_ci(found_ext, fallback_ext) {
+            return .Rejected(.UnsupportedExtension { extension: found_ext })
+        }
+        new_norm
+    } else if page_ops_other_extension(new_norm) is .Some(other_ext) {
+        return .Rejected(.UnsupportedExtension { extension: other_ext })
+    } else {
+        "${new_norm}${fallback_ext}"
+    }
+    let destination = if folder.is_empty() { file_name } else { "${folder}/${file_name}" }
+    page_ops_plan_relocate(roots, files, source_norm, destination)
+}
+
+/// Move a page to another section folder under the content root, keeping its file name.
+/// The target folder may be content-relative or start with the content root.
+pub fn page_ops_plan_move(
+    roots: sitecrafter.editor.ContentRoots,
+    files: Vec<sitecrafter.editor.ContentFileInput>,
+    source_path: str,
+    target_folder: str,
+) -> PageOpsRelocateOutcome {
+    let content_root_opt = page_ops_content_root(roots)
+    if content_root_opt is .None { return .Rejected(.InvalidContentRoot) }
+    let content_root = content_root_opt ?? ""
+    let source_norm_opt = page_ops_normalize_path(source_path)
+    if source_norm_opt is .None { return .Rejected(.InvalidSourcePath) }
+    let source_norm = source_norm_opt ?? ""
+    if page_ops_sub_path(source_norm, content_root) is .None { return .Rejected(.SourceOutsideContentRoot) }
+    if sitecrafter.editor.content_classify_path_with_roots(source_norm, roots) != .Page {
+        return .Rejected(.SourceNotPage)
+    }
+    let folder_opt = page_ops_normalize_folder_for_root(target_folder, content_root)
+    if folder_opt is .None { return .Rejected(.InvalidDestination) }
+    let folder = folder_opt ?? ""
+    let file_name = page_ops_base_name(source_norm)
+    let destination = if folder.is_empty() {
+        "${content_root}/${file_name}"
+    } else {
+        "${content_root}/${folder}/${file_name}"
+    }
+    page_ops_plan_relocate(roots, files, source_norm, destination)
+}
+
+/// Plan renaming or moving one page to an explicit project-relative destination path.
+/// Validates both paths, detects case-insensitive collisions, computes URL hints, and scans
+/// project references. Simple relative links and determinable root-relative URLs get
+/// byte-preserving patch plans; dynamic/unresolvable references are reported, not guessed.
+pub fn page_ops_plan_relocate(
+    roots: sitecrafter.editor.ContentRoots,
+    files: Vec<sitecrafter.editor.ContentFileInput>,
+    source_path: str,
+    destination_path: str,
+) -> PageOpsRelocateOutcome {
+    let content_root_opt = page_ops_content_root(roots)
+    if content_root_opt is .None { return .Rejected(.InvalidContentRoot) }
+    let content_root = content_root_opt ?? ""
+    let source_norm_opt = page_ops_normalize_path(source_path)
+    if source_norm_opt is .None { return .Rejected(.InvalidSourcePath) }
+    let source_norm = source_norm_opt ?? ""
+    if page_ops_sub_path(source_norm, content_root) is .None { return .Rejected(.SourceOutsideContentRoot) }
+    if sitecrafter.editor.content_classify_path_with_roots(source_norm, roots) != .Page {
+        return .Rejected(.SourceNotPage)
+    }
+    let dest_norm_opt = page_ops_normalize_path(destination_path)
+    if dest_norm_opt is .None { return .Rejected(.InvalidDestination) }
+    let dest_norm = dest_norm_opt ?? ""
+    if page_ops_sub_path(dest_norm, content_root) is .None { return .Rejected(.DestinationOutsideContentRoot) }
+    if sitecrafter.editor.content_classify_path_with_roots(dest_norm, roots) != .Page {
+        return .Rejected(.DestinationNotPage)
+    }
+    if source_norm == dest_norm { return .Rejected(.Unchanged) }
+
+    let existing = page_ops_files_paths(files)
+    for i in 0..existing.len() {
+        let path = existing[i].clone()
+        if page_ops_equals_ci(path, source_norm) { continue }
+        if page_ops_equals_ci(path, dest_norm) {
+            return .Rejected(.Collision { path })
+        }
+    }
+
+    let link_plan = page_ops_plan_link_updates(roots, files, source_norm, dest_norm)
+    let same_folder = page_ops_equals_ci(page_ops_parent(source_norm), page_ops_parent(dest_norm))
+    let kind: PageOpsRelocateKind = if same_folder { .Rename } else { .Move }
+    .Planned(PageOpsRelocatePlan {
+        kind,
+        source_path: source_norm,
+        destination_path: dest_norm,
+        old_url: link_plan.old_url,
+        new_url: link_plan.new_url,
+        references: link_plan.references,
+        link_updates: link_plan.updates,
+        requires_confirmation: true,
+    })
+}
+
+/// Plan deleting one page. Always requires explicit confirmation and explains the chosen
+/// trash/fallback behavior: OS trash, a validated project trash folder, or permanent delete.
+pub fn page_ops_plan_delete(
+    roots: sitecrafter.editor.ContentRoots,
+    files: Vec<sitecrafter.editor.ContentFileInput>,
+    source_path: str,
+    trash_available: bool,
+    fallback_folder: str,
+) -> PageOpsDeleteOutcome {
+    let content_root_opt = page_ops_content_root(roots)
+    if content_root_opt is .None { return .Rejected(.InvalidContentRoot) }
+    let content_root = content_root_opt ?? ""
+    let source_norm_opt = page_ops_normalize_path(source_path)
+    if source_norm_opt is .None { return .Rejected(.InvalidSourcePath) }
+    let source_norm = source_norm_opt ?? ""
+    if page_ops_sub_path(source_norm, content_root) is .None { return .Rejected(.SourceOutsideContentRoot) }
+    if sitecrafter.editor.content_classify_path_with_roots(source_norm, roots) != .Page {
+        return .Rejected(.SourceNotPage)
+    }
+    let target_text = page_ops_find_file_text(files, source_norm)
+    let metadata = sitecrafter.editor.content_parse_metadata(target_text, "")
+    let url = sitecrafter.editor.content_output_url_with_roots(source_norm, metadata, roots)
+    let report = page_ops_match_references(
+        roots,
+        files,
+        source_norm,
+        page_ops_target_old_url(roots, source_norm, metadata),
+        page_ops_target_fallback_url(roots, source_norm, metadata),
+    )
+
+    let strategy: PageOpsDeleteStrategy = .PermanentDelete
+    let folder = ""
+    let description = ""
+    if trash_available {
+        strategy = .OsTrash
+        description = "Move the page to the OS trash so it can be recovered from the system Trash or Recycle Bin."
+    } else if !fallback_folder.trim().is_empty() {
+        let folder_opt = page_ops_normalize_path(fallback_folder.trim())
+        if folder_opt is .None { return .Rejected(.InvalidFallbackFolder) }
+        let normalized = folder_opt ?? ""
+        if page_ops_inside_project_roots(roots, normalized) {
+            return .Rejected(.InvalidFallbackFolder)
+        }
+        strategy = .FallbackTrashFolder
+        folder = normalized
+        description = "OS trash is unavailable; move the page into the project trash folder '${folder}' so it can be recovered manually."
+    } else {
+        strategy = .PermanentDelete
+        description = "OS trash is unavailable and no fallback trash folder is configured; deleting permanently cannot be undone."
+    }
+    .Planned(PageOpsDeletePlan {
+        source_path: source_norm,
+        url,
+        strategy,
+        fallback_folder: folder,
+        description,
+        references: report,
+        requires_confirmation: true,
+    })
+}
+
+/// Explicit confirmation decision for a relocate plan. `Cancelled` produces no action.
+@derive(Copy, Eq, Show)
+pub enum PageOpsRelocateConfirm {
+    Cancelled
+    MoveOnly
+    MoveAndUpdateLinks
+}
+
+/// Confirm a relocate plan with an explicit decision. Link patches are included only for
+/// `MoveAndUpdateLinks`; `MoveOnly` moves the file and leaves references untouched.
+pub fn page_ops_confirm_relocate(plan: PageOpsRelocatePlan, decision: PageOpsRelocateConfirm) -> Option<PageOpsRelocateAction> {
+    if decision == .Cancelled { return .None }
+    let patches: Vec<PageOpsFilePatch> = if decision == .MoveAndUpdateLinks { plan.link_updates.clone() } else { [] }
+    .Some(PageOpsRelocateAction {
+        kind: plan.kind,
+        source_path: plan.source_path.clone(),
+        destination_path: plan.destination_path.clone(),
+        link_patches: patches,
+    })
+}
+
+/// Confirm a delete plan. Returns None unless `confirmed` is true; no silent deletion path exists.
+pub fn page_ops_confirm_delete(plan: PageOpsDeletePlan, confirmed: bool) -> Option<PageOpsDeleteAction> {
+    if !confirmed { return .None }
+    .Some(PageOpsDeleteAction {
+        source_path: plan.source_path.clone(),
+        strategy: plan.strategy,
+        fallback_folder: plan.fallback_folder.clone(),
+    })
+}
+
+/// Scan one Markdown or HTML source file for internal references.
+/// Fenced code, inline code, front matter, HTML comments, script/style bodies, and Liquid
+/// raw/comment blocks are skipped. External URLs, pure fragments, and query-only targets
+/// are omitted. Dynamic Liquid destinations and unresolvable targets are reported.
+pub fn page_ops_scan_file_references(path: str, text: str) -> Vec<PageOpsReference> {
+    let out: Vec<PageOpsReference> = []
+    let norm_opt = page_ops_normalize_path(path)
+    if norm_opt is .None { return out }
+    let norm = norm_opt ?? ""
+    if page_ops_is_markdown_file(norm) {
+        page_ops_scan_markdown(norm, text, mut out)
+    } else if page_ops_is_html_file(norm) {
+        page_ops_scan_html(norm, text, 0u64, mut out)
+    }
+    out
+}
+
+/// Scan a project snapshot for internal references across all Markdown/HTML/Liquid files.
+/// Files are normalized and sorted so results are deterministic.
+pub fn page_ops_scan_references(files: Vec<sitecrafter.editor.ContentFileInput>) -> Vec<PageOpsReference> {
+    let out: Vec<PageOpsReference> = []
+    let normalized = page_ops_sorted_files(files)
+    for i in 0..normalized.len() {
+        let path = normalized[i].path.clone()
+        let text = normalized[i].text.clone()
+        let refs = page_ops_scan_file_references(path, text)
+        for r in refs {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+/// Find references to one target page in a project snapshot.
+pub fn page_ops_find_references(
+    roots: sitecrafter.editor.ContentRoots,
+    files: Vec<sitecrafter.editor.ContentFileInput>,
+    target_path: str,
+    target_text: str,
+) -> PageOpsReferenceReport {
+    let target_opt = page_ops_normalize_path(target_path)
+    if target_opt is .None { return page_ops_empty_report() }
+    let target = target_opt ?? ""
+    let metadata = sitecrafter.editor.content_parse_metadata(target_text, "")
+    let old_url = page_ops_target_old_url(roots, target, metadata)
+    let fallback_url = page_ops_target_fallback_url(roots, target, metadata)
+    page_ops_match_references(roots, files, target, old_url, fallback_url)
+}
+
+/// Plan internal reference updates for moving `source_path` to `destination_path`.
+/// Returns URL hints, the split reference report, and byte-preserving file patch plans.
+/// Dynamic Liquid/template destinations are reported when their raw text mentions the
+/// target path, file name, stem, or URL hints; templates that compute a URL with no
+/// literal hint cannot be attributed to the page without evaluating Liquid.
+pub fn page_ops_plan_link_updates(
+    roots: sitecrafter.editor.ContentRoots,
+    files: Vec<sitecrafter.editor.ContentFileInput>,
+    source_path: str,
+    destination_path: str,
+) -> PageOpsLinkUpdatePlan {
+    let empty_report = page_ops_empty_report()
+    let source_opt = page_ops_normalize_path(source_path)
+    let dest_opt = page_ops_normalize_path(destination_path)
+    if source_opt is .None || dest_opt is .None {
+        return PageOpsLinkUpdatePlan {
+            old_url: .None,
+            new_url: .None,
+            references: empty_report,
+            updates: [],
+        }
+    }
+    let source = source_opt ?? ""
+    let dest = dest_opt ?? ""
+    let target_text = page_ops_find_file_text(files, source)
+    let metadata = sitecrafter.editor.content_parse_metadata(target_text, "")
+    let old_url = page_ops_target_old_url(roots, source, metadata)
+    let new_url = page_ops_target_old_url(roots, dest, metadata)
+    let fallback_url = page_ops_target_fallback_url(roots, source, metadata)
+    let report = page_ops_match_references(roots, files, source, old_url, fallback_url)
+
+    let known_keep: Vec<PageOpsReference> = []
+    let unsupported: Vec<PageOpsReference> = []
+    for i in 0..report.unsupported.len() {
+        unsupported.push(report.unsupported[i].clone())
+    }
+    let updates: Vec<PageOpsFilePatch> = []
+    let current_path = ""
+    let current_edits: Vec<PageOpsTextEdit> = []
+    for i in 0..report.known.len() {
+        let r = report.known[i].clone()
+        let replacement_opt = page_ops_reference_replacement(roots, source, dest, old_url, new_url, r)
+        if replacement_opt is .None {
+            if r.state == .RootRelative {
+                unsupported.push(page_ops_downgrade_reference(r))
+            } else {
+                known_keep.push(r)
+            }
+            continue
+        }
+        let replacement = replacement_opt ?? ""
+        known_keep.push(r.clone())
+        if replacement == r.path_part { continue }
+        if current_path != r.path {
+            if current_edits.len() > 0u64 {
+                updates.push(PageOpsFilePatch { path: current_path.clone(), edits: current_edits.clone() })
+            }
+            current_path = r.path.clone()
+            current_edits.clear()
+        }
+        current_edits.push(PageOpsTextEdit {
+            start: r.path_start,
+            end: r.path_end,
+            replacement,
+        })
+    }
+    if current_edits.len() > 0u64 {
+        updates.push(PageOpsFilePatch { path: current_path.clone(), edits: current_edits })
+    }
+    PageOpsLinkUpdatePlan {
+        old_url,
+        new_url,
+        references: PageOpsReferenceReport {
+            known: known_keep,
+            dynamic: report.dynamic,
+            unsupported,
+        },
+        updates,
+    }
+}
+
+/// Apply one file patch to source text using the editor's validated edit transaction.
+pub fn page_ops_apply_patch(text: str, patch: PageOpsFilePatch) -> Option<str> {
+    let edits: Vec<sitecrafter.editor.Edit> = []
+    for i in 0..patch.edits.len() {
+        let edit = patch.edits[i].clone()
+        edits.push(sitecrafter.editor.Edit.replace(
+            sitecrafter.editor.Span.new(edit.start, edit.end),
+            edit.replacement,
+        ))
+    }
+    sitecrafter.editor.apply_edits(text, edits)
+}
+
+/// Write a newly planned page, creating parent folders, and refuse to overwrite an existing file.
+pub fn page_ops_apply_create(plan: PageOpsCreatePlan) -> bool needs { std.sys.Fs } {
+    page_ops_write_new_file(plan.source_path, plan.text)
+}
+
+/// Write a duplicated page plan's exact bytes, refusing to overwrite an existing file.
+pub fn page_ops_apply_duplicate(plan: PageOpsDuplicatePlan) -> bool needs { std.sys.Fs } {
+    page_ops_write_new_file(plan.destination_path, plan.text)
+}
+
+/// Read a file, apply its planned byte-span edits, and write it atomically.
+/// Returns false when the file is missing/unreadable or the edits no longer validate.
+pub fn page_ops_apply_patch_file(patch: PageOpsFilePatch) -> bool needs { std.sys.Fs } {
+    let text_opt = read_text_file(patch.path)
+    if text_opt is .None { return false }
+    let text = text_opt ?? ""
+    let updated_opt = page_ops_apply_patch(text, patch)
+    if updated_opt is .None { return false }
+    let updated = updated_opt ?? ""
+    write_text_atomic(patch.path, updated)
+}
+
+/// Apply a list of link patches and return how many files were updated.
+pub fn page_ops_apply_patch_files(patches: Vec<PageOpsFilePatch>) -> u64 needs { std.sys.Fs } {
+    let applied = 0u64
+    for i in 0..patches.len() {
+        if page_ops_apply_patch_file(patches[i].clone()) { applied += 1u64 }
+    }
+    applied
+}
+
+// ---------------------------------------------------------------------------
+// Creation helpers
+// ---------------------------------------------------------------------------
+
+priv fn page_ops_generate_markdown(
+    title: str,
+    layout: Option<str>,
+    collection: Option<str>,
+    tags: Vec<str>,
+    draft: bool,
+    date: Option<str>,
+    body: str,
+    newline: PageOpsNewline,
+) -> str {
+    let nl = page_ops_newline_text(newline)
+    let lines: Vec<str> = []
+    lines.push("---")
+    lines.push("title: ${page_ops_yaml_scalar(title)}")
+    if layout is .Some(layout_value) {
+        lines.push("layout: ${page_ops_yaml_scalar(layout_value)}")
+    }
+    if collection is .Some(collection_value) {
+        lines.push("collection: ${page_ops_yaml_scalar(collection_value)}")
+    }
+    if tags.len() > 0u64 {
+        let tag_out = std.bytes.Bytes.with_capacity(tags.len() * 12u64)
+        tag_out.push_str("tags: [")
+        for i in 0..tags.len() {
+            if i > 0u64 { tag_out.push_str(", ") }
+            tag_out.push_str(page_ops_yaml_scalar(tags[i]))
+        }
+        tag_out.push_str("]")
+        lines.push(tag_out.to_str() ?? "")
+    }
+    if draft { lines.push("draft: true") }
+    if date is .Some(date_value) {
+        lines.push("date: ${date_value.trim()}")
+    }
+    lines.push("---")
+
+    let out = std.bytes.Bytes.with_capacity(body.len() + 128u64)
+    for i in 0..lines.len() {
+        out.push_str(lines[i])
+        out.push_str(nl)
+    }
+    let body_norm = page_ops_normalize_newlines(body, nl)
+    let body_trimmed = page_ops_strip_leading_newlines(body_norm)
+    if body_trimmed.is_empty() { return out.to_str() ?? "" }
+    out.push_str(nl)
+    out.push_str(body_trimmed)
+    if !body_trimmed.ends_with(nl) { out.push_str(nl) }
+    out.to_str() ?? ""
+}
+
+priv fn page_ops_newline_text(newline: PageOpsNewline) -> str {
+    match newline {
+        .Lf => "\n",
+        .Crlf => "\r\n",
+    }
+}
+
+priv fn page_ops_normalize_newlines(text: str, nl: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8u64)
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 13u8 || b == 10u8 {
+            if b == 13u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8 { i += 1u64 }
+            out.push_str(nl)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn page_ops_strip_leading_newlines(text: str) -> str {
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == 13u8 || text.byte(i) == 10u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    text[i..text.len()].clone()
+}
+
+priv fn page_ops_page_status(draft: bool, future: bool) -> sitecrafter.editor.ContentPageStatus {
+    if draft {
+        if future { return .DraftFuture }
+        return .Draft
+    }
+    if future { return .Future }
+    .Published
+}
+
+// ---------------------------------------------------------------------------
+// Path and text helpers
+// ---------------------------------------------------------------------------
+
+priv fn page_ops_content_root(roots: sitecrafter.editor.ContentRoots) -> Option<str> {
+    let raw = roots.content.trim()
+    if raw.is_empty() { return .None }
+    media_normalize_relative_path(raw)
+}
+
+priv fn page_ops_inside_project_roots(roots: sitecrafter.editor.ContentRoots, path: str) -> bool {
+    let roots_list: Vec<str> = [roots.content.clone(), roots.data.clone(), roots.includes.clone()]
+    for i in 0..roots_list.len() {
+        let root_opt = page_ops_normalize_path(roots_list[i].clone())
+        if root_opt is .Some(root) {
+            if page_ops_equals_ci(path, root) { return true }
+            if page_ops_sub_path(path, root) is .Some(_) { return true }
+        }
+    }
+    false
+}
+
+priv fn page_ops_normalize_folder_for_root(folder_raw: str, content_root: str) -> Option<str> {
+    let trimmed = folder_raw.trim()
+    if trimmed.is_empty() || trimmed == "." { return .Some("") }
+    let norm_opt = page_ops_normalize_path(trimmed)
+    if norm_opt is .None { return .None }
+    let norm = norm_opt ?? ""
+    if norm.is_empty() { return .Some("") }
+    if page_ops_equals_ci(norm, content_root) { return .Some("") }
+    let prefix = "${content_root}/"
+    if page_ops_starts_with_ci(norm, prefix) {
+        return .Some(norm[prefix.len()..norm.len()].clone())
+    }
+    .Some(norm)
+}
+
+priv fn page_ops_normalize_slug(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    if trimmed.contains("/") || trimmed.contains("\\") { return .None }
+    let norm_opt = page_ops_normalize_path(trimmed)
+    if norm_opt is .None { return .None }
+    let norm = norm_opt ?? ""
+    if norm.is_empty() || norm.contains("/") || norm.starts_with(".") { return .None }
+    .Some(norm)
+}
+
+priv fn page_ops_page_extension(name: str) -> Option<str> {
+    let md = page_ops_markdown_extension(name)
+    if md is .Some(value) { return .Some(value) }
+    if page_ops_ends_with_ci(name, ".html") { return .Some(".html") }
+    if page_ops_ends_with_ci(name, ".htm") { return .Some(".htm") }
+    if page_ops_ends_with_ci(name, ".liquid") { return .Some(".liquid") }
+    .None
+}
+
+priv fn page_ops_markdown_extension(name: str) -> Option<str> {
+    if page_ops_ends_with_ci(name, ".markdown") { return .Some(name[name.len() - 9u64..name.len()].clone()) }
+    if page_ops_ends_with_ci(name, ".mdown") { return .Some(name[name.len() - 6u64..name.len()].clone()) }
+    if page_ops_ends_with_ci(name, ".mkd") { return .Some(name[name.len() - 4u64..name.len()].clone()) }
+    if page_ops_ends_with_ci(name, ".md") { return .Some(name[name.len() - 3u64..name.len()].clone()) }
+    .None
+}
+
+priv fn page_ops_other_extension(name: str) -> Option<str> {
+    if page_ops_page_extension(name) is .Some(_) { return .None }
+    let dot = page_ops_last_dot(name)
+    if dot is .None { return .None }
+    let at = dot ?? 0u64
+    if at == 0u64 || at + 1u64 >= name.len() { return .None }
+    let ext = page_ops_fold_lower(name[at + 1u64..name.len()].clone())
+    if ext == "txt" || ext == "css" || ext == "js" || ext == "mjs" || ext == "json"
+        || ext == "yml" || ext == "yaml" || ext == "toml" || ext == "xml" || ext == "csv"
+        || ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" || ext == "svg"
+        || ext == "webp" || ext == "pdf" {
+        return .Some(".${ext}")
+    }
+    .None
+}
+
+priv fn page_ops_split_extension(name: str) -> (str, str) {
+    let dot = page_ops_last_dot(name)
+    if dot is .None { return (name.clone(), "") }
+    let at = dot ?? 0u64
+    if at == 0u64 || at + 1u64 >= name.len() { return (name.clone(), "") }
+    (name[0u64..at].clone(), name[at..name.len()].clone())
+}
+
+priv fn page_ops_last_dot(name: str) -> Option<u64> {
+    let i = name.len()
+    while i > 0u64 {
+        i -= 1u64
+        if name.byte(i) == 46u8 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn page_ops_parent(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        if path.byte(i - 1u64) == 47u8 { return path[0u64..i - 1u64].clone() }
+        i -= 1u64
+    }
+    ""
+}
+
+priv fn page_ops_base_name(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        if path.byte(i - 1u64) == 47u8 { return path[i..path.len()].clone() }
+        i -= 1u64
+    }
+    path.clone()
+}
+
+priv fn page_ops_stem(name: str) -> str {
+    let split = page_ops_split_extension(name)
+    if split.0.is_empty() { name.clone() } else { split.0 }
+}
+
+priv fn page_ops_sub_path(path: str, folder: str) -> Option<str> {
+    if folder.is_empty() { return .None }
+    let prefix = if folder.ends_with("/") { folder.clone() } else { "${folder}/" }
+    if !page_ops_starts_with_ci(path, prefix) { return .None }
+    let tail = path[prefix.len()..path.len()].clone()
+    if tail.is_empty() { return .None }
+    .Some(tail)
+}
+
+priv fn page_ops_existing_lower(existing_paths: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in existing_paths {
+        let norm_opt = page_ops_normalize_path(raw)
+        if norm_opt is .Some(norm) {
+            out.push(page_ops_fold_lower(norm))
+        }
+    }
+    out
+}
+
+priv fn page_ops_files_paths(files: Vec<sitecrafter.editor.ContentFileInput>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..files.len() {
+        let norm_opt = page_ops_normalize_path(files[i].path.clone())
+        if norm_opt is .Some(norm) {
+            out.push(norm)
+        }
+    }
+    out
+}
+
+priv fn page_ops_list_has_lower(list: Vec<str>, lower: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == lower { return true }
+    }
+    false
+}
+
+priv fn page_ops_sorted_files(files: Vec<sitecrafter.editor.ContentFileInput>) -> Vec<sitecrafter.editor.ContentFileInput> {
+    let out: Vec<sitecrafter.editor.ContentFileInput> = []
+    for i in 0..files.len() {
+        let path_opt = page_ops_normalize_path(files[i].path.clone())
+        if path_opt is .Some(norm) {
+            out.push(sitecrafter.editor.ContentFileInput {
+                path: norm,
+                text: files[i].text.clone(),
+            })
+        }
+    }
+    out.sort_by(|a: sitecrafter.editor.ContentFileInput, b: sitecrafter.editor.ContentFileInput| -> std.Ordering {
+        page_ops_str_order(a.path, b.path)
+    })
+    out
+}
+
+priv fn page_ops_str_order(a: str, b: str) -> std.Ordering {
+    let len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb {
+            if ab < bb { return .Less }
+            return .Greater
+        }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn page_ops_find_file_text(files: Vec<sitecrafter.editor.ContentFileInput>, path: str) -> str {
+    for i in 0..files.len() {
+        let norm_opt = page_ops_normalize_path(files[i].path.clone())
+        if norm_opt is .Some(norm) {
+            if page_ops_equals_ci(norm, path) { return files[i].text.clone() }
+        }
+    }
+    ""
+}
+
+priv fn page_ops_ends_with_ci(text: str, suffix: str) -> bool {
+    if suffix.len() > text.len() { return false }
+    let offset = text.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if page_ops_lower_byte(text.byte(offset + i)) != page_ops_lower_byte(suffix.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn page_ops_starts_with_ci(text: str, prefix: str) -> bool {
+    if prefix.len() > text.len() || !text.is_char_boundary(prefix.len()) { return false }
+    std.text.eq_fold(text[0u64..prefix.len()].clone(), prefix)
+}
+
+priv fn page_ops_starts_with_at(text: str, pos: u64, needle: str) -> bool {
+    if pos > text.len() || needle.len() > text.len() - pos { return false }
+    for i in 0..needle.len() {
+        if text.byte(pos + i) != needle.byte(i) { return false }
+    }
+    true
+}
+
+priv fn page_ops_starts_with_ci_at(text: str, pos: u64, needle: str) -> bool {
+    if pos > text.len() || needle.len() > text.len() - pos { return false }
+    for i in 0..needle.len() {
+        if page_ops_lower_byte(text.byte(pos + i)) != page_ops_lower_byte(needle.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn page_ops_equals_ci(a: str, b: str) -> bool {
+    std.text.eq_fold(a, b)
+}
+
+priv fn page_ops_ascii_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn page_ops_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn page_ops_fold_lower(value: str) -> str {
+    std.text.lower(value)
+}
+
+priv fn page_ops_has_control(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn page_ops_single_line(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 4u64)
+    let pending_space = false
+    let i = 0u64
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 13u8 || b == 10u8 || b == 9u8 || b == 32u8 {
+            if out.len() > 0u64 { pending_space = true }
+            if b == 13u8 && i + 1u64 < value.len() && value.byte(i + 1u64) == 10u8 { i += 1u64 }
+        } else {
+            if pending_space {
+                out.push_byte(32u8)
+                pending_space = false
+            }
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn page_ops_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn page_ops_find_byte_between(text: str, from: u64, end: u64, target: u8) -> Option<u64> {
+    let limit = if end > text.len() { text.len() } else { end }
+    let i = from
+    while i < limit {
+        if text.byte(i) == target { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn page_ops_find_bytes(text: str, from: u64, end: u64, needle: str) -> Option<u64> {
+    if needle.is_empty() { return .Some(from) }
+    let limit = if end > text.len() { text.len() } else { end }
+    if from > limit || needle.len() > limit - from { return .None }
+    let i = from
+    while i + needle.len() <= limit {
+        if page_ops_starts_with_at(text, i, needle) { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// YAML and date helpers
+// ---------------------------------------------------------------------------
+
+priv fn page_ops_yaml_scalar(value: str) -> str {
+    if page_ops_yaml_plain_safe(value) { return value.clone() }
+    let out = std.bytes.Bytes.with_capacity(value.len() + 4u64)
+    out.push_byte(34u8)
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+    out.to_str() ?? ""
+}
+
+priv fn page_ops_yaml_plain_safe(value: str) -> bool {
+    if value.is_empty() { return false }
+    let first = value.byte(0u64)
+    let last = value.byte(value.len() - 1u64)
+    if page_ops_space_byte(first) || page_ops_space_byte(last) { return false }
+    if page_ops_yaml_indicator(first) { return false }
+    if (first >= 48u8 && first <= 57u8) || first == 43u8 || first == 46u8 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+        if b == 58u8 || b == 35u8 || b == 34u8 || b == 39u8 || b == 92u8 { return false }
+        if b == 44u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 { return false }
+        if b == 38u8 || b == 42u8 || b == 33u8 || b == 124u8 || b == 62u8 || b == 37u8
+            || b == 64u8 || b == 96u8 || b == 63u8 { return false }
+    }
+    let lower = page_ops_fold_lower(value)
+    if lower == "true" || lower == "false" || lower == "yes" || lower == "no"
+        || lower == "on" || lower == "off" || lower == "null" || lower == "~" {
+        return false
+    }
+    true
+}
+
+priv fn page_ops_yaml_indicator(b: u8) -> bool {
+    b == 45u8 || b == 63u8 || b == 58u8 || b == 44u8 || b == 91u8 || b == 93u8
+        || b == 123u8 || b == 125u8 || b == 35u8 || b == 38u8 || b == 42u8 || b == 33u8
+        || b == 124u8 || b == 62u8 || b == 39u8 || b == 34u8 || b == 37u8 || b == 64u8
+        || b == 96u8
+}
+
+priv fn page_ops_valid_iso_date(value: str) -> bool {
+    let s = value.trim()
+    if s.len() < 10u64 { return false }
+    for i in 0..10u64 {
+        let b = s.byte(i)
+        if i == 4u64 || i == 7u64 {
+            if b != 45u8 { return false }
+        } else if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    let month: u64 = (s.byte(5u64) - 48u8).to_u64() * 10u64 + (s.byte(6u64) - 48u8).to_u64()
+    let day: u64 = (s.byte(8u64) - 48u8).to_u64() * 10u64 + (s.byte(9u64) - 48u8).to_u64()
+    if month < 1u64 || month > 12u64 || day < 1u64 || day > 31u64 { return false }
+    if s.len() > 10u64 {
+        let extra = s.byte(10u64)
+        if extra != 84u8 && extra != 32u8 { return false }
+    }
+    !page_ops_has_control(s)
+}
+
+// ---------------------------------------------------------------------------
+// Reference scanning
+// ---------------------------------------------------------------------------
+
+priv fn page_ops_is_markdown_file(path: str) -> bool {
+    let base = page_ops_strip_liquid_suffix(path)
+    page_ops_markdown_extension(base) is .Some(_)
+}
+
+priv fn page_ops_is_html_file(path: str) -> bool {
+    if page_ops_ends_with_ci(path, ".liquid") { return true }
+    page_ops_ends_with_ci(path, ".html") || page_ops_ends_with_ci(path, ".htm")
+}
+
+priv fn page_ops_strip_liquid_suffix(path: str) -> str {
+    if page_ops_ends_with_ci(path, ".liquid") {
+        return path[0u64..path.len() - 7u64].clone()
+    }
+    path.clone()
+}
+
+priv fn page_ops_empty_report() -> PageOpsReferenceReport {
+    PageOpsReferenceReport {
+        known: [],
+        dynamic: [],
+        unsupported: [],
+    }
+}
+
+priv fn page_ops_scan_markdown(path: str, text: str, mut out: Vec<PageOpsReference>) {
+    let start = sitecrafter.editor.markdown_body_start(text)
+    let i = start
+    let len = text.len()
+    while i < len {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 {
+            i += 1u64
+            continue
+        }
+        if page_ops_at_line_start(text, i, start) {
+            if page_ops_try_skip_fence(text, i) is .Some(after) {
+                i = after
+                continue
+            }
+            if page_ops_try_reference_definition(path, text, i, mut out) is .Some(after) {
+                i = after
+                continue
+            }
+        }
+        if b == 60u8 {
+            if page_ops_starts_with_at(text, i, "<!--") {
+                let end_opt = page_ops_find_bytes(text, i + 4u64, len, "-->")
+                if end_opt is .Some(end_pos) { i = end_pos + 3u64 } else { return }
+                continue
+            }
+            if i + 1u64 < len {
+                let n = text.byte(i + 1u64)
+                if page_ops_ascii_letter(n) || n == 47u8 {
+                    let res = page_ops_parse_html_tag(path, text, i, mut out)
+                    let next = res.0
+                    let name = res.1
+                    if n != 47u8 && (name == "script" || name == "style") {
+                        i = page_ops_skip_html_raw_element(text, next, name)
+                    } else {
+                        i = next
+                    }
+                    continue
+                }
+            }
+            i += 1u64
+            continue
+        }
+        if b == 123u8 && i + 1u64 < len && text.byte(i + 1u64) == 37u8 {
+            let skip_opt = page_ops_skip_liquid_structure(text, i)
+            if skip_opt is .Some(after) {
+                i = after
+                continue
+            }
+        }
+        if b == 96u8 {
+            let run = page_ops_backtick_run(text, i)
+            let close_opt = page_ops_find_closing_backticks(text, i + run, run)
+            if close_opt is .Some(close) {
+                i = close + run
+            } else {
+                i = page_ops_line_end(text, i)
+            }
+            continue
+        }
+        if b == 93u8 && i + 1u64 < len && text.byte(i + 1u64) == 40u8 {
+            if i > start && text.byte(i - 1u64) == 92u8 {
+                i += 1u64
+                continue
+            }
+            let open_opt = page_ops_find_label_open(text, i, start)
+            let kind: PageOpsReferenceKind = if open_opt is .Some(open_pos) {
+                if open_pos > start && text.byte(open_pos - 1u64) == 33u8 { .MarkdownImage } else { .MarkdownLink }
+            } else {
+                .MarkdownLink
+            }
+            let line_e = page_ops_line_end(text, i)
+            let p = i + 2u64
+            while p < line_e && (text.byte(p) == 32u8 || text.byte(p) == 9u8) { p += 1u64 }
+            if p >= line_e {
+                i += 1u64
+                continue
+            }
+            let value_start = p
+            let value_end = p
+            let after_dest = p
+            if text.byte(p) == 60u8 {
+                let gt_opt = page_ops_find_byte_between(text, p + 1u64, line_e, 62u8)
+                if gt_opt is .None {
+                    i += 1u64
+                    continue
+                }
+                let gt = gt_opt ?? p
+                value_start = p + 1u64
+                value_end = gt
+                after_dest = gt + 1u64
+            } else {
+                let end_pos = page_ops_read_markdown_destination(text, p, line_e, true)
+                if end_pos == p {
+                    i += 1u64
+                    continue
+                }
+                value_start = p
+                value_end = end_pos
+                after_dest = end_pos
+            }
+            let close_opt = page_ops_find_link_close(text, after_dest, line_e)
+            if close_opt is .None {
+                i += 1u64
+                continue
+            }
+            let close = close_opt ?? after_dest
+            page_ops_add_reference(path, kind, text, value_start, value_end, mut out)
+            i = close + 1u64
+            continue
+        }
+        i += 1u64
+    }
+}
+
+priv fn page_ops_scan_html(path: str, text: str, start: u64, mut out: Vec<PageOpsReference>) {
+    let i = start
+    let len = text.len()
+    while i < len {
+        let b = text.byte(i)
+        if b == 123u8 && i + 1u64 < len && text.byte(i + 1u64) == 37u8 {
+            let skip_opt = page_ops_skip_liquid_structure(text, i)
+            if skip_opt is .Some(after) {
+                i = after
+                continue
+            }
+        }
+        if b == 60u8 {
+            if page_ops_starts_with_at(text, i, "<!--") {
+                let end_opt = page_ops_find_bytes(text, i + 4u64, len, "-->")
+                if end_opt is .Some(end_pos) { i = end_pos + 3u64 } else { return }
+                continue
+            }
+            if i + 1u64 < len {
+                let n = text.byte(i + 1u64)
+                if page_ops_ascii_letter(n) || n == 47u8 {
+                    let res = page_ops_parse_html_tag(path, text, i, mut out)
+                    let next = res.0
+                    let name = res.1
+                    if n != 47u8 && (name == "script" || name == "style") {
+                        i = page_ops_skip_html_raw_element(text, next, name)
+                    } else {
+                        i = next
+                    }
+                    continue
+                }
+            }
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+}
+
+priv fn page_ops_at_line_start(text: str, i: u64, start: u64) -> bool {
+    if i <= start { return true }
+    let prev = text.byte(i - 1u64)
+    if prev == 10u8 { return true }
+    if prev == 13u8 {
+        return text.byte(i) != 10u8
+    }
+    false
+}
+
+priv fn page_ops_line_end(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return i }
+        i += 1u64
+    }
+    i
+}
+
+priv fn page_ops_next_line(text: str, line_end: u64) -> u64 {
+    if line_end >= text.len() { return line_end }
+    if text.byte(line_end) == 10u8 { return line_end + 1u64 }
+    if line_end + 1u64 < text.len() && text.byte(line_end + 1u64) == 10u8 { return line_end + 2u64 }
+    line_end + 1u64
+}
+
+priv fn page_ops_try_skip_fence(text: str, line_start: u64) -> Option<u64> {
+    let len = text.len()
+    let p = line_start
+    let spaces = 0u64
+    while p < len && text.byte(p) == 32u8 && spaces < 3u64 {
+        p += 1u64
+        spaces += 1u64
+    }
+    if p >= len { return .None }
+    let fence = text.byte(p)
+    if fence != 96u8 && fence != 126u8 { return .None }
+    let run_start = p
+    while p < len && text.byte(p) == fence { p += 1u64 }
+    let run = p - run_start
+    if run < 3u64 { return .None }
+    let first_end = page_ops_line_end(text, p)
+    let next = page_ops_next_line(text, first_end)
+    let scan = next
+    while scan < len {
+        let q = scan
+        let ind = 0u64
+        while q < len && text.byte(q) == 32u8 && ind < 3u64 {
+            q += 1u64
+            ind += 1u64
+        }
+        if q < len && text.byte(q) == fence {
+            let q_start = q
+            while q < len && text.byte(q) == fence { q += 1u64 }
+            let close_run = q - q_start
+            if close_run >= run {
+                let line_e = page_ops_line_end(text, q)
+                let k = q
+                let only_space = true
+                while k < line_e {
+                    let kb = text.byte(k)
+                    if kb != 32u8 && kb != 9u8 {
+                        only_space = false
+                        break
+                    }
+                    k += 1u64
+                }
+                if only_space { return .Some(page_ops_next_line(text, line_e)) }
+            }
+        }
+        let current_end = page_ops_line_end(text, scan)
+        scan = page_ops_next_line(text, current_end)
+    }
+    .Some(len)
+}
+
+priv fn page_ops_try_reference_definition(path: str, text: str, line_start: u64, mut out: Vec<PageOpsReference>) -> Option<u64> {
+    let len = text.len()
+    let p = line_start
+    let spaces = 0u64
+    while p < len && text.byte(p) == 32u8 && spaces < 3u64 {
+        p += 1u64
+        spaces += 1u64
+    }
+    if p >= len || text.byte(p) != 91u8 { return .None }
+    let line_e = page_ops_line_end(text, p)
+    let close_opt = page_ops_find_byte_between(text, p + 1u64, line_e, 93u8)
+    if close_opt is .None { return .None }
+    let close = close_opt ?? p
+    let label = text[p + 1u64..close]
+    if label.is_empty() || label.starts_with("^") { return .None }
+    if close + 1u64 >= len || text.byte(close + 1u64) != 58u8 { return .None }
+    let d = close + 2u64
+    while d < line_e && (text.byte(d) == 32u8 || text.byte(d) == 9u8) { d += 1u64 }
+    if d >= line_e { return .None }
+    let value_start = d
+    let value_end = d
+    if text.byte(d) == 60u8 {
+        let gt_opt = page_ops_find_byte_between(text, d + 1u64, line_e, 62u8)
+        if gt_opt is .None { return .None }
+        let gt = gt_opt ?? d
+        value_start = d + 1u64
+        value_end = gt
+    } else {
+        let end_pos = page_ops_read_markdown_destination(text, d, line_e, false)
+        if end_pos == d { return .None }
+        value_start = d
+        value_end = end_pos
+    }
+    page_ops_add_reference(path, .MarkdownReferenceDefinition, text, value_start, value_end, mut out)
+    .Some(page_ops_next_line(text, line_e))
+}
+
+priv fn page_ops_backtick_run(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && text.byte(i) == 96u8 { i += 1u64 }
+    i - from
+}
+
+priv fn page_ops_find_closing_backticks(text: str, from: u64, run: u64) -> Option<u64> {
+    let i = from
+    while i < text.len() {
+        if text.byte(i) == 96u8 {
+            let j = i
+            while j < text.len() && text.byte(j) == 96u8 { j += 1u64 }
+            if j - i == run { return .Some(i) }
+            i = j
+            continue
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn page_ops_read_markdown_destination(text: str, start: u64, line_end: u64, track_parens: bool) -> u64 {
+    let p = start
+    let depth = 0u64
+    while p < line_end && p < text.len() {
+        let b = text.byte(p)
+        if b == 92u8 {
+            if p + 1u64 < line_end && p + 1u64 < text.len() { p += 2u64 } else { p += 1u64 }
+            continue
+        }
+        if b == 123u8 && p + 1u64 < line_end && p + 1u64 < text.len() {
+            let n = text.byte(p + 1u64)
+            if n == 123u8 || n == 37u8 {
+                let close_opt = if n == 123u8 {
+                    page_ops_find_bytes(text, p + 2u64, line_end, "}}")
+                } else {
+                    page_ops_find_bytes(text, p + 2u64, line_end, "%}")
+                }
+                if close_opt is .Some(cl) {
+                    p = cl + 2u64
+                    continue
+                }
+            }
+        }
+        if page_ops_space_byte(b) { break }
+        if track_parens {
+            if b == 40u8 {
+                depth += 1u64
+                p += 1u64
+                continue
+            }
+            if b == 41u8 {
+                if depth == 0u64 { break }
+                depth -= 1u64
+                p += 1u64
+                continue
+            }
+        }
+        p += 1u64
+    }
+    p
+}
+
+priv fn page_ops_find_link_close(text: str, from: u64, line_end: u64) -> Option<u64> {
+    let p = from
+    while p < line_end {
+        let b = text.byte(p)
+        if b == 41u8 { return .Some(p) }
+        if b == 34u8 || b == 39u8 {
+            let quote = b
+            p += 1u64
+            let closed = false
+            while p < line_end {
+                let q = text.byte(p)
+                if q == 92u8 && p + 1u64 < line_end {
+                    p += 2u64
+                    continue
+                }
+                if q == quote {
+                    p += 1u64
+                    closed = true
+                    break
+                }
+                p += 1u64
+            }
+            if !closed { return .None }
+            continue
+        }
+        if b == 40u8 {
+            let depth = 1u64
+            p += 1u64
+            let closed = false
+            while p < line_end {
+                let q = text.byte(p)
+                if q == 92u8 && p + 1u64 < line_end {
+                    p += 2u64
+                    continue
+                }
+                if q == 40u8 { depth += 1u64 }
+                if q == 41u8 {
+                    depth -= 1u64
+                    if depth == 0u64 {
+                        p += 1u64
+                        closed = true
+                        break
+                    }
+                }
+                p += 1u64
+            }
+            if !closed { return .None }
+            continue
+        }
+        p += 1u64
+    }
+    .None
+}
+
+priv fn page_ops_find_label_open(text: str, close_idx: u64, min_idx: u64) -> Option<u64> {
+    let p = close_idx
+    let depth = 0u64
+    while p > min_idx {
+        p -= 1u64
+        let b = text.byte(p)
+        if b == 93u8 {
+            depth += 1u64
+        } else if b == 91u8 {
+            if depth == 0u64 { return .Some(p) }
+            depth -= 1u64
+        } else if b == 10u8 || b == 13u8 {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn page_ops_parse_html_tag(path: str, text: str, lt: u64, mut out: Vec<PageOpsReference>) -> (u64, str) {
+    let len = text.len()
+    let i = lt + 1u64
+    if i >= len { return (len, "") }
+    let closing = text.byte(i) == 47u8
+    if closing { i += 1u64 }
+    let name_start = i
+    while i < len && page_ops_tag_name_byte(text.byte(i)) { i += 1u64 }
+    let name = page_ops_fold_lower(text[name_start..i].clone())
+    if closing {
+        while i < len && text.byte(i) != 62u8 { i += 1u64 }
+        if i < len { i += 1u64 }
+        return (i, name)
+    }
+    while i < len {
+        while i < len && page_ops_space_byte(text.byte(i)) { i += 1u64 }
+        if i >= len { break }
+        let b = text.byte(i)
+        if b == 62u8 {
+            i += 1u64
+            break
+        }
+        if b == 47u8 {
+            i += 1u64
+            continue
+        }
+        let attr_start = i
+        while i < len {
+            let ab = text.byte(i)
+            if ab == 61u8 || ab == 62u8 || ab == 47u8 || page_ops_space_byte(ab) { break }
+            i += 1u64
+        }
+        let attr_name = page_ops_fold_lower(text[attr_start..i].clone())
+        while i < len && page_ops_space_byte(text.byte(i)) { i += 1u64 }
+        if i < len && text.byte(i) == 61u8 {
+            i += 1u64
+            while i < len && page_ops_space_byte(text.byte(i)) { i += 1u64 }
+            if i < len {
+                let vb = text.byte(i)
+                let value_start = i
+                let value_end = i
+                if vb == 34u8 || vb == 39u8 {
+                    let quote = vb
+                    i += 1u64
+                    let vs = i
+                    while i < len && text.byte(i) != quote { i += 1u64 }
+                    let ve = i
+                    if i < len { i += 1u64 }
+                    value_start = vs
+                    value_end = ve
+                } else {
+                    let vs = i
+                    while i < len {
+                        let ub = text.byte(i)
+                        if ub == 62u8 || page_ops_space_byte(ub) { break }
+                        if ub == 123u8 && i + 1u64 < len {
+                            let nb = text.byte(i + 1u64)
+                            if nb == 123u8 || nb == 37u8 {
+                                let close_opt = if nb == 123u8 {
+                                    page_ops_find_bytes(text, i + 2u64, len, "}}")
+                                } else {
+                                    page_ops_find_bytes(text, i + 2u64, len, "%}")
+                                }
+                                if close_opt is .Some(cl) {
+                                    i = cl + 2u64
+                                    continue
+                                }
+                            }
+                        }
+                        i += 1u64
+                    }
+                    let ve = i
+                    if ve > vs && text.byte(ve - 1u64) == 47u8 && ve < len
+                        && (text.byte(ve) == 62u8 || page_ops_space_byte(text.byte(ve))) {
+                        value_start = vs
+                        value_end = ve - 1u64
+                    } else {
+                        value_start = vs
+                        value_end = ve
+                    }
+                }
+                if attr_name == "href" {
+                    page_ops_add_reference(path, .HtmlHref, text, value_start, value_end, mut out)
+                } else if attr_name == "src" {
+                    page_ops_add_reference(path, .HtmlSrc, text, value_start, value_end, mut out)
+                }
+            }
+        }
+    }
+    (i, name)
+}
+
+priv fn page_ops_tag_name_byte(b: u8) -> bool {
+    page_ops_ascii_letter(b) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 58u8
+}
+
+priv fn page_ops_skip_liquid_structure(text: str, i: u64) -> Option<u64> {
+    if i + 1u64 >= text.len() || text.byte(i) != 123u8 || text.byte(i + 1u64) != 37u8 { return .None }
+    let close_opt = page_ops_find_bytes(text, i + 2u64, text.len(), "%}")
+    if close_opt is .None { return .None }
+    let close = close_opt ?? i
+    let inner = text[i + 2u64..close]
+    let word = page_ops_first_word_lower(inner)
+    if word != "raw" && word != "comment" { return .None }
+    let end_word = if word == "raw" { "endraw" } else { "endcomment" }
+    let p = close + 2u64
+    while p < text.len() {
+        if p + 1u64 < text.len() && text.byte(p) == 123u8 && text.byte(p + 1u64) == 37u8 {
+            let c2_opt = page_ops_find_bytes(text, p + 2u64, text.len(), "%}")
+            if c2_opt is .None { return .Some(text.len()) }
+            let c2 = c2_opt ?? p
+            let inner2 = text[p + 2u64..c2]
+            if page_ops_first_word_lower(inner2) == end_word { return .Some(c2 + 2u64) }
+            p = c2 + 2u64
+            continue
+        }
+        p += 1u64
+    }
+    .Some(text.len())
+}
+
+priv fn page_ops_first_word_lower(inner: str) -> str {
+    let i = 0u64
+    while i < inner.len() && !page_ops_ascii_letter(inner.byte(i)) { i += 1u64 }
+    let start = i
+    while i < inner.len() {
+        let b = inner.byte(i)
+        if page_ops_ascii_letter(b) || (b >= 48u8 && b <= 57u8) || b == 95u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    page_ops_fold_lower(inner[start..i].clone())
+}
+
+priv fn page_ops_skip_html_raw_element(text: str, from: u64, tag: str) -> u64 {
+    let p = from
+    while p + 2u64 + tag.len() <= text.len() {
+        if text.byte(p) == 60u8 && p + 1u64 < text.len() && text.byte(p + 1u64) == 47u8 {
+            if page_ops_starts_with_ci_at(text, p + 2u64, tag) {
+                let after = p + 2u64 + tag.len()
+                if after >= text.len() || text.byte(after) == 62u8 || page_ops_space_byte(text.byte(after)) {
+                    let q = after
+                    while q < text.len() && text.byte(q) != 62u8 { q += 1u64 }
+                    if q < text.len() { return q + 1u64 }
+                    return text.len()
+                }
+            }
+        }
+        p += 1u64
+    }
+    text.len()
+}
+
+priv fn page_ops_add_reference(
+    path: str,
+    kind: PageOpsReferenceKind,
+    text: str,
+    value_start: u64,
+    value_end: u64,
+    mut out: Vec<PageOpsReference>,
+) {
+    let s = value_start
+    let e = if value_end > text.len() { text.len() } else { value_end }
+    while s < e && page_ops_space_byte(text.byte(s)) { s += 1u64 }
+    while e > s && page_ops_space_byte(text.byte(e - 1u64)) { e -= 1u64 }
+    if s >= e { return }
+    let raw = text[s..e].clone()
+    let ref_opt = page_ops_classify_reference(path, kind, raw, s)
+    if ref_opt is .Some(found) {
+        out.push(found)
+    }
+}
+
+priv fn page_ops_classify_reference(path: str, kind: PageOpsReferenceKind, raw: str, start: u64) -> Option<PageOpsReference> {
+    let raw_len = raw.len()
+    if page_ops_is_dynamic_target(raw) {
+        return .Some(PageOpsReference {
+            path: path.clone(),
+            kind,
+            raw_target: raw.clone(),
+            path_part: raw.clone(),
+            suffix: "",
+            path_start: start,
+            path_end: start + raw_len,
+            state: .Dynamic,
+            resolved_path: .None,
+            percent_encoded: false,
+        })
+    }
+    let split = page_ops_target_split(raw)
+    let path_part = raw[0u64..split].clone()
+    let suffix = raw[split..raw_len].clone()
+    if path_part.is_empty() { return .None }
+    if page_ops_is_external_target(path_part) { return .None }
+    let path_end = start + split
+    let pct = page_ops_has_percent_escape(path_part)
+
+    if path_part.byte(0u64) == 47u8 {
+        if path_part.len() >= 2u64 && path_part.byte(1u64) == 47u8 { return .None }
+        let decoded_opt = page_ops_decode_percent(path_part)
+        if decoded_opt is .None { return .Some(page_ops_unsupported_reference(path, kind, raw, path_part, suffix, start, path_end, pct)) }
+        let decoded = decoded_opt ?? path_part.clone()
+        let norm_opt = page_ops_normalize_url_path(decoded)
+        if norm_opt is .None { return .Some(page_ops_unsupported_reference(path, kind, raw, path_part, suffix, start, path_end, pct)) }
+        let norm = norm_opt ?? ""
+        return .Some(PageOpsReference {
+            path: path.clone(),
+            kind,
+            raw_target: raw.clone(),
+            path_part,
+            suffix,
+            path_start: start,
+            path_end,
+            state: .RootRelative,
+            resolved_path: .Some(norm),
+            percent_encoded: pct,
+        })
+    }
+
+    let decoded_opt = page_ops_decode_percent(path_part)
+    if decoded_opt is .None { return .Some(page_ops_unsupported_reference(path, kind, raw, path_part, suffix, start, path_end, pct)) }
+    let decoded = (decoded_opt ?? path_part.clone()).replace("\\", "/")
+    let resolved_opt = page_ops_resolve_relative(path, decoded)
+    if resolved_opt is .None { return .Some(page_ops_unsupported_reference(path, kind, raw, path_part, suffix, start, path_end, pct)) }
+    let resolved = resolved_opt ?? ""
+    if resolved.is_empty() { return .Some(page_ops_unsupported_reference(path, kind, raw, path_part, suffix, start, path_end, pct)) }
+    .Some(PageOpsReference {
+        path: path.clone(),
+        kind,
+        raw_target: raw.clone(),
+        path_part,
+        suffix,
+        path_start: start,
+        path_end,
+        state: .SimpleRelative,
+        resolved_path: .Some(resolved),
+        percent_encoded: pct,
+    })
+}
+
+priv fn page_ops_unsupported_reference(
+    path: str,
+    kind: PageOpsReferenceKind,
+    raw: str,
+    path_part: str,
+    suffix: str,
+    start: u64,
+    end: u64,
+    pct: bool,
+) -> PageOpsReference {
+    PageOpsReference {
+        path: path.clone(),
+        kind,
+        raw_target: raw.clone(),
+        path_part: path_part.clone(),
+        suffix: suffix.clone(),
+        path_start: start,
+        path_end: end,
+        state: .Unsupported,
+        resolved_path: .None,
+        percent_encoded: pct,
+    }
+}
+
+priv fn page_ops_is_dynamic_target(raw: str) -> bool {
+    raw.contains("{{") || raw.contains("{%")
+}
+
+priv fn page_ops_target_split(raw: str) -> u64 {
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 63u8 || b == 35u8 { return i }
+        i += 1u64
+    }
+    raw.len()
+}
+
+priv fn page_ops_is_external_target(target: str) -> bool {
+    if target.starts_with("//") { return true }
+    let i = 0u64
+    while i < target.len() {
+        let b = target.byte(i)
+        if b == 58u8 {
+            if i == 0u64 { return false }
+            if !page_ops_ascii_letter(target.byte(0u64)) { return false }
+            for j in 1..i {
+                let sb = target.byte(j)
+                let ok = page_ops_ascii_letter(sb) || (sb >= 48u8 && sb <= 57u8)
+                    || sb == 43u8 || sb == 45u8 || sb == 46u8
+                if !ok { return false }
+            }
+            return true
+        }
+        if b == 47u8 || b == 92u8 { return false }
+        i += 1u64
+    }
+    false
+}
+
+priv fn page_ops_has_percent_escape(raw: str) -> bool {
+    let i = 0u64
+    while i + 2u64 < raw.len() {
+        if raw.byte(i) == 37u8 {
+            if page_ops_hex_value(raw.byte(i + 1u64)) is .Some(_)
+                && page_ops_hex_value(raw.byte(i + 2u64)) is .Some(_) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn page_ops_hex_value(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+priv fn page_ops_decode_percent(raw: str) -> Option<str> {
+    if !raw.contains("%") { return .Some(raw.clone()) }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 37u8 && i + 2u64 < raw.len() {
+            let hi_opt = page_ops_hex_value(raw.byte(i + 1u64))
+            let lo_opt = page_ops_hex_value(raw.byte(i + 2u64))
+            if hi_opt is .Some(hi) && lo_opt is .Some(lo) {
+                out.push_byte(hi * 16u8 + lo)
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    let decoded = out.to_str() ?? ""
+    if out.len() > 0u64 && decoded.is_empty() { return .None }
+    .Some(decoded)
+}
+
+priv fn page_ops_normalize_url_path(path: str) -> Option<str> {
+    let posix = path.replace("\\", "/")
+    if posix.is_empty() || posix.byte(0u64) != 47u8 { return .None }
+    let trailing = posix.len() > 1u64 && posix.byte(posix.len() - 1u64) == 47u8
+    let stack: Vec<str> = []
+    let start = 1u64
+    let i = start
+    let seg_start = start
+    while i <= posix.len() {
+        let at_end = i == posix.len()
+        if at_end || posix.byte(i) == 47u8 {
+            let seg = posix[seg_start..i]
+            if seg.len() > 0u64 && !(seg.len() == 1u64 && seg.byte(0u64) == 46u8) {
+                if seg.len() == 2u64 && seg.byte(0u64) == 46u8 && seg.byte(1u64) == 46u8 {
+                    if stack.len() == 0u64 { return .None }
+                    stack = stack.slice(0u64, stack.len() - 1u64)
+                } else {
+                    for j in 0..seg.len() {
+                        let b = seg.byte(j)
+                        if b < 32u8 || b == 127u8 { return .None }
+                    }
+                    stack.push(seg.clone())
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if stack.len() == 0u64 { return .Some("/") }
+    let joined = std.text.join(stack, "/")
+    if trailing { .Some("/${joined}/") } else { .Some("/${joined}") }
+}
+
+priv fn page_ops_resolve_relative(file_path: str, rel: str) -> Option<str> {
+    let parent = page_ops_parent(file_path)
+    let stack: Vec<str> = []
+    if !parent.is_empty() {
+        let start = 0u64
+        let i = 0u64
+        while i <= parent.len() {
+            let at_end = i == parent.len()
+            if at_end || parent.byte(i) == 47u8 {
+                if i > start { stack.push(parent[start..i].clone()) }
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+    }
+    let i = 0u64
+    let seg_start = 0u64
+    while i <= rel.len() {
+        let at_end = i == rel.len()
+        if at_end || rel.byte(i) == 47u8 {
+            let seg = rel[seg_start..i]
+            if seg.len() == 0u64 || (seg.len() == 1u64 && seg.byte(0u64) == 46u8) {
+                // skip empty and '.'
+            } else if seg.len() == 2u64 && seg.byte(0u64) == 46u8 && seg.byte(1u64) == 46u8 {
+                if stack.len() == 0u64 { return .None }
+                stack = stack.slice(0u64, stack.len() - 1u64)
+            } else {
+                for j in 0..seg.len() {
+                    let b = seg.byte(j)
+                    if b < 32u8 || b == 127u8 { return .None }
+                }
+                stack.push(seg.clone())
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if stack.len() == 0u64 { return .None }
+    .Some(std.text.join(stack, "/"))
+}
+
+priv fn page_ops_url_key(url: str) -> str {
+    let mut_end = url.len()
+    while mut_end > 1u64 && url.byte(mut_end - 1u64) == 47u8 {
+        mut_end -= 1u64
+    }
+    if mut_end == 0u64 { "/" } else { url[0u64..mut_end].clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Reference matching, URL hints, and patches
+// ---------------------------------------------------------------------------
+
+priv fn page_ops_target_old_url(
+    roots: sitecrafter.editor.ContentRoots,
+    target_path: str,
+    metadata: sitecrafter.editor.ContentMetadata,
+) -> Option<str> {
+    sitecrafter.editor.content_output_url_with_roots(target_path, metadata, roots)
+}
+
+priv fn page_ops_target_fallback_url(
+    roots: sitecrafter.editor.ContentRoots,
+    target_path: str,
+    metadata: sitecrafter.editor.ContentMetadata,
+) -> Option<str> {
+    if metadata.permalink_disabled { return .None }
+    let plain = sitecrafter.editor.ContentMetadata {
+        state: metadata.state,
+        title: metadata.title.clone(),
+        draft: metadata.draft,
+        date: metadata.date.clone(),
+        future: metadata.future,
+        permalink: .None,
+        permalink_disabled: false,
+    }
+    sitecrafter.editor.content_output_url_with_roots(target_path, plain, roots)
+}
+
+priv fn page_ops_target_hints(
+    roots: sitecrafter.editor.ContentRoots,
+    target_path: str,
+    old_url: Option<str>,
+    fallback_url: Option<str>,
+) -> Vec<str> {
+    let hints: Vec<str> = []
+    page_ops_push_hint(mut hints, target_path)
+    let content_root_opt = page_ops_content_root(roots)
+    if content_root_opt is .Some(content_root) {
+        if page_ops_sub_path(target_path, content_root) is .Some(sub) {
+            page_ops_push_hint(mut hints, sub)
+        }
+    }
+    let name = page_ops_base_name(target_path)
+    page_ops_push_hint(mut hints, name)
+    let stem = page_ops_stem(name)
+    page_ops_push_hint(mut hints, stem)
+    if old_url is .Some(url) {
+        page_ops_push_hint(mut hints, url)
+        page_ops_push_url_key_hint(mut hints, url)
+    }
+    if old_url is .None && fallback_url is .Some(url) {
+        page_ops_push_hint(mut hints, url)
+        page_ops_push_url_key_hint(mut hints, url)
+    }
+    hints
+}
+
+priv fn page_ops_push_url_key_hint(mut hints: Vec<str>, url: str) {
+    let key = page_ops_url_key(url)
+    page_ops_push_hint(mut hints, key)
+}
+
+priv fn page_ops_push_hint(mut hints: Vec<str>, raw: str) {
+    let trimmed = raw.trim()
+    if trimmed.len() < 2u64 || trimmed == "/" { return }
+    let lower = page_ops_fold_lower(trimmed)
+    for i in 0..hints.len() {
+        if page_ops_fold_lower(hints[i]) == lower { return }
+    }
+    hints.push(trimmed.clone())
+}
+
+priv fn page_ops_mentions_hint(raw: str, hints: Vec<str>) -> bool {
+    let lower = page_ops_fold_lower(raw)
+    for i in 0..hints.len() {
+        if lower.contains(page_ops_fold_lower(hints[i])) { return true }
+    }
+    false
+}
+
+priv fn page_ops_downgrade_reference(r: PageOpsReference) -> PageOpsReference {
+    PageOpsReference {
+        path: r.path.clone(),
+        kind: r.kind,
+        raw_target: r.raw_target.clone(),
+        path_part: r.path_part.clone(),
+        suffix: r.suffix.clone(),
+        path_start: r.path_start,
+        path_end: r.path_end,
+        state: .Unsupported,
+        resolved_path: r.resolved_path.clone(),
+        percent_encoded: r.percent_encoded,
+    }
+}
+
+priv fn page_ops_match_references(
+    roots: sitecrafter.editor.ContentRoots,
+    files: Vec<sitecrafter.editor.ContentFileInput>,
+    target_path: str,
+    old_url: Option<str>,
+    fallback_url: Option<str>,
+) -> PageOpsReferenceReport {
+    let report = page_ops_empty_report()
+    let target_opt = page_ops_normalize_path(target_path)
+    if target_opt is .None { return report }
+    let target = target_opt ?? ""
+    let hints = page_ops_target_hints(roots, target, old_url, fallback_url)
+    let normalized = page_ops_sorted_files(files)
+    for fi in 0..normalized.len() {
+        let refs = page_ops_scan_file_references(normalized[fi].path.clone(), normalized[fi].text.clone())
+        for ri in 0..refs.len() {
+            let r = refs[ri].clone()
+            match r.state {
+                .SimpleRelative => {
+                    if r.resolved_path is .Some(resolved) {
+                        if page_ops_equals_ci(resolved, target) {
+                            report.known.push(r)
+                        }
+                    }
+                },
+                .RootRelative => {
+                    if r.resolved_path is .Some(resolved) {
+                        if old_url is .Some(url) {
+                            if page_ops_url_key(resolved) == page_ops_url_key(url) {
+                                report.known.push(r)
+                            }
+                        } else if fallback_url is .Some(url) {
+                            if page_ops_url_key(resolved) == page_ops_url_key(url) {
+                                report.unsupported.push(page_ops_downgrade_reference(r))
+                            }
+                        }
+                    }
+                },
+                .Dynamic => {
+                    if page_ops_mentions_hint(r.raw_target, hints) {
+                        report.dynamic.push(r)
+                    }
+                },
+                .Unsupported => {
+                    if page_ops_mentions_hint(r.raw_target, hints) {
+                        report.unsupported.push(r)
+                    }
+                },
+            }
+        }
+    }
+    report
+}
+
+priv fn page_ops_reference_replacement(
+    roots: sitecrafter.editor.ContentRoots,
+    source_path: str,
+    destination_path: str,
+    old_url: Option<str>,
+    new_url: Option<str>,
+    r: PageOpsReference,
+) -> Option<str> {
+    if r.state == .SimpleRelative {
+        let base = if page_ops_equals_ci(r.path, source_path) { destination_path.clone() } else { r.path.clone() }
+        let relative_opt = media_relative_reference(base, destination_path)
+        if relative_opt is .None { return .None }
+        let relative = relative_opt ?? ""
+        let encoded = if r.percent_encoded { media_escape_markdown_reference(relative) } else { relative }
+        return .Some(encoded)
+    }
+    if r.state == .RootRelative {
+        if old_url is .None || new_url is .None { return .None }
+        let old_value = old_url ?? ""
+        let new_value = new_url ?? ""
+        if page_ops_url_key(old_value) == page_ops_url_key(new_value) { return .Some(r.path_part.clone()) }
+        let encoded = if r.percent_encoded { media_escape_markdown_reference(new_value) } else { new_value.clone() }
+        return .Some(encoded)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem helper
+// ---------------------------------------------------------------------------
+
+priv fn page_ops_write_new_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let norm_opt = page_ops_normalize_path(path)
+    if norm_opt is .None { return false }
+    let norm = norm_opt ?? ""
+    try {
+        let already = std.sys.Fs.exists(norm)?
+        if already {
+            false
+        } else {
+            let parent = page_ops_parent(norm)
+            if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+            std.sys.Fs.write_atomic(norm, std.bytes.of_str(text))?
+            true
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
