@@ -112,3 +112,92 @@ test "visual blocks are ordered non-overlapping and map offsets back to source" 
     }
     assert visual_block_at(doc, doc.blocks[2u64].span.end - 1u64) is .Some(2u64)
 }
+test "visual table cells edit rows and format with exact source preservation" {
+    let text = "| Name | Age |\r\n|---|---:|\r\n| Alice | 5 |\r\n| Bob | 30 |\r\n"
+    let doc = parse_visual(text)
+    let block = match vis_first_kind(doc.blocks, .Table) {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let table = match visual_table(text, block) {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert table.row_count == 4u64
+    assert table.columns == 2u64
+    let header_cell = visual_table_cell(table, 0u64, 0u64) ?? VisualTableCell { row: 0u64, column: 0u64, span: Span.new(0u64, 0u64) }
+    assert slice_text(text, header_cell.span) == .Some("Name")
+    let data_cell = visual_table_cell(table, 2u64, 1u64) ?? VisualTableCell { row: 0u64, column: 0u64, span: Span.new(0u64, 0u64) }
+    assert slice_text(text, data_cell.span) == .Some("5")
+
+    assert visual_table_set_cell(text, block, 1u64, 0u64, "x") is .None
+    let edit_opt = visual_table_set_cell(text, block, 2u64, 1u64, "50")
+    assert edit_opt is .Some
+    if edit_opt is .Some(edit) {
+        let updated = apply_edits(text, [edit]) ?? ""
+        assert updated == "| Name | Age |\r\n|---|---:|\r\n| Alice | 50 |\r\n| Bob | 30 |\r\n"
+    }
+    let escaped_opt = visual_table_set_cell(text, block, 0u64, 0u64, "a|b\nc")
+    assert escaped_opt is .Some
+    if escaped_opt is .Some(edit) {
+        let updated = apply_edits(text, [edit]) ?? ""
+        assert updated.starts_with("| a\\|b c | Age |\r\n")
+    }
+
+    let row_plan = match visual_table_insert_row(text, block) {
+        .Some(plan) => plan,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let with_row = apply_edits(text, row_plan.edits) ?? ""
+    assert with_row == "| Name | Age |\r\n|---|---:|\r\n| Alice | 5 |\r\n| Bob | 30 |\r\n|  |  |\r\n"
+
+    let format_plan = match visual_table_format(text, block) {
+        .Some(plan) => plan,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let formatted = apply_edits(text, format_plan.edits) ?? ""
+    assert formatted == "| Name  | Age |\r\n| ----- | --: |\r\n| Alice |   5 |\r\n| Bob   |  30 |\r\n"
+}
+
+test "visual container exposes body and cycles simple aside kinds exactly" {
+    let text = ":::note[Title]\nBody line\nsecond\n:::\n"
+    let doc = parse_visual(text)
+    let block = match vis_first_kind(doc.blocks, .Container { kind: .Note }) {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert visual_container_body(text, block) == "Body line\nsecond"
+    let edit_opt = visual_cycle_container_kind(text, block)
+    assert edit_opt is .Some
+    if edit_opt is .Some(edit) {
+        let updated = apply_edits(text, [edit]) ?? ""
+        assert updated == ":::tip[Title]\nBody line\nsecond\n:::\n"
+    }
+
+    let tabs = "::::tabs[Group]\n:::tab[One]\nContent\n:::\n::::\n"
+    let tabs_doc = parse_visual(tabs)
+    let tabs_block = match vis_first_kind(tabs_doc.blocks, .Container { kind: .Tabs }) {
+        .Some(found) => found,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert visual_cycle_container_kind(tabs, tabs_block) is .None
+    assert visual_container_body(tabs, tabs_block).contains(":::tab[One]")
+}

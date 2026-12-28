@@ -5,6 +5,11 @@ namespace sitecrafter.editor.ui
 pub enum VisualMsg {
     ActivateBlock { index: u64 }
     ToggleTask { index: u64 }
+    ActivateTableCell { index: u64, row: u64, column: u64 }
+    FormatTable { index: u64 }
+    AddTableRow { index: u64 }
+    CycleContainer { index: u64 }
+    EditContainerTitle { index: u64 }
     Save
 }
 
@@ -110,12 +115,34 @@ priv fn visual_render_block<Msg>(
             v.text("block_label_${index}", label, muted)
             v.text("block_body_${index}", body.trim(), ui.StyleId.none())
         },
-        .Container { .. } => {
-            v.text("block_label_${index}", label, muted)
-            if !detail.is_empty() {
-                v.text("block_detail_${index}", detail, ui.StyleId.none())
+        .Container { kind } => {
+            let body_text = sitecrafter.editor.visual_container_body(text, block)
+            let detail_style = v.style(ui.Style {
+                font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+                color: .Some(t.text)
+            })
+            v.row("container_header_${index}", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("block_label_${index}", label, muted)
+                if !detail.is_empty() {
+                    v.text("block_detail_${index}", detail, detail_style)
+                }
             }
-            v.text("block_body_${index}", body.trim(), ui.StyleId.none())
+            let can_cycle = kind is .Note || kind is .Tip || kind is .Caution || kind is .Danger
+            if can_cycle || !detail.is_empty() {
+                v.row("container_controls_${index}", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    if can_cycle {
+                        v.button("container_cycle_${index}", "Change kind", wrap(VisualMsg.CycleContainer { index }))
+                    }
+                    if !detail.is_empty() {
+                        v.button("container_title_${index}", "Edit title", wrap(VisualMsg.EditContainerTitle { index }))
+                    }
+                }
+            }
+            if body_text.is_empty() {
+                v.text("block_body_${index}", "(empty container)", muted)
+            } else {
+                v.text("block_body_${index}", body_text, ui.StyleId.none())
+            }
         },
         .Code { .. } => {
             let code_label = if detail.is_empty() { label } else { "${label} · ${detail}" }
@@ -123,8 +150,44 @@ priv fn visual_render_block<Msg>(
             v.text("block_body_${index}", body, ui.StyleId.none())
         },
         .Table => {
-            v.text("block_label_${index}", label, muted)
-            v.text("block_body_${index}", body, ui.StyleId.none())
+            let table_opt = sitecrafter.editor.visual_table(text, block)
+            match table_opt {
+                .Some(table) => {
+                    v.text("block_label_${index}", label, muted)
+                    let header_style = v.style(ui.Style {
+                        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+                        color: .Some(t.text)
+                    })
+                    for row in 0..table.row_count {
+                        if row == 1u64 { continue }
+                        v.row("table_row_${index}_${row}", ui.Box { h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                            for column in 0..table.columns {
+                                match sitecrafter.editor.visual_table_cell(table, row, column) {
+                                    .Some(found) => {
+                                        let raw = sitecrafter.editor.slice_text(text, found.span) ?? ""
+                                        let cell_label = if raw.is_empty() { " " } else { raw }
+                                        let msg = wrap(VisualMsg.ActivateTableCell { index, row, column })
+                                        if row == 0u64 {
+                                            v.button_box("table_cell_${index}_${row}_${column}", cell_label, .Hug, .Hug, header_style, msg)
+                                        } else {
+                                            v.button("table_cell_${index}_${row}_${column}", cell_label, msg)
+                                        }
+                                    },
+                                    .None => (),
+                                }
+                            }
+                        }
+                    }
+                    v.row("table_controls_${index}", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        v.button("table_format_${index}", "Format table", wrap(VisualMsg.FormatTable { index }))
+                        v.button("table_add_row_${index}", "Add row", wrap(VisualMsg.AddTableRow { index }))
+                    }
+                },
+                .None => {
+                    v.text("block_label_${index}", label, muted)
+                    v.text("block_body_${index}", body, ui.StyleId.none())
+                },
+            }
         },
         .Rule => {
             v.text("block_body_${index}", "────────", muted)

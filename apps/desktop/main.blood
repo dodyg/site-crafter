@@ -15,6 +15,11 @@ enum Msg {
     ToggleMode
     ActivateBlock { index: u64 }
     ToggleTask { index: u64 }
+    ActivateTableCell { index: u64, row: u64, column: u64 }
+    FormatTable { index: u64 }
+    AddTableRow { index: u64 }
+    CycleContainer { index: u64 }
+    EditContainerTitle { index: u64 }
     Command(sitecrafter.editor.EditorCommand)
     Text { text: str }
     Key(sitecrafter.app.DocumentInputKey)
@@ -126,6 +131,11 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
                         match msg {
                             .ActivateBlock { index } => .ActivateBlock { index },
                             .ToggleTask { index } => .ToggleTask { index },
+                            .ActivateTableCell { index, row, column } => .ActivateTableCell { index, row, column },
+                            .FormatTable { index } => .FormatTable { index },
+                            .AddTableRow { index } => .AddTableRow { index },
+                            .CycleContainer { index } => .CycleContainer { index },
+                            .EditContainerTitle { index } => .EditContainerTitle { index },
                             .Save => .Save,
                         }
                     },
@@ -316,27 +326,123 @@ priv fn shell_toggle_mode(mut s: ShellState, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
-priv fn shell_activate_block(mut s: ShellState, index: u64, mut cmds: ui.Cmds<Msg>) {
-    if index >= s.visual_doc.blocks.len() {
-        s.editor_note = "Block is no longer available."
-        return
-    }
-    let span = s.visual_doc.blocks[index].span
+priv fn shell_open_source_at(mut s: ShellState, offset: u64, note: str, mut cmds: ui.Cmds<Msg>) {
     let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
     let text = text_opt ?? ""
-    let offset = if span.start > text.len() { text.len() } else { span.start }
-    s.selection_anchor = offset
-    s.selection_caret = offset
+    let bounded = if offset > text.len() { text.len() } else { offset }
+    s.selection_anchor = bounded
+    s.selection_caret = bounded
     s.mode = .Source
     s.dragging = false
     s.composition_text = ""
     s.composition_caret = 0u64
     if shell_reload_editor(mut s, s.editor_generation + 1u64) {
         cmds.focus(shell_editor_field_key())
-        s.editor_note = "Editing block in Source mode."
+        s.editor_note = note.clone()
     } else {
         s.mode = .Visual
-        s.editor_note = "Could not open block in Source mode."
+        s.editor_note = "Could not open source location."
+    }
+}
+
+priv fn shell_activate_block(mut s: ShellState, index: u64, mut cmds: ui.Cmds<Msg>) {
+    if index >= s.visual_doc.blocks.len() {
+        s.editor_note = "Block is no longer available."
+        return
+    }
+    let span = s.visual_doc.blocks[index].span
+    shell_open_source_at(mut s, span.start, "Editing block in Source mode.", mut cmds)
+}
+
+priv fn shell_activate_table_cell(mut s: ShellState, index: u64, row: u64, column: u64, mut cmds: ui.Cmds<Msg>) {
+    if index >= s.visual_doc.blocks.len() {
+        s.editor_note = "Table is no longer available."
+        return
+    }
+    let block = s.visual_doc.blocks[index]
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    let table = match sitecrafter.editor.visual_table(text, block) {
+        .Some(found) => found,
+        .None => {
+            s.editor_note = "Could not resolve table cells."
+            return
+        },
+    }
+    let cell = match sitecrafter.editor.visual_table_cell(table, row, column) {
+        .Some(found) => found,
+        .None => {
+            s.editor_note = "Table cell is no longer available."
+            return
+        },
+    }
+    shell_open_source_at(mut s, cell.span.start, "Editing table cell in Source mode.", mut cmds)
+}
+
+priv fn shell_visual_edit_container_title(mut s: ShellState, index: u64, mut cmds: ui.Cmds<Msg>) {
+    if index >= s.visual_doc.blocks.len() {
+        s.editor_note = "Container is no longer available."
+        return
+    }
+    let block = s.visual_doc.blocks[index]
+    let offset = if block.detail_span.is_empty() { block.span.start } else { block.detail_span.start }
+    shell_open_source_at(mut s, offset, "Editing container title in Source mode.", mut cmds)
+}
+
+priv fn shell_apply_visual_edits(mut s: ShellState, edits: Vec<sitecrafter.editor.Edit>, note: str) {
+    let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+    match sitecrafter.app.TabSession.apply_edits(mut s.session, s.active_id, revision, edits) {
+        .Applied { .. } => {
+            if shell_reload_editor(mut s, s.editor_generation + 1u64) {
+                s.editor_note = note.clone()
+            } else {
+                s.editor_note = "Visual change applied, but the view could not refresh."
+            }
+        },
+        .Rejected(_) => s.editor_note = "Visual change was rejected because the document changed.",
+        .MissingTab => s.editor_note = "No active source tab.",
+    }
+}
+
+priv fn shell_visual_format_table(mut s: ShellState, index: u64, mut cmds: ui.Cmds<Msg>) {
+    if index >= s.visual_doc.blocks.len() {
+        s.editor_note = "Table is no longer available."
+        return
+    }
+    let block = s.visual_doc.blocks[index]
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    match sitecrafter.editor.visual_table_format(text, block) {
+        .Some(plan) => shell_apply_visual_edits(mut s, plan.edits, "Table formatted; Save writes the file and triggers preview."),
+        .None => s.editor_note = "Could not format this table safely.",
+    }
+}
+
+priv fn shell_visual_add_table_row(mut s: ShellState, index: u64, mut cmds: ui.Cmds<Msg>) {
+    if index >= s.visual_doc.blocks.len() {
+        s.editor_note = "Table is no longer available."
+        return
+    }
+    let block = s.visual_doc.blocks[index]
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    match sitecrafter.editor.visual_table_insert_row(text, block) {
+        .Some(plan) => shell_apply_visual_edits(mut s, plan.edits, "Row added; Save writes the file and triggers preview."),
+        .None => s.editor_note = "Could not add a row to this table.",
+    }
+}
+
+priv fn shell_visual_cycle_container(mut s: ShellState, index: u64, mut cmds: ui.Cmds<Msg>) {
+    if index >= s.visual_doc.blocks.len() {
+        s.editor_note = "Container is no longer available."
+        return
+    }
+    let block = s.visual_doc.blocks[index]
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    match sitecrafter.editor.visual_cycle_container_kind(text, block) {
+        .Some(edit) => shell_apply_visual_edits(mut s, [edit], "Container kind changed; Save writes the file and triggers preview."),
+        .None => s.editor_note = "This container does not support kind cycling.",
     }
 }
 
@@ -765,6 +871,11 @@ pub fn main() -> u8 {
                     .ToggleMode => shell_toggle_mode(mut s, mut cmds),
                     .ActivateBlock { index } => shell_activate_block(mut s, index, mut cmds),
                     .ToggleTask { index } => shell_toggle_visual_task(mut s, index, mut cmds),
+                    .ActivateTableCell { index, row, column } => shell_activate_table_cell(mut s, index, row, column, mut cmds),
+                    .FormatTable { index } => shell_visual_format_table(mut s, index, mut cmds),
+                    .AddTableRow { index } => shell_visual_add_table_row(mut s, index, mut cmds),
+                    .CycleContainer { index } => shell_visual_cycle_container(mut s, index, mut cmds),
+                    .EditContainerTitle { index } => shell_visual_edit_container_title(mut s, index, mut cmds),
                     .Command(command) => shell_apply_command(mut s, command),
                     .Save => shell_save_active(mut s),
                     .Text { text } => {

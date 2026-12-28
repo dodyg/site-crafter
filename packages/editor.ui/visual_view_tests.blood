@@ -112,3 +112,77 @@ test "visual view click targets emit block activation and task toggle messages" 
         assert app.received[3u64] == .Save
     }
 }
+test "visual table and container controls emit their dedicated messages" {
+    let w = ui.Scene.open<VisualMsg>(64u64, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = "| A | B |\n| - | - |\n| 1 | 2 |\n\n:::note[Title]\nBody\n:::\n"
+    let doc = sitecrafter.editor.parse_visual(text)
+    let app = VisualTestState { text: text.clone(), blocks: doc.blocks.clone(), received: [] }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, visual_test_draw)
+
+    let cell_id = ui.key("visual_root").child("visual_scroll").child("visual_block_0")
+        .child("table_row_0_2").child("table_cell_0_2_1")
+    let cell_rect_opt = ui.Scene.rect_of(w, cell_id)
+    assert cell_rect_opt is .Some
+    if cell_rect_opt is .Some(rect) {
+        w.input_with(mut app, .Down { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+        w.input_with(mut app, .Up { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+    }
+    assert app.received.len() == 1u64
+    if app.received.len() > 0u64 {
+        assert app.received[0u64] == .ActivateTableCell { index: 0u64, row: 2u64, column: 1u64 }
+    }
+
+    let format_id = ui.key("visual_root").child("visual_scroll").child("visual_block_0")
+        .child("table_controls_0").child("table_format_0")
+    let format_rect_opt = ui.Scene.rect_of(w, format_id)
+    assert format_rect_opt is .Some
+    if format_rect_opt is .Some(rect) {
+        w.input_with(mut app, .Down { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+        w.input_with(mut app, .Up { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+    }
+    assert app.received.len() == 2u64
+    if app.received.len() > 1u64 {
+        assert app.received[1u64] == .FormatTable { index: 0u64 }
+    }
+
+    let row_id = ui.key("visual_root").child("visual_scroll").child("visual_block_0")
+        .child("table_controls_0").child("table_add_row_0")
+    let row_rect_opt = ui.Scene.rect_of(w, row_id)
+    assert row_rect_opt is .Some
+    if row_rect_opt is .Some(rect) {
+        w.input_with(mut app, .Down { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+        w.input_with(mut app, .Up { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+    }
+    assert app.received.len() == 3u64
+    if app.received.len() > 2u64 {
+        assert app.received[2u64] == .AddTableRow { index: 0u64 }
+    }
+
+    let cycle_id = ui.key("visual_root").child("visual_scroll").child("visual_block_1")
+        .child("container_controls_1").child("container_cycle_1")
+    let cycle_rect_opt = ui.Scene.rect_of(w, cycle_id)
+    assert cycle_rect_opt is .Some
+    if cycle_rect_opt is .Some(rect) {
+        w.input_with(mut app, .Down { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+        w.input_with(mut app, .Up { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+    }
+    assert app.received.len() == 4u64
+    if app.received.len() > 3u64 {
+        assert app.received[3u64] == .CycleContainer { index: 1u64 }
+    }
+
+    let title_id = ui.key("visual_root").child("visual_scroll").child("visual_block_1")
+        .child("container_controls_1").child("container_title_1")
+    let title_rect_opt = ui.Scene.rect_of(w, title_id)
+    assert title_rect_opt is .Some
+    if title_rect_opt is .Some(rect) {
+        w.input_with(mut app, .Down { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+        w.input_with(mut app, .Up { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, visual_test_draw, visual_test_on)
+    }
+    assert app.received.len() == 5u64
+    if app.received.len() > 4u64 {
+        assert app.received[4u64] == .EditContainerTitle { index: 1u64 }
+    }
+}

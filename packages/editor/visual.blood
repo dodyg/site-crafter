@@ -361,3 +361,196 @@ priv fn vis_protected_label(kind: ProtectedKind) -> str {
         .BouzeSyntax => "Bouze syntax"
     }
 }
+/// One editable GFM table cell with its matrix position and trimmed source span.
+@derive(Copy, Eq, Show)
+pub struct VisualTableCell {
+    pub row: u64
+    pub column: u64
+    pub span: Span
+}
+
+/// Parsed table rows and cells for dedicated Visual table controls.
+@derive(Eq, Show)
+pub struct VisualTable {
+    pub row_count: u64
+    pub columns: u64
+    pub cells: Vec<VisualTableCell>
+}
+
+/// Parse a Visual Table block into header/data rows with exact cell spans.
+/// Row 1 is the delimiter row and is exposed for validation but not editable.
+pub fn visual_table(text: str, block: VisualBlock) -> Option<VisualTable> {
+    if !(block.kind is .Table) { return .None }
+    if format_table_at(text, block.span.start) is .None { return .None }
+    let cells: Vec<VisualTableCell> = []
+    let row = 0u64
+    let columns = 0u64
+    let line = block.span.start
+    while line < block.span.end {
+        let found_opt = table_cells(text, line)
+        if found_opt is .Some {
+            let found = found_opt ?? []
+            if columns == 0u64 { columns = found.len() }
+            for c in 0..found.len() {
+                cells.push(VisualTableCell { row, column: c, span: found[c] })
+            }
+            row += 1u64
+        }
+        let next = vis_next_line_start(text, line, block.span.end)
+        if next <= line || next >= block.span.end { break }
+        line = next
+    }
+    if row < 2u64 || columns == 0u64 { return .None }
+    .Some(VisualTable { row_count: row, columns, cells })
+}
+
+pub fn visual_table_cell(table: VisualTable, row: u64, column: u64) -> Option<VisualTableCell> {
+    for i in 0..table.cells.len() {
+        let cell = table.cells[i]
+        if cell.row == row && cell.column == column { return .Some(cell) }
+    }
+    .None
+}
+
+/// Replace one table cell's trimmed content while preserving its surrounding padding and table layout.
+/// Newlines become spaces and unescaped pipes are escaped so the row stays valid Markdown.
+pub fn visual_table_set_cell(text: str, block: VisualBlock, row: u64, column: u64, value: str) -> Option<Edit> {
+    if row == 1u64 { return .None }
+    let table = match visual_table(text, block) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let cell = match visual_table_cell(table, row, column) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    .Some(Edit.replace(cell.span, vis_table_escape_cell(value)))
+}
+
+/// Insert an empty row after the table's last row, preserving columns and line endings.
+pub fn visual_table_insert_row(text: str, block: VisualBlock) -> Option<EditPlan> {
+    let table = match visual_table(text, block) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    if table.row_count == 0u64 { return .None }
+    let last = match visual_table_cell(table, table.row_count - 1u64, 0u64) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    insert_table_row(text, last.span.start)
+}
+
+/// Format the whole table block without touching surrounding source.
+pub fn visual_table_format(text: str, block: VisualBlock) -> Option<EditPlan> {
+    if !(block.kind is .Table) { return .None }
+    format_table_at(text, block.span.start)
+}
+
+/// Container body excluding the opening/closing colon lines, trimmed for display.
+pub fn visual_container_body(text: str, block: VisualBlock) -> str {
+    if !(block.kind is .Container { .. }) { return "" }
+    let line = block.span.start
+    let open_end = vis_line_content_end(text, line)
+    if open_end >= block.span.end { return "" }
+    let body_start = vis_next_line_start(text, line, block.span.end)
+    let close_start = vis_container_close_start(text, block.span.start, block.span.end)
+    let end = if close_start > body_start { close_start } else { block.span.end }
+    if body_start >= end || end > text.len() { return "" }
+    text[body_start..end].trim().clone()
+}
+
+/// Cycle a simple Bouze aside container kind while preserving colon count, title, body, and line endings.
+pub fn visual_cycle_container_kind(text: str, block: VisualBlock) -> Option<Edit> {
+    let kind = match block.kind {
+        .Container { kind: found } => found,
+        _ => return .None,
+    }
+    let next = match kind {
+        .Note => "tip"
+        .Tip => "caution"
+        .Caution => "danger"
+        .Danger => "note"
+        _ => return .None,
+    }
+    let line_end = vis_line_content_end(text, block.span.start)
+    let i = block.span.start
+    let spaces = 0u64
+    while i < line_end && spaces < 3u64 && text.byte(i) == 32u8 {
+        i += 1u64
+        spaces += 1u64
+    }
+    while i < line_end && text.byte(i) == 58u8 { i += 1u64 }
+    while i < line_end && (text.byte(i) == 32u8 || text.byte(i) == 9u8) { i += 1u64 }
+    let start = i
+    while i < line_end && vis_ascii_letter(text.byte(i)) { i += 1u64 }
+    if i == start { return .None }
+    .Some(Edit.replace(Span.new(start, i), next))
+}
+
+priv fn vis_table_escape_cell(value: str) -> str {
+    let trimmed = value.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 8u64)
+    let last_space = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 13u8 || b == 10u8 {
+            if out.len() > 0u64 && !last_space {
+                out.push_byte(32u8)
+                last_space = true
+            }
+            continue
+        }
+        if b == 124u8 && (i == 0u64 || trimmed.byte(i - 1u64) != 92u8) {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+        last_space = b == 32u8 || b == 9u8
+    }
+    out.to_str() ?? trimmed.clone()
+}
+
+priv fn vis_line_content_end(text: str, line_start: u64) -> u64 {
+    let i = line_start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return i }
+        i += 1u64
+    }
+    i
+}
+
+priv fn vis_next_line_start(text: str, line_start: u64, limit: u64) -> u64 {
+    let end = vis_line_content_end(text, line_start)
+    if end >= limit || end >= text.len() { return limit }
+    if text.byte(end) == 13u8 {
+        if end + 1u64 < text.len() && text.byte(end + 1u64) == 10u8 {
+            let next = end + 2u64
+            return if next > limit { limit } else { next }
+        }
+        let next = end + 1u64
+        return if next > limit { limit } else { next }
+    }
+    let next = end + 1u64
+    if next > limit { limit } else { next }
+}
+
+priv fn vis_container_close_start(text: str, start: u64, end: u64) -> u64 {
+    let mut_end = end
+    while mut_end > start {
+        let b = text.byte(mut_end - 1u64)
+        if b != 10u8 && b != 13u8 { break }
+        mut_end -= 1u64
+    }
+    let i = mut_end
+    while i > start {
+        let b = text.byte(i - 1u64)
+        if b == 10u8 || b == 13u8 { return i }
+        i -= 1u64
+    }
+    start
+}
+
+priv fn vis_ascii_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
