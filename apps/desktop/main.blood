@@ -33,6 +33,7 @@ enum Msg {
     VisctlEdit(sitecrafter.editor.ui.VisctlEditMsg)
     DismissToast
     Authoring(ShellAuthoringMsg)
+    Production(ShellProductionMsg)
 }
 
 @derive(Copy, Eq, Show)
@@ -45,6 +46,10 @@ struct ShellState {
     status: str
     generation: u64
     project_root: str
+    output_root: str
+    workflow_arg: str
+    production_staging_root: str
+    production_record_path: str
     config_kind: sitecrafter.app.BouzeConfigKind
     workflow_display: str
     bouze_runtime: sitecrafter.app.BouzeRuntime
@@ -72,6 +77,7 @@ struct ShellState {
     content_rules: sitecrafter.app.PreviewWatchRules
     ui: ShellUiState
     authoring: ShellAuthoringState
+    production: ShellProductionState
 }
 
 priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
@@ -92,7 +98,7 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
 
     v.stack("shell_root_stack", ui.Box { h: .Fill, w: .Fill }) { mut v =>
         v.col("shell_root", ui.Box { h: .Fill, w: .Fill, gap: 10.0, style: root }) { mut v =>
-        if s.authoring.dialog is ShellAuthoringDialog.None {
+        if s.authoring.dialog is ShellAuthoringDialog.None && s.production.dialog is ShellProductionDialog.None {
             v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
         }
         let active_lang = sitecrafter.editor.language_for_path(s.path)
@@ -105,6 +111,7 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
                 v.button("shell_metadata", "Metadata", Msg.Authoring(ShellAuthoringMsg.OpenMetadata))
             }
             v.button("shell_pages", "Pages", Msg.Authoring(ShellAuthoringMsg.OpenPages))
+            v.button("shell_production", "Production", Msg.Production(ShellProductionMsg.Open))
             v.space()
             if s.dirty {
                 v.button("shell_save", "Save *", Msg.Save)
@@ -207,6 +214,7 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
             }
         }
     }
+        shell_production_draw(mut v, s.production)
         shell_authoring_draw(mut v, s.authoring)
         shell_ui_draw_toast(mut v, s.ui, true, Msg.DismissToast)
     }
@@ -1569,6 +1577,8 @@ pub fn main() -> u8 {
         let base_path = std.sys.Env.var_non_empty("SITECRAFTER_BASE_PATH") ?? ""
         let staging_root = std.sys.Env.var_non_empty("SITECRAFTER_STAGING") ?? "${project_root}/.bouze/preview"
         let output_root = std.sys.Env.var_non_empty("SITECRAFTER_OUTPUT") ?? sitecrafter.app.ProjectDetection.output_root(project)
+        let production_staging_root = shell_production_staging_root(project_root.clone())
+        let production_record_path = shell_production_record_path(project_root.clone())
         let bundled_program = std.sys.Env.var_non_empty("SITECRAFTER_BOUZE") ?? "bouze"
         let local_override = std.sys.Env.var_non_empty("SITECRAFTER_BOUZE_LOCAL") ?? ""
         let probe_program = sitecrafter.app.bouze_runtime_effective_program(bundled_program, local_override)
@@ -1630,7 +1640,7 @@ pub fn main() -> u8 {
             project_root: project_root.clone(),
             source_root: ".",
             staging_root,
-            output_root,
+            output_root: output_root.clone(),
             workflow_path: workflow_display.clone(),
             base_path,
             port: 0u16,
@@ -1646,6 +1656,10 @@ pub fn main() -> u8 {
             status: "Idle",
             generation: 0u64,
             project_root: project_root.clone(),
+            output_root,
+            workflow_arg,
+            production_staging_root,
+            production_record_path,
             config_kind,
             workflow_display,
             bouze_runtime,
@@ -1677,6 +1691,7 @@ pub fn main() -> u8 {
             content_rules,
             ui: ShellUiState {},
             authoring: ShellAuthoringState {},
+            production: ShellProductionState {},
         }
         sitecrafter.app.PreviewRuntime.request_initial_build(mut runtime, std.perf.now_ns() / 1_000_000u64)
         let build_slot = BuildSlot {}
@@ -1751,6 +1766,7 @@ pub fn main() -> u8 {
                     .DismissToast => shell_ui_dismiss_toast(mut s.ui),
                     .VisctlEdit(edit) => shell_apply_visctl_edit(mut s, move edit),
                     .Authoring(message) => shell_authoring_host_handle(mut s, move message, mut cmds),
+                    .Production(message) => shell_production_handle(mut s, move message),
                 }
             },
         ) {}

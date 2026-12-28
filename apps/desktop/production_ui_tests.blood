@@ -1,0 +1,118 @@
+namespace sitecrafter.desktop
+
+test "shell production path key is stable and path-sensitive" {
+    let first = shell_production_path_key("C:/work/site")
+    let second = shell_production_path_key("C:/work/site/")
+    let other = shell_production_path_key("C:/work/other")
+    assert first == second
+    assert first != other
+    assert first.len() > 0u64
+}
+
+test "shell production diagnostic line includes severity path and message" {
+    let with_path = sitecrafter.app.ProductionHostDiagnostic {
+        severity: .Error
+        kind: .BuildFailed
+        path: "_site/index.html"
+        message: "Could not write the file."
+        guidance: "Check permissions."
+    }
+    assert shell_production_diagnostic_line(with_path) == "error _site/index.html: Could not write the file."
+    let without_path = sitecrafter.app.ProductionHostDiagnostic {
+        severity: .Warning
+        kind: .RecordWriteFailed
+        path: ""
+        message: "Record was not written."
+        guidance: "Check app state."
+    }
+    assert shell_production_diagnostic_line(without_path) == "warning: Record was not written."
+}
+
+test "shell production cleanup summary is explicit without a record" {
+    let none = shell_production_cleanup_summary([], ["old.html"], false)
+    assert none.contains("never infers stale")
+    let ready = shell_production_cleanup_summary([], ["old.html", "old2.html"], true)
+    assert ready.contains("2 stale generated")
+    let removed = shell_production_cleanup_summary(["old.html"], [], true)
+    assert removed.contains("Removed 1 stale generated")
+    let clean = shell_production_cleanup_summary([], [], true)
+    assert clean.contains("No stale generated")
+}
+priv fn prod_ui_test_result(
+    ok: bool,
+    staged: Vec<str>,
+    published: Vec<str>,
+    collisions: Option<Vec<str>>,
+    exit_code: i64,
+) -> sitecrafter.app.ProductionHostResult {
+    let plan_opt: Option<sitecrafter.app.ProductionPublishPlan> = match collisions {
+        Option.Some(paths) => Option.Some(sitecrafter.app.ProductionPublishPlan {
+            current: staged.clone()
+            create: Vec<str>.new()
+            overwrite_generated: Vec<str>.new()
+            unmanaged_collisions: paths.clone()
+            preserved_unmanaged: Vec<str>.new()
+            preserved_stale_generated: Vec<str>.new()
+            requires_confirmation: true
+        }),
+        Option.None => Option.None,
+    }
+    sitecrafter.app.ProductionHostResult {
+        ok
+        output_root: "C:/work/site/_site"
+        staging_root: "C:/work/staging"
+        staged: staged.clone()
+        published: published.clone()
+        created: Vec<str>.new()
+        overwritten_generated: Vec<str>.new()
+        overwritten_unmanaged: Vec<str>.new()
+        preserved_unmanaged: Vec<str>.new()
+        preserved_stale_generated: Vec<str>.new()
+        publish_plan: plan_opt
+        cleanup_plan: Option.None
+        record: Option.None
+        record_written: false
+        command: "bouze"
+        exit_code
+        elapsed_ms: 0u64
+        build_output: Option.None
+        diagnostics: Vec<sitecrafter.app.ProductionHostDiagnostic>.new()
+    }
+}
+
+test "shell production state applies a successful publish result" {
+    let state = ShellProductionState {}
+    let result = prod_ui_test_result(true, ["index.html"], ["index.html"], Option.None, 0i64)
+    shell_production_apply_result(mut state, result)
+    assert state.status == "Published"
+    assert state.published == ["index.html"]
+    assert !state.needs_overwrite_confirm
+    assert state.summary.contains("Published 1 file(s)")
+    assert state.summary.contains("0 unmanaged file(s) preserved")
+}
+
+test "shell production state asks for overwrite confirmation on unmanaged collisions" {
+    let state = ShellProductionState {}
+    let result = prod_ui_test_result(
+        false,
+        ["index.html"],
+        Vec<str>.new(),
+        Option.Some(["index.html", "style.css"]),
+        0i64,
+    )
+    shell_production_apply_result(mut state, result)
+    assert state.status == "Needs confirmation"
+    assert state.needs_overwrite_confirm
+    assert state.overwrite_conflicts.len() == 2u64
+    assert state.summary.contains("overwrite 2 unmanaged file(s)")
+}
+
+test "shell production state reports a failed build without replacing previous output" {
+    let state = ShellProductionState {}
+    let result = prod_ui_test_result(false, Vec<str>.new(), Vec<str>.new(), Option.None, 3i64)
+    shell_production_apply_result(mut state, result)
+    assert state.status == "Build failed"
+    assert !state.needs_overwrite_confirm
+    assert state.summary.contains("exit code 3")
+    assert state.summary.contains("previous output was left unchanged")
+}

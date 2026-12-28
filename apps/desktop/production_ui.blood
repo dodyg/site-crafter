@@ -1,0 +1,402 @@
+namespace sitecrafter.desktop
+
+// Shell production build and cleanup dialog. The pure planning, staging,
+// publishing, record, and cleanup rules live in sitecrafter.app.production_host;
+// this file only holds shell state, safe host calls, and BloodUI wiring.
+
+@derive(Copy, Eq, Show)
+pub enum ShellProductionDialog {
+    None
+    Production
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShellProductionMsg {
+    Open
+    Close
+    Build
+    ConfirmOverwrite
+    RunCleanup
+}
+
+@derive(Eq)
+pub struct ShellProductionState {
+    pub dialog: ShellProductionDialog = .None
+    pub output_root: str = ""
+    pub staging_root: str = ""
+    pub record_path: str = ""
+    pub status: str = "Idle"
+    pub summary: str = ""
+    pub diagnostics: Vec<sitecrafter.app.ProductionHostDiagnostic> = []
+    pub staged: Vec<str> = []
+    pub published: Vec<str> = []
+    pub overwrite_conflicts: Vec<str> = []
+    pub needs_overwrite_confirm: bool = false
+    pub cleanup_removable: Vec<str> = []
+    pub cleanup_preserved: Vec<str> = []
+    pub cleanup_has_record: bool = false
+    pub cleanup_checked: bool = false
+    pub cleanup_removed: Vec<str> = []
+}
+
+pub fn shell_production_path_key(path: str) -> str {
+    let normalized = sitecrafter.app.production_normalize_path(path)
+    let out = std.bytes.Bytes.with_capacity(normalized.len() * 2u64)
+    for i in 0..normalized.len() {
+        let b = normalized.byte(i)
+        let hi = b >> 4u8
+        let lo = b & 15u8
+        out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+        out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+    }
+    out.to_str() ?? "project"
+}
+
+priv fn shell_production_base_dir() -> str needs { std.sys.Env } {
+    let local = std.sys.Env.var_non_empty("LOCALAPPDATA") ?? ""
+    if !local.trim().is_empty() { return sitecrafter.app.preferences_join_path(local.trim(), "SiteCrafter") }
+    let appdata = std.sys.Env.var_non_empty("APPDATA") ?? ""
+    if !appdata.trim().is_empty() { return sitecrafter.app.preferences_join_path(appdata.trim(), "SiteCrafter") }
+    let temp = std.sys.Env.var_non_empty("TEMP") ?? std.sys.Env.var_non_empty("TMP") ?? ""
+    if !temp.trim().is_empty() { return sitecrafter.app.preferences_join_path(temp.trim(), "SiteCrafter") }
+    let home = std.sys.Env.var_non_empty("HOME") ?? std.sys.Env.var_non_empty("USERPROFILE") ?? ""
+    if !home.trim().is_empty() { return sitecrafter.app.preferences_join_path(home.trim(), ".local/share/site-crafter") }
+    ""
+}
+
+pub fn shell_production_staging_root(project_root: str) -> str needs { std.sys.Env } {
+    let override_path = std.sys.Env.var_non_empty("SITECRAFTER_PRODUCTION_STAGING") ?? ""
+    if !override_path.trim().is_empty() { return override_path.trim().clone() }
+    let base = shell_production_base_dir()
+    if base.is_empty() { return "" }
+    let dir = sitecrafter.app.preferences_join_path(base, "production-staging")
+    sitecrafter.app.preferences_join_path(dir, shell_production_path_key(project_root))
+}
+
+pub fn shell_production_record_path(project_root: str) -> str needs { std.sys.Env } {
+    let override_path = std.sys.Env.var_non_empty("SITECRAFTER_PRODUCTION_RECORD") ?? ""
+    if !override_path.trim().is_empty() { return override_path.trim().clone() }
+    let base = shell_production_base_dir()
+    if base.is_empty() { return "" }
+    let dir = sitecrafter.app.preferences_join_path(base, "production-records")
+    sitecrafter.app.preferences_join_path(dir, "${shell_production_path_key(project_root)}.json")
+}
+
+pub fn shell_production_diagnostic_line(diagnostic: sitecrafter.app.ProductionHostDiagnostic) -> str {
+    let severity = sitecrafter.app.diagnostic_severity_label(diagnostic.severity)
+    if diagnostic.path.is_empty() {
+        "${severity}: ${diagnostic.message}"
+    } else {
+        "${severity} ${diagnostic.path}: ${diagnostic.message}"
+    }
+}
+
+pub fn shell_production_cleanup_summary(removed: Vec<str>, removable: Vec<str>, has_record: bool) -> str {
+    if !has_record {
+        return "No production build record exists yet; cleanup never infers stale files."
+    }
+    if removed.len() > 0u64 {
+        return "Removed ${removed.len()} stale generated file(s)."
+    }
+    if removable.len() > 0u64 {
+        return "${removable.len()} stale generated file(s) are ready for explicit cleanup."
+    }
+    "No stale generated files need cleanup."
+}
+
+priv fn shell_production_inputs(s: ShellState) -> Vec<str> needs { std.sys.Fs } {
+    let inputs = Vec<str>.new()
+    if s.workflow_display.is_empty() { return inputs }
+    let text_opt = sitecrafter.app.read_text_file(s.workflow_display)
+    let text = match text_opt {
+        Option.Some(found) => found.clone(),
+        Option.None => return inputs,
+    }
+    let model = sitecrafter.app.workflow_model_parse_source_steps(text)
+    for i in 0..model.steps.len() {
+        let step_inputs = model.steps[i].inputs.clone()
+        for j in 0..step_inputs.len() {
+            let item = step_inputs[j].trim()
+            if !item.is_empty() && !inputs.contains(item) {
+                inputs.push(item.clone())
+            }
+        }
+    }
+    inputs
+}
+
+priv fn shell_production_config(s: ShellState, confirm_overwrite: bool) -> sitecrafter.app.ProductionHostConfig needs { std.sys.Fs } {
+    sitecrafter.app.ProductionHostConfig {
+        project_root: s.project_root.clone()
+        source_root: "."
+        output_root: s.output_root.clone()
+        staging_root: s.production_staging_root.clone()
+        inputs: shell_production_inputs(s)
+        tracked: Option.None
+        record_path: s.production_record_path.clone()
+        confirm_unmanaged_overwrite: confirm_overwrite
+    }
+}
+
+priv fn shell_production_options(s: ShellState) -> sitecrafter.app.PreviewOptions {
+    sitecrafter.app.PreviewOptions {
+        include_drafts: false
+        parallelism: 0u64
+        workflow_path: s.workflow_arg.clone()
+    }
+}
+
+priv fn shell_production_refresh_cleanup(mut s: ShellState) needs { std.sys.Fs } {
+    let preview = sitecrafter.app.production_host_cleanup_preview_record(shell_production_config(s, false))
+    s.production.cleanup_checked = preview.ok
+    s.production.cleanup_has_record = preview.cleanup_plan.has_record
+    s.production.cleanup_removable = preview.cleanup_plan.removable.clone()
+    s.production.cleanup_preserved = preview.cleanup_plan.preserved_unmanaged.clone()
+}
+
+pub fn shell_production_open(mut s: ShellState) needs { std.sys.Fs } {
+    s.authoring.dialog = .None
+    s.production.dialog = .Production
+    s.production.output_root = s.output_root.clone()
+    s.production.staging_root = s.production_staging_root.clone()
+    s.production.record_path = s.production_record_path.clone()
+    s.production.staged = Vec<str>.new()
+    s.production.published = Vec<str>.new()
+    s.production.overwrite_conflicts = Vec<str>.new()
+    s.production.needs_overwrite_confirm = false
+    s.production.cleanup_removed = Vec<str>.new()
+    s.production.diagnostics = sitecrafter.app.production_host_validate_config(shell_production_config(s, false))
+    s.production.status = if s.production.diagnostics.len() > 0u64 { "Blocked" } else { "Ready" }
+    s.production.summary = if s.production.diagnostics.len() > 0u64 {
+        "Fix the target or workflow overlap diagnostics before building."
+    } else {
+        "No production build has been run from this dialog yet."
+    }
+    shell_production_refresh_cleanup(mut s)
+}
+
+pub fn shell_production_apply_result(mut state: ShellProductionState, result: sitecrafter.app.ProductionHostResult) {
+    state.diagnostics = result.diagnostics.clone()
+    state.staged = result.staged.clone()
+    state.published = result.published.clone()
+    state.overwrite_conflicts = Vec<str>.new()
+    state.needs_overwrite_confirm = false
+    let plan_opt = result.publish_plan.clone()
+    if !result.ok && result.staged.len() > 0u64 {
+        match plan_opt {
+            Option.Some(plan) => {
+                if plan.unmanaged_collisions.len() > 0u64 {
+                    state.needs_overwrite_confirm = true
+                    state.overwrite_conflicts = plan.unmanaged_collisions.clone()
+                }
+            },
+            Option.None => (),
+        }
+    }
+    if result.ok {
+        state.status = "Published"
+        state.summary = "Published ${result.published.len()} file(s) to ${result.output_root}; ${result.preserved_unmanaged.len()} unmanaged file(s) preserved."
+    } else if state.needs_overwrite_confirm {
+        state.status = "Needs confirmation"
+        state.summary = "Publishing would overwrite ${state.overwrite_conflicts.len()} unmanaged file(s). Confirm to publish the staged build."
+    } else if result.exit_code != 0i64 && result.exit_code != -1i64 {
+        state.status = "Build failed"
+        state.summary = "Production build failed with exit code ${result.exit_code}; previous output was left unchanged."
+    } else {
+        state.status = "Blocked"
+        state.summary = "Production build did not publish. Review the diagnostics below."
+    }
+}
+
+priv fn shell_production_apply_and_refresh(mut s: ShellState, result: sitecrafter.app.ProductionHostResult) needs { std.sys.Fs } {
+    let ok = result.ok
+    shell_production_apply_result(mut s.production, result)
+    if ok {
+        shell_production_refresh_cleanup(mut s)
+        shell_ui_show_toast(mut s.ui, .Success, "Production published", s.production.summary.clone())
+    }
+}
+
+priv fn shell_production_build(mut s: ShellState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !(s.bouze_runtime.status is .Ready) {
+        s.production.status = "Runtime unavailable"
+        s.production.summary = s.bouze_runtime.message.clone()
+        s.production.diagnostics = Vec<sitecrafter.app.ProductionHostDiagnostic>.new()
+        return
+    }
+    let result = sitecrafter.app.production_host_run_export(
+        s.bouze_runtime.program.clone(),
+        shell_production_config(s, false),
+        shell_production_options(s),
+    )
+    shell_production_apply_and_refresh(mut s, result)
+}
+
+priv fn shell_production_confirm_overwrite(mut s: ShellState) needs { std.sys.Fs } {
+    if s.production.staged.len() == 0u64 {
+        s.production.status = "Blocked"
+        s.production.summary = "No staged build is waiting for overwrite confirmation."
+        return
+    }
+    let result = sitecrafter.app.production_host_publish(
+        shell_production_config(s, true),
+        s.production.staged.clone(),
+    )
+    shell_production_apply_and_refresh(mut s, result)
+}
+
+priv fn shell_production_run_cleanup(mut s: ShellState) needs { std.sys.Fs } {
+    let result = sitecrafter.app.production_host_cleanup_record(shell_production_config(s, false), true)
+    s.production.cleanup_removed = result.removed.clone()
+    s.production.diagnostics = result.diagnostics.clone()
+    s.production.overwrite_conflicts = Vec<str>.new()
+    s.production.needs_overwrite_confirm = false
+    if result.ok {
+        s.production.status = "Cleanup complete"
+        s.production.summary = shell_production_cleanup_summary(result.removed.clone(), Vec<str>.new(), result.cleanup_plan.has_record)
+    } else {
+        s.production.status = "Cleanup failed"
+        s.production.summary = "Cleanup did not complete. Review the diagnostics below."
+    }
+    shell_production_refresh_cleanup(mut s)
+    if result.ok && result.removed.len() > 0u64 {
+        shell_ui_show_toast(mut s.ui, .Success, "Stale output cleaned", s.production.summary.clone())
+    }
+}
+
+pub fn shell_production_handle(
+    mut s: ShellState,
+    move message: ShellProductionMsg,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match move message {
+        ShellProductionMsg.Open => shell_production_open(mut s),
+        ShellProductionMsg.Close => s.production.dialog = .None,
+        ShellProductionMsg.Build => shell_production_build(mut s),
+        ShellProductionMsg.ConfirmOverwrite => shell_production_confirm_overwrite(mut s),
+        ShellProductionMsg.RunCleanup => shell_production_run_cleanup(mut s),
+    }
+}
+
+priv fn shell_production_paths_text(s: ShellProductionState) -> str {
+    "Output: ${s.output_root} | Staging: ${s.staging_root}"
+}
+
+pub fn shell_production_draw(mut v: ui.View<Msg>, s: ShellProductionState) {
+    if s.dialog is ShellProductionDialog.None { return }
+    let theme = shell_ui_theme(true)
+    let props = blood_ui.components.dialog.DialogProps {
+        open: true
+        variant: .Default
+        size: .Lg
+        modal: true
+        show_close_button: true
+        dismiss_on_escape: true
+        dismiss_on_outside: true
+    }
+    blood_ui.components.dialog.dialog(
+        mut v,
+        "shell_production_dialog",
+        props,
+        theme,
+        Msg.Production(ShellProductionMsg.Close),
+        |mut v| {
+            blood_ui.components.dialog.dialog_header(
+                mut v,
+                "header",
+                "Production build",
+                "Build, publish, and clean generated output. Unmanaged files are preserved unless you explicitly confirm overwrite.",
+                theme,
+            )
+            v.text("production_status", "Status: ${s.status}", ui.StyleId.none())
+            v.text("production_paths", shell_production_paths_text(s), ui.StyleId.none())
+            v.text("production_record", "Build record: ${s.record_path}", ui.StyleId.none())
+            if !s.summary.is_empty() {
+                v.text("production_summary", s.summary, ui.StyleId.none())
+            }
+            if s.needs_overwrite_confirm {
+                blood_ui.components.alert.alert(
+                    mut v,
+                    "production_overwrite_alert",
+                    "Unmanaged output files would be overwritten",
+                    "Confirm only if these files are safe to replace.",
+                    .Destructive,
+                    theme,
+                )
+                let shown = if s.overwrite_conflicts.len() < 4u64 { s.overwrite_conflicts.len() } else { 4u64 }
+                for i in 0..shown {
+                    v.text("production_conflict_${i}", s.overwrite_conflicts[i], ui.StyleId.none())
+                }
+            }
+            if s.diagnostics.len() > 0u64 {
+                let shown = if s.diagnostics.len() < 4u64 { s.diagnostics.len() } else { 4u64 }
+                for i in 0..shown {
+                    v.text("production_diagnostic_${i}", shell_production_diagnostic_line(s.diagnostics[i].clone()), ui.StyleId.none())
+                }
+                if s.diagnostics.len() > shown {
+                    v.text("production_diagnostic_more", "+${s.diagnostics.len() - shown} more diagnostic(s)", ui.StyleId.none())
+                }
+            }
+            v.text("production_cleanup_heading", "Stale generated output", ui.StyleId.none())
+            if !s.cleanup_checked {
+                v.text("production_cleanup", "Cleanup preview is unavailable until the output can be scanned.", ui.StyleId.none())
+            } else if !s.cleanup_has_record {
+                v.text("production_cleanup", "No build record exists yet; cleanup never infers stale files.", ui.StyleId.none())
+            } else if s.cleanup_removable.len() == 0u64 {
+                v.text("production_cleanup", "No stale generated files need cleanup.", ui.StyleId.none())
+            } else {
+                let shown = if s.cleanup_removable.len() < 3u64 { s.cleanup_removable.len() } else { 3u64 }
+                for i in 0..shown {
+                    v.text("production_stale_${i}", s.cleanup_removable[i], ui.StyleId.none())
+                }
+                if s.cleanup_removable.len() > shown {
+                    v.text("production_stale_more", "+${s.cleanup_removable.len() - shown} more stale file(s)", ui.StyleId.none())
+                }
+                if s.cleanup_preserved.len() > 0u64 {
+                    v.text("production_preserved", "${s.cleanup_preserved.len()} unmanaged file(s) will be preserved.", ui.StyleId.none())
+                }
+            }
+            if s.cleanup_removed.len() > 0u64 {
+                v.text("production_removed", "Removed ${s.cleanup_removed.len()} stale file(s) in the last cleanup.", ui.StyleId.none())
+            }
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+                blood_ui.components.button.button(
+                    mut v,
+                    "production_close",
+                    "Close",
+                    blood_ui.components.button.ButtonProps { variant: .Outline, size: .Sm },
+                    theme,
+                    Msg.Production(ShellProductionMsg.Close),
+                )
+                if s.cleanup_checked && s.cleanup_has_record && s.cleanup_removable.len() > 0u64 {
+                    blood_ui.components.button.button(
+                        mut v,
+                        "production_cleanup_run",
+                        "Clean up stale files",
+                        blood_ui.components.button.ButtonProps { variant: .Outline, size: .Sm },
+                        theme,
+                        Msg.Production(ShellProductionMsg.RunCleanup),
+                    )
+                }
+                if s.needs_overwrite_confirm {
+                    blood_ui.components.button.button(
+                        mut v,
+                        "production_confirm_overwrite",
+                        "Publish and overwrite unmanaged files",
+                        blood_ui.components.button.ButtonProps { variant: .Destructive, size: .Sm },
+                        theme,
+                        Msg.Production(ShellProductionMsg.ConfirmOverwrite),
+                    )
+                } else {
+                    blood_ui.components.button.button(
+                        mut v,
+                        "production_build",
+                        "Build and publish",
+                        blood_ui.components.button.ButtonProps { size: .Sm },
+                        theme,
+                        Msg.Production(ShellProductionMsg.Build),
+                    )
+                }
+            })
+        },
+    )
+}
