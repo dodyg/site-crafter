@@ -29,6 +29,7 @@ enum Msg {
     Release
     Blur
     Composing { text: str, caret: u64 }
+    ContentBrowser(sitecrafter.editor.ui.ContentBrowserMsg)
 }
 
 @derive(Copy, Eq, Show)
@@ -63,6 +64,9 @@ struct ShellState {
     diagnostics: Vec<sitecrafter.app.Diagnostic>
     diagnostic_summary: str
     raw_log_excerpt: str
+    content: sitecrafter.editor.ui.ContentBrowserState
+    content_roots: sitecrafter.editor.ContentRoots
+    content_rules: sitecrafter.app.PreviewWatchRules
 }
 
 priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
@@ -130,52 +134,65 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
                 }
             }
         }
-        v.col("editor_host", ui.Box { h: .Fill, w: .Fill }) { mut v =>
-            if s.mode == .Visual && visual_supported {
-                sitecrafter.editor.ui.draw_visual(
-                    editor_text,
-                    s.visual_doc.blocks.clone(),
-                    |msg: sitecrafter.editor.ui.VisualMsg| -> Msg {
-                        match msg {
-                            .ActivateBlock { index } => .ActivateBlock { index },
-                            .ToggleTask { index } => .ToggleTask { index },
-                            .ActivateTableCell { index, row, column } => .ActivateTableCell { index, row, column },
-                            .FormatTable { index } => .FormatTable { index },
-                            .AddTableRow { index } => .AddTableRow { index },
-                            .CycleContainer { index } => .CycleContainer { index },
-                            .EditContainerTitle { index } => .EditContainerTitle { index },
-                            .Save => .Save,
-                        }
-                    },
-                    mut v,
-                )
-            } else {
-                sitecrafter.editor.ui.draw_source_editable(
-                    s.book,
-                    s.pane,
-                    s.path,
-                    s.outline,
-                    editor_text,
-                    s.composition_text,
-                    |msg: sitecrafter.editor.ui.SourceMsg| -> Msg {
-                        match msg {
-                            .Command(command) => .Command(command),
-                        }
-                    },
-                    |move input: sitecrafter.editor.ui.SourceInput| -> ui.Reply<Msg> {
-                        shell_source_input_reply(move input)
-                    },
+        v.row("workspace", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
+            v.col("content_pane", ui.Box { h: .Fill, w: .Fixed { pt: 230.0 }, style: card }) { mut v =>
+                sitecrafter.editor.ui.draw_content_browser_mapped(
+                    s.content,
+                    |msg: sitecrafter.editor.ui.ContentBrowserMsg| -> Msg { .ContentBrowser(msg.clone()) },
                     mut v,
                 )
             }
-        }
-        v.row("editor_footer", ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v =>
-            v.text("editor_path", "Editing ${s.path}", muted)
-            v.text("editor_dirty", if s.dirty { "Modified" } else { "Saved" }, muted)
-            v.text("editor_mode", if s.mode == .Visual { "Visual mode" } else { "Source mode" }, muted)
-            v.text("editor_note", s.editor_note, muted)
-            if !s.composition_text.is_empty() {
-                v.text("editor_composition", "IME: ${s.composition_text}", muted)
+            v.col("editor_column", ui.Box { h: .Fill, w: .Fill, gap: 8.0 }) { mut v =>
+                v.col("editor_host", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+                    if s.mode == .Visual && visual_supported {
+                        sitecrafter.editor.ui.draw_visual(
+                            editor_text,
+                            s.visual_doc.blocks.clone(),
+                            |msg: sitecrafter.editor.ui.VisualMsg| -> Msg {
+                                match msg {
+                                    .ActivateBlock { index } => .ActivateBlock { index },
+                                    .ToggleTask { index } => .ToggleTask { index },
+                                    .ActivateTableCell { index, row, column } => .ActivateTableCell { index, row, column },
+                                    .FormatTable { index } => .FormatTable { index },
+                                    .AddTableRow { index } => .AddTableRow { index },
+                                    .CycleContainer { index } => .CycleContainer { index },
+                                    .EditContainerTitle { index } => .EditContainerTitle { index },
+                                    .Save => .Save,
+                                }
+                            },
+                            mut v,
+                        )
+                    } else {
+                        sitecrafter.editor.ui.draw_source_editable(
+                            s.book,
+                            s.pane,
+                            s.path,
+                            s.outline,
+                            editor_text,
+                            s.composition_text,
+                            |msg: sitecrafter.editor.ui.SourceMsg| -> Msg {
+                                match msg {
+                                    .Command(command) => .Command(command),
+                                }
+                            },
+                            |move input: sitecrafter.editor.ui.SourceInput| -> ui.Reply<Msg> {
+                                shell_source_input_reply(move input)
+                            },
+                            mut v,
+                        )
+                    }
+                }
+                v.col("editor_footer", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                    v.row("editor_footer_line", ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                        v.text("editor_path", "Editing ${s.path}", muted)
+                        v.text("editor_dirty", if s.dirty { "Modified" } else { "Saved" }, muted)
+                        v.text("editor_mode", if s.mode == .Visual { "Visual mode" } else { "Source mode" }, muted)
+                    }
+                    v.text("editor_note", s.editor_note, muted)
+                    if !s.composition_text.is_empty() {
+                        v.text("editor_composition", "IME: ${s.composition_text}", muted)
+                    }
+                }
             }
         }
     }
@@ -214,6 +231,179 @@ priv fn shell_runtime_source_label(source: sitecrafter.app.BouzeRuntimeSource) -
     match source {
         .Bundled => "bundled"
         .LocalOverride => "local override"
+    }
+}
+
+priv fn shell_content_kind_label(kind: sitecrafter.editor.ContentPathKind) -> str {
+    match kind {
+        .Page => "page",
+        .Section => "section",
+        .Asset => "asset",
+        .FolderData => "folder data",
+        .SiteData => "site data",
+        .IncludeLayout => "include/layout",
+        .ConfigWorkflow => "config",
+        .Other => "file",
+    }
+}
+
+priv fn shell_current_date() -> str needs { std.sys.Clock } {
+    let rfc = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    if rfc.len() >= 10u64 { return rfc[0u64..10u64].clone() }
+    "1970-01-01"
+}
+
+priv fn shell_project_relative(project_root: str, path: str) -> str {
+    let root = sitecrafter.app.project_normalize_path(project_root)
+    let normalized = sitecrafter.app.project_normalize_path(path)
+    if root.is_empty() || root == "." {
+        if normalized.starts_with("./") { return normalized[2u64..normalized.len()].clone() }
+        return normalized
+    }
+    if normalized == root { return "" }
+    let prefix = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    if normalized.starts_with(prefix) { return normalized[prefix.len()..normalized.len()].clone() }
+    ""
+}
+
+priv fn shell_project_disk_path(project_root: str, relative_path: str) -> str {
+    if project_root.is_empty() || project_root == "." { return relative_path.clone() }
+    if project_root.ends_with("/") { "${project_root}${relative_path}" } else { "${project_root}/${relative_path}" }
+}
+
+priv fn shell_collect_content_files(
+    disk_dir: str,
+    rel_dir: str,
+    roots: sitecrafter.editor.ContentRoots,
+    rules: sitecrafter.app.PreviewWatchRules,
+    mut files: Vec<sitecrafter.editor.ContentFileInput>,
+) needs { std.sys.Fs } {
+    let list_opt: Option<Vec<std.sys.DirEntry>> = try {
+        Option.Some(std.sys.Fs.list(disk_dir)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let entries = match list_opt {
+        Option.Some(entries) => entries,
+        Option.None => return,
+    }
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let name = entry.name.clone()
+        let disk_child = if disk_dir.is_empty() || disk_dir == "." { name.clone() } else { "${disk_dir}/${name}" }
+        let rel_child = if rel_dir.is_empty() { name.clone() } else { "${rel_dir}/${name}" }
+        if !sitecrafter.app.preview_should_watch(rules, disk_child) { continue }
+        match entry.kind {
+            .Dir => shell_collect_content_files(disk_child, rel_child, roots, rules, mut files),
+            .File => {
+                let kind = sitecrafter.editor.content_classify_path_with_roots(rel_child, roots)
+                let text = if kind == .Page { sitecrafter.app.read_text_file(disk_child) ?? "" } else { "" }
+                files.push(sitecrafter.editor.ContentFileInput.new(rel_child, text))
+            },
+            .Symlink | .Other => (),
+        }
+    }
+}
+
+priv fn shell_load_content_entries(
+    project_root: str,
+    roots: sitecrafter.editor.ContentRoots,
+    rules: sitecrafter.app.PreviewWatchRules,
+    current_date: str,
+) -> Vec<sitecrafter.editor.ContentEntry> needs { std.sys.Fs } {
+    let files = Vec<sitecrafter.editor.ContentFileInput>.new()
+    shell_collect_content_files(project_root, "", roots, rules, mut files)
+    let tree = sitecrafter.editor.content_tree_build_with_roots(project_root, files, current_date, roots)
+    tree.entries
+}
+
+priv fn shell_refresh_content_tree(mut s: ShellState) needs { std.sys.Fs, std.sys.Clock } {
+    let roots = sitecrafter.editor.ContentRoots {
+        content: s.content_roots.content.clone(),
+        data: s.content_roots.data.clone(),
+        includes: s.content_roots.includes.clone(),
+    }
+    let rules = sitecrafter.app.PreviewWatchRules.duplicate(s.content_rules)
+    let entries = shell_load_content_entries(s.project_root, roots, rules, shell_current_date())
+    let previous: Option<str> = match s.content.selected {
+        Option.Some(path) => Option.Some(path.clone()),
+        Option.None => Option.None,
+    }
+    let selected: Option<str> = match previous {
+        Option.Some(path) => {
+            let exists = for i in 0..entries.len() {
+                if entries[i].path == path { break true }
+            } else { false }
+            if exists { Option.Some(path) } else { Option.None }
+        },
+        Option.None => Option.None,
+    }
+    let theme = s.content.theme
+    s.content = sitecrafter.editor.ui.ContentBrowserState {
+        entries,
+        selected,
+        theme,
+    }
+}
+
+priv fn shell_activate_content_tab(mut s: ShellState, id: u64, label: str, mut cmds: ui.Cmds<Msg>) {
+    if !sitecrafter.app.TabSession.activate(mut s.session, id) {
+        s.editor_note = "Could not activate ${label}."
+        return
+    }
+    s.active_id = id
+    s.selection_anchor = 0u64
+    s.selection_caret = 0u64
+    s.dragging = false
+    s.composition_text = ""
+    s.composition_caret = 0u64
+    let path = sitecrafter.app.TabSession.tab_path(s.session, id) ?? label.clone()
+    let language = sitecrafter.editor.language_for_path(path)
+    s.mode = if sitecrafter.editor.supports_visual_mode(language) { EditorMode.Visual } else { EditorMode.Source }
+    if !shell_reload_editor(mut s, s.editor_generation + 1u64) {
+        s.editor_note = "Could not open ${label}."
+        return
+    }
+    if s.mode == .Source { cmds.focus(shell_editor_field_key()) }
+    s.editor_note = "Opened ${label}."
+}
+
+priv fn shell_open_content_entry(
+    mut s: ShellState,
+    path: str,
+    kind: sitecrafter.editor.ContentPathKind,
+    is_dir: bool,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs } {
+    if is_dir {
+        s.editor_note = "Section: ${path}"
+        return
+    }
+    let disk_path = shell_project_disk_path(s.project_root, path)
+    let outcome = sitecrafter.app.open_file_tab(mut s.session, disk_path)
+    let id_opt: Option<u64> = match outcome {
+        .Opened { id } => Option.Some(id),
+        .Existing { id } => Option.Some(id),
+        .ReadFailed => Option.None,
+    }
+    match id_opt {
+        Option.Some(id) => shell_activate_content_tab(mut s, id, path, mut cmds),
+        Option.None => s.editor_note = "Cannot open ${path} as text (selected ${shell_content_kind_label(kind)}).",
+    }
+}
+
+priv fn shell_content_browser_message(
+    mut s: ShellState,
+    move message: sitecrafter.editor.ui.ContentBrowserMsg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    match move message {
+        sitecrafter.editor.ui.ContentBrowserMsg.Refresh => shell_refresh_content_tree(mut s),
+        sitecrafter.editor.ui.ContentBrowserMsg.Select { path, kind, is_dir } => {
+            let select_msg = sitecrafter.editor.ui.ContentBrowserMsg.Select { path: path.clone(), kind, is_dir }
+            let _ = sitecrafter.editor.ui.content_browser_update(mut s.content, move select_msg)
+            shell_open_content_entry(mut s, path, kind, is_dir, mut cmds)
+        }
     }
 }
 
@@ -809,7 +999,7 @@ priv fn shell_draw_title(_s: ShellState, mut sh: ui.app.Shell<Win, Msg>) {
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.SystemEnv, std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { ui.WindowHost, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemProcess } {
         let requested_project_root = std.sys.Env.var_non_empty("SITECRAFTER_PROJECT") ?? "."
         let explicit_workflow = std.sys.Env.var_non_empty("SITECRAFTER_WORKFLOW") ?? ""
         let project = sitecrafter.app.project_detect(requested_project_root, explicit_workflow)
@@ -837,6 +1027,18 @@ pub fn main() -> u8 {
             parallelism: 0u64
             workflow_path: workflow_arg.clone()
         }
+        let content_roots = sitecrafter.editor.ContentRoots {
+            content: project.site.content.clone(),
+            data: project.site.data.clone(),
+            includes: project.site.includes.clone(),
+        }
+        let content_rules = sitecrafter.app.preview_watch_rules(sitecrafter.app.PreviewWatchPaths {
+            project_root: project_root.clone(),
+            source_root: ".",
+            staging_root: staging_root.clone(),
+            output_root: output_root.clone(),
+            workflow_path: workflow_display.clone(),
+        })
 
         let initial_file = std.sys.Env.var_non_empty("SITECRAFTER_FILE") ?? "${sitecrafter.app.ProjectDetection.content_root(project)}/page.md"
         let session = sitecrafter.app.TabSession.new()
@@ -852,6 +1054,9 @@ pub fn main() -> u8 {
         let initial_text = sitecrafter.app.TabSession.tab_text(session, active_id) ?? ""
         let initial_visual = sitecrafter.editor.parse_visual(initial_text)
         let file_path = sitecrafter.app.TabSession.tab_path(session, active_id) ?? initial_file
+        let selected_content = shell_project_relative(project_root, file_path)
+        let content_selected: Option<str> = if selected_content.is_empty() { Option.None } else { Option.Some(selected_content) }
+        let content_entries = shell_load_content_entries(project_root, content_roots, content_rules, shell_current_date())
         let outline = sitecrafter.editor.outline_for(initial_text, sitecrafter.editor.language_for_path(file_path))
         let book_opt = ui.SharedDocument.new(ui.key("editor_book_0"), initial_text, ui.doc.HistoryLimit {}, 1u64)
         let book = match book_opt {
@@ -909,6 +1114,13 @@ pub fn main() -> u8 {
             diagnostics: Vec<sitecrafter.app.Diagnostic>.new(),
             diagnostic_summary: "",
             raw_log_excerpt: "",
+            content: sitecrafter.editor.ui.ContentBrowserState {
+                entries: content_entries
+                selected: content_selected
+                theme: .Dark
+            },
+            content_roots,
+            content_rules,
         }
         sitecrafter.app.PreviewRuntime.request_initial_build(mut runtime, std.perf.now_ns() / 1_000_000u64)
         let build_slot = BuildSlot {}
@@ -935,6 +1147,7 @@ pub fn main() -> u8 {
                                 shell_record_build_output(mut s, move output)
                                 let _ = sitecrafter.app.PreviewRuntime.complete_build(mut runtime, job, ok)
                                 shell_try_start_build(mut build_slot, mut runtime, now_ms, bouze_program, project_root, options, runtime_ready)
+                                shell_refresh_content_tree(mut s)
                             },
                             .Idle => shell_try_start_build(mut build_slot, mut runtime, now_ms, bouze_program, project_root, options, runtime_ready),
                             .Running => {
@@ -953,7 +1166,10 @@ pub fn main() -> u8 {
                     .CycleContainer { index } => shell_visual_cycle_container(mut s, index, mut cmds),
                     .EditContainerTitle { index } => shell_visual_edit_container_title(mut s, index, mut cmds),
                     .Command(command) => shell_apply_command(mut s, command),
-                    .Save => shell_save_active(mut s),
+                    .Save => {
+                        shell_save_active(mut s)
+                        shell_refresh_content_tree(mut s)
+                    },
                     .Text { text } => {
                         s.composition_text = ""
                         s.composition_caret = 0u64
@@ -975,6 +1191,7 @@ pub fn main() -> u8 {
                         s.composition_caret = caret
                         s.editor_note = if s.composition_text.is_empty() { "Composition cleared." } else { "IME composition active." }
                     },
+                    .ContentBrowser(message) => shell_content_browser_message(mut s, move message, mut cmds),
                 }
             },
         ) {}
