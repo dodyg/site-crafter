@@ -1,0 +1,219 @@
+namespace sitecrafter.app
+
+/// A parsed Bouze semantic version (numeric core used for compatibility checks).
+@derive(Copy, Eq, Show)
+pub struct BouzeVersion {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+/// Where the active Bouze executable came from.
+@derive(Copy, Eq, Show)
+pub enum BouzeRuntimeSource {
+    Bundled
+    LocalOverride
+}
+
+/// Verification state of the active Bouze executable.
+@derive(Copy, Eq, Show)
+pub enum BouzeRuntimeStatus {
+    Ready
+    Missing
+    UnrecognizedVersion
+    Incompatible
+}
+
+/// Active Bouze program, parsed version, verification status, and actionable message.
+@derive(Eq, Show)
+pub struct BouzeRuntime {
+    pub program: str
+    pub source: BouzeRuntimeSource
+    pub version: Option<BouzeVersion>
+    pub status: BouzeRuntimeStatus
+    pub message: str
+}
+
+/// Baseline minimum compatible Bouze release.
+pub fn bouze_minimum_version() -> BouzeVersion {
+    BouzeVersion { major: 0u64, minor: 1u64, patch: 0u64 }
+}
+
+pub fn bouze_version_text(version: BouzeVersion) -> str {
+    "${version.major}.${version.minor}.${version.patch}"
+}
+
+/// Parse a version from `bouze --version` output, e.g. `bouze 0.1.0`.
+pub fn bouze_parse_version_output(output: str) -> Option<BouzeVersion> {
+    for line in output.lines() {
+        let parsed = bouze_parse_version_line(line)
+        if parsed is .Some(version) { return .Some(version) }
+    }
+    .None
+}
+
+/// True when version is at least the minimum, comparing major, minor, then patch.
+pub fn bouze_version_compatible(version: BouzeVersion, minimum: BouzeVersion) -> bool {
+    if version.major != minimum.major { return version.major > minimum.major }
+    if version.minor != minimum.minor { return version.minor > minimum.minor }
+    version.patch >= minimum.patch
+}
+
+/// True when version meets the baseline minimum required version.
+pub fn bouze_version_supported(version: BouzeVersion) -> bool {
+    bouze_version_compatible(version, bouze_minimum_version())
+}
+
+/// Effective program path: a non-empty local override wins over the bundled program.
+pub fn bouze_runtime_effective_program(bundled_program: str, local_override: str) -> str {
+    let override_name = local_override.trim()
+    if !override_name.is_empty() { return override_name }
+    bundled_program.trim()
+}
+
+pub fn bouze_runtime_effective_source(local_override: str) -> BouzeRuntimeSource {
+    if !local_override.trim().is_empty() { .LocalOverride } else { .Bundled }
+}
+
+/// Evaluate a captured `--version` probe. None means the executable could not be started.
+pub fn bouze_runtime_from_output(program: str, source: BouzeRuntimeSource, probe_output: Option<str>) -> BouzeRuntime {
+    let minimum = bouze_minimum_version()
+    let minimum_text = bouze_version_text(minimum)
+    if program.is_empty() {
+        return BouzeRuntime {
+            program: program.clone(),
+            source,
+            version: .None,
+            status: .Missing,
+            message: "No Bouze executable is configured. Choose a local Bouze executable or reinstall the bundled runtime.",
+        }
+    }
+    if probe_output is .None {
+        return BouzeRuntime {
+            program: program.clone(),
+            source,
+            version: .None,
+            status: .Missing,
+            message: "Could not start Bouze executable '${program}'. Choose another Bouze executable or reinstall the bundled runtime.",
+        }
+    }
+    let output = probe_output ?? ""
+    let parsed = bouze_parse_version_output(output)
+    if parsed is .None {
+        return BouzeRuntime {
+            program: program.clone(),
+            source,
+            version: .None,
+            status: .UnrecognizedVersion,
+            message: "Could not read a Bouze version from '${program}'. Choose a Bouze ${minimum_text} or newer executable.",
+        }
+    }
+    let version = parsed ?? BouzeVersion { major: 0u64, minor: 0u64, patch: 0u64 }
+    let version_text = bouze_version_text(version)
+    if !bouze_version_compatible(version, minimum) {
+        return BouzeRuntime {
+            program: program.clone(),
+            source,
+            version: .Some(version),
+            status: .Incompatible,
+            message: "Bouze ${version_text} at '${program}' is older than the required ${minimum_text}. Choose a Bouze ${minimum_text} or newer executable.",
+        }
+    }
+    BouzeRuntime {
+        program: program.clone(),
+        source,
+        version: .Some(version),
+        status: .Ready,
+        message: "Using Bouze ${version_text} at '${program}'.",
+    }
+}
+
+/// Select the active program (local override wins) and evaluate its version probe.
+pub fn bouze_runtime_select(bundled_program: str, local_override: str, probe_output: Option<str>) -> BouzeRuntime {
+    let source = bouze_runtime_effective_source(local_override)
+    let program = bouze_runtime_effective_program(bundled_program, local_override)
+    bouze_runtime_from_output(program, source, probe_output)
+}
+
+priv fn bouze_parse_version_line(line: str) -> Option<BouzeVersion> {
+    let i = 0u64
+    while i < line.len() {
+        while i < line.len() && bouze_space(line.byte(i)) { i += 1u64 }
+        let start = i
+        while i < line.len() && !bouze_space(line.byte(i)) { i += 1u64 }
+        if i > start {
+            let token = bouze_trim_version_token(line[start..i])
+            let parsed = bouze_parse_version_token(token)
+            if parsed is .Some(version) { return .Some(version) }
+        }
+    }
+    .None
+}
+
+priv fn bouze_parse_version_token(token: str) -> Option<BouzeVersion> {
+    if token.is_empty() { return .None }
+    let start = if token.byte(0u64) == 118u8 || token.byte(0u64) == 86u8 { 1u64 } else { 0u64 }
+    let parsed = bouze_parse_version_at(token, start)
+    match parsed {
+        .None => .None,
+        .Some((version, end)) => {
+            if end == token.len() { return .Some(version) }
+            let suffix = token.byte(end)
+            if suffix == 45u8 || suffix == 43u8 { return .Some(version) }
+            .None
+        },
+    }
+}
+
+priv fn bouze_parse_version_at(text: str, start: u64) -> Option<(BouzeVersion, u64)> {
+    let major_opt = bouze_parse_version_number(text, start)
+    if major_opt is .None { return .None }
+    let (major, after_major) = major_opt ?? (0u64, 0u64)
+    if after_major >= text.len() || text.byte(after_major) != 46u8 { return .None }
+
+    let minor_opt = bouze_parse_version_number(text, after_major + 1u64)
+    if minor_opt is .None { return .None }
+    let (minor, after_minor) = minor_opt ?? (0u64, 0u64)
+    if after_minor >= text.len() || text.byte(after_minor) != 46u8 { return .None }
+
+    let patch_opt = bouze_parse_version_number(text, after_minor + 1u64)
+    if patch_opt is .None { return .None }
+    let (patch, after_patch) = patch_opt ?? (0u64, 0u64)
+    .Some((BouzeVersion { major, minor, patch }, after_patch))
+}
+
+priv fn bouze_parse_version_number(text: str, at: u64) -> Option<(u64, u64)> {
+    let i = at
+    let value = 0u64
+    let digits = 0u64
+    while i < text.len() && bouze_digit(text.byte(i)) {
+        if digits >= 18u64 { return .None }
+        value = value * 10u64 + (text.byte(i) - 48u8).to_u64()
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 { return .None }
+    .Some((value, i))
+}
+
+priv fn bouze_trim_version_token(token: str) -> str {
+    let start = 0u64
+    let end = token.len()
+    while start < end && bouze_token_punctuation(token.byte(start)) { start += 1u64 }
+    while end > start && bouze_token_punctuation(token.byte(end - 1u64)) { end -= 1u64 }
+    if end > start { return token[start..end].clone() }
+    ""
+}
+
+priv fn bouze_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+priv fn bouze_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn bouze_token_punctuation(b: u8) -> bool {
+    b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8
+        || b == 44u8 || b == 59u8 || b == 58u8 || b == 61u8 || b == 34u8 || b == 39u8 || b == 46u8
+}

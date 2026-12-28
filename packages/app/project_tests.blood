@@ -1,0 +1,123 @@
+namespace sitecrafter.app
+
+test "project config selection prefers explicit then douze then bouze then inferred" {
+    let both = ProjectConfigFiles { has_bouze_yml: true, has_douze_yml: true }
+    let bouze_only = ProjectConfigFiles { has_bouze_yml: true, has_douze_yml: false }
+    let douze_only = ProjectConfigFiles { has_bouze_yml: false, has_douze_yml: true }
+    let neither = ProjectConfigFiles { has_bouze_yml: false, has_douze_yml: false }
+    assert project_select_config("custom.yml", both) is .ExplicitWorkflow
+    assert project_select_config(".\\flows\\custom.yml", neither) is .ExplicitWorkflow
+    assert project_select_config("   ", both) is .DouzeYml
+    assert project_select_config("", douze_only) is .DouzeYml
+    assert project_select_config("", bouze_only) is .BouzeYml
+    assert project_select_config("", neither) is .InferredDefault
+}
+
+test "project paths normalize separators dots drives and resolve against root" {
+    assert project_normalize_path("") == ""
+    assert project_normalize_path(".") == "."
+    assert project_normalize_path("./content//pages/") == "content/pages"
+    assert project_normalize_path("C:\\Site\\_content\\") == "C:/Site/_content"
+    assert project_normalize_path("C:\\") == "C:/"
+    assert project_normalize_path("/site/./_includes/") == "/site/_includes"
+    assert project_resolve_path("C:\\Site\\", "content") == "C:/Site/content"
+    assert project_resolve_path("C:\\Site\\", "D:\\Other\\out") == "D:/Other/out"
+    assert project_resolve_path("C:\\Site\\", ".") == "C:/Site"
+    assert project_resolve_path("", "content") == "content"
+    assert project_workflow_path("C:\\Site\\", "", .DouzeYml) == "C:/Site/douze.yml"
+    assert project_workflow_path("C:\\Site\\", "", .BouzeYml) == "C:/Site/bouze.yml"
+    assert project_workflow_path("C:\\Site\\", "", .InferredDefault) == ""
+    assert project_workflow_path("C:\\Site\\", ".\\flows\\custom.yml", .ExplicitWorkflow) == "C:/Site/flows/custom.yml"
+    assert project_workflow_path("C:\\Site\\", "D:\\Flows\\custom.yml", .ExplicitWorkflow) == "D:/Flows/custom.yml"
+}
+
+test "project site parser applies defaults and reads simple top-level site settings" {
+    let defaults = project_parse_site_paths("")
+    assert defaults == BouzeSitePaths.default()
+    assert defaults.content == "_content"
+    assert defaults.data == "_data"
+    assert defaults.includes == "_includes"
+    assert defaults.output == "_site"
+
+    let yaml = "# leading comment\r\nmarkdown:\r\n  content: ignored\r\nsite:\r\n  content: ./pages/ # page root\r\n  data: 'data files'\r\n  includes: \"layouts\"\r\n  output: dist\\\\site\r\n  nav:\r\n    content: nested ignored\r\n  unknown: value\r\nother:\r\n  content: also ignored\r\n"
+    let site = project_parse_site_paths(yaml)
+    assert site.content == "pages"
+    assert site.data == "data files"
+    assert site.includes == "layouts"
+    assert site.output == "dist/site"
+
+    let partial = project_parse_site_paths("markdown:\n  extension: .md\nsite: # config block\n  content:\n  output: \"\"\n  data: ./_my_data/\nnext: value\n")
+    assert partial.content == "_content"
+    assert partial.data == "_my_data"
+    assert partial.includes == "_includes"
+    assert partial.output == "_site"
+}
+
+test "project detection reads douze config and chooses it over bouze without rewriting" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/Work/My Site")?
+        let root = "C:\\Work\\My Site"
+        let douze_path = "C:/Work/My Site/douze.yml"
+        let bouze_path = "C:/Work/My Site/bouze.yml"
+        let douze_text = "site:\n  content: pages\n  output: public\n"
+        let bouze_text = "site:\n  content: ignored\n"
+        assert write_text_atomic(douze_path, douze_text)
+        assert write_text_atomic(bouze_path, bouze_text)
+
+        let project = project_detect(root, "")
+        assert project.config_kind is .DouzeYml
+        assert project.project_root == "C:/Work/My Site"
+        assert project.workflow_path == douze_path
+        assert project.site.content == "pages"
+        assert project.site.output == "public"
+        assert project.site.data == "_data"
+        assert ProjectDetection.content_root(project) == "C:/Work/My Site/pages"
+        assert ProjectDetection.output_root(project) == "C:/Work/My Site/public"
+        assert ProjectDetection.data_root(project) == "C:/Work/My Site/_data"
+        assert ProjectDetection.includes_root(project) == "C:/Work/My Site/_includes"
+        assert read_text_file(douze_path) == .Some(douze_text)
+        assert read_text_file(bouze_path) == .Some(bouze_text)
+    }
+}
+
+test "project detection chooses bouze when present and infers default when absent" {
+    provide { std.sys.MemFs } {
+        let root = "C:/Site"
+        std.sys.Fs.make_dir_all("C:/Site")?
+        assert write_text_atomic("C:/Site/bouze.yml", "site:\n  includes: layouts\n")
+        let project = project_detect(root, "")
+        assert project.config_kind is .BouzeYml
+        assert project.workflow_path == "C:/Site/bouze.yml"
+        assert project.site.includes == "layouts"
+        assert project.site.content == "_content"
+        assert read_text_file("C:/Site/bouze.yml") == .Some("site:\n  includes: layouts\n")
+    }
+    provide { std.sys.MemFs } {
+        let project = project_detect("C:\\Empty\\", "")
+        assert project.config_kind is .InferredDefault
+        assert project.project_root == "C:/Empty"
+        assert project.workflow_path == ""
+        assert project.site == BouzeSitePaths.default()
+        assert ProjectDetection.content_root(project) == "C:/Empty/_content"
+        assert ProjectDetection.output_root(project) == "C:/Empty/_site"
+    }
+}
+
+test "project detection honors explicit workflow relative or absolute" {
+    provide { std.sys.MemFs } {
+        let root = "C:/Site"
+        std.sys.Fs.make_dir_all("C:/Site/flows")?
+        assert write_text_atomic("C:/Site/flows/custom.yml", "site:\n  content: docs\n  output: out\n")
+        assert write_text_atomic("C:/Site/bouze.yml", "site:\n  content: ignored\n")
+        let project = project_detect(root, ".\\flows\\custom.yml")
+        assert project.config_kind is .ExplicitWorkflow
+        assert project.workflow_path == "C:/Site/flows/custom.yml"
+        assert project.site.content == "docs"
+        assert project.site.output == "out"
+
+        let outside = project_detect(root, "D:\\Shared\\site.yml")
+        assert outside.config_kind is .ExplicitWorkflow
+        assert outside.workflow_path == "D:/Shared/site.yml"
+        assert outside.site == BouzeSitePaths.default()
+    }
+}
