@@ -32,6 +32,7 @@ enum Msg {
     ContentBrowser(sitecrafter.editor.ui.ContentBrowserMsg)
     VisctlEdit(sitecrafter.editor.ui.VisctlEditMsg)
     DismissToast
+    Authoring(ShellAuthoringMsg)
 }
 
 @derive(Copy, Eq, Show)
@@ -70,6 +71,7 @@ struct ShellState {
     content_roots: sitecrafter.editor.ContentRoots
     content_rules: sitecrafter.app.PreviewWatchRules
     ui: ShellUiState
+    authoring: ShellAuthoringState
 }
 
 priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
@@ -90,15 +92,19 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
 
     v.stack("shell_root_stack", ui.Box { h: .Fill, w: .Fill }) { mut v =>
         v.col("shell_root", ui.Box { h: .Fill, w: .Fill, gap: 10.0, style: root }) { mut v =>
-        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+        if s.authoring.dialog is ShellAuthoringDialog.None {
+            v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+        }
         let active_lang = sitecrafter.editor.language_for_path(s.path)
         let visual_supported = sitecrafter.editor.supports_visual_mode(active_lang)
-        v.row("shell_header", ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+        v.row("shell_header", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
             v.text("shell_title", "Site Crafter", title)
             if visual_supported {
                 let mode_label = if s.mode == .Visual { "Source view" } else { "Visual view" }
                 v.button("shell_mode_toggle", mode_label, Msg.ToggleMode)
+                v.button("shell_metadata", "Metadata", Msg.Authoring(ShellAuthoringMsg.OpenMetadata))
             }
+            v.button("shell_pages", "Pages", Msg.Authoring(ShellAuthoringMsg.OpenPages))
             v.space()
             if s.dirty {
                 v.button("shell_save", "Save *", Msg.Save)
@@ -201,6 +207,7 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
             }
         }
     }
+        shell_authoring_draw(mut v, s.authoring)
         shell_ui_draw_toast(mut v, s.ui, true, Msg.DismissToast)
     }
 }
@@ -371,6 +378,10 @@ priv fn shell_activate_content_tab(mut s: ShellState, id: u64, label: str, mut c
         s.editor_note = "Could not open ${label}."
         return
     }
+    let rel = shell_project_relative(s.project_root, path)
+    if !rel.is_empty() {
+        s.content.selected = Option.Some(rel)
+    }
     if s.mode == .Source { cmds.focus(shell_editor_field_key()) }
     s.editor_note = "Opened ${label}."
 }
@@ -411,6 +422,480 @@ priv fn shell_content_browser_message(
             let _ = sitecrafter.editor.ui.content_browser_update(mut s.content, move select_msg)
             shell_open_content_entry(mut s, path, kind, is_dir, mut cmds)
         }
+    }
+}
+
+priv fn shell_auth_host_parent(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 || path.byte(i) == 92u8 { return path[0u64..i].clone() }
+    }
+    ""
+}
+
+priv fn shell_auth_host_optional(value: str) -> Option<str> {
+    let trimmed = value.trim()
+    if trimmed.is_empty() { return Option.None }
+    Option.Some(trimmed.clone())
+}
+
+priv fn shell_auth_host_csv(raw: str) -> Vec<str> {
+    let out = Vec<str>.new()
+    for part in raw.split(",") {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() { out.push(trimmed.clone()) }
+    }
+    out
+}
+
+priv fn shell_auth_host_relative_page(s: ShellState) -> str {
+    let rel = shell_project_relative(s.project_root, s.path)
+    if rel.is_empty() { return "" }
+    if sitecrafter.editor.content_classify_path_with_roots(rel, s.content_roots) == .Page { rel } else { "" }
+}
+
+priv fn shell_auth_host_collect(s: ShellState) -> (Vec<sitecrafter.editor.ContentFileInput>, Vec<str>) needs { std.sys.Fs } {
+    let files = Vec<sitecrafter.editor.ContentFileInput>.new()
+    shell_collect_content_files(s.project_root, "", s.content_roots, s.content_rules, mut files)
+    let paths = Vec<str>.new()
+    for i in 0..files.len() { paths.push(files[i].path.clone()) }
+    (files, paths)
+}
+
+priv fn shell_auth_host_write_new(s: ShellState, rel_path: str, text: str) -> bool needs { std.sys.Fs } {
+    let disk = shell_project_disk_path(s.project_root, rel_path)
+    let exists_opt: Option<bool> = try {
+        Option.Some(std.sys.Fs.exists(disk)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match exists_opt {
+        Option.Some(flag) => if flag { return false },
+        Option.None => return false,
+    }
+    let parent = shell_auth_host_parent(disk)
+    if !parent.is_empty() {
+        let made: bool = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !made { return false }
+    }
+    sitecrafter.app.write_text_atomic(disk, text)
+}
+
+priv fn shell_auth_host_move_disk(from: str, to: str) -> bool needs { std.sys.Fs } {
+    let parent = shell_auth_host_parent(to)
+    if !parent.is_empty() {
+        let made: bool = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !made { return false }
+    }
+    let renamed: bool = try {
+        std.sys.Fs.rename(from, to)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if renamed { return true }
+    let copied: bool = try {
+        let _ = std.sys.Fs.copy_file(from, to)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !copied { return false }
+    try {
+        std.sys.Fs.remove(from)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn shell_auth_host_remove_disk(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn shell_auth_host_disk_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn shell_auth_host_trash_rel(base: str, counter: u64) -> str {
+    if counter == 0u64 { return base.clone() }
+    let slash = base.len()
+    let i = base.len()
+    while i > 0u64 {
+        i -= 1u64
+        if base.byte(i) == 47u8 {
+            slash = i
+            break
+        }
+    }
+    let name = if slash < base.len() { base[slash + 1u64..base.len()].clone() } else { base.clone() }
+    let dot = name.len()
+    let j = name.len()
+    while j > 0u64 {
+        j -= 1u64
+        if name.byte(j) == 46u8 {
+            dot = j
+            break
+        }
+    }
+    let stem = if dot < name.len() { name[0u64..dot].clone() } else { name.clone() }
+    let ext = if dot < name.len() { name[dot..name.len()].clone() } else { "" }
+    let renamed = "${stem}-${counter}${ext}"
+    if slash < base.len() { "${base[0u64..slash]}/${renamed}" } else { renamed }
+}
+
+priv fn shell_auth_host_unique_trash_rel(s: ShellState, base: str) -> str needs { std.sys.Fs } {
+    let counter = 0u64
+    while true {
+        let candidate = shell_auth_host_trash_rel(base, counter)
+        let disk = shell_project_disk_path(s.project_root, candidate)
+        if !shell_auth_host_disk_exists(disk) { return candidate }
+        counter += 1u64
+    }
+    base.clone()
+}
+
+priv fn shell_auth_host_apply_patches(s: ShellState, patches: Vec<sitecrafter.app.PageOpsFilePatch>) -> u64 needs { std.sys.Fs } {
+    let applied = 0u64
+    for i in 0..patches.len() {
+        let patch = patches[i].clone()
+        let disk = shell_project_disk_path(s.project_root, patch.path)
+        let text_opt = sitecrafter.app.read_text_file(disk)
+        if text_opt is Option.Some(original) {
+            match sitecrafter.app.page_ops_apply_patch(original, patch) {
+                Option.Some(updated) => {
+                    if sitecrafter.app.write_text_atomic(disk, updated) { applied += 1u64 }
+                },
+                Option.None => (),
+            }
+        }
+    }
+    applied
+}
+
+priv fn shell_auth_host_apply_metadata(mut s: ShellState) needs { std.sys.Fs, std.sys.Clock } {
+    if s.authoring.tab_id != s.active_id {
+        s.authoring.error = "The active tab changed; close and reopen Metadata."
+        return
+    }
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    let result = shell_authoring_apply_metadata(text, s.authoring)
+    if !result.ok {
+        s.authoring.error = result.error.clone()
+        return
+    }
+    if result.text == text {
+        s.authoring.dialog = .None
+        s.editor_note = "No metadata changes."
+        return
+    }
+    let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+    let edit = sitecrafter.editor.Edit.replace(sitecrafter.editor.Span.new(0u64, text.len()), result.text)
+    match sitecrafter.app.TabSession.apply_edits(mut s.session, s.active_id, revision, [edit]) {
+        .Applied { .. } => {
+            if shell_reload_editor(mut s, s.editor_generation + 1u64) {
+                s.authoring.dialog = .None
+                s.authoring.error = ""
+                s.editor_note = "Metadata applied; Save writes the file and triggers preview."
+                shell_ui_show_toast(mut s.ui, .Success, "Metadata applied", "Save writes the file and triggers preview.")
+                shell_refresh_content_tree(mut s)
+            } else {
+                s.authoring.error = "Metadata applied, but the editor could not refresh."
+            }
+        },
+        .Rejected(_) => s.authoring.error = "The document changed; reopen Metadata and try again.",
+        .MissingTab => s.authoring.error = "No active source tab.",
+    }
+}
+
+priv fn shell_auth_host_submit_create(mut s: ShellState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let scanned = shell_auth_host_collect(s)
+    let paths = scanned.1
+    let spec = sitecrafter.app.PageOpsCreateSpec {
+        title: s.authoring.create_title.clone()
+        slug: s.authoring.create_slug.clone()
+        folder: s.authoring.create_folder.clone()
+        layout: shell_auth_host_optional(s.authoring.create_layout)
+        collection: shell_auth_host_optional(s.authoring.create_collection)
+        tags: shell_auth_host_csv(s.authoring.create_tags)
+        draft: s.authoring.create_draft
+        date: shell_auth_host_optional(s.authoring.create_date)
+        body: s.authoring.create_body.clone()
+        newline: if s.authoring.prefer_crlf { .Crlf } else { .Lf }
+    }
+    match sitecrafter.app.page_ops_plan_create(s.content_roots, shell_current_date(), paths, spec) {
+        .Planned(plan) => {
+            let rel = plan.source_path.clone()
+            if shell_auth_host_write_new(s, rel, plan.text) {
+                s.authoring.dialog = .None
+                s.authoring.error = ""
+                shell_refresh_content_tree(mut s)
+                shell_open_content_entry(mut s, rel, .Page, false, mut cmds)
+                shell_ui_show_toast(mut s.ui, .Success, "Page created", rel)
+            } else {
+                s.authoring.error = "Could not create ${plan.source_path}; the destination may already exist."
+            }
+        },
+        .Collision { requested_path, suggestion } => {
+            s.authoring.create_slug = suggestion.file_name.clone()
+            s.authoring.error = "A page already exists at ${requested_path}. The slug was changed to ${suggestion.file_name}; submit again to create it."
+        },
+        .Rejected(err) => s.authoring.error = shell_authoring_create_error_label(err),
+    }
+}
+
+priv fn shell_auth_host_duplicate(mut s: ShellState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    if s.authoring.tab_id != s.active_id || s.dirty {
+        s.authoring.error = "Save or discard changes before duplicating this page."
+        return
+    }
+    let rel = s.authoring.page_path.clone()
+    if rel.is_empty() {
+        s.authoring.error = "Open a page under the content folder first."
+        return
+    }
+    let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+    let scanned = shell_auth_host_collect(s)
+    let paths = scanned.1
+    match sitecrafter.app.page_ops_plan_duplicate(s.content_roots, paths, rel, text) {
+        .Planned(plan) => {
+            let dest = plan.destination_path.clone()
+            if shell_auth_host_write_new(s, dest, plan.text) {
+                s.authoring.dialog = .None
+                s.authoring.error = ""
+                shell_refresh_content_tree(mut s)
+                shell_open_content_entry(mut s, dest, .Page, false, mut cmds)
+                shell_ui_show_toast(mut s.ui, .Success, "Page duplicated", dest)
+            } else {
+                s.authoring.error = "Could not write ${plan.destination_path}."
+            }
+        },
+        .Rejected(err) => s.authoring.error = shell_authoring_page_error_label(err),
+    }
+}
+
+priv fn shell_auth_host_submit_relocate(mut s: ShellState, is_rename: bool) needs { std.sys.Fs } {
+    if s.authoring.tab_id != s.active_id || s.dirty {
+        s.authoring.error = "Save or discard changes before moving or renaming this page."
+        return
+    }
+    let rel = s.authoring.page_path.clone()
+    if rel.is_empty() {
+        s.authoring.error = "Open a page under the content folder first."
+        return
+    }
+    let scanned = shell_auth_host_collect(s)
+    let files = scanned.0
+    let outcome = if is_rename {
+        sitecrafter.app.page_ops_plan_rename(s.content_roots, files, rel, s.authoring.rename_name)
+    } else {
+        sitecrafter.app.page_ops_plan_move(s.content_roots, files, rel, s.authoring.move_folder)
+    }
+    match outcome {
+        .Planned(plan) => shell_authoring_prepare_relocate_confirm(mut s.authoring, plan),
+        .Rejected(err) => s.authoring.error = shell_authoring_page_error_label(err),
+    }
+}
+
+priv fn shell_auth_host_close_after_removal(mut s: ShellState, mut cmds: ui.Cmds<Msg>) {
+    let old_id = s.authoring.tab_id
+    let _ = sitecrafter.app.TabSession.close(mut s.session, old_id)
+    match sitecrafter.app.TabSession.active_id(s.session) {
+        Option.Some(next) => {
+            let label = sitecrafter.app.TabSession.tab_path(s.session, next) ?? ""
+            shell_activate_content_tab(mut s, next, label, mut cmds)
+        },
+        Option.None => {
+            s.active_id = 0u64
+            s.path = ""
+            s.dirty = false
+            s.mode = .Source
+            let _ = shell_reload_editor(mut s, s.editor_generation + 1u64)
+            s.editor_note = "Page removed; no file open."
+        },
+    }
+}
+
+priv fn shell_auth_host_confirm_relocate(mut s: ShellState, update_links: bool, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let plan_opt: Option<sitecrafter.app.PageOpsRelocatePlan> = match s.authoring.relocate_plan {
+        Option.Some(plan) => Option.Some(plan.clone()),
+        Option.None => Option.None,
+    }
+    let plan = match plan_opt {
+        Option.Some(found) => found,
+        Option.None => {
+            s.authoring.error = "No relocation plan is available."
+            return
+        },
+    }
+    let decision = if update_links {
+        sitecrafter.app.PageOpsRelocateConfirm.MoveAndUpdateLinks
+    } else {
+        sitecrafter.app.PageOpsRelocateConfirm.MoveOnly
+    }
+    let action_opt = sitecrafter.app.page_ops_confirm_relocate(plan, decision)
+    let action = match action_opt {
+        Option.Some(found) => found,
+        Option.None => {
+            s.authoring.dialog = .None
+            return
+        },
+    }
+    let src_disk = shell_project_disk_path(s.project_root, action.source_path)
+    let dst_disk = shell_project_disk_path(s.project_root, action.destination_path)
+    if !shell_auth_host_move_disk(src_disk, dst_disk) {
+        s.authoring.error = "Could not move ${action.source_path} to ${action.destination_path}."
+        return
+    }
+    let updated = if update_links {
+        shell_auth_host_apply_patches(s, action.link_patches)
+    } else {
+        0u64
+    }
+    let dest = action.destination_path.clone()
+    let kind_label = if action.kind is sitecrafter.app.PageOpsRelocateKind.Rename { "renamed" } else { "moved" }
+    s.authoring.dialog = .None
+    s.authoring.error = ""
+    shell_auth_host_close_after_removal(mut s, mut cmds)
+    shell_refresh_content_tree(mut s)
+    shell_open_content_entry(mut s, dest, .Page, false, mut cmds)
+    let detail = if update_links { "${dest} · ${updated} file(s) updated" } else { dest }
+    shell_ui_show_toast(mut s.ui, .Success, "Page ${kind_label}", detail)
+}
+
+priv fn shell_auth_host_prepare_delete(mut s: ShellState) needs { std.sys.Fs } {
+    if s.authoring.tab_id != s.active_id || s.dirty {
+        s.authoring.error = "Save or discard changes before deleting this page."
+        return
+    }
+    let rel = s.authoring.page_path.clone()
+    if rel.is_empty() {
+        s.authoring.error = "Open a page under the content folder first."
+        return
+    }
+    let scanned = shell_auth_host_collect(s)
+    let files = scanned.0
+    let outcome = sitecrafter.app.page_ops_plan_delete(s.content_roots, files, rel, false, ".bouze/trash")
+    match outcome {
+        .Planned(plan) => shell_authoring_prepare_delete_confirm(mut s.authoring, plan),
+        .Rejected(err) => s.authoring.error = shell_authoring_page_error_label(err),
+    }
+}
+
+priv fn shell_auth_host_confirm_delete(mut s: ShellState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let plan_opt: Option<sitecrafter.app.PageOpsDeletePlan> = match s.authoring.delete_plan {
+        Option.Some(plan) => Option.Some(plan.clone()),
+        Option.None => Option.None,
+    }
+    let plan = match plan_opt {
+        Option.Some(found) => found,
+        Option.None => {
+            s.authoring.error = "No deletion plan is available."
+            return
+        },
+    }
+    let action_opt = sitecrafter.app.page_ops_confirm_delete(plan, true)
+    let action = match action_opt {
+        Option.Some(found) => found,
+        Option.None => {
+            s.authoring.dialog = .None
+            return
+        },
+    }
+    let src_disk = shell_project_disk_path(s.project_root, action.source_path)
+    match action.strategy {
+        sitecrafter.app.PageOpsDeleteStrategy.FallbackTrashFolder => {
+            let base = "${action.fallback_folder}/${action.source_path}"
+            let target_rel = shell_auth_host_unique_trash_rel(s, base)
+            let target_disk = shell_project_disk_path(s.project_root, target_rel)
+            if !shell_auth_host_move_disk(src_disk, target_disk) {
+                s.authoring.error = "Could not move ${action.source_path} to ${target_rel}."
+                return
+            }
+            s.authoring.dialog = .None
+            s.authoring.error = ""
+            shell_auth_host_close_after_removal(mut s, mut cmds)
+            shell_refresh_content_tree(mut s)
+            shell_ui_show_toast(mut s.ui, .Success, "Page moved to project trash", target_rel)
+        },
+        sitecrafter.app.PageOpsDeleteStrategy.PermanentDelete => {
+            if !shell_auth_host_remove_disk(src_disk) {
+                s.authoring.error = "Could not delete ${action.source_path}."
+                return
+            }
+            s.authoring.dialog = .None
+            s.authoring.error = ""
+            shell_auth_host_close_after_removal(mut s, mut cmds)
+            shell_refresh_content_tree(mut s)
+            shell_ui_show_toast(mut s.ui, .Success, "Page deleted", action.source_path)
+        },
+        sitecrafter.app.PageOpsDeleteStrategy.OsTrash => {
+            s.authoring.error = "OS trash is not available in this build; no file was changed."
+        },
+    }
+}
+
+priv fn shell_authoring_host_handle(
+    mut s: ShellState,
+    move message: ShellAuthoringMsg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    match move message {
+        ShellAuthoringMsg.OpenMetadata => {
+            if !sitecrafter.editor.supports_visual_mode(sitecrafter.editor.language_for_path(s.path)) {
+                s.editor_note = "Metadata forms are available for Markdown files."
+                return
+            }
+            let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+            shell_authoring_open_metadata(mut s.authoring, text, s.active_id)
+        },
+        ShellAuthoringMsg.OpenPages => {
+            let rel = shell_auth_host_relative_page(s)
+            let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+            shell_authoring_open_pages(mut s.authoring, rel, text, s.active_id)
+        },
+        ShellAuthoringMsg.Close => {
+            s.authoring.dialog = .None
+            s.authoring.error = ""
+        },
+        ShellAuthoringMsg.MetaText { field, value } => shell_authoring_update_meta_text(mut s.authoring, field, value),
+        ShellAuthoringMsg.MetaBool { field, value } => shell_authoring_update_meta_bool(mut s.authoring, field, value),
+        ShellAuthoringMsg.MetaTab { index } => s.authoring.meta_tab = if index > 3u64 { 3u64 } else { index },
+        ShellAuthoringMsg.MetaApply => shell_auth_host_apply_metadata(mut s),
+        ShellAuthoringMsg.PageCreateOpen => shell_authoring_prepare_create(mut s.authoring, ""),
+        ShellAuthoringMsg.PageDuplicate => shell_auth_host_duplicate(mut s, mut cmds),
+        ShellAuthoringMsg.PageRenameOpen => shell_authoring_prepare_rename(mut s.authoring),
+        ShellAuthoringMsg.PageMoveOpen => shell_authoring_prepare_move(mut s.authoring),
+        ShellAuthoringMsg.PageDeleteOpen => shell_auth_host_prepare_delete(mut s),
+        ShellAuthoringMsg.PageText { field, value } => shell_authoring_update_page_text(mut s.authoring, field, value),
+        ShellAuthoringMsg.PageToggleDraft => s.authoring.create_draft = !s.authoring.create_draft,
+        ShellAuthoringMsg.PageTab { index } => s.authoring.create_tab = if index == 0u64 { 0u64 } else { 1u64 },
+        ShellAuthoringMsg.PageCreateSubmit => shell_auth_host_submit_create(mut s, mut cmds),
+        ShellAuthoringMsg.PageRenameSubmit => shell_auth_host_submit_relocate(mut s, true),
+        ShellAuthoringMsg.PageMoveSubmit => shell_auth_host_submit_relocate(mut s, false),
+        ShellAuthoringMsg.RelocateConfirm { update_links } => shell_auth_host_confirm_relocate(mut s, update_links, mut cmds),
+        ShellAuthoringMsg.DeleteConfirm => shell_auth_host_confirm_delete(mut s, mut cmds),
     }
 }
 
@@ -1191,6 +1676,7 @@ pub fn main() -> u8 {
             content_roots,
             content_rules,
             ui: ShellUiState {},
+            authoring: ShellAuthoringState {},
         }
         sitecrafter.app.PreviewRuntime.request_initial_build(mut runtime, std.perf.now_ns() / 1_000_000u64)
         let build_slot = BuildSlot {}
@@ -1264,6 +1750,7 @@ pub fn main() -> u8 {
                     .ContentBrowser(message) => shell_content_browser_message(mut s, move message, mut cmds),
                     .DismissToast => shell_ui_dismiss_toast(mut s.ui),
                     .VisctlEdit(edit) => shell_apply_visctl_edit(mut s, move edit),
+                    .Authoring(message) => shell_authoring_host_handle(mut s, move message, mut cmds),
                 }
             },
         ) {}
