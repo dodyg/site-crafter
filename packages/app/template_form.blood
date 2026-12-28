@@ -1,0 +1,806 @@
+namespace sitecrafter.app
+
+// Pure form/controller state for editing a managed template's settings and
+// structured page sections (AUT-07, AUT-08).
+//
+// This module never reads or writes files and never renders UI. It derives
+// editable drafts from the existing template manifest and page-section APIs,
+// tracks settings-vs-section selection, section selection, dirty state,
+// validation, and resets, then returns the existing manifest plan types
+// (`TemplateManifestSettingsPlan` and `TemplateManifestEditResult`) for callers
+// to apply through the normal source-file path. Observed or incompatible
+// projects expose no drafts and keep raw source editing available.
+
+/// Selected form area. Selecting a structured section activates Sections.
+@derive(Copy, Eq, Show)
+pub enum TemplateFormTab {
+    Settings
+    Sections
+}
+
+/// Structured-section editing availability for the loaded page.
+@derive(Eq, Show)
+pub enum TemplateFormSectionsAccess {
+    Structured
+    CodeOnly { reason: TemplateManifestFallbackReason }
+    Unavailable
+}
+
+/// Editable draft for one manifest setting.
+@derive(Eq, Show)
+pub struct TemplateFormSettingDraft {
+    pub id: str
+    pub value: str
+}
+
+/// Editable draft for one section or repeater-item scalar field.
+@derive(Eq, Show)
+pub struct TemplateFormFieldDraft {
+    pub id: str
+    pub value: str
+}
+
+/// Editable draft for one repeater item.
+@derive(Eq, Show)
+pub struct TemplateFormItemDraft {
+    pub fields: Vec<TemplateFormFieldDraft>
+}
+
+/// Editable draft for one repeater list. `present` preserves an explicit
+/// empty list from the page while an absent list stays absent until items are
+/// added.
+@derive(Eq, Show)
+pub struct TemplateFormListDraft {
+    pub id: str
+    pub present: bool
+    pub items: Vec<TemplateFormItemDraft>
+}
+
+/// Editable draft for one structured section.
+@derive(Eq, Show)
+pub struct TemplateFormSectionDraft {
+    pub schema_id: str
+    pub fields: Vec<TemplateFormFieldDraft>
+    pub lists: Vec<TemplateFormListDraft>
+}
+
+/// Complete pure controller state for one managed template form page.
+@derive(Eq, Show)
+pub struct TemplateFormState {
+    pub status: TemplateManifestProjectStatus
+    pub reasons: Vec<TemplateManifestFallbackReason>
+    pub manifest: Option<TemplateManifest>
+    pub edit_source_available: bool
+    pub page_path: str
+    pub page_text: str
+    pub active_tab: TemplateFormTab
+    pub selected_section: Option<u64>
+    pub settings: Vec<TemplateFormSettingDraft>
+    pub settings_baseline: Vec<TemplateManifestSettingValue>
+    pub sections: TemplateFormSectionsAccess
+    pub section_drafts: Vec<TemplateFormSectionDraft>
+    pub sections_baseline: Vec<TemplateFormSectionDraft>
+}
+
+/// Load initial drafts from project detection, manifest schemas, current
+/// setting values, and the page text. When the project is not managed (or no
+/// manifest is available), the state is unavailable and exposes no drafts.
+pub fn template_form_load(
+    detection: TemplateManifestProjectDetection,
+    page_path: str,
+    page_text: str,
+    current_settings: Vec<TemplateManifestSettingValue>,
+) -> TemplateFormState {
+    if detection.status != .Managed {
+        return template_form_unavailable_state(
+            detection.status,
+            detection.reasons,
+            detection.manifest,
+            detection.edit_source_available,
+            page_path,
+            page_text,
+        )
+    }
+    let manifest = match detection.manifest.clone() {
+        .Some(found) => found,
+        .None => {
+            return template_form_unavailable_state(
+                detection.status,
+                detection.reasons,
+                .None,
+                detection.edit_source_available,
+                page_path,
+                page_text,
+            )
+        }
+    }
+
+    let settings: Vec<TemplateFormSettingDraft> = []
+    let settings_baseline: Vec<TemplateManifestSettingValue> = []
+    for setting in manifest.settings {
+        let initial = template_form_initial_setting_value(setting, current_settings)
+        settings.push(TemplateFormSettingDraft {
+            id: setting.id.clone(),
+            value: initial.clone(),
+        })
+        settings_baseline.push(TemplateManifestSettingValue {
+            id: setting.id.clone(),
+            value: initial,
+        })
+    }
+
+    let section_drafts: Vec<TemplateFormSectionDraft> = []
+    let sections_baseline: Vec<TemplateFormSectionDraft> = []
+    let section_access: TemplateFormSectionsAccess = match template_manifest_read_page_sections(
+        page_text,
+        page_path,
+        manifest,
+    ) {
+        .Structured { sections, section_slot: _, has_sections_key: _ } => {
+            for section in sections {
+                let draft = template_form_section_draft_from_value(manifest, section)
+                section_drafts.push(draft.clone())
+                sections_baseline.push(draft)
+            }
+            .Structured
+        },
+        .CodeOnly { reason } => .CodeOnly { reason },
+    }
+    let selected_section: Option<u64> = if section_drafts.len() > 0u64 {
+        .Some(0u64)
+    } else {
+        .None
+    }
+
+    TemplateFormState {
+        status: detection.status,
+        reasons: detection.reasons.clone(),
+        manifest: detection.manifest.clone(),
+        edit_source_available: detection.edit_source_available,
+        page_path: page_path.clone(),
+        page_text: page_text.clone(),
+        active_tab: .Settings,
+        selected_section,
+        settings,
+        settings_baseline,
+        sections: section_access,
+        section_drafts,
+        sections_baseline,
+    }
+}
+
+/// Convenience load using each setting's manifest default value.
+pub fn template_form_load_defaults(
+    detection: TemplateManifestProjectDetection,
+    page_path: str,
+    page_text: str,
+) -> TemplateFormState {
+    template_form_load(detection, page_path, page_text, Vec.new<TemplateManifestSettingValue>())
+}
+
+/// True when the project is managed by a parsed manifest and forms are usable.
+pub fn template_form_available(state: TemplateFormState) -> bool {
+    state.status == .Managed && state.manifest is .Some
+}
+
+/// True when structured sections are loaded for this page.
+pub fn template_form_sections_available(state: TemplateFormState) -> bool {
+    if !template_form_available(state) {
+        return false
+    }
+    match state.sections.clone() {
+        .Structured => true,
+        _ => false,
+    }
+}
+
+/// Look up one setting draft by id.
+pub fn template_form_setting_draft(state: TemplateFormState, id: str) -> Option<TemplateFormSettingDraft> {
+    for i in 0..state.settings.len() {
+        if state.settings[i].id == id {
+            return .Some(state.settings[i].clone())
+        }
+    }
+    .None
+}
+
+/// Look up one section draft by page order index.
+pub fn template_form_section_draft(state: TemplateFormState, index: u64) -> Option<TemplateFormSectionDraft> {
+    if index >= state.section_drafts.len() {
+        return .None
+    }
+    .Some(state.section_drafts[index].clone())
+}
+
+/// Look up the currently selected section draft, if any.
+pub fn template_form_selected_section(state: TemplateFormState) -> Option<TemplateFormSectionDraft> {
+    match state.selected_section {
+        .Some(index) => template_form_section_draft(state, index),
+        .None => .None,
+    }
+}
+
+/// All current setting drafts as manifest setting values.
+pub fn template_form_setting_values(state: TemplateFormState) -> Vec<TemplateManifestSettingValue> {
+    let values: Vec<TemplateManifestSettingValue> = []
+    for i in 0..state.settings.len() {
+        values.push(TemplateManifestSettingValue {
+            id: state.settings[i].id.clone(),
+            value: state.settings[i].value.clone(),
+        })
+    }
+    values
+}
+
+/// Only setting drafts that differ from their loaded baseline, in manifest order.
+pub fn template_form_dirty_setting_values(state: TemplateFormState) -> Vec<TemplateManifestSettingValue> {
+    let values: Vec<TemplateManifestSettingValue> = []
+    for i in 0..state.settings.len() {
+        if template_form_setting_is_dirty(state, state.settings[i].id) {
+            values.push(TemplateManifestSettingValue {
+                id: state.settings[i].id.clone(),
+                value: state.settings[i].value.clone(),
+            })
+        }
+    }
+    values
+}
+
+/// Build manifest section values from the current drafts for validation and
+/// planning. Empty optional fields are kept in the value objects; the
+/// manifest serializer omits them exactly as it does for parsed pages.
+pub fn template_form_section_values(state: TemplateFormState) -> Vec<TemplateManifestSectionValue> {
+    let values: Vec<TemplateManifestSectionValue> = []
+    for i in 0..state.section_drafts.len() {
+        let fields: Vec<TemplateManifestFieldValue> = []
+        for j in 0..state.section_drafts[i].fields.len() {
+            fields.push(TemplateManifestFieldValue {
+                id: state.section_drafts[i].fields[j].id.clone(),
+                value: state.section_drafts[i].fields[j].value.clone(),
+            })
+        }
+        let lists: Vec<TemplateManifestListValue> = []
+        for j in 0..state.section_drafts[i].lists.len() {
+            let list_present = state.section_drafts[i].lists[j].present
+            let list_len = state.section_drafts[i].lists[j].items.len()
+            if list_present || list_len > 0u64 {
+                let items: Vec<TemplateManifestItemValue> = []
+                for k in 0..list_len {
+                    let item_fields: Vec<TemplateManifestFieldValue> = []
+                    for m in 0..state.section_drafts[i].lists[j].items[k].fields.len() {
+                        item_fields.push(TemplateManifestFieldValue {
+                            id: state.section_drafts[i].lists[j].items[k].fields[m].id.clone(),
+                            value: state.section_drafts[i].lists[j].items[k].fields[m].value.clone(),
+                        })
+                    }
+                    items.push(TemplateManifestItemValue { fields: item_fields })
+                }
+                lists.push(TemplateManifestListValue {
+                    id: state.section_drafts[i].lists[j].id.clone(),
+                    items,
+                })
+            }
+        }
+        values.push(TemplateManifestSectionValue {
+            schema_id: state.section_drafts[i].schema_id.clone(),
+            fields,
+            lists,
+        })
+    }
+    values
+}
+
+/// True when one setting draft differs from its loaded baseline.
+pub fn template_form_setting_is_dirty(state: TemplateFormState, id: str) -> bool {
+    for i in 0..state.settings.len() {
+        if state.settings[i].id == id {
+            for j in 0..state.settings_baseline.len() {
+                if state.settings_baseline[j].id == id {
+                    return state.settings[i].value != state.settings_baseline[j].value
+                }
+            }
+            return false
+        }
+    }
+    false
+}
+
+/// True when any setting draft differs from its baseline.
+pub fn template_form_settings_dirty(state: TemplateFormState) -> bool {
+    for i in 0..state.settings.len() {
+        if template_form_setting_is_dirty(state, state.settings[i].id) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when section drafts differ from the loaded structured page.
+pub fn template_form_sections_dirty(state: TemplateFormState) -> bool {
+    if !template_form_sections_available(state) {
+        return false
+    }
+    if state.section_drafts.len() != state.sections_baseline.len() {
+        return true
+    }
+    for i in 0..state.section_drafts.len() {
+        if state.section_drafts[i] != state.sections_baseline[i] {
+            return true
+        }
+    }
+    false
+}
+
+/// True when either settings or sections have unsaved edits.
+pub fn template_form_is_dirty(state: TemplateFormState) -> bool {
+    template_form_settings_dirty(state) || template_form_sections_dirty(state)
+}
+
+/// Switch between the Settings and Sections form areas.
+pub fn TemplateFormState.select_tab(mut state: TemplateFormState, tab: TemplateFormTab) {
+    state.active_tab = tab
+}
+
+/// Select one structured section by page order index. Selecting a section
+/// switches the active area to Sections.
+pub fn TemplateFormState.select_section(mut state: TemplateFormState, index: u64) -> bool {
+    if !template_form_sections_available(state) {
+        return false
+    }
+    if index >= state.section_drafts.len() {
+        return false
+    }
+    state.selected_section = .Some(index)
+    state.active_tab = .Sections
+    true
+}
+
+/// Update one setting draft. Returns false when unavailable or unknown.
+pub fn TemplateFormState.set_setting(mut state: TemplateFormState, id: str, value: str) -> bool {
+    if !template_form_available(state) {
+        return false
+    }
+    let found = false
+    for i in 0..state.settings.len() {
+        if state.settings[i].id == id {
+            state.settings[i].value = value.clone()
+            found = true
+        }
+    }
+    found
+}
+
+/// Update one top-level field of one structured section draft.
+pub fn TemplateFormState.set_section_field(
+    mut state: TemplateFormState,
+    section_index: u64,
+    field_id: str,
+    value: str,
+) -> bool {
+    if !template_form_sections_available(state) {
+        return false
+    }
+    if section_index >= state.section_drafts.len() {
+        return false
+    }
+    for i in 0..state.section_drafts[section_index].fields.len() {
+        if state.section_drafts[section_index].fields[i].id == field_id {
+            state.section_drafts[section_index].fields[i].value = value.clone()
+            return true
+        }
+    }
+    false
+}
+
+/// Update one field of one repeater item within a structured section draft.
+pub fn TemplateFormState.set_list_item_field(
+    mut state: TemplateFormState,
+    section_index: u64,
+    list_id: str,
+    item_index: u64,
+    field_id: str,
+    value: str,
+) -> bool {
+    if !template_form_sections_available(state) {
+        return false
+    }
+    if section_index >= state.section_drafts.len() {
+        return false
+    }
+    let list_index_opt: Option<u64> = .None
+    for i in 0..state.section_drafts[section_index].lists.len() {
+        if state.section_drafts[section_index].lists[i].id == list_id {
+            list_index_opt = .Some(i)
+        }
+    }
+    let list_index = match list_index_opt {
+        .Some(found) => found,
+        .None => return false,
+    }
+    let item_len = state.section_drafts[section_index].lists[list_index].items.len()
+    if item_index >= item_len {
+        return false
+    }
+    for i in 0..state.section_drafts[section_index].lists[list_index].items[item_index].fields.len() {
+        if state.section_drafts[section_index].lists[list_index].items[item_index].fields[i].id == field_id {
+            state.section_drafts[section_index].lists[list_index].items[item_index].fields[i].value = value.clone()
+            return true
+        }
+    }
+    false
+}
+
+/// Restore one setting draft from its baseline.
+pub fn TemplateFormState.reset_setting(mut state: TemplateFormState, id: str) -> bool {
+    for i in 0..state.settings.len() {
+        if state.settings[i].id == id {
+            for j in 0..state.settings_baseline.len() {
+                if state.settings_baseline[j].id == id {
+                    state.settings[i].value = state.settings_baseline[j].value.clone()
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    false
+}
+
+/// Restore every setting draft from its baseline.
+pub fn TemplateFormState.reset_settings(mut state: TemplateFormState) {
+    for i in 0..state.settings.len() {
+        for j in 0..state.settings_baseline.len() {
+            if state.settings_baseline[j].id == state.settings[i].id {
+                state.settings[i].value = state.settings_baseline[j].value.clone()
+            }
+        }
+    }
+}
+
+/// Restore structured section drafts from the loaded page baseline.
+pub fn TemplateFormState.reset_sections(mut state: TemplateFormState) {
+    if !template_form_sections_available(state) {
+        return
+    }
+    state.section_drafts = state.sections_baseline.clone()
+    let count = state.section_drafts.len()
+    match state.selected_section {
+        .Some(index) => {
+            if index >= count {
+                state.selected_section = if count > 0u64 { .Some(0u64) } else { .None }
+            }
+        },
+        .None => {
+            if count > 0u64 {
+                state.selected_section = .Some(0u64)
+            }
+        }
+    }
+}
+
+/// Restore every setting and structured section draft, keeping the selected tab.
+pub fn TemplateFormState.reset_all(mut state: TemplateFormState) {
+    TemplateFormState.reset_settings(mut state)
+    TemplateFormState.reset_sections(mut state)
+}
+
+/// Validate every setting draft against the manifest setting schema. Empty
+/// optional settings that were not edited stay valid as unset values; required
+/// empty values and invalid kinds report `TemplateManifestError`s.
+pub fn template_form_validate_settings(state: TemplateFormState) -> Vec<TemplateManifestError> {
+    let errors: Vec<TemplateManifestError> = []
+    if !template_form_available(state) {
+        return errors
+    }
+    let manifest = match state.manifest.clone() {
+        .Some(found) => found,
+        .None => return errors,
+    }
+    for i in 0..state.settings.len() {
+        let dirty = template_form_setting_is_dirty(state, state.settings[i].id)
+        match template_manifest_setting_by_id(manifest, state.settings[i].id) {
+            .Some(setting) => {
+                if !state.settings[i].value.is_empty() || setting.required || dirty {
+                    let invalid = template_form_validate_setting_value(setting, state.settings[i].value)
+                    if invalid is .Some(err) {
+                        errors.push(err)
+                    }
+                }
+            },
+            .None => {
+                errors.push(.UnknownSetting { id: state.settings[i].id.clone() })
+            }
+        }
+    }
+    errors
+}
+
+/// Validate all structured section drafts against the page binding and manifest
+/// section schemas using the existing section validation API.
+pub fn template_form_validate_sections(state: TemplateFormState) -> Vec<TemplateManifestError> {
+    let errors: Vec<TemplateManifestError> = []
+    if !template_form_sections_available(state) {
+        return errors
+    }
+    let manifest = match state.manifest.clone() {
+        .Some(found) => found,
+        .None => return errors,
+    }
+    let binding_opt = template_manifest_page_binding(manifest, state.page_path)
+    match binding_opt {
+        .Some(binding) => {
+            let values = template_form_section_values(state)
+            return template_manifest_validate_section_values(manifest, binding, values)
+        },
+        .None => return errors,
+    }
+}
+
+/// Plan settings commits through the manifest settings planner. Only dirty
+/// setting drafts are submitted so untouched files stay byte-identical and a
+/// no-op remains a lossless `Planned` plan with unchanged files.
+pub fn template_form_plan_settings(
+    state: TemplateFormState,
+    files: Vec<TemplateManifestSourceFile>,
+) -> TemplateManifestSettingsPlan {
+    if !template_form_available(state) {
+        return .Fallback {
+            reason: template_form_unavailable_reason(state),
+            files: template_form_unchanged_files(files),
+        }
+    }
+    let manifest = match state.manifest.clone() {
+        .Some(found) => found,
+        .None => {
+            return .Fallback {
+                reason: .NoManifest,
+                files: template_form_unchanged_files(files),
+            }
+        }
+    }
+    let dirty = template_form_dirty_setting_values(state)
+    if dirty.is_empty() {
+        return .Planned {
+            files: template_form_unchanged_files(files),
+        }
+    }
+
+    let errors: Vec<TemplateManifestError> = []
+    for value in dirty {
+        match template_manifest_setting_by_id(manifest, value.id) {
+            .Some(setting) => {
+                let invalid = template_form_validate_setting_value(setting, value.value)
+                if invalid is .Some(err) {
+                    errors.push(err)
+                }
+            },
+            .None => {
+                errors.push(.UnknownSetting { id: value.id.clone() })
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return .Fallback {
+            reason: .InvalidValue { errors },
+            files: template_form_unchanged_files(files),
+        }
+    }
+    template_manifest_plan_settings(manifest, files, dirty)
+}
+
+/// Plan structured section commits through the manifest page-section planner.
+/// Code-only or unavailable pages return an unchanged fallback carrying the
+/// original page text; an unedited structured page returns a lossless no-op.
+pub fn template_form_plan_sections(state: TemplateFormState) -> TemplateManifestEditResult {
+    let original_text = state.page_text.clone()
+    if !template_form_available(state) {
+        return .Fallback {
+            reason: template_form_unavailable_reason(state),
+            text: original_text,
+        }
+    }
+    let access = state.sections.clone()
+    match access {
+        .Structured => {},
+        .CodeOnly { reason } => {
+            return .Fallback {
+                reason,
+                text: original_text,
+            }
+        },
+        .Unavailable => {
+            return .Fallback {
+                reason: template_form_unavailable_reason(state),
+                text: original_text,
+            }
+        },
+    }
+    let manifest = match state.manifest.clone() {
+        .Some(found) => found,
+        .None => {
+            return .Fallback {
+                reason: .NoManifest,
+                text: original_text,
+            }
+        }
+    }
+    if !template_form_sections_dirty(state) {
+        return .Updated {
+            text: original_text.clone(),
+            changed: false,
+        }
+    }
+    let values = template_form_section_values(state)
+    template_manifest_plan_page_sections(original_text, state.page_path, manifest, values)
+}
+
+priv fn template_form_unavailable_state(
+    status: TemplateManifestProjectStatus,
+    reasons: Vec<TemplateManifestFallbackReason>,
+    manifest: Option<TemplateManifest>,
+    edit_source_available: bool,
+    page_path: str,
+    page_text: str,
+) -> TemplateFormState {
+    TemplateFormState {
+        status,
+        reasons: reasons.clone(),
+        manifest: manifest.clone(),
+        edit_source_available,
+        page_path: page_path.clone(),
+        page_text: page_text.clone(),
+        active_tab: .Settings,
+        selected_section: .None,
+        settings: [],
+        settings_baseline: [],
+        sections: .Unavailable,
+        section_drafts: [],
+        sections_baseline: [],
+    }
+}
+
+priv fn template_form_unavailable_reason(state: TemplateFormState) -> TemplateManifestFallbackReason {
+    for reason in state.reasons {
+        return reason.clone()
+    }
+    .NoManifest
+}
+
+priv fn template_form_initial_setting_value(
+    setting: TemplateManifestSetting,
+    current_settings: Vec<TemplateManifestSettingValue>,
+) -> str {
+    for value in current_settings {
+        if value.id == setting.id {
+            return value.value.clone()
+        }
+    }
+    setting.default_value.clone()
+}
+
+/// Effective initial field value, matching the manifest serializer's fallback
+/// to a required field's non-empty default.
+priv fn template_form_effective_field_value(
+    values: Vec<TemplateManifestFieldValue>,
+    field: TemplateManifestSectionField,
+) -> str {
+    for value in values {
+        if value.id == field.id {
+            if !value.value.is_empty() {
+                return value.value.clone()
+            }
+            if field.required && !field.default_value.is_empty() {
+                return field.default_value.clone()
+            }
+            return ""
+        }
+    }
+    if field.required && !field.default_value.is_empty() {
+        field.default_value.clone()
+    } else {
+        ""
+    }
+}
+
+priv fn template_form_section_draft_from_value(
+    manifest: TemplateManifest,
+    value: TemplateManifestSectionValue,
+) -> TemplateFormSectionDraft {
+    let fields: Vec<TemplateFormFieldDraft> = []
+    let lists: Vec<TemplateFormListDraft> = []
+    match template_manifest_section_by_id(manifest, value.schema_id) {
+        .Some(schema) => {
+            for field in schema.fields {
+                let initial = template_form_effective_field_value(value.fields, field)
+                fields.push(TemplateFormFieldDraft {
+                    id: field.id.clone(),
+                    value: initial,
+                })
+            }
+            for repeater in schema.repeaters {
+                let present = false
+                let items: Vec<TemplateFormItemDraft> = []
+                for list in value.lists {
+                    if list.id == repeater.id {
+                        present = true
+                        for item in list.items {
+                            let item_fields: Vec<TemplateFormFieldDraft> = []
+                            for field in repeater.item_fields {
+                                let initial = template_form_effective_field_value(item.fields, field)
+                                item_fields.push(TemplateFormFieldDraft {
+                                    id: field.id.clone(),
+                                    value: initial,
+                                })
+                            }
+                            items.push(TemplateFormItemDraft { fields: item_fields })
+                        }
+                    }
+                }
+                lists.push(TemplateFormListDraft {
+                    id: repeater.id.clone(),
+                    present,
+                    items,
+                })
+            }
+        },
+        .None => {
+            for field in value.fields {
+                fields.push(TemplateFormFieldDraft {
+                    id: field.id.clone(),
+                    value: field.value.clone(),
+                })
+            }
+            for list in value.lists {
+                let items: Vec<TemplateFormItemDraft> = []
+                for item in list.items {
+                    let item_fields: Vec<TemplateFormFieldDraft> = []
+                    for field in item.fields {
+                        item_fields.push(TemplateFormFieldDraft {
+                            id: field.id.clone(),
+                            value: field.value.clone(),
+                        })
+                    }
+                    items.push(TemplateFormItemDraft { fields: item_fields })
+                }
+                lists.push(TemplateFormListDraft {
+                    id: list.id.clone(),
+                    present: true,
+                    items,
+                })
+            }
+        }
+    }
+    TemplateFormSectionDraft {
+        schema_id: value.schema_id.clone(),
+        fields,
+        lists,
+    }
+}
+
+/// Required setting values must not be blank; otherwise delegate to the
+/// manifest setting validator.
+priv fn template_form_validate_setting_value(
+    setting: TemplateManifestSetting,
+    value: str,
+) -> Option<TemplateManifestError> {
+    if setting.required && value.trim().is_empty() {
+        return .Some(.InvalidValue {
+            field: setting.id.clone(),
+            detail: "value is required",
+        })
+    }
+    template_manifest_validate_setting_value(setting, value)
+}
+
+priv fn template_form_unchanged_files(files: Vec<TemplateManifestSourceFile>) -> Vec<TemplateManifestFilePlan> {
+    let plans: Vec<TemplateManifestFilePlan> = []
+    for file in files {
+        plans.push(TemplateManifestFilePlan {
+            relative_path: file.relative_path.clone(),
+            original_text: file.text.clone(),
+            planned_text: file.text.clone(),
+            changed: false,
+        })
+    }
+    plans
+}
