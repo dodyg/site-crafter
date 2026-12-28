@@ -1,0 +1,43 @@
+namespace sitecrafter.editor.ui
+
+/// Messages emitted by the Source view toolbar and editor shell.
+@derive(Copy, Eq)
+pub enum SourceMsg {
+    Command(sitecrafter.editor.EditorCommand)
+}
+
+/// State supplied by the host to the plain v.editor source baseline.
+pub struct SourceState {
+    pub book: ui.SharedDocument
+    pub pane: ui.authority.Owner
+    pub path: str
+    pub outline: Vec<sitecrafter.editor.OutlineItem>
+}
+
+/// Draw the language-aware toolbar, outline pane, and plain SharedDocument editor.
+pub fn draw_source(s: SourceState, mut v: ui.View<SourceMsg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(8.0) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let commands = sitecrafter.editor.commands_for_path(s.path, false)
+    v.col("source_root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
+        v.row("toolbar", ui.Box { h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            for i in 0..commands.len() {
+                let command = commands[i]
+                v.button("toolbar_${i}", sitecrafter.editor.command_label(command), SourceMsg.Command(command))
+            }
+        }
+        v.row("source_body", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            v.col("outline_panel", ui.Box { w: .Fixed { pt: 180.0 }, gap: 4.0 }) { mut v =>
+                v.text("outline_title", "Outline", muted)
+                for i in 0..s.outline.len() {
+                    let item = s.outline[i]
+                    v.text("outline_${i}", "Line ${item.line + 1u64}", muted)
+                }
+            }
+            v.col("editor_panel", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+                v.editor_in("source_editor", s.path, .Fill, .Fill, ui.Font.body(), s.book, s.pane)
+            }
+        }
+    }
+}
