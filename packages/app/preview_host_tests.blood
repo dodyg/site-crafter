@@ -1,0 +1,82 @@
+namespace sitecrafter.app
+
+test "preview watch rules include source workflow and config while excluding generated paths" {
+    let rules = preview_watch_rules(PreviewWatchPaths {
+        project_root: "/site",
+        source_root: "_content",
+        staging_root: "/site/.bouze/preview",
+        output_root: "/site/public",
+        workflow_path: "custom-workflow.yml",
+    })
+    assert preview_should_watch(rules, "/site/_content/post.md")
+    assert preview_should_watch(rules, "\\site\\_content\\page.md")
+    assert preview_should_watch(rules, "/site/custom-workflow.yml")
+    assert preview_should_watch(rules, "/site/bouze.yml")
+    assert preview_should_watch(rules, "/site/douze.yml")
+    assert preview_should_watch(rules, "/site/_content/nested/page.md")
+    assert !preview_should_watch(rules, "/site/README.md")
+    assert !preview_should_watch(rules, "/site/_content/../secret.md")
+    assert !preview_should_watch(rules, "/site/.git/index")
+    assert !preview_should_watch(rules, "/site/node_modules/pkg/index.js")
+    assert !preview_should_watch(rules, "/site/.bouze/preview/index.html")
+    assert !preview_should_watch(rules, "/site/public/app.css")
+    assert !preview_should_watch(rules, "/other/site.md")
+
+    let external = preview_watch_rules(PreviewWatchPaths {
+        project_root: "/site",
+        source_root: "_content",
+        staging_root: "/site/.bouze/preview",
+        output_root: "/site/public",
+        workflow_path: "/external/workflow.yml",
+    })
+    assert preview_should_watch(external, "/external/workflow.yml")
+    assert !preview_should_watch(external, "/external/other.yml")
+
+    let dot_source = preview_watch_rules(PreviewWatchPaths {
+        project_root: "/site",
+        source_root: ".",
+        staging_root: "/site/.bouze/preview",
+        output_root: "/site/public",
+        workflow_path: "./bouze.yml",
+    })
+    assert preview_should_watch(dot_source, "/site/index.md")
+    assert preview_should_watch(dot_source, "/site/./bouze.yml")
+    assert !preview_should_watch(dot_source, "/site/public/index.html")
+}
+
+test "preview host debounces edits starts single flight builds and preserves last good reload" {
+    let rules = preview_watch_rules(PreviewWatchPaths {
+        project_root: "/site",
+        source_root: "_content",
+        staging_root: "/site/.bouze/preview",
+        output_root: "/site/public",
+        workflow_path: "bouze.yml",
+    })
+    let host = PreviewHostState.new(rules, 300u64)
+    assert PreviewHostState.on_file_change(mut host, "/site/_content/a.md", 100u64)
+    assert PreviewHostState.poll_build(mut host, 350u64) is .None
+    assert PreviewHostState.on_file_change(mut host, "/site/_content/b.md", 200u64)
+    assert PreviewHostState.poll_build(mut host, 499u64) is .None
+    assert !PreviewHostState.on_file_change(mut host, "/site/public/app.css", 450u64)
+    assert PreviewHostState.has_pending(host)
+
+    let gen1 = PreviewHostState.poll_build(mut host, 500u64) ?? 0u64
+    assert gen1 == 1u64
+    assert PreviewHostState.status(host) is .Building { generation: 1u64 }
+
+    assert PreviewHostState.on_file_change(mut host, "/site/_content/c.md", 600u64)
+    assert PreviewHostState.poll_build(mut host, 950u64) is .None
+    assert PreviewHostState.finish_build(mut host, 1u64, true) is .Published { generation: 1u64 }
+    assert PreviewHostState.reload_generation(host) == 1u64
+
+    let gen2 = PreviewHostState.poll_build(mut host, 950u64) ?? 0u64
+    assert gen2 == 2u64
+    assert PreviewHostState.finish_build(mut host, 2u64, false) is .Failed { generation: 2u64, last_good: .Some(1u64) }
+    assert PreviewHostState.reload_generation(host) == 1u64
+
+    assert PreviewHostState.on_file_change(mut host, "/site/_content/c.md", 1000u64)
+    let gen3 = PreviewHostState.poll_build(mut host, 1300u64) ?? 0u64
+    assert gen3 == 3u64
+    assert PreviewHostState.finish_build(mut host, 3u64, true) is .Published { generation: 3u64 }
+    assert PreviewHostState.reload_generation(host) == 3u64
+}
