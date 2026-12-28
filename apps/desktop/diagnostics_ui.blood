@@ -1,0 +1,118 @@
+namespace sitecrafter.desktop
+
+const DIAGNOSTICS_PER_PAGE: u64 = 3u64
+
+@derive(Copy, Eq, Show)
+enum ShellDiagnosticMsg {
+    Page { first: u64 }
+    ToggleLog
+    Open { generation: u64, index: u64 }
+}
+
+struct ShellDiagnostics {
+    generation: u64 = 0u64
+    entries: Vec<sitecrafter.app.DiagnosticNavEntry> = []
+    summary: str = ""
+    log_pages: Vec<str> = []
+    show_log: bool = false
+    first: u64 = 0u64
+}
+
+// Bound each page by both line count and UTF-8 bytes, keeping every byte.
+priv fn shell_log_pages(text: str) -> Vec<str> {
+    let pages = Vec<str>.new()
+    let start = 0u64
+    while start < text.len() {
+        let end = start
+        let lines = 0u64
+        while end < text.len() && end - start < 360u64 && lines < 4u64 {
+            if text.byte(end) == 10u8 { lines += 1u64 }
+            end += 1u64
+        }
+        while end < text.len() && !sitecrafter.editor.is_utf8_boundary(text, end) { end += 1u64 }
+        pages.push(text[start..end].clone())
+        start = end
+    }
+    pages
+}
+
+priv fn shell_record_build_output(mut panel: ShellDiagnostics, output: sitecrafter.app.BuildOutput, root: str) {
+    let view = sitecrafter.app.diagnostic_nav_view(output, root)
+    panel.generation += 1u64
+    panel.first = 0u64
+    panel.entries = view.entries
+    panel.summary = view.summary
+    panel.show_log = view.raw_log_required
+    panel.log_pages = Vec<str>.new()
+    if !panel.summary.is_empty() {
+        panel.log_pages = shell_log_pages("${view.command} (exit ${view.exit_code})\n${view.raw_log.text}")
+    }
+}
+
+priv fn shell_diagnostic_target(panel: ShellDiagnostics, generation: u64, index: u64) -> Option<sitecrafter.app.DiagnosticNavEntry> {
+    if generation != panel.generation || panel.show_log || index >= panel.entries.len() { return .None }
+    if !panel.entries[index].can_open { return .None }
+    .Some(panel.entries[index].clone())
+}
+
+priv fn shell_diagnostics_handle(mut s: ShellState, message: ShellDiagnosticMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    match message {
+        .Page { first } => {
+            let count = if s.diagnostics.show_log { s.diagnostics.log_pages.len() } else { s.diagnostics.entries.len() }
+            if first < count { s.diagnostics.first = first }
+        },
+        .ToggleLog => {
+            s.diagnostics.show_log = !s.diagnostics.show_log
+            s.diagnostics.first = 0u64
+        },
+        .Open { generation, index } => {
+            let entry = match shell_diagnostic_target(s.diagnostics, generation, index) {
+                Option.Some(found) => found,
+                Option.None => return,
+            }
+            let result = sitecrafter.app.diagnostic_open_tab(mut s.session, entry, s.project_root, sitecrafter.app.DiagnosticOpenBounds {})
+            match result {
+                .Rejected(problem) => s.editor_note = problem.message.clone(),
+                .Ready(ready) => {
+                    let id = sitecrafter.app.TabSession.active_id(s.session) ?? 0u64
+                    shell_activate_content_tab(mut s, id, ready.relative_path, .Some(ready.location), mut cmds)
+                },
+            }
+        },
+    }
+}
+
+priv fn shell_diagnostics_draw(mut v: ui.View<Msg>, panel: ShellDiagnostics, card: ui.StyleId, muted: ui.StyleId) {
+    if panel.summary.is_empty() { return }
+    let count = if panel.show_log { panel.log_pages.len() } else { panel.entries.len() }
+    let step = if panel.show_log { 1u64 } else { DIAGNOSTICS_PER_PAGE }
+    let first = panel.first
+    let end = if first + step < count { first + step } else { count }
+    v.col("diagnostics_card", ui.Box { h: .Hug, w: .Fill, gap: 4.0, style: card }) { mut v =>
+        v.row("heading", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("summary", panel.summary, ui.StyleId.none())
+            v.space()
+            if panel.entries.len() > 0u64 {
+                v.button("log", if panel.show_log { "Diagnostics" } else { "Build log" }, Msg.Diagnostics(.ToggleLog))
+            }
+            if count > step {
+                if first >= step { v.button("prev", "Previous", Msg.Diagnostics(.Page { first: first - step })) }
+                v.text("range", "${first + 1u64}–${end} of ${count}", muted)
+                if end < count { v.button("next", "Next", Msg.Diagnostics(.Page { first: end })) }
+            }
+        }
+        if panel.show_log && first < count {
+            v.text_box("raw", panel.log_pages[first], .Fill, .Hug, muted)
+        } else {
+            for i in first..end {
+                let entry = panel.entries[i]
+                v.row("entry_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    if entry.can_open {
+                        v.button("open", "Open", Msg.Diagnostics(.Open { generation: panel.generation, index: i }))
+                    }
+                    v.text_box("label", entry.label, .Fill, .Hug, muted)
+                }
+            }
+        }
+    }
+}

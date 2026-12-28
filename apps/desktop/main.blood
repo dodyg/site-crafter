@@ -29,6 +29,7 @@ enum Msg {
     Release
     Blur
     Composing { text: str, caret: u64 }
+    Diagnostics(ShellDiagnosticMsg)
     ContentBrowser(sitecrafter.editor.ui.ContentBrowserMsg)
     VisctlEdit(sitecrafter.editor.ui.VisctlEditMsg)
     DismissToast
@@ -66,9 +67,7 @@ struct ShellState {
     dragging: bool
     composition_text: str
     composition_caret: u64
-    diagnostics: Vec<sitecrafter.app.Diagnostic>
-    diagnostic_summary: str
-    raw_log_excerpt: str
+    diagnostics: ShellDiagnostics
     content: sitecrafter.editor.ui.ContentBrowserState
     content_roots: sitecrafter.editor.ContentRoots
     content_rules: sitecrafter.app.PreviewWatchRules
@@ -130,25 +129,7 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
             v.text("preview_runtime", "Runtime (${shell_runtime_source_label(s.bouze_runtime.source)}): ${s.bouze_runtime.message}", runtime_style)
         }
         let editor_text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
-        if s.diagnostics.len() > 0u64 || !s.raw_log_excerpt.is_empty() {
-            v.col("diagnostics_card", ui.Box { h: .Hug, gap: 4.0, style: card }) { mut v =>
-                v.text("diagnostics_heading", "Build diagnostics", title)
-                if !s.diagnostic_summary.is_empty() {
-                    v.text("diagnostics_summary", s.diagnostic_summary, muted)
-                }
-                let shown = if s.diagnostics.len() < 3u64 { s.diagnostics.len() } else { 3u64 }
-                for i in 0..shown {
-                    let diagnostic = s.diagnostics[i]
-                    v.text("diagnostic_${i}", sitecrafter.app.diagnostic_line_label(diagnostic), muted)
-                }
-                if s.diagnostics.len() > shown {
-                    v.text("diagnostic_more", "+${s.diagnostics.len() - shown} more diagnostic(s)", muted)
-                }
-                if s.diagnostics.len() == 0u64 && !s.raw_log_excerpt.is_empty() {
-                    v.text("diagnostic_raw", s.raw_log_excerpt, muted)
-                }
-            }
-        }
+        shell_diagnostics_draw(mut v, s.diagnostics, card, muted)
         v.row("workspace", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
             v.col("content_pane", ui.Box { h: .Fill, w: .Fixed { pt: 230.0 }, style: card }) { mut v =>
                 sitecrafter.editor.ui.draw_content_browser_mapped(
@@ -366,20 +347,24 @@ priv fn shell_refresh_content_tree(mut s: ShellState) needs { std.sys.Fs, std.sy
     }
 }
 
-priv fn shell_activate_content_tab(mut s: ShellState, id: u64, label: str, mut cmds: ui.Cmds<Msg>) {
+priv fn shell_activate_content_tab(mut s: ShellState, id: u64, label: str, location: Option<sitecrafter.app.DiagnosticNavLocation>, mut cmds: ui.Cmds<Msg>) {
     if !sitecrafter.app.TabSession.activate(mut s.session, id) {
         s.editor_note = "Could not activate ${label}."
         return
     }
     s.active_id = id
-    s.selection_anchor = 0u64
-    s.selection_caret = 0u64
+    let offset = match location {
+        Option.Some(target) => target.offset,
+        Option.None => 0u64,
+    }
+    s.selection_anchor = offset
+    s.selection_caret = offset
     s.dragging = false
     s.composition_text = ""
     s.composition_caret = 0u64
     let path = sitecrafter.app.TabSession.tab_path(s.session, id) ?? label.clone()
     let language = sitecrafter.editor.language_for_path(path)
-    s.mode = if sitecrafter.editor.supports_visual_mode(language) { EditorMode.Visual } else { EditorMode.Source }
+    s.mode = if location is .None && sitecrafter.editor.supports_visual_mode(language) { EditorMode.Visual } else { EditorMode.Source }
     if !shell_reload_editor(mut s, s.editor_generation + 1u64) {
         s.editor_note = "Could not open ${label}."
         return
@@ -389,7 +374,13 @@ priv fn shell_activate_content_tab(mut s: ShellState, id: u64, label: str, mut c
         s.content.selected = Option.Some(rel)
     }
     if s.mode == .Source { cmds.focus(shell_editor_field_key()) }
-    s.editor_note = "Opened ${label}."
+    s.editor_note = match location {
+        Option.Some(target) => {
+            let place = sitecrafter.app.diagnostic_nav_format_location(label, target.line, target.column)
+            if target.clamped { "Nearest available location in ${place}" } else { "Opened ${place}" }
+        },
+        Option.None => "Opened ${label}.",
+    }
 }
 
 priv fn shell_open_content_entry(
@@ -411,7 +402,7 @@ priv fn shell_open_content_entry(
         .ReadFailed => Option.None,
     }
     match id_opt {
-        Option.Some(id) => shell_activate_content_tab(mut s, id, path, mut cmds),
+        Option.Some(id) => shell_activate_content_tab(mut s, id, path, .None, mut cmds),
         Option.None => s.editor_note = "Cannot open ${path} as text (selected ${shell_content_kind_label(kind)}).",
     }
 }
@@ -730,7 +721,7 @@ priv fn shell_auth_host_close_after_removal(mut s: ShellState, mut cmds: ui.Cmds
     match sitecrafter.app.TabSession.active_id(s.session) {
         Option.Some(next) => {
             let label = sitecrafter.app.TabSession.tab_path(s.session, next) ?? ""
-            shell_activate_content_tab(mut s, next, label, mut cmds)
+            shell_activate_content_tab(mut s, next, label, .None, mut cmds)
         },
         Option.None => {
             s.active_id = 0u64
@@ -1318,30 +1309,6 @@ priv fn shell_save_active(mut s: ShellState) needs { std.sys.Fs } {
     }
 }
 
-priv fn shell_excerpt(text: str, max_bytes: u64) -> str {
-    if text.len() <= max_bytes { return text.clone() }
-    let end = max_bytes
-    while end > 0u64 && !sitecrafter.editor.is_utf8_boundary(text, end) {
-        end -= 1u64
-    }
-    "${text[0u64..end].clone()}..."
-}
-
-priv fn shell_record_build_output(mut s: ShellState, move output: sitecrafter.app.BuildOutput) {
-    let failed = output.failed
-    let parse_fallback = output.parse_fallback
-    let summary = sitecrafter.app.build_output_summary(output)
-    let count = output.diagnostics.len()
-    let raw = output.raw_log.clone()
-    s.diagnostics = output.diagnostics
-    s.diagnostic_summary = summary
-    if failed && (count == 0u64 || parse_fallback) {
-        s.raw_log_excerpt = shell_excerpt(raw, 600u64)
-    } else {
-        s.raw_log_excerpt = ""
-    }
-}
-
 @derive(Eq, Show)
 enum BuildPoll {
     Idle
@@ -1681,9 +1648,7 @@ pub fn main() -> u8 {
             dragging: false,
             composition_text: "",
             composition_caret: 0u64,
-            diagnostics: Vec<sitecrafter.app.Diagnostic>.new(),
-            diagnostic_summary: "",
-            raw_log_excerpt: "",
+            diagnostics: ShellDiagnostics {},
             content: sitecrafter.editor.ui.ContentBrowserState {
                 entries: content_entries
                 selected: content_selected
@@ -1717,7 +1682,7 @@ pub fn main() -> u8 {
                                 let command = sitecrafter.app.preview_command_line(bouze_program, project_root, job.staging_root, options)
                                 let output = sitecrafter.app.parse_build_output(command, exit_code, stdout, stderr, project_root)
                                 let ok = !output.failed
-                                shell_record_build_output(mut s, move output)
+                                shell_record_build_output(mut s.diagnostics, output, s.project_root)
                                 let _ = sitecrafter.app.PreviewRuntime.complete_build(mut runtime, job, ok)
                                 shell_try_start_build(mut build_slot, mut runtime, now_ms, bouze_program, project_root, options, runtime_ready)
                                 shell_refresh_content_tree(mut s)
@@ -1764,6 +1729,7 @@ pub fn main() -> u8 {
                         s.composition_caret = caret
                         s.editor_note = if s.composition_text.is_empty() { "Composition cleared." } else { "IME composition active." }
                     },
+                    .Diagnostics(message) => shell_diagnostics_handle(mut s, message, mut cmds),
                     .ContentBrowser(message) => shell_content_browser_message(mut s, move message, mut cmds),
                     .DismissToast => shell_ui_dismiss_toast(mut s.ui),
                     .VisctlEdit(edit) => shell_apply_visctl_edit(mut s, move edit),

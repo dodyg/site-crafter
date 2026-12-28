@@ -190,37 +190,59 @@ pub fn diagnostic_open_entry_text(
     }
 }
 
-/// Prepare a safe open target from a panel entry by reading bounded UTF-8 text
-/// through std.sys.Fs, using the entry's raw diagnostic line and column.
+priv enum DiagnosticEntrySource {
+    Loaded { relative_path: str, disk_path: str, text: str }
+    Problem(DiagnosticOpenProblem)
+}
+
+priv fn diagnostic_entry_source(entry: DiagnosticNavEntry, root: str, limit: u64) -> DiagnosticEntrySource needs { std.sys.Fs } {
+    match diagnostic_open_check_entry(entry, root) {
+        .Problem(problem) => .Problem(problem),
+        .Safe { relative_path, disk_path } => {
+            match diagnostic_open_read_source(root, relative_path, disk_path, limit) {
+                .Problem(problem) => .Problem(problem),
+                .Text(text) => .Loaded { relative_path, disk_path, text },
+            }
+        },
+    }
+}
+
+/// Only the checked read may seed a new tab. Existing tabs keep their edits
+/// and supply the text used to calculate the caret.
+pub fn diagnostic_open_tab(
+    mut session: TabSession,
+    entry: DiagnosticNavEntry,
+    project_root: str,
+    bounds: DiagnosticOpenBounds,
+) -> DiagnosticOpenOutcome needs { std.sys.Fs } {
+    match diagnostic_entry_source(entry, project_root, bounds.max_source_bytes) {
+        .Problem(problem) => .Rejected(problem),
+        .Loaded { relative_path, disk_path, text } => {
+            let buffer = match TabSession.find_path(session, disk_path) {
+                Option.Some(id) => {
+                    let _ = TabSession.activate(mut session, id)
+                    TabSession.tab_text(session, id) ?? ""
+                },
+                Option.None => {
+                    let _ = TabSession.open(mut session, disk_path, text)
+                    text
+                },
+            }
+            diagnostic_open_ready(relative_path, disk_path, buffer, entry.line, entry.column, false, bounds)
+        },
+    }
+}
+
+/// Prepare a safe open target without changing the active tab.
 pub fn diagnostic_open_entry_fs(
     entry: DiagnosticNavEntry,
     project_root: str,
     bounds: DiagnosticOpenBounds,
 ) -> DiagnosticOpenOutcome needs { std.sys.Fs } {
-    match diagnostic_open_check_entry(entry, project_root) {
+    match diagnostic_entry_source(entry, project_root, bounds.max_source_bytes) {
         .Problem(problem) => .Rejected(problem),
-        .Safe { relative_path, disk_path } => {
-            let read = diagnostic_open_read_source(
-                project_root,
-                relative_path,
-                disk_path,
-                bounds.max_source_bytes,
-            )
-            match read {
-                .Problem(problem) => .Rejected(problem),
-                .Text(text) => {
-                    let outcome = diagnostic_open_ready(
-                        relative_path,
-                        disk_path,
-                        text,
-                        entry.line,
-                        entry.column,
-                        false,
-                        bounds,
-                    )
-                    outcome
-                },
-            }
+        .Loaded { relative_path, disk_path, text } => {
+            diagnostic_open_ready(relative_path, disk_path, text, entry.line, entry.column, false, bounds)
         },
     }
 }
