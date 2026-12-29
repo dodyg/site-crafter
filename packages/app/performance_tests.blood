@@ -36,6 +36,24 @@ test "performance: large Markdown parsing and highlighting stays bounded" {
     assert tokens.len() > 0u64
 }
 
+@timeout(ms: 5000)
+test "performance: prepared project search handles 5000 pages across repeated queries" {
+    let files: Vec<ProjectSearchFile> = []
+    for i in 0..5000u64 {
+        files.push(ProjectSearchFile {
+            path: "_content/page-${i}.md"
+            text: "---\ntitle: Page ${i}\n---\n# Page ${i}\n\nMarker[${i}] searchable body.\n"
+        })
+    }
+    let index = project_search_index_build(files)
+    for i in 0..30u64 {
+        let results = ProjectSearchIndex.search(index, "marker[${i}]")
+        assert results.len() == 1u64
+        assert results[0u64].path == "_content/page-${i}.md"
+    }
+    assert ProjectSearchIndex.search(index, "missing-query").is_empty()
+}
+
 @timeout(ms: 3000)
 test "performance: workflow validation handles a large step graph" {
     let steps: Vec<sitecrafter.app.WorkflowModelStep> = [

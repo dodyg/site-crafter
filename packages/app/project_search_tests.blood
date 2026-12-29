@@ -76,6 +76,31 @@ test "project search ranks filename then title then text matches" {
     assert title.score > text.score
 }
 
+test "prepared project search index keeps CRLF line numbers and repeated query results stable" {
+    let files: Vec<ProjectSearchFile> = [
+        ProjectSearchFile {
+            path: "_content/guide.md",
+            text: "# Guide\r\n\r\nFirst alpha.\r\nSecond alpha.",
+        },
+        ProjectSearchFile {
+            path: "_content/notes.md",
+            title: "Alpha Notes",
+            text: "body only\n",
+        },
+    ]
+    let index = project_search_index_build(files)
+    let first = ProjectSearchIndex.search(index, "alpha")
+    assert first.len() == 3u64
+    let third = ps_test_expect_line(first, "_content/guide.md", .Text, 3u64)
+    assert third.snippet == "First alpha."
+    let fourth = ps_test_expect_line(first, "_content/guide.md", .Text, 4u64)
+    assert fourth.snippet == "Second alpha."
+    let titled = ps_test_expect(first, "_content/notes.md", .Title)
+    assert titled.snippet == "Alpha Notes"
+    let second = ProjectSearchIndex.search(index, "alpha")
+    assert second.len() == first.len()
+}
+
 test "project search handles Unicode paths titles columns and case-insensitive matches" {
     let files: Vec<ProjectSearchFile> = [
         ProjectSearchFile {

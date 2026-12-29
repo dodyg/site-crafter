@@ -54,19 +54,78 @@ priv struct PsPaletteHit {
     pub item: ProjectPaletteCommand
 }
 
+@derive(Copy, Eq)
+priv struct PsLineRange {
+    start: u64
+    end: u64
+}
+
+priv struct PsSearchEntry {
+    path: str
+    basename: str
+    title: str
+    title_line: u64
+    lower_basename: str
+    lower_title: str
+    text: str
+    lower_text: str
+    line_ranges: Vec<PsLineRange>
+}
+
+/// Prepared search data for repeated queries over one project snapshot.
+pub struct ProjectSearchIndex {
+    entries: Vec<PsSearchEntry> = []
+}
+
+pub fn ProjectSearchIndex.new() -> ProjectSearchIndex {
+    ProjectSearchIndex { entries: Vec<PsSearchEntry>.new() }
+}
+
 /// Search project files by filename, title, and text. Query matching is
 /// case-insensitive (ASCII plus common Latin-1 letters), results are ranked
 /// filename > title > text, and generated, dependency, VCS, app-state, binary,
 /// and binary-content files are skipped.
 pub fn project_search(files: Vec<ProjectSearchFile>, query: str) -> Vec<ProjectSearchResult> {
-    let needle = ps_lower(query.trim())
-    if needle.is_empty() { return Vec<ProjectSearchResult>.new() }
-    let results: Vec<ProjectSearchResult> = []
+    let index = project_search_index_build(files)
+    ProjectSearchIndex.search(index, query)
+}
+
+/// Prepare one project snapshot for repeated palette queries.
+pub fn project_search_index_build(files: Vec<ProjectSearchFile>) -> ProjectSearchIndex {
+    let index = ProjectSearchIndex.new()
     for i in 0..files.len() {
         let file = files[i]
         if project_search_should_skip(file.path) { continue }
         if ps_text_looks_binary(file.text) { continue }
-        ps_search_one(file, needle, mut results)
+        let basename = ps_basename(file.path)
+        let lower_basename = ps_lower(basename)
+        let title = ps_extract_title(file)
+        let lower_title = ps_lower(title.text)
+        let lower_text = ps_lower(file.text)
+        let line_ranges = ps_line_ranges(file.text)
+        index.entries.push(PsSearchEntry {
+            path: file.path.clone(),
+            basename,
+            title: title.text.clone(),
+            title_line: title.line,
+            lower_basename,
+            lower_title,
+            text: file.text.clone(),
+            lower_text,
+            line_ranges,
+        })
+    }
+    index
+}
+
+/// Query a prepared project index without rebuilding file lines or case data.
+pub fn ProjectSearchIndex.search(index: ProjectSearchIndex, query: str) -> Vec<ProjectSearchResult> {
+    let needle = ps_lower(query.trim())
+    if needle.is_empty() { return Vec<ProjectSearchResult>.new() }
+    let results: Vec<ProjectSearchResult> = []
+    for i in 0..index.entries.len() {
+        let entry = index.entries[i]
+        ps_search_entry(entry, needle, mut results)
     }
     results.sort_by(|a: ProjectSearchResult, b: ProjectSearchResult| -> std.Ordering {
         ps_result_order(a, b)
@@ -165,64 +224,60 @@ pub fn project_palette_filter(query: str) -> Vec<ProjectPaletteCommand> {
     results
 }
 
-priv fn ps_search_one(file: ProjectSearchFile, needle: str, mut results: Vec<ProjectSearchResult>) {
-    let basename = ps_basename(file.path)
-    let lower_base = ps_lower(basename)
-    let name_match = ps_find_substr(lower_base, needle)
+priv fn ps_search_entry(entry: PsSearchEntry, needle: str, mut results: Vec<ProjectSearchResult>) {
+    let name_match = ps_find_substr(entry.lower_basename, needle)
     if name_match is .Some(index) {
-        let column = ps_char_count_until(basename, index) + 1u64
-        let score = if lower_base == needle {
+        let column = ps_char_count_until(entry.basename, index) + 1u64
+        let score = if entry.lower_basename == needle {
             1000u64
-        } else if lower_base.starts_with(needle) {
+        } else if entry.lower_basename.starts_with(needle) {
             950u64
         } else {
             900u64
         }
         results.push(ProjectSearchResult {
-            path: file.path.clone(),
+            path: entry.path.clone(),
             kind: .Filename,
             line: 0u64,
             column,
-            snippet: basename.clone(),
+            snippet: entry.basename.clone(),
             score,
         })
     }
 
-    let title = ps_extract_title(file)
-    if !title.text.is_empty() {
-        let lower_title = ps_lower(title.text)
-        let title_match = ps_find_substr(lower_title, needle)
+    if !entry.lower_title.is_empty() {
+        let title_match = ps_find_substr(entry.lower_title, needle)
         if title_match is .Some(index) {
-            let column = ps_char_count_until(title.text, index) + 1u64
-            let score = if lower_title == needle {
+            let column = ps_char_count_until(entry.title, index) + 1u64
+            let score = if entry.lower_title == needle {
                 800u64
-            } else if lower_title.starts_with(needle) {
+            } else if entry.lower_title.starts_with(needle) {
                 760u64
             } else {
                 720u64
             }
             results.push(ProjectSearchResult {
-                path: file.path.clone(),
+                path: entry.path.clone(),
                 kind: .Title,
-                line: title.line,
+                line: entry.title_line,
                 column,
-                snippet: title.text.clone(),
+                snippet: entry.title.clone(),
                 score,
             })
         }
     }
 
-    let lines = file.text.lines()
-    for i in 0..lines.len() {
-        let line = lines[i]
-        let lower_line = ps_lower(line)
+    for i in 0..entry.line_ranges.len() {
+        let range = entry.line_ranges[i]
+        let lower_line = entry.lower_text[range.start..range.end]
         let line_match = ps_find_substr(lower_line, needle)
         if line_match is .Some(index) {
+            let line = entry.text[range.start..range.end]
             let line_number = i + 1u64
             let column = ps_char_count_until(line, index) + 1u64
             let score = if line_number < 100u64 { 400u64 - line_number } else { 300u64 }
             results.push(ProjectSearchResult {
-                path: file.path.clone(),
+                path: entry.path.clone(),
                 kind: .Text,
                 line: line_number,
                 column,
@@ -231,6 +286,25 @@ priv fn ps_search_one(file: ProjectSearchFile, needle: str, mut results: Vec<Pro
             })
         }
     }
+}
+
+priv fn ps_line_ranges(text: str) -> Vec<PsLineRange> {
+    let out: Vec<PsLineRange> = []
+    if text.len() == 0u64 { return out }
+    let start = 0u64
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == 10u8 {
+            let end = if i > start && text.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            out.push(PsLineRange { start, end })
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < text.len() {
+        out.push(PsLineRange { start, end: text.len() })
+    }
+    out
 }
 
 priv fn ps_extract_title(file: ProjectSearchFile) -> PsTitle {

@@ -19,10 +19,12 @@ pub struct ShellSearchState {
     pub open: bool = false
     pub query: str = ""
     pub selected: u64 = 0u64
-    pub files: Vec<sitecrafter.app.ProjectSearchFile> = []
     pub results: Vec<sitecrafter.app.ProjectSearchResult> = []
     pub palette: Vec<sitecrafter.app.ProjectPaletteCommand> = []
     pub notice: str = ""
+    indexed: bool = false
+    indexed_root: str = ""
+    index: sitecrafter.app.ProjectSearchIndex = sitecrafter.app.ProjectSearchIndex.new()
 }
 
 priv fn shell_search_walk(
@@ -70,6 +72,26 @@ priv fn shell_search_walk(
     }
 }
 
+pub fn shell_search_reload_index(mut s: ShellSearchState, project_root: str) needs { std.sys.Fs } {
+    let files: Vec<sitecrafter.app.ProjectSearchFile> = []
+    shell_search_walk(project_root, "", 0u64, mut files)
+    s.index = sitecrafter.app.project_search_index_build(files)
+    s.indexed = true
+    s.indexed_root = project_root.clone()
+}
+
+/// Invalidate the cached index after a source file or project tree change.
+pub fn shell_search_invalidate(mut s: ShellSearchState) {
+    s.indexed = false
+    s.indexed_root = ""
+}
+
+/// Build the project index once and reuse it across palette opens until invalidated.
+pub fn shell_search_ensure_index(mut s: ShellSearchState, project_root: str) needs { std.sys.Fs } {
+    if s.indexed && s.indexed_root == project_root { return }
+    shell_search_reload_index(mut s, project_root)
+}
+
 priv fn shell_palette_item(s: ShellSearchState, index: u64) -> serum.components.PaletteItem {
     if index < s.palette.len() {
         let command = s.palette[index]
@@ -102,19 +124,21 @@ priv fn shell_palette_navigate(mut s: ShellSearchState, forward: bool, distance:
     }
 }
 
+pub fn shell_search_query(s: ShellSearchState, query: str) -> Vec<sitecrafter.app.ProjectSearchResult> {
+    sitecrafter.app.ProjectSearchIndex.search(s.index, query)
+}
+
 priv fn shell_search_refresh(mut s: ShellState) {
     s.search.selected = 0u64
     let trimmed = s.search.query.trim()
-    s.search.results = sitecrafter.app.project_search(s.search.files, trimmed)
+    s.search.results = shell_search_query(s.search, trimmed)
     s.search.palette = sitecrafter.app.project_palette_filter(trimmed)
 }
 
 pub fn shell_search_open(mut s: ShellState) needs { std.sys.Fs } {
-    let files: Vec<sitecrafter.app.ProjectSearchFile> = []
-    shell_search_walk(s.project_root, "", 0u64, mut files)
+    shell_search_ensure_index(mut s.search, s.project_root)
     s.search.open = true
     s.search.selected = 0u64
-    s.search.files = files
     s.search.query = ""
     s.search.notice = ""
     s.search.results = []
@@ -199,9 +223,7 @@ pub fn shell_search_handle(
         ShellSearchMsg.PageForward => shell_palette_navigate(mut s.search, true, serum.components.PALETTE_PAGE),
         ShellSearchMsg.Close => s.search.open = false,
         ShellSearchMsg.Refresh => {
-            let files: Vec<sitecrafter.app.ProjectSearchFile> = []
-            shell_search_walk(s.project_root, "", 0u64, mut files)
-            s.search.files = files
+            shell_search_reload_index(mut s.search, s.project_root)
             shell_search_refresh(mut s)
             s.search.notice = "Project index refreshed."
         },

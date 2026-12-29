@@ -42,6 +42,34 @@ priv fn palette_test_draw(s: ShellSearchState, mut v: ui.View<Msg>) {
     shell_search_draw(mut v, s)
 }
 
+test "shell search caches its index until invalidated and reloads after changes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("search-site")?
+        std.sys.Fs.create_dir("search-site/_content")?
+        assert sitecrafter.app.write_text_atomic("search-site/_content/a.md", "# Alpha Page\n\nalpha body\n")
+        let state = ShellSearchState {}
+        shell_search_ensure_index(mut state, "search-site")
+        assert state.indexed
+        assert state.indexed_root == "search-site"
+        assert shell_search_query(state, "alpha").len() == 3u64
+
+        assert sitecrafter.app.write_text_atomic("search-site/_content/b.md", "# Beta Page\n\nfreshmarker\n")
+        shell_search_ensure_index(mut state, "search-site")
+        assert shell_search_query(state, "freshmarker").is_empty()
+
+        shell_search_invalidate(mut state)
+        assert !state.indexed
+        shell_search_ensure_index(mut state, "search-site")
+        let fresh = shell_search_query(state, "freshmarker")
+        assert fresh.len() == 1u64
+        assert fresh[0u64].path == "_content/b.md"
+
+        assert sitecrafter.app.write_text_atomic("search-site/_content/c.md", "# Gamma\n\nlastmarker\n")
+        shell_search_reload_index(mut state, "search-site")
+        assert shell_search_query(state, "lastmarker").len() == 1u64
+    }
+}
+
 test "palette pages across command and project matches without losing result indices" {
     let s = ShellSearchState { open: true, palette: sitecrafter.app.project_palette_catalog() }
     for i in 0..10u64 {
