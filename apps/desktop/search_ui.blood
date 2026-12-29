@@ -6,6 +6,10 @@ pub enum ShellSearchMsg {
     Open
     Close
     Query(str)
+    Previous
+    Next
+    PageBack
+    PageForward
     Refresh
     OpenResult(u64)
     RunCommand(str)
@@ -14,6 +18,7 @@ pub enum ShellSearchMsg {
 pub struct ShellSearchState {
     pub open: bool = false
     pub query: str = ""
+    pub selected: u64 = 0u64
     pub files: Vec<sitecrafter.app.ProjectSearchFile> = []
     pub results: Vec<sitecrafter.app.ProjectSearchResult> = []
     pub palette: Vec<sitecrafter.app.ProjectPaletteCommand> = []
@@ -65,7 +70,40 @@ priv fn shell_search_walk(
     }
 }
 
+priv fn shell_palette_item(s: ShellSearchState, index: u64) -> serum.components.PaletteItem {
+    if index < s.palette.len() {
+        let command = s.palette[index]
+        return serum.components.PaletteItem {
+            label: command.label.clone(), hint: command.shortcut.clone(), shortcut: true,
+        }
+    }
+    let result = s.results[index - s.palette.len()]
+    let kind = match result.kind {
+        .Filename => "File",
+        .Title => "Title",
+        .Text => "Text",
+    }
+    let location = if result.line > 0u64 { "${result.path}:${result.line}:${result.column}" } else { result.path.clone() }
+    serum.components.PaletteItem { label: "${location}  ${result.snippet}", hint: kind }
+}
+
+priv fn shell_palette_pick(s: ShellSearchState, index: u64) -> ShellSearchMsg {
+    if index < s.palette.len() { return .RunCommand(s.palette[index].id.clone()) }
+    .OpenResult(index - s.palette.len())
+}
+
+priv fn shell_palette_navigate(mut s: ShellSearchState, forward: bool, distance: u64) {
+    let count = s.results.len() + s.palette.len()
+    if count == 0u64 { s.selected = 0u64; return }
+    if forward {
+        s.selected = std.num.min(s.selected + distance, count - 1u64)
+    } else {
+        s.selected = s.selected.saturating_sub(distance)
+    }
+}
+
 priv fn shell_search_refresh(mut s: ShellState) {
+    s.search.selected = 0u64
     let trimmed = s.search.query.trim()
     s.search.results = sitecrafter.app.project_search(s.search.files, trimmed)
     s.search.palette = sitecrafter.app.project_palette_filter(trimmed)
@@ -75,9 +113,10 @@ pub fn shell_search_open(mut s: ShellState) needs { std.sys.Fs } {
     let files: Vec<sitecrafter.app.ProjectSearchFile> = []
     shell_search_walk(s.project_root, "", 0u64, mut files)
     s.search.open = true
+    s.search.selected = 0u64
     s.search.files = files
     s.search.query = ""
-    s.search.notice = "Search project files by name, title, and text, or filter commands."
+    s.search.notice = ""
     s.search.results = []
     s.search.palette = sitecrafter.app.project_palette_filter("")
     s.authoring.dialog = ShellAuthoringDialog.None
@@ -112,41 +151,27 @@ pub fn shell_search_draw(mut v: ui.View<Msg>, s: ShellSearchState) {
             v.key(ui.KeyIn.Char { ch: 100u32 }, ui.Mods { ctrl: true, shift: true }, Msg.Search(ShellSearchMsg.RunCommand("open-diagnostics")))
             v.key(ui.KeyIn.Char { ch: 98u32 }, ui.Mods { ctrl: true, shift: true }, Msg.Search(ShellSearchMsg.RunCommand("build-for-production")))
             blood_ui.components.dialog.dialog_header(mut v, "header", "Search and commands",
-                "Search project files by filename, title, or text. The command palette runs project actions from the keyboard or a click.", theme)
+                "Find files by name, title or text, or run a command.", theme)
             v.field("search_query", "Search project or commands", s.query,
                 ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
                 |move value| Msg.Search(ShellSearchMsg.Query(move value)))
-            if s.results.len() > 0u64 {
-                v.text("search_results_heading", "Project matches (${s.results.len()})", ui.StyleId.none())
-                v.scroll("search_results_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 170.0 }, gap: 3.0 }, |mut v| {
-                    let shown = if s.results.len() < 40u64 { s.results.len() } else { 40u64 }
-                    for i in 0..shown {
-                        let result = s.results[i]
-                        let kind = match result.kind {
-                            .Filename => "file"
-                            .Title => "title"
-                            .Text => "text"
-                        }
-                        let where = if result.line > 0u64 { "${result.path}:${result.line}:${result.column}" } else { result.path.clone() }
-                        blood_ui.components.button.button(mut v, "search_result_${i}", "${kind}  ${where}  ${result.snippet}",
-                            blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
-                            Msg.Search(ShellSearchMsg.OpenResult(i)))
-                    }
-                })
+            let count = s.palette.len() + s.results.len()
+            if count > 0u64 {
+                v.key(.Up, ui.Mods {}, Msg.Search(.Previous))
+                v.key(.Down, ui.Mods {}, Msg.Search(.Next))
+                v.key(.Enter, ui.Mods {}, Msg.Search(shell_palette_pick(s, s.selected)))
+                v.key(.Char { ch: 112u32 }, ui.Mods { ctrl: true }, Msg.Search(.RunCommand("open-page")))
             }
-            if s.palette.len() > 0u64 {
-                v.text("search_commands_heading", "Commands", ui.StyleId.none())
-                v.scroll("search_commands_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 140.0 }, gap: 3.0 }, |mut v| {
-                    for i in 0..s.palette.len() {
-                        let command = s.palette[i]
-                        blood_ui.components.button.button(mut v, "search_command_${i}", "${command.label}  (${command.shortcut})",
-                            blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
-                            Msg.Search(ShellSearchMsg.RunCommand(command.id.clone())))
-                    }
-                })
-            }
+            serum.components.command_palette(mut v, "palette", count, s.selected, .Dark,
+                |i| shell_palette_item(s, i), |i| Msg.Search(shell_palette_pick(s, i)))
             if !s.notice.is_empty() { v.text_box("search_notice", s.notice, .Fill, .Hug, ui.StyleId.none()) }
             v.row("search_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+                if s.selected >= serum.components.PALETTE_PAGE {
+                    v.button("back", "Previous", Msg.Search(.PageBack))
+                }
+                if (s.selected / serum.components.PALETTE_PAGE + 1u64) * serum.components.PALETTE_PAGE < count {
+                    v.button("next", "Next", Msg.Search(.PageForward))
+                }
                 blood_ui.components.button.button(mut v, "search_refresh", "Refresh index",
                     blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
                     Msg.Search(ShellSearchMsg.Refresh))
@@ -163,7 +188,15 @@ pub fn shell_search_handle(
     mut cmds: ui.Cmds<Msg>,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match move message {
-        ShellSearchMsg.Open => shell_search_open(mut s),
+        ShellSearchMsg.Open => {
+            shell_search_open(mut s)
+            cmds.focus(ui.key("shell_root_stack").child("shell_search_dialog").child("center")
+                .child("middle").child("panel").child("panel_stack").child("body").child("search_query"))
+        },
+        ShellSearchMsg.Previous => shell_palette_navigate(mut s.search, false, 1u64),
+        ShellSearchMsg.Next => shell_palette_navigate(mut s.search, true, 1u64),
+        ShellSearchMsg.PageBack => shell_palette_navigate(mut s.search, false, serum.components.PALETTE_PAGE),
+        ShellSearchMsg.PageForward => shell_palette_navigate(mut s.search, true, serum.components.PALETTE_PAGE),
         ShellSearchMsg.Close => s.search.open = false,
         ShellSearchMsg.Refresh => {
             let files: Vec<sitecrafter.app.ProjectSearchFile> = []
@@ -173,6 +206,7 @@ pub fn shell_search_handle(
             s.search.notice = "Project index refreshed."
         },
         ShellSearchMsg.Query(value) => {
+            s.search.notice = ""
             s.search.query = value.clone()
             shell_search_refresh(mut s)
         },

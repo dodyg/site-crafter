@@ -308,6 +308,11 @@ pub struct ShellWorkspaceState {
     pub close_path: str = ""
 }
 
+priv fn shell_starter_steps<Msg>(mut v: ui.View<Msg>, starter: str, destination: str) {
+    let stage = if starter.is_empty() { 0u64 } else if destination.trim().is_empty() { 1u64 } else { 2u64 }
+    serum.components.stepper(mut v, "starter_steps", ["Starter", "Destination", "Create site"], stage, serum.palette(.Dark))
+}
+
 pub fn shell_workspace_starter_label(id: str) -> str {
     match id {
         "landing" => "Landing page",
@@ -431,12 +436,15 @@ priv fn shell_workspace_draw_projects(mut v: ui.View<Msg>, s: ShellWorkspaceStat
             v.text("projects_recent_title", "Recent projects", ui.StyleId.none())
             if s.projects_recent.entries.len() == 0u64 {
                 v.text("projects_recent_empty", "No recent projects yet.", ui.StyleId.none())
-            }
-            for i in 0..s.projects_recent.entries.len() {
-                let entry = s.projects_recent.entries[i]
-                blood_ui.components.button.button(mut v, "projects_recent_${i}", "${entry.name} - ${entry.path}",
-                    blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
-                    Msg.Workspace(ShellWorkspaceMsg.OpenRecent(i)))
+            } else {
+                v.scroll("recents", ui.Box { w: .Fill, max_h: 104.0, gap: 4.0 }, |mut v| {
+                    for i in 0..s.projects_recent.entries.len() {
+                        let entry = s.projects_recent.entries[i]
+                        blood_ui.components.button.button(mut v, "projects_recent_${i}", "${entry.name} - ${entry.path}",
+                            blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
+                            Msg.Workspace(ShellWorkspaceMsg.OpenRecent(i)))
+                    }
+                })
             }
             v.row("projects_open_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                 v.field("projects_path", "Project folder path", s.projects_path,
@@ -447,6 +455,7 @@ priv fn shell_workspace_draw_projects(mut v: ui.View<Msg>, s: ShellWorkspaceStat
                     Msg.Workspace(ShellWorkspaceMsg.OpenProjectPath))
             })
             v.text("projects_create_title", "Create a site from a starter", ui.StyleId.none())
+            shell_starter_steps(mut v, s.projects_starter, s.projects_destination)
             v.row("projects_starters", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                 let ids = shell_workspace_starter_ids()
                 for i in 0..ids.len() {

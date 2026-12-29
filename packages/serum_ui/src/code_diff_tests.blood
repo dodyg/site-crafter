@@ -1,0 +1,39 @@
+namespace serum.components
+
+priv fn diff_test_draw(diff: CodeDiff, mut v: ui.View<u8>) {
+    code_diff(mut v, "review", "pages/about.md", diff, 120.0, serum.palette(.Dark))
+}
+
+priv fn diff_test_on(mut _diff: CodeDiff, move _msg: u8, move cmds: ui.Cmds<u8>) -> ui.Cmds<u8> {
+    cmds
+}
+
+test "code diff wraps within the available width and scrolls to the last row" {
+    let diff = CodeDiff {}
+    diff.push(.Context, " This line must wrap to multiple lines in a narrow review panel.")
+    for i in 0..32u64 { diff.push(.Added, "+line ${i}") }
+    let w = ui.Scene.open<u8>(256u64, 300.0, 280.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(diff, mut sh, ui.OutlineText {}, diff_test_draw)
+    let rows = ui.key("review").child("rows")
+    let panel = w.rect_of(rows)
+    assert panel is .Some
+    if panel is .Some(rect) {
+        assert rect.w <= 300.0 && rect.h == 120.0
+        let first = w.rect_of(rows.index(0u64).child("code"))
+        assert first is .Some
+        if first is .Some(code) {
+            assert code.x + code.w <= rect.x + rect.w
+            assert code.h > 22.0
+        }
+        w.input_with(mut diff, .Wheel { x: rect.x + 40.0, y: rect.y + 40.0, dy: 2000.0 }, diff_test_draw, diff_test_on)
+        let _ = w.step_with(diff, mut sh, ui.OutlineText {}, diff_test_draw)
+        assert w.scroll_of(rows) > 0.0
+        let last = w.rect_of(rows.index(32u64).child("code"))
+        assert last is .Some
+        if last is .Some(code) {
+            assert code.y >= rect.y && code.y + code.h <= rect.y + rect.h
+        }
+    }
+}

@@ -18,6 +18,8 @@ pub struct ContentBrowserState {
     pub entries: Vec<sitecrafter.editor.ContentEntry>
     pub selected: Option<str> = .None
     pub theme: ui.tokens.Theme = .Dark
+    pub tree: bool = false
+    pub folded: Vec<str> = []
 }
 
 /// Messages emitted by the content browser.
@@ -27,6 +29,7 @@ pub enum ContentBrowserMsg {
     Select { path: str, kind: sitecrafter.editor.ContentPathKind, is_dir: bool }
     /// Ask the host to rebuild the content tree from the project on disk.
     Refresh
+    ToggleTree
 }
 
 priv const CONTENT_BROWSER_GROUP_ORDER: [ContentBrowserGroup; 8] = [
@@ -130,6 +133,12 @@ pub fn content_browser_entry_id(s: ContentBrowserState, path: str) -> Option<ui.
     let i = 0u64
     while i < s.entries.len() {
         if s.entries[i].path == path {
+            if s.tree {
+                for folder in s.folded {
+                    if path.starts_with("${folder}/") { return .None }
+                }
+                return .Some(ui.key("content_browser").child("tree").child(content_browser_row_key(path)))
+            }
             let group = content_browser_group_for(s.entries[i].kind)
             return .Some(content_browser_group_id(group).child(content_browser_row_key(path)))
         }
@@ -142,12 +151,45 @@ pub fn content_browser_entry_id(s: ContentBrowserState, path: str) -> Option<ui.
 /// should refresh the content tree (for `Refresh`); selection updates return `false`.
 pub fn content_browser_update(mut s: ContentBrowserState, move msg: ContentBrowserMsg) -> bool {
     match move msg {
-        ContentBrowserMsg.Select { path, kind: _, is_dir: _ } => {
+        ContentBrowserMsg.Select { path, kind: _, is_dir } => {
+            if s.tree && is_dir {
+                if serum.components.tree_closed(s.folded, path) {
+                    let keep: Vec<str> = []
+                    for item in s.folded { if item != path { keep.push(item.clone()) } }
+                    s.folded = keep
+                } else {
+                    s.folded.push(path.clone())
+                }
+            }
             s.selected = .Some(path)
+            false
+        }
+        ContentBrowserMsg.ToggleTree => {
+            s.tree = !s.tree
             false
         }
         ContentBrowserMsg.Refresh => true,
     }
+}
+
+priv fn content_tree_rows(s: ContentBrowserState) -> Vec<serum.components.TreeRow> {
+    let rows: Vec<serum.components.TreeRow> = []
+    for i in 0..s.entries.len() {
+        let entry = s.entries[i]
+        let detail = if !entry.title.is_empty() && entry.title != entry.name { entry.title.clone() } else { "" }
+        let (draft, future) = content_browser_markers(entry.status)
+        if draft { detail.push("  Draft") }
+        if future { detail.push("  Future") }
+        let (collections, tags) = content_browser_meta_badge_names(entry)
+        for name in collections { detail.push("  ${name}") }
+        for name in tags { detail.push("  #${name}") }
+        if entry.url is .Some(url) { detail.push("  ${url}") }
+        rows.push(serum.components.TreeRow {
+            path: entry.path.clone(), label: entry.name.clone(), detail: detail.trim().clone(),
+            folder: entry.is_dir, index: i,
+        })
+    }
+    rows
 }
 
 /// Draw the content browser with its own message type.
@@ -192,6 +234,8 @@ pub fn draw_content_browser_mapped<Msg>(
         v.row("header", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
             v.text("title", "Content", title_st)
             v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            ui.kit.button(mut v, "toggle_tree", if s.tree { "Groups" } else { "Tree" },
+                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, wrap(ContentBrowserMsg.ToggleTree))
             ui.kit.button(
                 mut v,
                 "refresh",
@@ -206,6 +250,11 @@ pub fn draw_content_browser_mapped<Msg>(
                 v.text("title", "No content yet", title_st)
                 v.text("hint", "Add files under _content or refresh.", muted_st)
             })
+        } else if s.tree {
+            serum.components.file_tree(mut v, "tree", content_tree_rows(s), s.selected, s.folded, serum.palette(s.theme),
+                |i| wrap(ContentBrowserMsg.Select {
+                    path: s.entries[i].path.clone(), kind: s.entries[i].kind, is_dir: s.entries[i].is_dir,
+                }))
         } else {
             v.scroll("groups", ui.Box { h: .Fill, w: .Fill, gap: 6.0 }, |mut v| {
                 for gi in 0..8u64 {

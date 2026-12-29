@@ -1,5 +1,34 @@
 namespace sitecrafter.desktop
 
+priv fn workflow_layout_draw(state: ShellWorkflowState, mut v: ui.View<Msg>) {
+    shell_workflow_draw(mut v, state)
+}
+
+test "workflow review keeps the actions visible at the default window size" {
+    let w = ui.Scene.open<Msg>(512u64, 960.0, 640.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let state = ShellWorkflowState {
+        open: true, pending_ok: true, pending_label: "Review", config_path: "bouze.yml",
+        pending_diff: "-old\n+new\n", note: "Review before applying.",
+    }
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, workflow_layout_draw)
+    let body = ui.key("shell_workflow_dialog").child("center").child("middle").child("panel").child("panel_stack").child("body")
+    let .Some(scroll) = w.rect_of(body.child("workflow_body_scroll")) else { assert false; return }
+    let .Some(close) = w.rect_of(body.child("workflow_actions").child("workflow_close")) else { assert false; return }
+    assert scroll.y + scroll.h <= close.y
+    assert close.y + close.h <= 640.0
+}
+
+test "preview status distinguishes failed builds from the last good generation" {
+    let p = serum.palette(.Dark)
+    let failed = sitecrafter.app.PreviewStatus.Failed { generation: 7u64, last_good: .Some(6u64) }
+    assert shell_preview_color(failed, p) == p.danger
+    assert shell_status_label(failed).contains("still serving generation 6")
+    assert shell_preview_color(.Ready { generation: 6u64 }, p) == p.ok
+    assert shell_preview_color(.Building { generation: 7u64 }, p) == p.warn
+}
+
 test "shell ui theme adapts Site Crafter dark and light palettes" {
     let dark_ui = ui.Theme.dark()
     let light_ui = ui.Theme.light()

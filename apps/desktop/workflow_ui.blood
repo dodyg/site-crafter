@@ -159,8 +159,11 @@ pub fn shell_workflow_draw(mut v: ui.View<Msg>, s: ShellWorkflowState) {
         Msg.Workflow(ShellWorkflowMsg.Close),
         |mut v| {
             blood_ui.components.dialog.dialog_header(mut v, "header", "Effective workflow",
-                "Inspect the resolved workflow, edit steps losslessly with a reviewed diff, or apply an additive recipe. Printed output is inspection-only and never rewrites configuration.", theme)
-            v.scroll("workflow_body_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 500.0 }, gap: 4.0 }, |mut v| {
+                "Inspect steps and review the diff before applying changes.", theme)
+            let body_height = (v.height() - 218.0).max(140.0).min(500.0)
+            v.scroll("workflow_body_scroll", ui.Box { w: .Fill, h: .Fixed { pt: body_height }, gap: 6.0 }, |mut v| {
+                if !s.note.is_empty() { v.text_box("workflow_note", s.note, .Fill, .Hug, ui.StyleId.none()) }
+                if !s.error.is_empty() { v.text_box("workflow_error", s.error, .Fill, .Hug, ui.StyleId.none()) }
                 match s.result.clone() {
                     Option.Some(result) => {
                         let view = sitecrafter.app.workflow_panel_build(result, s.panel)
@@ -172,18 +175,22 @@ pub fn shell_workflow_draw(mut v: ui.View<Msg>, s: ShellWorkflowState) {
                         if !view.empty_message.is_empty() {
                             v.text_box("workflow_empty", view.empty_message, .Fill, .Hug, ui.StyleId.none())
                         }
-                        v.scroll("workflow_rows_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 130.0 }, gap: 3.0 }, |mut v| {
-                            for i in 0..view.rows.len() {
-                                let row = view.rows[i]
-                                let title = "${row.title}  |  ${row.command_label}  |  ${row.status_label}  |  ${row.enabled_label}"
-                                blood_ui.components.button.button(mut v, "workflow_row_${i}", title,
-                                    blood_ui.components.button.ButtonProps { size: .Sm, variant: if row.selected { .Default } else { .Outline } }, theme,
-                                    Msg.Workflow(ShellWorkflowMsg.Select(i)))
-                                if row.detail_expanded {
-                                    v.text_box("workflow_row_detail_${i}", "uses: ${row.uses}  run: ${row.run_command}  needs: ${row.dependency_label}  inputs: ${row.inputs_label}  match: ${row.match_label}  source: ${row.source_label}", .Fill, .Hug, ui.StyleId.none())
-                                }
+                        if view.rows.len() > 0u64 {
+                            let rows: Vec<serum.components.TableRow> = []
+                            for row in view.rows {
+                                let detail = if row.detail_expanded {
+                                    "uses: ${row.uses}  run: ${row.run_command}  needs: ${row.dependency_label}  inputs: ${row.inputs_label}  match: ${row.match_label}  source: ${row.source_label}"
+                                } else { "" }
+                                rows.push(serum.components.TableRow {
+                                    cells: [row.title.clone(), row.command_label.clone(), row.status_label.clone(), row.enabled_label.clone()]
+                                    selected: row.selected, action: "Select", detail,
+                                })
                             }
-                        })
+                            v.scroll("workflow_rows_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 160.0 } }, |mut v| {
+                                serum.components.data_table(mut v, "steps", ["Step", "Command", "Status", "Enabled"],
+                                    rows, serum.palette(.Dark), |i| Msg.Workflow(ShellWorkflowMsg.Select(i)))
+                            })
+                        }
                         v.row("workflow_toggles", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
                             blood_ui.components.button.button(mut v, "workflow_toggle_details", sitecrafter.app.workflow_panel_details_toggle_label(view.details_expanded),
                                 blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
@@ -191,7 +198,6 @@ pub fn shell_workflow_draw(mut v: ui.View<Msg>, s: ShellWorkflowState) {
                             blood_ui.components.button.button(mut v, "workflow_toggle_dag", sitecrafter.app.workflow_panel_dag_toggle_label(view.dag.expanded),
                                 blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
                                 Msg.Workflow(ShellWorkflowMsg.ToggleDag))
-                            v.text_box("workflow_rows_label", "${view.rows.len()} step rows; ${view.dag.summary_label}", .Fill, .Hug, ui.StyleId.none())
                         })
                         if view.dag.expanded {
                             v.text_box("workflow_dag", "DAG: ${view.dag.summary_label}", .Fill, .Hug, ui.StyleId.none())
@@ -254,9 +260,8 @@ pub fn shell_workflow_draw(mut v: ui.View<Msg>, s: ShellWorkflowState) {
                 if s.pending_ok {
                     v.text_box("workflow_pending_label", s.pending_label, .Fill, .Hug, ui.StyleId.none())
                     if !s.pending_diff.is_empty() {
-                        v.scroll("workflow_pending_diff_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 100.0 } }, |mut v| {
-                            v.text_box("workflow_pending_diff", s.pending_diff, .Fill, .Hug, ui.StyleId.none())
-                        })
+                        shell_code_diff(mut v, "workflow_pending_diff", s.config_path,
+                            shell_diff_preview(s.pending_diff, .Workflow), 140.0, theme)
                     }
                     if !s.pending_reason.is_empty() { v.text_box("workflow_pending_notes", s.pending_reason, .Fill, .Hug, ui.StyleId.none()) }
                     v.row("workflow_pending_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
@@ -273,8 +278,6 @@ pub fn shell_workflow_draw(mut v: ui.View<Msg>, s: ShellWorkflowState) {
                         Msg.Workflow(ShellWorkflowMsg.Undo))
                 }
             })
-            if !s.note.is_empty() { v.text_box("workflow_note", s.note, .Fill, .Hug, ui.StyleId.none()) }
-            if !s.error.is_empty() { v.text_box("workflow_error", s.error, .Fill, .Hug, ui.StyleId.none()) }
             v.row("workflow_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
                 blood_ui.components.button.button(mut v, "workflow_edit_source", "Open workflow source",
                     blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,

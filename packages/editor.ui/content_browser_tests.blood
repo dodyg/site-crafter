@@ -76,6 +76,7 @@ priv fn content_browser_test_on(
         ContentBrowserMsg.Refresh => {
             if needs_refresh { app.refresh_requests += 1u64 }
         }
+        ContentBrowserMsg.ToggleTree => ()
     }
     cmds
 }
@@ -90,6 +91,34 @@ priv fn content_browser_test_click(mut w: ui.Scene<ContentBrowserMsg>, mut app: 
     w.input_with(mut app, .Move { x, y }, content_browser_test_draw, content_browser_test_on)
     w.input_with(mut app, .Down { x, y }, content_browser_test_draw, content_browser_test_on)
     w.input_with(mut app, .Up { x, y }, content_browser_test_draw, content_browser_test_on)
+}
+
+test "folder tree folds descendants and maps visible files back to project paths" {
+    let app = ContentBrowserTestApp { state: content_browser_test_state() }
+    let w = ui.Scene.open<ContentBrowserMsg>(512u64, 360.0, 1600.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, content_browser_test_draw)
+    let root = ui.key("content_browser")
+    let toggle = root.child("header").child("toggle_tree")
+    content_browser_test_click(mut w, mut app, toggle)
+    assert app.state.tree
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, content_browser_test_draw)
+    let folder = root.child("tree").child("entry__content/blog")
+    let path = "_content/blog/post.md"
+    let .Some(file) = content_browser_entry_id(app.state, path) else { assert false; return }
+    assert w.rect_of(file.child("detail")) is .Some
+    content_browser_test_click(mut w, mut app, folder)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, content_browser_test_draw)
+    assert w.rect_of(file) is .None
+    assert content_browser_entry_id(app.state, path) is .None
+    assert w.rect_of(root.child("tree").child("entry__content/index.md")) is .Some
+    content_browser_test_click(mut w, mut app, folder)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, content_browser_test_draw)
+    content_browser_test_click(mut w, mut app, file)
+    assert app.last_path == path && !app.last_dir
+    content_browser_test_click(mut w, mut app, toggle)
+    assert !app.state.tree && app.state.selected == .Some(path)
 }
 
 test "content browser maps groups titles markers and selection helpers" {

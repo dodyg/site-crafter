@@ -13,10 +13,17 @@ A desktop-first static site editor built with [Blood](https://github.com/anomaly
 workspace.blood          Blood workspace (packages/*, apps/*)
 packages/editor/         sitecrafter.editor: pure Blood editor core
 packages/editor.ui/      sitecrafter.editor.ui: Source view baseline
+packages/serum_ui/       serum: adapted SerumUI desktop components
 packages/app/            sitecrafter.app: host sessions, preview runtime, watcher, diagnostics
 apps/desktop/            sitecrafter.desktop: preview shell host loop
 apps/spike/              sitecrafter.spike: M0 Windows ARM64 platform spike
 ```
+
+## Workspace controls
+
+Use **Tree** in the content browser to browse folders and **Groups** to return to the grouped list. **Hide files** collapses the sidebar. **Files** brings it back.
+
+Press **Ctrl+P** to search files and commands. Use the arrow keys to select a result, **Enter** to open it, or **Esc** to dismiss the palette. The [SerumUI package](packages/serum_ui/README.md) also supplies the diff viewer, status indicators, tables and progress steps.
 
 ## Development
 

@@ -18,7 +18,7 @@ pub struct ShellHistoryState {
     pub history: sitecrafter.app.SaveHistory = sitecrafter.app.SaveHistory.new()
     pub entries: Vec<sitecrafter.app.SaveHistoryEntry> = []
     pub selected: Option<u64> = Option.None
-    pub diff: Vec<sitecrafter.app.SaveHistoryDiffLine> = []
+    pub diff: serum.components.CodeDiff = serum.components.CodeDiff {}
     pub notice: str = ""
     pub error: str = ""
 }
@@ -37,7 +37,7 @@ priv fn shell_history_reload(mut s: ShellState) needs { std.sys.Fs } {
     s.history.entries = sitecrafter.app.SaveHistory.entries_for(s.history.history, s.history.path)
     if s.history.entries.len() == 0u64 {
         s.history.selected = Option.None
-        s.history.diff = []
+        s.history.diff = serum.components.CodeDiff {}
         return
     }
     let index = match s.history.selected {
@@ -46,7 +46,7 @@ priv fn shell_history_reload(mut s: ShellState) needs { std.sys.Fs } {
     }
     s.history.selected = Option.Some(index)
     let current = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
-    s.history.diff = sitecrafter.app.save_history_diff(s.history.entries[index].text, current)
+    s.history.diff = shell_history_diff(s.history.entries[index].text, current)
 }
 
 pub fn shell_history_open(mut s: ShellState) needs { std.sys.Fs } {
@@ -82,8 +82,8 @@ pub fn shell_history_draw(mut v: ui.View<Msg>, s: ShellHistoryState) {
         |mut v| {
             blood_ui.components.dialog.dialog_header(mut v, "header", "Save history",
                 "Recent saves stay in app data and are never required for builds. Restoring loads an earlier save into the editor buffer; Save writes it to disk.", theme)
-            v.text_box("history_path", s.path, .Fill, .Hug, ui.StyleId.none())
             if s.entries.len() == 0u64 {
+                v.text_box("history_path", s.path, .Fill, .Hug, ui.StyleId.none())
                 v.text_box("history_empty", "No saved history for this file yet.", .Fill, .Hug, ui.StyleId.none())
             } else {
                 v.scroll("history_entries_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 130.0 }, gap: 3.0 }, |mut v| {
@@ -99,21 +99,7 @@ pub fn shell_history_draw(mut v: ui.View<Msg>, s: ShellHistoryState) {
                             Msg.History(ShellHistoryMsg.Select(i)))
                     }
                 })
-                let diff_text = ""
-                for i in 0..s.diff.len() {
-                    let line = s.diff[i]
-                    let prefix = match line.kind {
-                        .Same => "  "
-                        .Added => "+ "
-                        .Removed => "- "
-                    }
-                    diff_text = "${diff_text}${prefix}${line.text}\n"
-                    if diff_text.len() > 4000u64 { diff_text = "${diff_text}...\n"; break }
-                }
-                if diff_text.is_empty() { diff_text = "(no text differences)" }
-                v.scroll("history_diff_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 180.0 } }, |mut v| {
-                    v.text_box("history_diff", diff_text, .Fill, .Hug, ui.StyleId.none())
-                })
+                shell_code_diff(mut v, "history_diff", s.path, s.diff, 180.0, theme)
             }
             if !s.notice.is_empty() { v.text_box("history_notice", s.notice, .Fill, .Hug, ui.StyleId.none()) }
             if !s.error.is_empty() { v.text_box("history_error", s.error, .Fill, .Hug, ui.StyleId.none()) }
@@ -143,7 +129,7 @@ pub fn shell_history_handle(
             if index < s.history.entries.len() {
                 s.history.selected = Option.Some(index)
                 let current = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
-                s.history.diff = sitecrafter.app.save_history_diff(s.history.entries[index].text, current)
+                s.history.diff = shell_history_diff(s.history.entries[index].text, current)
             }
         },
         ShellHistoryMsg.Restore => {

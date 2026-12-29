@@ -1,0 +1,77 @@
+namespace sitecrafter.desktop
+
+test "code diff preserves structured history kinds, content and both gutters beyond 4000 bytes" {
+    let prefix = "+++ b/file\r\n--- a/file\r\n"
+    for i in 0..100u64 {
+        prefix = "${prefix}A long unchanged line of text in the saved document ${i}\n"
+    }
+    let diff = shell_history_diff("${prefix}old\nend", "${prefix}new\nextra\nend")
+    assert diff.rows.len() == 106u64
+    assert diff.additions == 2u64 && diff.deletions == 1u64
+    assert diff.rows[0u64].kind is .Context && diff.rows[0u64].text == " +++ b/file"
+    assert diff.rows[1u64].kind is .Context && diff.rows[1u64].text == " --- a/file"
+    assert diff.rows[102u64].old_number == "103" && diff.rows[102u64].new_number == ""
+    assert diff.rows[103u64].old_number == "" && diff.rows[103u64].new_number == "103"
+    assert diff.rows[104u64].text == "+extra"
+    assert diff.rows[105u64].old_number == "104" && diff.rows[105u64].new_number == "105"
+}
+
+test "code diff workflow treats header-like changes as content and retains indentation" {
+    let preview = sitecrafter.app.workflow_edit_diff_preview("-- a/name\n    keep\n", "++ b/name\n    keep\n\n")
+    let diff = shell_diff_preview(preview, .Workflow)
+    assert diff.additions == 2u64 && diff.deletions == 1u64
+    assert diff.rows[0u64].text == "--- a/name" && diff.rows[0u64].old_number == "1"
+    assert diff.rows[1u64].text == "+++ b/name" && diff.rows[1u64].new_number == "1"
+    assert diff.rows[2u64].text == "     keep"
+    assert diff.rows[3u64].text == "+"
+    assert shell_diff_preview("", .Workflow).rows.is_empty()
+}
+
+test "code diff Pages excludes only the two file headers from counts and numbering" {
+    let plan = sitecrafter.app.github_pages_plan(sitecrafter.app.GitHubPagesRequest {
+        repo: "octo/site"
+        workflow_path: ".github/workflows/custom.yml"
+        existing_text: "-- a/old\nname: First\n"
+    })
+    assert plan.valid
+    let diff = shell_diff_preview(plan.diff_text, .GitHubPages)
+    assert diff.additions == plan.workflow_text.lines().len() && diff.deletions == 2u64
+    assert diff.rows.len() == diff.additions + 4u64
+    assert diff.rows[0u64].text == "--- a/${plan.workflow_path}"
+    assert diff.rows[1u64].text == "+++ b/${plan.workflow_path}"
+    for i in 0..2u64 {
+        assert diff.rows[i].kind is .Header
+        assert diff.rows[i].old_number == "" && diff.rows[i].new_number == ""
+    }
+    assert diff.rows[2u64].text == "--- a/old" && diff.rows[2u64].old_number == "1"
+    assert diff.rows[4u64].new_number == "1" && diff.rows[4u64].old_number == ""
+}
+
+priv fn diff_pages_draw(s: ShellGitHubPagesState, mut v: ui.View<Msg>) {
+    shell_github_pages_draw(mut v, s)
+}
+
+test "code diff Pages dialog keeps the workflow review and actions on screen" {
+    let plan = sitecrafter.app.github_pages_plan(sitecrafter.app.GitHubPagesRequest { repo: "octo/site" })
+    let state = ShellGitHubPagesState {
+        open: true
+        repo: plan.repo.clone()
+        notice: "Review the workflow diff, then save it to ${plan.workflow_path}."
+        plan: .Some(plan)
+    }
+    let w = ui.Scene.open<Msg>(512u64, 900.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, diff_pages_draw)
+    let body = ui.key("shell_github_pages_dialog").child("center").child("middle").child("panel").child("panel_stack").child("body")
+    let card = body.child("github_diff")
+    assert w.rect_of(card.child("header").child("filename")) is .Some
+    assert w.rect_of(body.child("github_workflow_path")) is .None
+    let rows = w.rect_of(card.child("rows"))
+    let actions = w.rect_of(body.child("github_actions"))
+    assert rows is .Some && actions is .Some
+    if rows is .Some(r) && actions is .Some(a) {
+        assert r.h > 0.0 && r.y + r.h <= a.y
+        assert a.y + a.h <= 700.0
+    }
+}

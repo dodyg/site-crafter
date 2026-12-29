@@ -1,0 +1,43 @@
+namespace sitecrafter.desktop
+
+fn shell_history_diff(saved: str, current: str) -> serum.components.CodeDiff {
+    let diff = serum.components.CodeDiff {}
+    for line in sitecrafter.app.save_history_diff(saved, current) {
+        match line.kind {
+            .Same => diff.push(.Context, " ${line.text}")
+            .Added => diff.push(.Added, "+${line.text}")
+            .Removed => diff.push(.Removed, "-${line.text}")
+        }
+    }
+    diff
+}
+
+@derive(Copy)
+enum ShellDiffSource { Workflow, GitHubPages }
+
+fn shell_diff_preview(preview: str, source: ShellDiffSource) -> serum.components.CodeDiff {
+    let diff = serum.components.CodeDiff {}
+    let lines = preview.lines()
+    // Only Pages emits a file header. Identical prefixes in the body are file content.
+    let headers = source is .GitHubPages && lines.len() >= 2u64
+        && lines[0u64].starts_with("--- a/") && lines[1u64].starts_with("+++ b/")
+    for line in move lines {
+        let kind: serum.components.CodeDiffKind = if headers && diff.rows.len() < 2u64 {
+            .Header
+        } else if line.starts_with("+") {
+            .Added
+        } else if line.starts_with("-") {
+            .Removed
+        } else {
+            .Context
+        }
+        diff.push(kind, move line)
+    }
+    diff
+}
+
+fn shell_code_diff(mut v: ui.View<Msg>, key: str, path: str, diff: serum.components.CodeDiff,
+    max_height: f32, theme: blood_ui.styles.theme.Theme) {
+    let palette = serum.palette(if theme.mode is .Dark { .Dark } else { .Light })
+    serum.components.code_diff(mut v, key, path, diff, max_height, palette)
+}

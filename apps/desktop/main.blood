@@ -21,6 +21,7 @@ enum Msg {
     Quit
     Save
     ToggleMode
+    ToggleSidebar
     SetHighlighted(bool)
     PreviewMode
     PreviewDate { value: str }
@@ -74,7 +75,8 @@ enum Win {
 
 struct ShellState {
     url: str
-    status: str
+    status: sitecrafter.app.PreviewStatus
+    sidebar_open: bool = true
     generation: u64
     project_root: str
     workflow_arg: str
@@ -138,8 +140,8 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
     let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(20.0) })
     let title = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
     let muted = v.style(ui.Style { color: .Some(t.muted) })
-    let runtime_color = if s.bouze_runtime.status is .Ready { t.muted } else { t.accent }
-    let runtime_style = v.style(ui.Style { color: .Some(runtime_color) })
+    let palette = serum.palette(.Dark)
+    let ready = s.bouze_runtime.status is .Ready
     let card = v.style(ui.Style {
         radius: 10.0
         corners: .Squircle
@@ -196,13 +198,17 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
         v.col("preview_card", ui.Box { h: .Hug, gap: 4.0, style: card }) { mut v =>
             v.row("preview_line", ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v =>
                 v.text("preview_url", s.url, ui.StyleId.none())
-                v.text("preview_status", s.status, muted)
+                let label = if ready { shell_status_label(s.status) } else { "Bouze runtime not ready" }
+                let dot = if ready { shell_preview_color(s.status, palette) } else { palette.danger }
+                serum.components.status_dot(mut v, "preview_status", label, dot, palette)
             }
             v.text("preview_generation", "Generation ${s.generation} | Project: ${s.project_root} | Config: ${shell_config_label(s.config_kind)}", muted)
             if !s.workflow_display.is_empty() {
                 v.text("preview_workflow", "Workflow: ${s.workflow_display}", muted)
             }
-            v.text("preview_runtime", "Runtime (${shell_runtime_source_label(s.bouze_runtime.source)}): ${s.bouze_runtime.message}", runtime_style)
+            serum.components.status_dot(mut v, "preview_runtime",
+                "Runtime (${shell_runtime_source_label(s.bouze_runtime.source)}): ${s.bouze_runtime.message}",
+                if ready { palette.ok } else { palette.warn }, palette)
             v.row("preview_controls", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.button("preview_mode_toggle", sitecrafter.app.preview_control_toggle_label(s.preview), Msg.PreviewMode)
                 if sitecrafter.app.PreviewControlState.has_overrides(s.preview) {
@@ -231,7 +237,7 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
         let editor_text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
         shell_diagnostics_draw(mut v, s.diagnostics, card, muted)
         v.row("workspace", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
-            v.col("content_pane", ui.Box { h: .Fill, w: .Fixed { pt: 230.0 }, style: card }) { mut v =>
+            serum.components.collapsible_sidebar(mut v, "content_pane", s.sidebar_open, palette, Msg.ToggleSidebar) { mut v =>
                 sitecrafter.editor.ui.draw_content_browser_mapped(
                     s.content,
                     |msg: sitecrafter.editor.ui.ContentBrowserMsg| -> Msg { .ContentBrowser(msg.clone()) },
@@ -324,6 +330,15 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn shell_preview_color(status: sitecrafter.app.PreviewStatus, p: serum.Palette) -> ui.Color {
+    match status {
+        .Idle => p.muted,
+        .Building { .. } => p.warn,
+        .Ready { .. } => p.ok,
+        .Failed { .. } => p.danger,
+    }
+}
+
 priv fn shell_status_label(status: sitecrafter.app.PreviewStatus) -> str {
     match status {
         .Idle => "Idle"
@@ -337,10 +352,7 @@ priv fn shell_status_label(status: sitecrafter.app.PreviewStatus) -> str {
 }
 
 priv fn shell_refresh_view(mut state: ShellState, runtime: sitecrafter.app.PreviewRuntime) {
-    state.status = shell_status_label(sitecrafter.app.PreviewRuntime.status(runtime))
-    if !(state.bouze_runtime.status is .Ready) {
-        state.status = "Bouze runtime not ready"
-    }
+    state.status = sitecrafter.app.PreviewRuntime.status(runtime)
     state.generation = sitecrafter.app.PreviewRuntime.reload_generation(runtime)
 }
 
@@ -464,12 +476,8 @@ priv fn shell_refresh_content_tree(mut s: ShellState) needs { std.sys.Fs, std.sy
         },
         Option.None => Option.None,
     }
-    let theme = s.content.theme
-    s.content = sitecrafter.editor.ui.ContentBrowserState {
-        entries,
-        selected,
-        theme,
-    }
+    s.content.entries = entries
+    s.content.selected = selected
 }
 
 priv fn shell_activate_content_tab(mut s: ShellState, id: u64, label: str, location: Option<sitecrafter.app.DiagnosticNavLocation>, mut cmds: ui.Cmds<Msg>) {
@@ -539,6 +547,9 @@ priv fn shell_content_browser_message(
 ) needs { std.sys.Fs, std.sys.Clock } {
     match move message {
         sitecrafter.editor.ui.ContentBrowserMsg.Refresh => shell_refresh_content_tree(mut s),
+        sitecrafter.editor.ui.ContentBrowserMsg.ToggleTree => {
+            let _ = sitecrafter.editor.ui.content_browser_update(mut s.content, .ToggleTree)
+        },
         sitecrafter.editor.ui.ContentBrowserMsg.Select { path, kind, is_dir } => {
             let select_msg = sitecrafter.editor.ui.ContentBrowserMsg.Select { path: path.clone(), kind, is_dir }
             let _ = sitecrafter.editor.ui.content_browser_update(mut s.content, move select_msg)
@@ -2331,7 +2342,7 @@ pub fn main() -> u8 {
                 record_path: production_record_path
             }),
             url: sitecrafter.app.PreviewRuntime.url(runtime),
-            status: "Idle",
+            status: .Idle,
             generation: 0u64,
             project_root: project_root.clone(),
             workflow_arg,
@@ -2424,6 +2435,7 @@ pub fn main() -> u8 {
                         s.highlighted = show
                         cmds.focus(shell_editor_field_key())
                     },
+                    .ToggleSidebar => s.sidebar_open = !s.sidebar_open,
                     .PreviewMode => {
                         sitecrafter.app.PreviewControlState.toggle_mode(mut s.preview)
                         s.rebuild_requested = true
