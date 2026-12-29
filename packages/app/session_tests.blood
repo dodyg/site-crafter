@@ -93,3 +93,22 @@ test "tab session activates and closes tabs selecting a neighbor" {
     assert !TabSession.close(mut session, a)
     let _ = a
 }
+
+test "tab session lists ids and opens recovered buffers dirty against disk" {
+    let session = TabSession.new()
+    let a = session_opened_id(TabSession.open(mut session, "a.md", "disk a"))
+    let b = session_opened_id(TabSession.open(mut session, "b.md", "\u{feff}disk b\r\n"))
+    assert TabSession.tab_ids(session) == [a, b]
+    let c = session_opened_id(TabSession.open_recovered(mut session, "c.md", "disk c", "recovered c"))
+    let d = session_opened_id(TabSession.open_recovered(mut session, "d.md", "same", "same"))
+    assert TabSession.tab_text(session, c) == .Some("recovered c")
+    assert TabSession.tab_is_dirty(session, c) == .Some(true)
+    assert TabSession.tab_revision(session, c) == .Some(1u64)
+    assert TabSession.tab_is_dirty(session, d) == .Some(false)
+    let request = TabSession.prepare_save(session, c) ?? SaveRequest { id: 0u64, path: "", revision: 0u64, text: "" }
+    assert request.text == "recovered c"
+    assert TabSession.resolve_keep_local(mut session, c, "disk c")
+    assert TabSession.external_changed(mut session, c, "disk c") is .Unchanged
+    assert TabSession.tab_ids(session).len() == 4u64
+    assert TabSession.tab_text(session, b) == .Some("\u{feff}disk b\r\n")
+}

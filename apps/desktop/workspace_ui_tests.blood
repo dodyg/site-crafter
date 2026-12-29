@@ -1,0 +1,141 @@
+namespace sitecrafter.desktop
+
+priv struct WsTestState {
+    ws: ShellWorkspaceState
+    events: Vec<str> = []
+}
+
+priv fn ws_test_draw(s: WsTestState, mut v: ui.View<Msg>) {
+    shell_workspace_draw(mut v, s.ws)
+}
+
+priv fn ws_test_on(mut s: WsTestState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        Msg.Workspace(inner) => match move inner {
+            ShellWorkspaceMsg.OpenRecent(index) => s.events.push("recent:${index}"),
+            ShellWorkspaceMsg.OpenProjectPath => s.events.push("open"),
+            ShellWorkspaceMsg.CloseProjects => s.events.push("close"),
+            ShellWorkspaceMsg.ProjectsStarter(id) => s.events.push("starter:${id}"),
+            ShellWorkspaceMsg.ProjectsDestination(_) => s.events.push("dest"),
+            ShellWorkspaceMsg.CreateStarter => s.events.push("create"),
+            ShellWorkspaceMsg.RestoreRecovery => s.events.push("restore"),
+            ShellWorkspaceMsg.DiscardRecovery => s.events.push("discard"),
+            ShellWorkspaceMsg.ConflictKeepLocal => s.events.push("keep"),
+            ShellWorkspaceMsg.ConflictReload => s.events.push("reload"),
+            ShellWorkspaceMsg.CloseTabConfirm => s.events.push("close_confirm"),
+            ShellWorkspaceMsg.CloseTabCancel => s.events.push("close_cancel"),
+            ShellWorkspaceMsg.OpenProjects => s.events.push("projects"),
+            ShellWorkspaceMsg.ProjectsPath(_) => s.events.push("path"),
+        },
+        _ => (),
+    }
+    cmds
+}
+
+priv fn ws_click(mut w: ui.Scene<Msg>, mut app: WsTestState, id: ui.Id, mut sh: ui.Window) {
+    let rect_opt = ui.Scene.rect_of(w, id)
+    assert rect_opt is .Some
+    if rect_opt is .Some(rect) {
+        w.input_with(mut app, .Down { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, ws_test_draw, ws_test_on)
+        w.input_with(mut app, .Up { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, ws_test_draw, ws_test_on)
+    }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ws_test_draw)
+}
+
+test "projects dialog lists recents and routes open, starter and close actions" {
+    let w = ui.Scene.open<Msg>(64u64, 900.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let recent = sitecrafter.app.preferences_recent_record(
+        sitecrafter.app.PreferencesRecentState.default(), "C:/work/site", "site", 10u64, 8u64)
+    let ws = ShellWorkspaceState {
+        projects_open: true
+        projects_recent: recent
+        projects_path: "C:/work/other"
+        projects_starter: "landing"
+        projects_destination: "C:/work/new-site"
+    }
+    let app = WsTestState { ws }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ws_test_draw)
+    let base = ui.key("shell_projects_dialog").child("center").child("middle").child("panel").child("panel_stack").child("body")
+    assert ui.Scene.rect_of(w, base.child("projects_recent_0")) is .Some
+    assert ui.Scene.rect_of(w, base.child("projects_open_row").child("projects_path")) is .Some
+    assert ui.Scene.rect_of(w, base.child("projects_create_row").child("projects_destination")) is .Some
+    ws_click(mut w, mut app, base.child("projects_recent_0"), mut sh)
+    ws_click(mut w, mut app, base.child("projects_open_row").child("projects_open"), mut sh)
+    ws_click(mut w, mut app, base.child("projects_starters").child("projects_starter_blog"), mut sh)
+    ws_click(mut w, mut app, base.child("projects_create_row").child("projects_create"), mut sh)
+    ws_click(mut w, mut app, base.child("projects_actions").child("projects_close"), mut sh)
+    assert app.events.len() == 5u64
+    if app.events.len() == 5u64 {
+        assert app.events[0u64] == "recent:0"
+        assert app.events[1u64] == "open"
+        assert app.events[2u64] == "starter:blog"
+        assert app.events[3u64] == "create"
+        assert app.events[4u64] == "close"
+    }
+    // Typing in the destination field routes the new value.
+    let dest = base.child("projects_create_row").child("projects_destination")
+    w.input_with(mut app, .Focus { id: dest }, ws_test_draw, ws_test_on)
+    w.input_with(mut app, .Key { key: .Char { ch: 'x' } }, ws_test_draw, ws_test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ws_test_draw)
+    assert app.events.len() == 6u64
+    if app.events.len() == 6u64 {
+        assert app.events[5u64] == "dest"
+    }
+}
+
+test "recovery, conflict and close-tab dialogs route their choices" {
+    let summary = sitecrafter.app.StartupStateRecoverySummary {
+        project_root: "C:/work/site"
+        available: true
+        drafts: [sitecrafter.app.StartupStateRecoveryDraft { path: "_content/page.md", revision: 2u64, text_len: 12u64 }]
+        skipped: 0u64
+    }
+    let wr = ui.Scene.open<Msg>(64u64, 900.0, 700.0)
+    wr.prefer(.Instant)
+    let shr = ui.Window.headless(.Dark)
+    let recovery_app = WsTestState { ws: ShellWorkspaceState { recovery_open: true, recovery: summary } }
+    let _ = wr.step_with(recovery_app, mut shr, ui.OutlineText {}, ws_test_draw)
+    let recovery = ui.key("shell_recovery_dialog").child("center").child("middle").child("panel").child("panel_stack").child("body")
+    assert ui.Scene.rect_of(wr, recovery.child("recovery_draft_0")) is .Some
+    ws_click(mut wr, mut recovery_app, recovery.child("recovery_actions").child("recovery_restore"), mut shr)
+    assert recovery_app.events.len() == 1u64
+    assert recovery_app.events[0u64] == "restore"
+    ws_click(mut wr, mut recovery_app, recovery.child("recovery_actions").child("recovery_discard"), mut shr)
+    assert recovery_app.events.len() == 2u64
+    assert recovery_app.events[1u64] == "discard"
+
+    let wc = ui.Scene.open<Msg>(64u64, 900.0, 700.0)
+    wc.prefer(.Instant)
+    let shc = ui.Window.headless(.Dark)
+    let conflict_app = WsTestState { ws: ShellWorkspaceState {
+        conflict_open: true
+        conflict_tab: 3u64
+        conflict_path: "C:/work/site/_content/page.md"
+    } }
+    let _ = wc.step_with(conflict_app, mut shc, ui.OutlineText {}, ws_test_draw)
+    let conflict = ui.key("shell_conflict_dialog").child("center").child("middle").child("panel").child("panel_stack").child("body")
+    assert ui.Scene.rect_of(wc, conflict.child("conflict_path")) is .Some
+    ws_click(mut wc, mut conflict_app, conflict.child("conflict_actions").child("conflict_reload"), mut shc)
+    ws_click(mut wc, mut conflict_app, conflict.child("conflict_actions").child("conflict_keep"), mut shc)
+    assert conflict_app.events.len() == 2u64
+    assert conflict_app.events[0u64] == "reload"
+    assert conflict_app.events[1u64] == "keep"
+
+    let wt = ui.Scene.open<Msg>(64u64, 900.0, 700.0)
+    wt.prefer(.Instant)
+    let sht = ui.Window.headless(.Dark)
+    let close_app = WsTestState { ws: ShellWorkspaceState {
+        close_tab: Option.Some(3u64)
+        close_path: "C:/work/site/_content/page.md"
+    } }
+    let _ = wt.step_with(close_app, mut sht, ui.OutlineText {}, ws_test_draw)
+    let close = ui.key("shell_close_tab_dialog").child("center").child("middle").child("panel").child("panel_stack").child("body")
+    assert ui.Scene.rect_of(wt, close.child("close_tab_path")) is .Some
+    ws_click(mut wt, mut close_app, close.child("close_tab_actions").child("close_tab_cancel"), mut sht)
+    ws_click(mut wt, mut close_app, close.child("close_tab_actions").child("close_tab_confirm"), mut sht)
+    assert close_app.events.len() == 2u64
+    assert close_app.events[0u64] == "close_cancel"
+    assert close_app.events[1u64] == "close_confirm"
+}

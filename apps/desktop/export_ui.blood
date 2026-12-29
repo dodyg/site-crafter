@@ -76,7 +76,7 @@ priv fn shell_export_policy(mut v: ui.View<Msg>, label: str, policy: sitecrafter
     blood_ui.components.button.button(mut v, label, label, props, shell_ui_theme(true), Msg.Production(ShellProductionMsg.Policy(policy)))
 }
 
-priv fn shell_export_draw(mut v: ui.View<Msg>, flow: sitecrafter.app.ProductionExportFlowState, note: str) {
+priv fn shell_export_draw(mut v: ui.View<Msg>, flow: sitecrafter.app.ProductionExportFlowState, note: str, preview_running: bool, preview_url: str) {
     let theme = shell_ui_theme(true)
     let policy = flow.export_config.existing_policy
     blood_ui.components.dialog.dialog_header(mut v, "header", "Export site",
@@ -95,11 +95,24 @@ priv fn shell_export_draw(mut v: ui.View<Msg>, flow: sitecrafter.app.ProductionE
     if reveal.available {
         v.text_box("archive", "ZIP file  ${flow.zip_path}", .Fill, .Hug, ui.StyleId.none())
         let preview = sitecrafter.app.production_export_flow_preview_action(flow)
-        v.row("site_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
-            let disabled = blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline, disabled: true }
-            blood_ui.components.button.button(mut v, "reveal", reveal.label, disabled, theme, Msg.Production(ShellProductionMsg.Back))
-            blood_ui.components.button.button(mut v, "preview", preview.label, disabled, theme, Msg.Production(ShellProductionMsg.Back))
+        let outline = blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }
+        v.row("site_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            blood_ui.components.button.button(mut v, "reveal", reveal.label, outline, theme, Msg.Production(ShellProductionMsg.RevealExport))
+            let can_preview = preview.available || preview_running
+            let preview_label = if preview_running { "Stop preview" } else { preview.label.clone() }
+            blood_ui.components.button.button(mut v, "preview", preview_label,
+                blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline, disabled: !can_preview }, theme,
+                Msg.Production(ShellProductionMsg.TogglePreview))
+            if preview_running && !preview_url.is_empty() {
+                blood_ui.components.button.button(mut v, "preview_open", "Open preview in browser", outline, theme,
+                    Msg.Production(ShellProductionMsg.OpenPreviewUrl))
+            }
         })
+        if preview_running && !preview_url.is_empty() {
+            v.text_box("preview_url_line", "Exported site preview: ${preview_url}", .Fill, .Hug, ui.StyleId.none())
+        } else if !preview.available && !preview.blocking_reason.is_empty() {
+            v.text_box("preview_blocked", preview.blocking_reason, .Fill, .Hug, ui.StyleId.none())
+        }
     }
     v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
         let outline = blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }

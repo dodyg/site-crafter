@@ -1,0 +1,180 @@
+namespace sitecrafter.desktop
+
+/// Startup launcher messages. The launcher runs in its own short-lived window
+/// when no explicit SITECRAFTER_PROJECT is provided.
+enum LauncherMsg {
+    OpenRecent(u64)
+    PathInput(str)
+    SubmitOpen
+    StarterSelect(str)
+    DestInput(str)
+    SubmitCreate
+    UseCurrent
+    Quit
+}
+
+pub enum LauncherOutcome {
+    Open { project_root: str }
+    Quit
+}
+
+struct LauncherState {
+    data_dir: str
+    current_root: str
+    recent: sitecrafter.app.PreferencesRecentState
+    path_input: str = ""
+    starter: str = "landing"
+    destination: str = ""
+    error: str = ""
+    outcome: Option<LauncherOutcome> = Option.None
+}
+
+priv fn launcher_draw(s: LauncherState, mut v: ui.View<LauncherMsg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    v.col("launcher_root", ui.Box { h: .Fill, w: .Fill, gap: 12.0, style: root }) { mut v =>
+        v.text("launcher_title", "Site Crafter", title)
+        v.text("launcher_subtitle", "Open a recent project, open a folder, or start with the current folder.", muted)
+        v.text("launcher_recent_title", "Recent projects", muted)
+        if s.recent.entries.len() == 0u64 {
+            v.text("launcher_recent_empty", "No recent projects yet.", muted)
+        }
+        for i in 0..s.recent.entries.len() {
+            let entry = s.recent.entries[i]
+            v.button("launcher_recent_${i}", "${entry.name} - ${entry.path}", LauncherMsg.OpenRecent(i))
+        }
+        v.row("launcher_open_row", ui.Box { h: .Hug, w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.field("launcher_path", "Project folder path", s.path_input,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
+                |move value| LauncherMsg.PathInput(move value))
+            v.button("launcher_open", "Open folder", LauncherMsg.SubmitOpen)
+        }
+        v.text("launcher_create_title", "Create a site from a starter", muted)
+        v.row("launcher_starters", ui.Box { h: .Hug, w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            let catalog = sitecrafter.app.starter_catalog()
+            for i in 0..catalog.len() {
+                let descriptor = catalog[i]
+                v.button("launcher_starter_${descriptor.id}", descriptor.label, LauncherMsg.StarterSelect(descriptor.id.clone()))
+            }
+        }
+        v.row("launcher_create_row", ui.Box { h: .Hug, w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.field("launcher_destination", "New site destination folder", s.destination,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
+                |move value| LauncherMsg.DestInput(move value))
+            v.button("launcher_create", "Create site", LauncherMsg.SubmitCreate)
+        }
+        if !s.starter.is_empty() {
+            v.text("launcher_starter_note", "Starter: ${shell_workspace_starter_label(s.starter)}", muted)
+        }
+        v.row("launcher_actions", ui.Box { h: .Hug, w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.button("launcher_current", "Use current folder (${s.current_root})", LauncherMsg.UseCurrent)
+            v.space()
+            v.button("launcher_quit", "Quit", LauncherMsg.Quit)
+        }
+        if !s.error.is_empty() {
+            v.text("launcher_error", s.error, muted)
+        }
+    }
+}
+
+priv fn launcher_create(mut s: LauncherState, mut cmds: ui.Cmds<LauncherMsg>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let destination = s.destination.trim().clone()
+    if destination.is_empty() {
+        s.error = "Enter an absolute destination folder for the new site."
+        return
+    }
+    let templates_root = match shell_workspace_templates_root() {
+        Option.Some(found) => found,
+        Option.None => {
+            s.error = "Starter templates were not found. Set SITECRAFTER_TEMPLATES to the templates folder."
+            return
+        },
+    }
+    let template_root = match sitecrafter.app.starter_resolve_template_root(templates_root, s.starter) {
+        Option.Some(found) => found,
+        Option.None => {
+            s.error = "Unknown starter template '${s.starter}'."
+            return
+        },
+    }
+    let result = sitecrafter.app.starter_create(template_root, destination)
+    if !result.ok {
+        s.error = if result.diagnostics.len() > 0u64 {
+            result.diagnostics[0u64].message.clone()
+        } else {
+            "Could not create the site."
+        }
+        return
+    }
+    let _ = shell_workspace_record_recent(s.data_dir, result.destination_root)
+    s.error = ""
+    s.outcome = Option.Some(LauncherOutcome.Open { project_root: result.destination_root.clone() })
+    cmds.quit()
+}
+
+priv fn launcher_choose(mut s: LauncherState, root: str, mut cmds: ui.Cmds<LauncherMsg>) needs { std.sys.Fs } {
+    match shell_workspace_valid_dir(root) {
+        Option.Some(path) => {
+            let _ = shell_workspace_record_recent(s.data_dir, path)
+            s.outcome = Option.Some(LauncherOutcome.Open { project_root: path })
+            cmds.quit()
+        },
+        Option.None => s.error = "Folder '${root.trim()}' was not found or is not a directory.",
+    }
+}
+
+/// Present the startup project launcher and return the selected project root.
+pub fn shell_run_launcher(data_dir: str, current_root: str) -> LauncherOutcome needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let recent = shell_workspace_recent_load(data_dir)
+    let state = LauncherState {
+        data_dir: data_dir.clone(),
+        current_root: current_root.clone(),
+        recent,
+    }
+    let runner = ui.app.Runner.open<Win, LauncherMsg>()
+    defer runner.close()
+    while runner.next(
+        mut state,
+        |_s: LauncherState, mut sh: ui.app.Shell<Win, LauncherMsg>| {
+            sh.window(.Main, "Site Crafter", 760.0, 560.0)
+        },
+        |_wid: Win, s: LauncherState, mut v: ui.View<LauncherMsg>| {
+            launcher_draw(s, mut v)
+        },
+        |mut s: LauncherState, move msg: LauncherMsg, mut cmds: ui.Cmds<LauncherMsg>| {
+            match move msg {
+                LauncherMsg.OpenRecent(index) => {
+                    if index < s.recent.entries.len() {
+                        let path = s.recent.entries[index].path.clone()
+                        launcher_choose(mut s, path, mut cmds)
+                    }
+                },
+                LauncherMsg.PathInput(value) => {
+                    s.path_input = value.clone()
+                    s.error = ""
+                },
+                LauncherMsg.SubmitOpen => launcher_choose(mut s, s.path_input.clone(), mut cmds),
+                LauncherMsg.StarterSelect(id) => {
+                    s.starter = id.clone()
+                    s.error = ""
+                },
+                LauncherMsg.DestInput(value) => {
+                    s.destination = value.clone()
+                    s.error = ""
+                },
+                LauncherMsg.SubmitCreate => launcher_create(mut s, mut cmds),
+                LauncherMsg.UseCurrent => launcher_choose(mut s, s.current_root.clone(), mut cmds),
+                LauncherMsg.Quit => {
+                    s.outcome = Option.Some(LauncherOutcome.Quit)
+                    cmds.quit()
+                },
+            }
+        },
+    ) {}
+    match state.outcome {
+        Option.Some(outcome) => outcome,
+        Option.None => LauncherOutcome.Quit,
+    }
+}

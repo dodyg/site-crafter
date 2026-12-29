@@ -24,6 +24,10 @@ pub enum ShellProductionMsg {
     Build
     ConfirmOverwrite
     RunCleanup
+    RevealOutput
+    RevealExport
+    TogglePreview
+    OpenPreviewUrl
 }
 
 @derive(Eq)
@@ -45,6 +49,9 @@ pub struct ShellProductionState {
     pub cleanup_has_record: bool = false
     pub cleanup_checked: bool = false
     pub cleanup_removed: Vec<str> = []
+    pub export_preview_plan: Option<sitecrafter.app.ExportHostPreviewPlan> = Option.None
+    pub export_preview_running: bool = false
+    pub export_preview_url: str = ""
 }
 
 pub fn shell_production_path_key(path: str) -> str {
@@ -293,8 +300,61 @@ pub fn shell_production_handle(
         ShellProductionMsg.Review => s.production.export_note = shell_export_review(mut s.export_flow),
         ShellProductionMsg.CopyFiles => s.production.export_note = shell_export_copy(mut s.export_flow),
         ShellProductionMsg.SaveZip => s.production.export_note = shell_export_zip(s.export_flow),
+        ShellProductionMsg.RevealOutput => {
+            let action = sitecrafter.app.production_export_flow_reveal_output_action(s.export_flow)
+            if !action.available {
+                s.editor_note = action.blocking_reason.clone()
+            } else if shell_workspace_reveal(action.path) {
+                s.editor_note = "Revealed ${action.path}"
+            } else {
+                s.editor_note = "Could not open the file manager."
+            }
+        },
+        ShellProductionMsg.RevealExport => {
+            let action = sitecrafter.app.production_export_flow_reveal_exported_action(s.export_flow)
+            if !action.available {
+                s.production.export_note = action.blocking_reason.clone()
+            } else if shell_workspace_reveal(action.path) {
+                s.production.export_note = "Revealed ${action.path}"
+            } else {
+                s.production.export_note = "Could not open the file manager."
+            }
+        },
+        ShellProductionMsg.TogglePreview => {
+            if s.production.export_preview_running {
+                s.production.export_preview_plan = Option.None
+                s.production.export_note = "Stopping exported site preview."
+            } else {
+                match sitecrafter.app.ProductionExportFlowState.prepare_preview(mut s.export_flow) {
+                    Option.Some(plan) => {
+                        if plan.ok {
+                            s.production.export_preview_plan = Option.Some(plan.clone())
+                            s.production.export_note = "Starting exported site preview over loopback HTTP."
+                        } else {
+                            s.production.export_preview_plan = Option.None
+                            let detail = if plan.diagnostics.len() > 0u64 {
+                                plan.diagnostics[0u64].message.clone()
+                            } else { "Could not prepare the exported site preview." }
+                            s.production.export_note = detail
+                        }
+                    },
+                    Option.None => {
+                        s.production.export_preview_plan = Option.None
+                        s.production.export_note = "Export the site before previewing it."
+                    },
+                }
+            }
+        },
+        ShellProductionMsg.OpenPreviewUrl => {
+            if !s.production.export_preview_url.is_empty() {
+                let _ = shell_workspace_open_url(s.production.export_preview_url.clone())
+            }
+        },
         ShellProductionMsg.Open => shell_production_open(mut s),
-        ShellProductionMsg.Close => s.production.dialog = .None,
+        ShellProductionMsg.Close => {
+            s.production.dialog = .None
+            s.production.export_preview_plan = Option.None
+        },
         ShellProductionMsg.Build => shell_production_build(mut s),
         ShellProductionMsg.ConfirmOverwrite => shell_production_confirm_overwrite(mut s),
         ShellProductionMsg.RunCleanup => shell_production_run_cleanup(mut s),
@@ -320,7 +380,7 @@ pub fn shell_production_draw(mut v: ui.View<Msg>, s: ShellProductionState, flow:
     if s.dialog is .Export {
         blood_ui.components.dialog.dialog(mut v, "shell_export_dialog", props, theme,
             Msg.Production(ShellProductionMsg.Close), |mut v| {
-                shell_export_draw(mut v, flow, s.export_note)
+                shell_export_draw(mut v, flow, s.export_note, s.export_preview_running, s.export_preview_url.clone())
             })
         return
     }
@@ -407,6 +467,12 @@ pub fn shell_production_draw(mut v: ui.View<Msg>, s: ShellProductionState, flow:
                         theme,
                         Msg.Production(ShellProductionMsg.RunCleanup),
                     )
+                }
+                let reveal_output = sitecrafter.app.production_export_flow_reveal_output_action(flow)
+                if reveal_output.available {
+                    blood_ui.components.button.button(mut v, "production_reveal_output", "Reveal output",
+                        blood_ui.components.button.ButtonProps { variant: .Outline, size: .Sm }, theme,
+                        Msg.Production(ShellProductionMsg.RevealOutput))
                 }
                 if s.published.len() > 0u64 && !s.needs_overwrite_confirm {
                     blood_ui.components.button.button(mut v, "production_export", "Export…",

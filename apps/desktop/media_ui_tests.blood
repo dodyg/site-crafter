@@ -1,0 +1,74 @@
+namespace sitecrafter.desktop
+
+priv struct MediaUiTestState {
+    media: ShellMediaState
+    events: Vec<str> = []
+}
+
+priv fn media_ui_test_draw(s: MediaUiTestState, mut v: ui.View<Msg>) {
+    shell_media_draw(mut v, s.media)
+}
+
+priv fn media_ui_test_on(mut s: MediaUiTestState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        Msg.Media(inner) => match move inner {
+            ShellMediaMsg.Open => s.events.push("open"),
+            ShellMediaMsg.Close => s.events.push("close"),
+            ShellMediaMsg.Source(_) => s.events.push("source"),
+            ShellMediaMsg.AssetFolder(_) => s.events.push("folder"),
+            ShellMediaMsg.Alt(_) => s.events.push("alt"),
+            ShellMediaMsg.Browse => s.events.push("browse"),
+            ShellMediaMsg.Import => s.events.push("import"),
+        },
+        _ => (),
+    }
+    cmds
+}
+
+priv fn media_ui_click(mut w: ui.Scene<Msg>, mut app: MediaUiTestState, id: ui.Id, mut sh: ui.Window) {
+    let rect_opt = ui.Scene.rect_of(w, id)
+    assert rect_opt is .Some
+    if rect_opt is .Some(rect) {
+        w.input_with(mut app, .Down { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, media_ui_test_draw, media_ui_test_on)
+        w.input_with(mut app, .Up { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, media_ui_test_draw, media_ui_test_on)
+    }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, media_ui_test_draw)
+}
+
+test "media dialog renders import fields and routes browse, import and close" {
+    let w = ui.Scene.open<Msg>(64u64, 900.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let media = ShellMediaState {
+        open: true
+        source_path: "C:/src/photo.png"
+        asset_folder: "_content/assets"
+        alt: "Team photo"
+        info: "PNG 800x600 - 12 KB"
+    }
+    let app = MediaUiTestState { media }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, media_ui_test_draw)
+    let base = ui.key("shell_media_dialog").child("center").child("middle").child("panel").child("panel_stack").child("body")
+    assert ui.Scene.rect_of(w, base.child("media_source_row").child("media_source")) is .Some
+    assert ui.Scene.rect_of(w, base.child("media_source_row").child("media_browse")) is .Some
+    assert ui.Scene.rect_of(w, base.child("media_folder_row").child("media_folder")) is .Some
+    assert ui.Scene.rect_of(w, base.child("media_alt_row").child("media_alt")) is .Some
+    assert ui.Scene.rect_of(w, base.child("media_info")) is .Some
+    media_ui_click(mut w, mut app, base.child("media_source_row").child("media_browse"), mut sh)
+    media_ui_click(mut w, mut app, base.child("media_actions").child("media_import"), mut sh)
+    media_ui_click(mut w, mut app, base.child("media_actions").child("media_close"), mut sh)
+    assert app.events.len() == 3u64
+    if app.events.len() == 3u64 {
+        assert app.events[0u64] == "browse"
+        assert app.events[1u64] == "import"
+        assert app.events[2u64] == "close"
+    }
+    let alt = base.child("media_alt_row").child("media_alt")
+    w.input_with(mut app, .Focus { id: alt }, media_ui_test_draw, media_ui_test_on)
+    w.input_with(mut app, .Key { key: .Char { ch: 'x' } }, media_ui_test_draw, media_ui_test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, media_ui_test_draw)
+    assert app.events.len() == 4u64
+    if app.events.len() == 4u64 {
+        assert app.events[3u64] == "alt"
+    }
+}

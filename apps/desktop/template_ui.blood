@@ -1,0 +1,1875 @@
+namespace sitecrafter.desktop
+
+// Guided template settings and structured page-section controller for AUT-07
+// and AUT-08. The module is independent of the shell's `Msg`/`ShellState`:
+// callers map `ShellTemplateMsg` through the `wrap` callback passed to
+// `shell_template_draw`.
+
+/// Complete state for the template settings dialog.
+@derive(Eq)
+pub struct ShellTemplateState {
+    pub open: bool = false
+    pub project_root: str = ""
+    pub status: str = ""
+    pub error: str = ""
+    pub form: sitecrafter.app.TemplateFormState = sitecrafter.app.TemplateFormState {
+        status: .Observed
+        reasons: []
+        manifest: .None
+        edit_source_available: true
+        page_path: ""
+        page_text: ""
+        active_tab: .Settings
+        selected_section: .None
+        settings: []
+        settings_baseline: []
+        sections: .Unavailable
+        section_drafts: []
+        sections_baseline: []
+    }
+    pub manifest_id: str = ""
+    pub manifest_name: str = ""
+    pub manifest_version: str = ""
+    pub manifest_status: sitecrafter.app.TemplateManifestProjectStatus = .Observed
+    pub settings_dirty: bool = false
+    pub sections_dirty: bool = false
+    pub nav_dirty: bool = false
+    pub active_tab: sitecrafter.app.TemplateFormTab = .Settings
+    pub selected_section: Option<u64> = .None
+    pub settings_available: bool = false
+    pub sections_available: bool = false
+    pub edit_source_available: bool = true
+    pub files: Vec<sitecrafter.app.TemplateManifestSourceFile> = []
+    pub nav_entries: Vec<sitecrafter.app.TemplateManifestNavEntry> = []
+    pub nav_baseline: Vec<sitecrafter.app.TemplateManifestNavEntry> = []
+}
+
+/// Messages emitted by the template settings and sections dialog.
+@derive(Eq)
+pub enum ShellTemplateMsg {
+    Open { project_root: str }
+    Close
+    Dismiss
+    Tab(sitecrafter.app.TemplateFormTab)
+    Setting { id: str, value: str }
+    NavLabel { index: u64, value: str }
+    NavUrl { index: u64, value: str }
+    NavAdd
+    NavRemove { index: u64 }
+    NavMoveUp { index: u64 }
+    NavMoveDown { index: u64 }
+    ResetSettings
+    ResetSections
+    SectionSelect { index: u64 }
+    SectionAdd { schema_id: str }
+    SectionRemove { index: u64 }
+    SectionMoveUp { index: u64 }
+    SectionMoveDown { index: u64 }
+    SectionField { section: u64, field_id: str, value: str }
+    ListItemField { section: u64, list_id: str, item: u64, field_id: str, value: str }
+    ListItemAdd { section: u64, list_id: str }
+    ListItemRemove { section: u64, list_id: str, item: u64 }
+    ApplySettings
+    ApplySections
+    EditSource { path: str }
+}
+
+/// Reviewed file plan for either settings or the active page's sections.
+@derive(Eq, Show)
+pub struct ShellTemplatePlan {
+    pub ok: bool
+    pub error: str
+    pub files: Vec<sitecrafter.app.TemplateManifestFilePlan>
+}
+
+// ---------------------------------------------------------------------------
+// Path, text, and source readers
+// ---------------------------------------------------------------------------
+
+priv fn shell_template_disk_path(root: str, relative_path: str) -> str {
+    let clean = relative_path.trim()
+    if clean.is_empty() { return "" }
+    sitecrafter.app.diagnostic_nav_disk_path(root, clean)
+}
+
+priv fn shell_template_path_key(path: str) -> str {
+    let slashed = path.trim().replace("\\", "/")
+    if slashed.starts_with("./") {
+        return slashed[2u64..slashed.len()].clone()
+    }
+    slashed
+}
+
+priv fn shell_template_same_path(a: str, b: str) -> bool {
+    shell_template_path_key(a) == shell_template_path_key(b)
+}
+
+priv fn shell_template_unique_path(mut paths: Vec<str>, path: str) {
+    let key = shell_template_path_key(path)
+    let found = false
+    for existing in paths {
+        if shell_template_path_key(existing) == key { found = true }
+    }
+    if !found { paths.push(path.clone()) }
+}
+
+priv fn shell_template_manifest_files(manifest: sitecrafter.app.TemplateManifest) -> Vec<str> {
+    let paths: Vec<str> = []
+    shell_template_unique_path(mut paths, manifest.site_data_file)
+    shell_template_unique_path(mut paths, manifest.nav.file)
+    for setting in manifest.settings {
+        shell_template_unique_path(mut paths, setting.target.file)
+    }
+    paths
+}
+
+priv fn shell_template_resolve_page_path(manifest: sitecrafter.app.TemplateManifest, requested: str) -> str {
+    let trimmed = requested.trim()
+    if !trimmed.is_empty() { return trimmed.clone() }
+    if manifest.pages.len() > 0u64 {
+        return manifest.pages[0u64].page_path.clone()
+    }
+    ""
+}
+
+priv fn shell_template_file_index(files: Vec<sitecrafter.app.TemplateManifestSourceFile>, path: str) -> Option<u64> {
+    for i in 0..files.len() {
+        if shell_template_same_path(files[i].relative_path, path) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn shell_template_file_text(files: Vec<sitecrafter.app.TemplateManifestSourceFile>, path: str) -> Option<str> {
+    match shell_template_file_index(files, path) {
+        .Some(index) => .Some(files[index].text.clone()),
+        .None => .None,
+    }
+}
+
+priv fn shell_template_leading_spaces(line: str) -> u64 {
+    let i = 0u64
+    while i < line.len() && line.byte(i) == 32u8 { i += 1u64 }
+    i
+}
+
+priv fn shell_template_find_byte(text: str, needle: u8, start: u64) -> Option<u64> {
+    let i = start
+    while i < text.len() {
+        if text.byte(i) == needle { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn shell_template_find_text(text: str, needle: str, start: u64) -> Option<u64> {
+    if needle.is_empty() || needle.len() > text.len() { return .None }
+    let i = start
+    while i + needle.len() <= text.len() {
+        let matched = true
+        let j = 0u64
+        while j < needle.len() {
+            if text.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Split one `key: value` line; returns the trimmed key and raw value tail.
+priv fn shell_template_split_kv(line: str) -> Option<(str, str)> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") { return .None }
+    let colon_opt = shell_template_find_byte(trimmed, 58u8, 0u64)
+    let colon = match colon_opt {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let key = trimmed[0u64..colon].trim().clone()
+    if key.is_empty() { return .None }
+    let raw_value = trimmed[colon + 1u64..trimmed.len()].trim().clone()
+    .Some((key, raw_value))
+}
+
+/// Parse a scalar YAML value: unquote simple quotes and drop trailing comments.
+priv fn shell_template_yaml_scalar(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() { return "" }
+    let first = s.byte(0u64)
+    if first == 34u8 || first == 39u8 {
+        let i = 1u64
+        while i < s.len() {
+            let b = s.byte(i)
+            if first == 34u8 && b == 92u8 {
+                i += 2u64
+                continue
+            }
+            if b == first {
+                return s[1u64..i].clone()
+            }
+            i += 1u64
+        }
+        return s[1u64..s.len()].clone()
+    }
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 35u8 && (i == 0u64 || s.byte(i - 1u64) == 32u8 || s.byte(i - 1u64) == 9u8) {
+            return s[0u64..i].trim().clone()
+        }
+        i += 1u64
+    }
+    s.clone()
+}
+
+/// Read one top-level scalar key from a `_data/*.yml` file.
+priv fn shell_template_yaml_top_level_scalar(text: str, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for raw in text.lines() {
+        if shell_template_leading_spaces(raw) > 0u64 { continue }
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        if trimmed == "---" || trimmed == "..." { continue }
+        match shell_template_split_kv(raw) {
+            .Some(pair) => {
+                if pair.0 == key {
+                    let raw_value = pair.1
+                    let value = shell_template_yaml_scalar(raw_value)
+                    if value.starts_with("|") || value.starts_with(">")
+                        || value.starts_with("[") || value.starts_with("{") {
+                        return .None
+                    }
+                    found = .Some(value)
+                }
+            },
+            .None => (),
+        }
+    }
+    found
+}
+
+/// Read the first declaration value of a CSS custom property token.
+priv fn shell_template_css_token_value(text: str, token: str) -> Option<str> {
+    let start = 0u64
+    while start < text.len() {
+        let hit_opt = shell_template_find_text(text, token, start)
+        let hit = match hit_opt {
+            .Some(found) => found,
+            .None => return .None,
+        }
+        let after = hit + token.len()
+        let i = after
+        while i < text.len() && (text.byte(i) == 32u8 || text.byte(i) == 9u8) { i += 1u64 }
+        if i < text.len() && text.byte(i) == 58u8 {
+            let value_start = i + 1u64
+            let end = value_start
+            while end < text.len() {
+                let b = text.byte(end)
+                if b == 59u8 || b == 125u8 || b == 10u8 || b == 13u8 { break }
+                end += 1u64
+            }
+            let raw = text[value_start..end].trim()
+            if !raw.is_empty() {
+                // Drop an inline block comment that starts a trailing `/*`.
+                let comment_opt = shell_template_find_text(raw, "/*", 0u64)
+                match comment_opt {
+                    .Some(comment) => return .Some(raw[0u64..comment].trim().clone()),
+                    .None => return .Some(raw.clone()),
+                }
+            }
+            return .Some("")
+        }
+        start = after
+    }
+    .None
+}
+
+/// Read navigation entries from an ordinary top-level list `_data/nav.yml`.
+priv fn shell_template_read_nav_entries(
+    text: str,
+    nav: sitecrafter.app.TemplateManifestNavSchema,
+) -> Vec<sitecrafter.app.TemplateManifestNavEntry> {
+    let entries: Vec<sitecrafter.app.TemplateManifestNavEntry> = []
+    let in_entry = false
+    let label = ""
+    let url = ""
+    for raw in text.lines() {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let indent = shell_template_leading_spaces(raw)
+        let is_item = indent == 0u64 && (trimmed == "-" || trimmed.starts_with("- "))
+        if is_item {
+            if in_entry {
+                entries.push(sitecrafter.app.TemplateManifestNavEntry { label: label.clone(), url: url.clone() })
+            }
+            in_entry = true
+            label = ""
+            url = ""
+            let rest = if trimmed == "-" { "" } else { trimmed[1u64..trimmed.len()].trim().clone() }
+            if !rest.is_empty() {
+                match shell_template_split_kv(rest) {
+                    .Some(pair) => {
+                        if pair.0 == nav.label_key {
+                            label = shell_template_yaml_scalar(pair.1)
+                        } else if pair.0 == nav.url_key {
+                            url = shell_template_yaml_scalar(pair.1)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        } else if in_entry && indent > 0u64 {
+            match shell_template_split_kv(trimmed) {
+                .Some(pair) => {
+                    if pair.0 == nav.label_key {
+                        label = shell_template_yaml_scalar(pair.1)
+                    } else if pair.0 == nav.url_key {
+                        url = shell_template_yaml_scalar(pair.1)
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    if in_entry {
+        entries.push(sitecrafter.app.TemplateManifestNavEntry { label: label.clone(), url: url.clone() })
+    }
+    entries
+}
+
+priv fn shell_template_current_settings(
+    manifest_opt: Option<sitecrafter.app.TemplateManifest>,
+    files: Vec<sitecrafter.app.TemplateManifestSourceFile>,
+) -> Vec<sitecrafter.app.TemplateManifestSettingValue> {
+    let values: Vec<sitecrafter.app.TemplateManifestSettingValue> = []
+    let manifest = match manifest_opt {
+        Option.Some(found) => found,
+        Option.None => return values,
+    }
+    for setting in manifest.settings {
+        let text_opt = shell_template_file_text(files, setting.target.file)
+        let value_opt: Option<str> = match text_opt {
+            Option.Some(text) => match setting.target.kind {
+                .SiteData => shell_template_yaml_top_level_scalar(text, setting.target.key),
+                .CssToken => shell_template_css_token_value(text, setting.target.key),
+            },
+            Option.None => Option.None,
+        }
+        match value_opt {
+            Option.Some(value) => values.push(sitecrafter.app.TemplateManifestSettingValue {
+                id: setting.id.clone(),
+                value,
+            }),
+            Option.None => (),
+        }
+    }
+    values
+}
+
+// ---------------------------------------------------------------------------
+// User-facing labels
+// ---------------------------------------------------------------------------
+
+pub fn shell_template_error_label(err: sitecrafter.app.TemplateManifestError) -> str {
+    match err {
+        .Malformed { reason } => "Manifest is malformed: ${reason}",
+        .UnsupportedFormatVersion { found } => "Unsupported manifest format version ${found}.",
+        .MissingTemplateId => "Manifest is missing a template id.",
+        .MissingTemplateName => "Manifest is missing a template name.",
+        .MissingTemplateVersion => "Manifest is missing a template version.",
+        .InvalidIdentifier { kind, value } => "Invalid ${kind} identifier '${value}'.",
+        .DuplicateSettingId { id } => "Duplicate setting id '${id}'.",
+        .DuplicateTarget { file, key } => "Duplicate setting target ${file} (${key}).",
+        .InvalidRelativePath { path } => "Invalid relative path '${path}'.",
+        .InvalidCssToken { token } => "Invalid CSS token '${token}'.",
+        .InvalidYamlKey { key } => "Invalid YAML key '${key}'.",
+        .InvalidNavSchema { detail } => "Invalid navigation schema: ${detail}",
+        .DuplicateSectionId { id } => "Duplicate section id '${id}'.",
+        .EmptySectionSchema { section } => "Section '${section}' has no fields or repeaters.",
+        .DuplicateSectionKey { section, key } => "Section '${section}' repeats key '${key}'.",
+        .ReservedSectionKey { section, key } => "Section '${section}' uses reserved key '${key}'.",
+        .DuplicateRepeaterId { section, repeater } => "Section '${section}' repeats list '${repeater}'.",
+        .EmptyRepeater { section, repeater } => "Section '${section}' list '${repeater}' has no item fields.",
+        .InvalidRepeaterBounds { section, repeater } => "Section '${section}' list '${repeater}' has invalid bounds.",
+        .DuplicatePagePath { path } => "Page '${path}' is bound more than once.",
+        .UnknownSection { id } => "Unknown section '${id}'.",
+        .UnknownSetting { id } => "Unknown setting '${id}'.",
+        .UnknownSectionValue { id } => "Section '${id}' is not allowed on this page.",
+        .UnknownField { section, field } => "Section '${section}' has unknown field '${field}'.",
+        .DuplicateFieldValue { section, field } => "Section '${section}' repeats field '${field}'.",
+        .MissingRequiredField { section, field } => "Section '${section}' is missing required field '${field}'.",
+        .UnknownList { section, list } => "Section '${section}' has unknown list '${list}'.",
+        .DuplicateListValue { section, list } => "Section '${section}' repeats list '${list}'.",
+        .UnknownListItemField { section, list, field } => "Section '${section}' list '${list}' has unknown field '${field}'.",
+        .DuplicateListItemField { section, list, field } => "Section '${section}' list '${list}' repeats field '${field}'.",
+        .MissingRequiredListItemField { section, list, field } => "Section '${section}' list '${list}' is missing required field '${field}'.",
+        .MissingRequiredList { section, list } => "Section '${section}' requires list '${list}'.",
+        .ListBoundsExceeded { section, list } => "Section '${section}' list '${list}' has too many or too few items.",
+        .InvalidValue { field, detail } => "${field}: ${detail}",
+        .UnknownSerializedKey { key } => "Unknown serialized key '${key}'.",
+        .DuplicateSerializedKey { key } => "Duplicate serialized key '${key}'.",
+        .UnknownSerializedValue { field, value } => "Unknown value '${value}' for '${field}'.",
+    }
+}
+
+pub fn shell_template_reason_label(reason: sitecrafter.app.TemplateManifestFallbackReason) -> str {
+    match reason {
+        .NoManifest => "No template manifest was found.",
+        .InvalidManifest { errors } => "The template manifest is invalid: ${shell_template_errors_summary(errors)}",
+        .MissingSourceFile { path } => "Required source file ${path} is missing.",
+        .PageNotInManifest { page_path } => "Page ${page_path} is not bound in the template manifest.",
+        .PageLayoutMismatch { page_path, expected, found } => "Page ${page_path} uses layout '${found}' instead of '${expected}'.",
+        .PageFrontMatterUnsupported { page_path } => "Page ${page_path} has no editable YAML front matter.",
+        .PageSectionsComments { page_path } => "Page ${page_path} has comments inside its sections block; edit the source directly.",
+        .PageSectionsUnrecognized { page_path } => "Page ${page_path} has section content outside the template schema; edit the source directly.",
+        .PageSectionsInvalid { page_path, errors } => "Page ${page_path} sections are invalid: ${shell_template_errors_summary(errors)}",
+        .SettingsTargetUnsupported { path, key } => "Setting ${key} in ${path} is not a plain scalar; edit the source directly.",
+        .SettingsTargetMalformed { path, key } => "Setting ${key} in ${path} is malformed; edit the source directly.",
+        .SettingsDuplicateKey { path, key } => "Setting ${key} appears more than once in ${path}; edit the source directly.",
+        .SettingsMissingFile { path } => "Settings file ${path} is missing.",
+        .NavFormatUnsupported { path } => "Navigation file ${path} is not a plain list of entries; edit the source directly.",
+        .CssTokenNotFound { path, token } => "CSS token ${token} was not found in ${path}.",
+        .CssValueInvalid { token, value } => "CSS value '${value}' is invalid for ${token}.",
+        .InvalidValue { errors } => "Invalid value: ${shell_template_errors_summary(errors)}",
+        .UnknownSetting { id } => "Unknown setting '${id}'.",
+        .UnsupportedSourceShape { path } => "Source file ${path} has an unsupported shape; edit the source directly.",
+    }
+}
+
+priv fn shell_template_errors_summary(errors: Vec<sitecrafter.app.TemplateManifestError>) -> str {
+    if errors.is_empty() { return "no details" }
+    let out = ""
+    let shown = if errors.len() < 3u64 { errors.len() } else { 3u64 }
+    for i in 0..shown {
+        if i > 0u64 { out.push("; ") }
+        out.push(shell_template_error_label(errors[i].clone()))
+    }
+    if errors.len() > shown {
+        out.push(" (+${errors.len() - shown} more)")
+    }
+    out
+}
+
+priv fn shell_template_reasons_summary(reasons: Vec<sitecrafter.app.TemplateManifestFallbackReason>) -> str {
+    if reasons.is_empty() { return "no details" }
+    let out = ""
+    let shown = if reasons.len() < 3u64 { reasons.len() } else { 3u64 }
+    for i in 0..shown {
+        if i > 0u64 { out.push("; ") }
+        out.push(shell_template_reason_label(reasons[i].clone()))
+    }
+    if reasons.len() > shown {
+        out.push(" (+${reasons.len() - shown} more)")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// State loading and synchronization
+// ---------------------------------------------------------------------------
+
+/// Build dialog state purely from a serialized manifest and already-read
+/// source files. `source_paths` is the project-relative scan used for
+/// managed/observed/incompatible detection.
+pub fn shell_template_open_state(
+    project_root: str,
+    manifest_text: Option<str>,
+    source_paths: Vec<str>,
+    files: Vec<sitecrafter.app.TemplateManifestSourceFile>,
+    page_path: str,
+) -> ShellTemplateState {
+    let detection = sitecrafter.app.template_manifest_detect_project(manifest_text, source_paths)
+    let manifest_opt = detection.manifest.clone()
+    let manifest_status = detection.status
+    let edit_source_available = detection.edit_source_available
+    let reasons = detection.reasons.clone()
+
+    let active_page = match manifest_opt.clone() {
+        Option.Some(manifest) => shell_template_resolve_page_path(manifest, page_path),
+        Option.None => page_path.trim().clone(),
+    }
+    let page_text = match shell_template_file_text(files, active_page) {
+        Option.Some(text) => text,
+        Option.None => "",
+    }
+    let current_settings = shell_template_current_settings(manifest_opt, files)
+    let form = sitecrafter.app.template_form_load(detection, active_page, page_text, current_settings)
+
+    let nav_entries: Vec<sitecrafter.app.TemplateManifestNavEntry> = match manifest_opt.clone() {
+        Option.Some(manifest) => match shell_template_file_text(files, manifest.nav.file) {
+            Option.Some(text) => shell_template_read_nav_entries(text, manifest.nav),
+            Option.None => [],
+        },
+        Option.None => [],
+    }
+
+    let manifest_id = ""
+    let manifest_name = ""
+    let manifest_version = ""
+    match manifest_opt {
+        Option.Some(manifest) => {
+            manifest_id = manifest.template_id.clone()
+            manifest_name = manifest.template_name.clone()
+            manifest_version = manifest.template_version.clone()
+        },
+        Option.None => (),
+    }
+
+    let status = match manifest_status {
+        .Managed => "Managed template: ${manifest_name} ${manifest_version}",
+        .Observed => "No template manifest found. Raw source editing remains available.",
+        .Incompatible => "Template manifest is incompatible with this project.",
+    }
+    let error = match manifest_status {
+        .Managed => "",
+        .Observed => "Structured template controls are unavailable because this project has no template manifest. Edit source files directly.",
+        .Incompatible => "Structured template controls are unavailable: ${shell_template_reasons_summary(reasons)}. Edit source files directly.",
+    }
+
+    let state = ShellTemplateState {
+        open: true
+        project_root: project_root.trim().clone()
+        status
+        error
+        form
+        manifest_id
+        manifest_name
+        manifest_version
+        manifest_status
+        edit_source_available
+        files: files.clone()
+        nav_entries: nav_entries.clone()
+        nav_baseline: nav_entries
+    }
+    shell_template_sync(mut state)
+    state
+}
+
+priv fn shell_template_copy_state(mut dst: ShellTemplateState, src: ShellTemplateState) {
+    dst.open = src.open
+    dst.project_root = src.project_root.clone()
+    dst.status = src.status.clone()
+    dst.error = src.error.clone()
+    dst.form = src.form.clone()
+    dst.manifest_id = src.manifest_id.clone()
+    dst.manifest_name = src.manifest_name.clone()
+    dst.manifest_version = src.manifest_version.clone()
+    dst.manifest_status = src.manifest_status
+    dst.settings_dirty = src.settings_dirty
+    dst.sections_dirty = src.sections_dirty
+    dst.nav_dirty = src.nav_dirty
+    dst.active_tab = src.active_tab
+    dst.selected_section = src.selected_section
+    dst.settings_available = src.settings_available
+    dst.sections_available = src.sections_available
+    dst.edit_source_available = src.edit_source_available
+    dst.files = src.files.clone()
+    dst.nav_entries = src.nav_entries.clone()
+    dst.nav_baseline = src.nav_baseline.clone()
+}
+
+priv fn shell_template_sync(mut state: ShellTemplateState) {
+    state.settings_dirty = sitecrafter.app.template_form_settings_dirty(state.form)
+    state.sections_dirty = sitecrafter.app.template_form_sections_dirty(state.form)
+    state.nav_dirty = state.nav_entries != state.nav_baseline
+    state.active_tab = state.form.active_tab
+    state.selected_section = state.form.selected_section
+    state.settings_available = sitecrafter.app.template_form_available(state.form)
+    state.sections_available = sitecrafter.app.template_form_sections_available(state.form)
+}
+
+pub fn shell_template_available(state: ShellTemplateState) -> bool {
+    shell_template_settings_available(state)
+}
+
+pub fn shell_template_settings_available(state: ShellTemplateState) -> bool {
+    state.settings_available && sitecrafter.app.template_form_available(state.form)
+}
+
+pub fn shell_template_sections_available(state: ShellTemplateState) -> bool {
+    state.sections_available && sitecrafter.app.template_form_sections_available(state.form)
+}
+
+/// Load a project from disk, opening the dialog on its first bound page.
+pub fn shell_template_load(project_root: str) -> ShellTemplateState needs { std.sys.Fs } {
+    shell_template_load_page(project_root, "")
+}
+
+/// Load a project from disk, opening the dialog on `page_path` (or the first
+/// manifest page binding when empty).
+pub fn shell_template_load_page(project_root: str, page_path: str) -> ShellTemplateState needs { std.sys.Fs } {
+    let root = project_root.trim()
+    if root.is_empty() {
+        let state = shell_template_open_state("", Option.None, [], [], page_path)
+        state.status = "Choose a project before opening template settings."
+        state.error = "Choose a project before opening template settings."
+        state.open = false
+        return state
+    }
+    let manifest_disk = shell_template_disk_path(root, sitecrafter.app.template_manifest_file_path())
+    let manifest_text = sitecrafter.app.read_text_file(manifest_disk)
+    let scanned = sitecrafter.app.production_host_scan_files(root) ?? Vec<str>.new()
+
+    let parsed_manifest: Option<sitecrafter.app.TemplateManifest> = match manifest_text.clone() {
+        Option.Some(text) => match sitecrafter.app.template_manifest_parse(text) {
+            .Valid(found) => Option.Some(found),
+            .Invalid { errors: _ } => Option.None,
+        },
+        Option.None => Option.None,
+    }
+
+    let wanted: Vec<str> = []
+    match parsed_manifest {
+        Option.Some(manifest) => {
+            for rel in shell_template_manifest_files(manifest) {
+                if rel.is_empty() { continue }
+                let key = shell_template_path_key(rel)
+                let seen = false
+                for existing in wanted {
+                    if shell_template_path_key(existing) == key { seen = true }
+                }
+                if !seen { wanted.push(rel.clone()) }
+            }
+            let active = shell_template_resolve_page_path(manifest, page_path)
+            if !active.is_empty() {
+                let key = shell_template_path_key(active)
+                let seen = false
+                for existing in wanted {
+                    if shell_template_path_key(existing) == key { seen = true }
+                }
+                if !seen { wanted.push(active) }
+            }
+        },
+        Option.None => (),
+    }
+
+    let files: Vec<sitecrafter.app.TemplateManifestSourceFile> = []
+    for rel in wanted {
+        let disk = shell_template_disk_path(root, rel)
+        if disk.is_empty() { continue }
+        match sitecrafter.app.read_text_file(disk) {
+            Option.Some(text) => files.push(sitecrafter.app.TemplateManifestSourceFile {
+                relative_path: rel.clone(),
+                text,
+            }),
+            Option.None => (),
+        }
+    }
+
+    let state = shell_template_open_state(root, manifest_text, scanned, files, page_path)
+    state.open = true
+    state
+}
+
+/// Reload the current project from disk, keeping the dialog open and the
+/// active tab. Used after external edits or an explicit refresh.
+pub fn shell_template_reload(mut state: ShellTemplateState) needs { std.sys.Fs } {
+    let root = state.project_root.clone()
+    let page = state.form.page_path.clone()
+    let tab = state.active_tab
+    let fresh = shell_template_load_page(root, page)
+    shell_template_copy_state(mut state, fresh)
+    state.open = true
+    sitecrafter.app.TemplateFormState.select_tab(mut state.form, tab)
+    shell_template_sync(mut state)
+}
+
+// ---------------------------------------------------------------------------
+// Message handling (state-only messages are pure; Open/Apply need FS)
+// ---------------------------------------------------------------------------
+
+/// Handle state-only messages. Returns false for messages that require the
+/// file system (`Open`, `ApplySettings`, `ApplySections`) or that the host
+/// handles (`EditSource`), and for edits rejected by the current state.
+pub fn shell_template_handle(mut state: ShellTemplateState, msg: ShellTemplateMsg) -> bool {
+    match msg {
+        ShellTemplateMsg.Close => {
+            state.open = false
+            state.error = ""
+            true
+        },
+        ShellTemplateMsg.Dismiss => {
+            state.open = false
+            state.error = ""
+            state.status = ""
+            true
+        },
+        ShellTemplateMsg.Tab(tab) => {
+            if !shell_template_settings_available(state) { return false }
+            sitecrafter.app.TemplateFormState.select_tab(mut state.form, tab)
+            shell_template_sync(mut state)
+            true
+        },
+        ShellTemplateMsg.Setting { id, value } => {
+            let ok = sitecrafter.app.TemplateFormState.set_setting(mut state.form, id, value)
+            shell_template_sync(mut state)
+            ok
+        },
+        ShellTemplateMsg.NavLabel { index, value } => {
+            if index >= state.nav_entries.len() { return false }
+            state.nav_entries[index].label = value.clone()
+            shell_template_sync(mut state)
+            true
+        },
+        ShellTemplateMsg.NavUrl { index, value } => {
+            if index >= state.nav_entries.len() { return false }
+            state.nav_entries[index].url = value.clone()
+            shell_template_sync(mut state)
+            true
+        },
+        ShellTemplateMsg.NavAdd => {
+            if !shell_template_settings_available(state) { return false }
+            let suffix = state.nav_entries.len() + 1u64
+            let candidate = "/link-${suffix}/"
+            let tries = 0u64
+            while tries < 64u64 {
+                let clash = false
+                for entry in state.nav_entries {
+                    if entry.url == candidate { clash = true }
+                }
+                if !clash { break }
+                suffix += 1u64
+                candidate = "/link-${suffix}/"
+                tries += 1u64
+            }
+            state.nav_entries.push(sitecrafter.app.TemplateManifestNavEntry {
+                label: "New link",
+                url: candidate,
+            })
+            shell_template_sync(mut state)
+            true
+        },
+        ShellTemplateMsg.NavRemove { index } => {
+            if index >= state.nav_entries.len() { return false }
+            let next: Vec<sitecrafter.app.TemplateManifestNavEntry> = []
+            for i in 0..state.nav_entries.len() {
+                if i != index {
+                    next.push(state.nav_entries[i].clone())
+                }
+            }
+            state.nav_entries = next
+            shell_template_sync(mut state)
+            true
+        },
+        ShellTemplateMsg.NavMoveUp { index } => {
+            if index == 0u64 || index >= state.nav_entries.len() { return false }
+            shell_template_swap_nav(mut state, index, index - 1u64)
+            shell_template_sync(mut state)
+            true
+        },
+        ShellTemplateMsg.NavMoveDown { index } => {
+            if index + 1u64 >= state.nav_entries.len() { return false }
+            shell_template_swap_nav(mut state, index, index + 1u64)
+            shell_template_sync(mut state)
+            true
+        },
+        ShellTemplateMsg.ResetSettings => {
+            sitecrafter.app.TemplateFormState.reset_settings(mut state.form)
+            state.nav_entries = state.nav_baseline.clone()
+            shell_template_sync(mut state)
+            true
+        },
+        ShellTemplateMsg.ResetSections => {
+            sitecrafter.app.TemplateFormState.reset_sections(mut state.form)
+            shell_template_sync(mut state)
+            true
+        },
+        ShellTemplateMsg.SectionSelect { index } => {
+            let ok = sitecrafter.app.TemplateFormState.select_section(mut state.form, index)
+            shell_template_sync(mut state)
+            ok
+        },
+        ShellTemplateMsg.SectionAdd { schema_id } => {
+            shell_template_section_add(mut state, schema_id)
+        },
+        ShellTemplateMsg.SectionRemove { index } => {
+            shell_template_section_remove(mut state, index)
+        },
+        ShellTemplateMsg.SectionMoveUp { index } => {
+            shell_template_section_move(mut state, index, true)
+        },
+        ShellTemplateMsg.SectionMoveDown { index } => {
+            shell_template_section_move(mut state, index, false)
+        },
+        ShellTemplateMsg.SectionField { section, field_id, value } => {
+            let ok = sitecrafter.app.TemplateFormState.set_section_field(mut state.form, section, field_id, value)
+            shell_template_sync(mut state)
+            ok
+        },
+        ShellTemplateMsg.ListItemField { section, list_id, item, field_id, value } => {
+            let ok = sitecrafter.app.TemplateFormState.set_list_item_field(
+                mut state.form, section, list_id, item, field_id, value,
+            )
+            shell_template_sync(mut state)
+            ok
+        },
+        ShellTemplateMsg.ListItemAdd { section, list_id } => {
+            shell_template_list_item_add(mut state, section, list_id)
+        },
+        ShellTemplateMsg.ListItemRemove { section, list_id, item } => {
+            shell_template_list_item_remove(mut state, section, list_id, item)
+        },
+        ShellTemplateMsg.Open { project_root: _ } => false,
+        ShellTemplateMsg.ApplySettings => false,
+        ShellTemplateMsg.ApplySections => false,
+        ShellTemplateMsg.EditSource { path: _ } => false,
+    }
+}
+
+/// Full message dispatcher including file-system load and apply actions.
+/// Hosts may instead intercept `EditSource` before calling this.
+pub fn shell_template_update(mut state: ShellTemplateState, msg: ShellTemplateMsg) needs { std.sys.Fs } {
+    let pending = msg.clone()
+    match msg {
+        ShellTemplateMsg.Open { project_root } => {
+            let fresh = shell_template_load(project_root)
+            shell_template_copy_state(mut state, fresh)
+            if state.project_root.is_empty() {
+                state.open = false
+            } else {
+                state.open = true
+            }
+        },
+        ShellTemplateMsg.ApplySettings => {
+            let _ = shell_template_apply_settings(mut state)
+        },
+        ShellTemplateMsg.ApplySections => {
+            let _ = shell_template_apply_sections(mut state)
+        },
+        ShellTemplateMsg.EditSource { path } => {
+            state.status = "Edit source: ${path}"
+        },
+        _ => {
+            let _ = shell_template_handle(mut state, pending)
+        },
+    }
+}
+
+priv fn shell_template_swap_nav(mut state: ShellTemplateState, a: u64, b: u64) {
+    let left = state.nav_entries[a].clone()
+    let right = state.nav_entries[b].clone()
+    state.nav_entries[a] = right
+    state.nav_entries[b] = left
+}
+
+priv fn shell_template_available_section_schemas(
+    state: ShellTemplateState,
+) -> Vec<sitecrafter.app.TemplateManifestSectionSchema> {
+    let out: Vec<sitecrafter.app.TemplateManifestSectionSchema> = []
+    if !shell_template_sections_available(state) { return out }
+    let manifest = match state.form.manifest.clone() {
+        Option.Some(found) => found,
+        Option.None => return out,
+    }
+    let binding_ids: Vec<str> = match sitecrafter.app.template_manifest_page_binding(manifest, state.form.page_path) {
+        Option.Some(binding) => binding.section_ids,
+        Option.None => return out,
+    }
+    for schema in manifest.sections {
+        if binding_ids.is_empty() || binding_ids.contains(schema.id.clone()) {
+            out.push(schema.clone())
+        }
+    }
+    out
+}
+
+priv fn shell_template_new_section_draft(
+    schema: sitecrafter.app.TemplateManifestSectionSchema,
+) -> sitecrafter.app.TemplateFormSectionDraft {
+    let fields: Vec<sitecrafter.app.TemplateFormFieldDraft> = []
+    for field in schema.fields {
+        let initial = if field.required && !field.default_value.is_empty() {
+            field.default_value.clone()
+        } else {
+            ""
+        }
+        fields.push(sitecrafter.app.TemplateFormFieldDraft {
+            id: field.id.clone(),
+            value: initial,
+        })
+    }
+    let lists: Vec<sitecrafter.app.TemplateFormListDraft> = []
+    for repeater in schema.repeaters {
+        lists.push(sitecrafter.app.TemplateFormListDraft {
+            id: repeater.id.clone(),
+            present: false,
+            items: [],
+        })
+    }
+    sitecrafter.app.TemplateFormSectionDraft {
+        schema_id: schema.id.clone(),
+        fields,
+        lists,
+    }
+}
+
+priv fn shell_template_clamp_section_selection(mut state: ShellTemplateState, prefer: u64) {
+    let count = state.form.section_drafts.len()
+    if count == 0u64 {
+        state.form.selected_section = .None
+        return
+    }
+    if prefer >= count {
+        state.form.selected_section = .Some(count - 1u64)
+    } else {
+        state.form.selected_section = .Some(prefer)
+    }
+}
+
+priv fn shell_template_section_add(mut state: ShellTemplateState, schema_id: str) -> bool {
+    if !shell_template_sections_available(state) { return false }
+    let schemas = shell_template_available_section_schemas(state)
+    let picked_opt: Option<sitecrafter.app.TemplateManifestSectionSchema> = .None
+    for schema in schemas {
+        if schema.id == schema_id { picked_opt = .Some(schema.clone()) }
+    }
+    let picked = match picked_opt {
+        .Some(found) => found,
+        .None => return false,
+    }
+    let draft = shell_template_new_section_draft(picked)
+    state.form.section_drafts.push(draft)
+    let last = state.form.section_drafts.len() - 1u64
+    state.form.selected_section = .Some(last)
+    state.form.active_tab = .Sections
+    shell_template_sync(mut state)
+    true
+}
+
+priv fn shell_template_section_remove(mut state: ShellTemplateState, index: u64) -> bool {
+    if !shell_template_sections_available(state) { return false }
+    if index >= state.form.section_drafts.len() { return false }
+    let selected = match state.form.selected_section {
+        .Some(found) => found,
+        .None => 0u64,
+    }
+    let next: Vec<sitecrafter.app.TemplateFormSectionDraft> = []
+    for i in 0..state.form.section_drafts.len() {
+        if i != index {
+            next.push(state.form.section_drafts[i].clone())
+        }
+    }
+    state.form.section_drafts = next
+    let prefer = if index < selected { selected - 1u64 } else { selected }
+    shell_template_clamp_section_selection(mut state, prefer)
+    shell_template_sync(mut state)
+    true
+}
+
+priv fn shell_template_section_move(mut state: ShellTemplateState, index: u64, up: bool) -> bool {
+    if !shell_template_sections_available(state) { return false }
+    let count = state.form.section_drafts.len()
+    if index >= count { return false }
+    let target = if up {
+        if index == 0u64 { return false }
+        index - 1u64
+    } else {
+        if index + 1u64 >= count { return false }
+        index + 1u64
+    }
+    let selected = match state.form.selected_section {
+        .Some(found) => found,
+        .None => count,
+    }
+    let left = state.form.section_drafts[index].clone()
+    let right = state.form.section_drafts[target].clone()
+    state.form.section_drafts[index] = right
+    state.form.section_drafts[target] = left
+    if selected == index {
+        state.form.selected_section = .Some(target)
+    } else if selected == target {
+        state.form.selected_section = .Some(index)
+    } else {
+        shell_template_clamp_section_selection(mut state, index)
+    }
+    shell_template_sync(mut state)
+    true
+}
+
+priv fn shell_template_repeater_for(
+    manifest: sitecrafter.app.TemplateManifest,
+    schema_id: str,
+    list_id: str,
+) -> Option<sitecrafter.app.TemplateManifestSectionRepeater> {
+    match sitecrafter.app.template_manifest_section_by_id(manifest, schema_id) {
+        .Some(schema) => {
+            for repeater in schema.repeaters {
+                if repeater.id == list_id { return .Some(repeater.clone()) }
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn shell_template_list_index(section: sitecrafter.app.TemplateFormSectionDraft, list_id: str) -> Option<u64> {
+    for i in 0..section.lists.len() {
+        if section.lists[i].id == list_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn shell_template_list_item_add(mut state: ShellTemplateState, section: u64, list_id: str) -> bool {
+    if !shell_template_sections_available(state) { return false }
+    if section >= state.form.section_drafts.len() { return false }
+    let list_index = match shell_template_list_index(state.form.section_drafts[section].clone(), list_id) {
+        .Some(found) => found,
+        .None => return false,
+    }
+    let manifest = match state.form.manifest.clone() {
+        .Some(found) => found,
+        .None => return false,
+    }
+    let schema_id = state.form.section_drafts[section].schema_id.clone()
+    let repeater = match shell_template_repeater_for(manifest, schema_id, list_id) {
+        .Some(found) => found,
+        .None => return false,
+    }
+    let current_items = state.form.section_drafts[section].lists[list_index].items.len()
+    if repeater.max_items > 0u64 && current_items >= repeater.max_items {
+        return false
+    }
+    let fields: Vec<sitecrafter.app.TemplateFormFieldDraft> = []
+    for field in repeater.item_fields {
+        let initial = if field.required && !field.default_value.is_empty() {
+            field.default_value.clone()
+        } else {
+            ""
+        }
+        fields.push(sitecrafter.app.TemplateFormFieldDraft {
+            id: field.id.clone(),
+            value: initial,
+        })
+    }
+    state.form.section_drafts[section].lists[list_index].present = true
+    state.form.section_drafts[section].lists[list_index].items.push(
+        sitecrafter.app.TemplateFormItemDraft { fields },
+    )
+    shell_template_sync(mut state)
+    true
+}
+
+priv fn shell_template_list_item_remove(mut state: ShellTemplateState, section: u64, list_id: str, item: u64) -> bool {
+    if !shell_template_sections_available(state) { return false }
+    if section >= state.form.section_drafts.len() { return false }
+    let list_index = match shell_template_list_index(state.form.section_drafts[section].clone(), list_id) {
+        .Some(found) => found,
+        .None => return false,
+    }
+    let items = state.form.section_drafts[section].lists[list_index].items.clone()
+    if item >= items.len() { return false }
+    let next: Vec<sitecrafter.app.TemplateFormItemDraft> = []
+    for i in 0..items.len() {
+        if i != item { next.push(items[i].clone()) }
+    }
+    state.form.section_drafts[section].lists[list_index].items = next
+    state.form.section_drafts[section].lists[list_index].present = true
+    shell_template_sync(mut state)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Review plans and atomic apply
+// ---------------------------------------------------------------------------
+
+priv fn shell_template_settings_unavailable_message(state: ShellTemplateState) -> str {
+    match state.manifest_status {
+        .Observed => "This project has no template manifest. Structured settings are unavailable; edit source files directly.",
+        .Incompatible => {
+            if state.form.reasons.len() > 0u64 {
+                "Template settings are unavailable: ${shell_template_reasons_summary(state.form.reasons)}. Edit source files directly."
+            } else {
+                "Template settings are unavailable for this project. Edit source files directly."
+            }
+        },
+        .Managed => "Template settings are unavailable. Edit source files directly.",
+    }
+}
+
+priv fn shell_template_sections_unavailable_message(state: ShellTemplateState) -> str {
+    if !shell_template_settings_available(state) {
+        return shell_template_settings_unavailable_message(state)
+    }
+    match state.form.sections.clone() {
+        .Structured => "No structured sections are available for this page.",
+        .CodeOnly { reason } => "Structured sections are unavailable for ${state.form.page_path}: ${shell_template_reason_label(reason)} Edit the page source directly.",
+        .Unavailable => "Structured sections are unavailable for this page. Edit the page source directly.",
+    }
+}
+
+pub fn shell_template_plan_changed_paths(plan: ShellTemplatePlan) -> Vec<str> {
+    let out: Vec<str> = []
+    for file in plan.files {
+        if file.changed { out.push(file.relative_path.clone()) }
+    }
+    out
+}
+
+pub fn shell_template_plan_summary(plan: ShellTemplatePlan) -> str {
+    if !plan.ok { return plan.error.clone() }
+    let changed = shell_template_plan_changed_paths(plan)
+    if changed.is_empty() { return "No file changes." }
+    "Changes ${changed.len()} file(s): ${std.text.join(changed, ", ")}"
+}
+
+/// Pure review of the settings and navigation edits against the loaded
+/// source files. Never writes to disk.
+pub fn shell_template_settings_plan(state: ShellTemplateState) -> ShellTemplatePlan {
+    if !shell_template_settings_available(state) {
+        return ShellTemplatePlan {
+            ok: false
+            error: shell_template_settings_unavailable_message(state)
+            files: [],
+        }
+    }
+    let manifest = match state.form.manifest.clone() {
+        Option.Some(found) => found,
+        Option.None => return ShellTemplatePlan {
+            ok: false
+            error: "No template manifest is loaded.",
+            files: [],
+        },
+    }
+    let files: Vec<sitecrafter.app.TemplateManifestSourceFile> = []
+    for file in state.files {
+        if !shell_template_same_path(file.relative_path, manifest.nav.file) {
+            files.push(file.clone())
+        }
+    }
+    let planned_files: Vec<sitecrafter.app.TemplateManifestFilePlan> = []
+    match sitecrafter.app.template_form_plan_settings(state.form, files) {
+        .Planned { files: planned } => {
+            for file in planned { planned_files.push(file.clone()) }
+        },
+        .Fallback { reason, files: _ } => return ShellTemplatePlan {
+            ok: false
+            error: "Settings could not be planned: ${shell_template_reason_label(reason)}",
+            files: [],
+        },
+    }
+
+    let nav_text = match shell_template_file_text(state.files, manifest.nav.file) {
+        Option.Some(text) => text,
+        Option.None => "",
+    }
+    if state.nav_dirty {
+        if nav_text.is_empty() && !shell_template_file_present(state.files, manifest.nav.file) {
+            return ShellTemplatePlan {
+                ok: false
+                error: "Navigation file ${manifest.nav.file} is missing.",
+                files: [],
+            }
+        }
+        let nav_errors = sitecrafter.app.template_manifest_validate_nav_entries(state.nav_entries)
+        if nav_errors.len() > 0u64 {
+            return ShellTemplatePlan {
+                ok: false
+                error: "Navigation needs attention: ${shell_template_errors_summary(nav_errors)}",
+                files: [],
+            }
+        }
+        match sitecrafter.app.template_manifest_update_nav_yml(nav_text, manifest.nav, state.nav_entries) {
+            .Updated { text, changed } => {
+                planned_files.push(sitecrafter.app.TemplateManifestFilePlan {
+                    relative_path: manifest.nav.file.clone(),
+                    original_text: nav_text,
+                    planned_text: text,
+                    changed,
+                })
+            },
+            .Fallback { reason, text: _ } => return ShellTemplatePlan {
+                ok: false
+                error: "Navigation could not be planned: ${shell_template_reason_label(reason)}",
+                files: [],
+            },
+        }
+    } else if shell_template_file_present(state.files, manifest.nav.file) {
+        planned_files.push(sitecrafter.app.TemplateManifestFilePlan {
+            relative_path: manifest.nav.file.clone(),
+            original_text: nav_text.clone(),
+            planned_text: nav_text,
+            changed: false,
+        })
+    }
+
+    ShellTemplatePlan {
+        ok: true
+        error: ""
+        files: planned_files,
+    }
+}
+
+priv fn shell_template_file_present(
+    files: Vec<sitecrafter.app.TemplateManifestSourceFile>,
+    path: str,
+) -> bool {
+    match shell_template_file_index(files, path) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Pure review of the structured page-section edits against the loaded page.
+/// Never writes to disk.
+pub fn shell_template_sections_plan(state: ShellTemplateState) -> ShellTemplatePlan {
+    if !shell_template_sections_available(state) {
+        return ShellTemplatePlan {
+            ok: false
+            error: shell_template_sections_unavailable_message(state)
+            files: [],
+        }
+    }
+    match sitecrafter.app.template_form_plan_sections(state.form) {
+        .Updated { text, changed } => ShellTemplatePlan {
+            ok: true
+            error: ""
+            files: [
+                sitecrafter.app.TemplateManifestFilePlan {
+                    relative_path: state.form.page_path.clone(),
+                    original_text: state.form.page_text.clone(),
+                    planned_text: text,
+                    changed,
+                },
+            ],
+        },
+        .Fallback { reason, text: _ } => ShellTemplatePlan {
+            ok: false
+            error: "Sections could not be planned: ${shell_template_reason_label(reason)}",
+            files: [],
+        },
+    }
+}
+
+/// Verify current disk bytes match the plan's originals, then write changed
+/// canonical project files atomically. Rolls back earlier writes on failure.
+/// Returns an empty string on success or a specific error message.
+priv fn shell_template_commit_plan(root: str, plan: ShellTemplatePlan) -> str needs { std.sys.Fs } {
+    if root.is_empty() { return "Choose a project before applying changes." }
+    let changed: Vec<sitecrafter.app.TemplateManifestFilePlan> = []
+    for file in plan.files {
+        if file.changed { changed.push(file.clone()) }
+    }
+    if changed.is_empty() { return "" }
+    for file in changed.clone() {
+        let disk = shell_template_disk_path(root, file.relative_path)
+        if disk.is_empty() {
+            return "Cannot resolve project file ${file.relative_path}."
+        }
+        match sitecrafter.app.read_text_file(disk) {
+            Option.Some(current) => {
+                if current != file.original_text {
+                    return "Source file ${file.relative_path} changed on disk. Reload template settings before applying."
+                }
+            },
+            Option.None => {
+                return "Source file ${file.relative_path} is missing on disk. Reload template settings before applying."
+            },
+        }
+    }
+    let written: Vec<sitecrafter.app.TemplateManifestFilePlan> = []
+    for file in changed {
+        let disk = shell_template_disk_path(root, file.relative_path)
+        if !sitecrafter.app.write_text_atomic(disk, file.planned_text) {
+            for done in written {
+                let restore = shell_template_disk_path(root, done.relative_path)
+                if !restore.is_empty() {
+                    let _ = sitecrafter.app.write_text_atomic(restore, done.original_text)
+                }
+            }
+            return "Could not write ${file.relative_path}. No changes were kept."
+        }
+        written.push(file.clone())
+    }
+    ""
+}
+
+/// Plan and atomically apply settings and navigation edits, then reload.
+pub fn shell_template_apply_settings(mut state: ShellTemplateState) -> bool needs { std.sys.Fs } {
+    state.error = ""
+    if !shell_template_settings_available(state) {
+        state.error = shell_template_settings_unavailable_message(state)
+        state.status = "Settings were not applied."
+        return false
+    }
+    let plan = shell_template_settings_plan(state)
+    if !plan.ok {
+        state.error = plan.error.clone()
+        state.status = "Settings were not applied."
+        return false
+    }
+    let changed = shell_template_plan_changed_paths(plan)
+    let root = state.project_root.clone()
+    if changed.is_empty() {
+        state.status = "No settings changes to apply."
+        return true
+    }
+    let problem = shell_template_commit_plan(root, plan)
+    if !problem.is_empty() {
+        state.error = problem
+        state.status = "Settings were not applied."
+        return false
+    }
+    let tab = state.active_tab
+    let page = state.form.page_path.clone()
+    let fresh = shell_template_load_page(state.project_root, page)
+    shell_template_copy_state(mut state, fresh)
+    state.open = true
+    sitecrafter.app.TemplateFormState.select_tab(mut state.form, tab)
+    shell_template_sync(mut state)
+    state.error = ""
+    state.status = "Applied settings to ${changed.len()} file(s): ${std.text.join(changed, ", ")}."
+    true
+}
+
+/// Plan and atomically apply structured page-section edits, then reload.
+pub fn shell_template_apply_sections(mut state: ShellTemplateState) -> bool needs { std.sys.Fs } {
+    state.error = ""
+    if !shell_template_sections_available(state) {
+        state.error = shell_template_sections_unavailable_message(state)
+        state.status = "Sections were not applied."
+        return false
+    }
+    let plan = shell_template_sections_plan(state)
+    if !plan.ok {
+        state.error = plan.error.clone()
+        state.status = "Sections were not applied."
+        return false
+    }
+    let changed = shell_template_plan_changed_paths(plan)
+    if changed.is_empty() {
+        state.status = "No section changes to apply."
+        return true
+    }
+    let page = state.form.page_path.clone()
+    let selected = state.selected_section
+    let root = state.project_root.clone()
+    let problem = shell_template_commit_plan(root, plan)
+    if !problem.is_empty() {
+        state.error = problem
+        state.status = "Sections were not applied."
+        return false
+    }
+    let fresh = shell_template_load_page(state.project_root, page)
+    shell_template_copy_state(mut state, fresh)
+    state.open = true
+    sitecrafter.app.TemplateFormState.select_tab(mut state.form, .Sections)
+    match selected {
+        .Some(index) => {
+            let _ = sitecrafter.app.TemplateFormState.select_section(mut state.form, index)
+        },
+        .None => (),
+    }
+    shell_template_sync(mut state)
+    state.error = ""
+    state.status = "Applied sections to ${page}."
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+priv fn shell_template_button(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    variant: blood_ui.components.button.ButtonVariant,
+    theme: blood_ui.styles.theme.Theme,
+    move msg: Msg,
+) {
+    blood_ui.components.button.button(
+        mut v,
+        key,
+        label,
+        blood_ui.components.button.ButtonProps { variant, size: .Sm },
+        theme,
+        move msg,
+    )
+}
+
+priv fn shell_template_edit_source_path(state: ShellTemplateState) -> str {
+    if state.active_tab is sitecrafter.app.TemplateFormTab.Sections && !state.form.page_path.is_empty() {
+        return state.form.page_path.clone()
+    }
+    match state.form.manifest.clone() {
+        Option.Some(manifest) => manifest.site_data_file.clone(),
+        Option.None => sitecrafter.app.template_manifest_file_path(),
+    }
+}
+
+priv fn shell_template_setting_label(state: ShellTemplateState, id: str) -> (str, str) {
+    match state.form.manifest.clone() {
+        Option.Some(manifest) => match sitecrafter.app.template_manifest_setting_by_id(manifest, id) {
+            Option.Some(setting) => (setting.label.clone(), setting.help.clone()),
+            Option.None => (id.clone(), ""),
+        },
+        Option.None => (id.clone(), ""),
+    }
+}
+
+priv fn shell_template_section_label(state: ShellTemplateState, schema_id: str) -> str {
+    match state.form.manifest.clone() {
+        Option.Some(manifest) => match sitecrafter.app.template_manifest_section_by_id(manifest, schema_id) {
+            Option.Some(schema) => schema.label.clone(),
+            Option.None => schema_id.clone(),
+        },
+        Option.None => schema_id.clone(),
+    }
+}
+
+priv fn shell_template_section_field_info(
+    state: ShellTemplateState,
+    schema_id: str,
+    field_id: str,
+) -> (str, str) {
+    match state.form.manifest.clone() {
+        Option.Some(manifest) => match sitecrafter.app.template_manifest_section_by_id(manifest, schema_id) {
+            Option.Some(schema) => {
+                for field in schema.fields {
+                    if field.id == field_id {
+                        return (field.label.clone(), field.help.clone())
+                    }
+                }
+                (field_id.clone(), "")
+            },
+            Option.None => (field_id.clone(), ""),
+        },
+        Option.None => (field_id.clone(), ""),
+    }
+}
+
+priv fn shell_template_repeater_info(
+    state: ShellTemplateState,
+    schema_id: str,
+    list_id: str,
+) -> (str, Vec<sitecrafter.app.TemplateManifestSectionField>) {
+    match state.form.manifest.clone() {
+        Option.Some(manifest) => match shell_template_repeater_for(manifest, schema_id, list_id) {
+            Option.Some(repeater) => (repeater.label.clone(), repeater.item_fields.clone()),
+            Option.None => (list_id.clone(), []),
+        },
+        Option.None => (list_id.clone(), []),
+    }
+}
+
+priv fn shell_template_item_field_label(
+    fields: Vec<sitecrafter.app.TemplateManifestSectionField>,
+    field_id: str,
+) -> str {
+    for field in fields {
+        if field.id == field_id { return field.label.clone() }
+    }
+    field_id.clone()
+}
+
+priv fn shell_template_field_style(mut v: ui.View<Msg>, theme: blood_ui.styles.theme.Theme) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(theme.background)
+        border_w: 1.0
+        border: .Some(theme.border)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+}
+
+priv fn shell_template_draw_setting_input(
+    mut v: ui.View<Msg>,
+    setting_id: str,
+    label: str,
+    help: str,
+    value: str,
+    theme: blood_ui.styles.theme.Theme,
+) {
+    let input_key = "template_setting_${setting_id}"
+    let field_style = shell_template_field_style(mut v, theme)
+    let col = v.open_col(input_key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 })
+    defer { v.end(move col) }
+    v.text("label", label, ui.StyleId.none())
+    v.field("input", label, value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_style },
+        |move value| Msg.Template(ShellTemplateMsg.Setting { id: setting_id.clone(), value: move value }))
+    if !help.is_empty() { v.text("help", help, ui.StyleId.none()) }
+}
+
+priv fn shell_template_draw_nav_inputs(
+    mut v: ui.View<Msg>,
+    index: u64,
+    label: str,
+    url: str,
+    theme: blood_ui.styles.theme.Theme,
+) {
+    let label_key = "template_nav_label_${index}"
+    let url_key = "template_nav_url_${index}"
+    let field_style = shell_template_field_style(mut v, theme)
+    let row = v.open_row("template_nav_fields_${index}", ui.Box { w: .Fill, h: .Hug, gap: 6.0 })
+    defer { v.end(move row) }
+    let label_col = v.open_col(label_key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 })
+    v.text("label", "Label", ui.StyleId.none())
+    v.field("input", "Label", label, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_style },
+        |move value| Msg.Template(ShellTemplateMsg.NavLabel { index: index, value: move value }))
+    v.end(move label_col)
+    let url_col = v.open_col(url_key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 })
+    v.text("label", "URL", ui.StyleId.none())
+    v.field("input", "URL", url, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_style },
+        |move value| Msg.Template(ShellTemplateMsg.NavUrl { index: index, value: move value }))
+    v.end(move url_col)
+}
+
+priv fn shell_template_draw_settings(
+    mut v: ui.View<Msg>,
+    state: ShellTemplateState,
+    theme: blood_ui.styles.theme.Theme,
+) {
+    v.col("template_settings_panel", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+        for i in 0..state.form.settings.len() {
+            let setting_id = state.form.settings[i].id.clone()
+            let setting_value = state.form.settings[i].value.clone()
+            let info = shell_template_setting_label(state, setting_id)
+            shell_template_draw_setting_input(
+                mut v, setting_id, info.0, info.1, setting_value, theme,
+            )
+        }
+        v.text("template_nav_heading", "Navigation", ui.StyleId.none())
+        if state.nav_entries.len() == 0u64 {
+            v.text("template_nav_empty", "No navigation entries yet.", ui.StyleId.none())
+        }
+        for i in 0..state.nav_entries.len() {
+            let label = state.nav_entries[i].label.clone()
+            let url = state.nav_entries[i].url.clone()
+            v.col("template_nav_row_${i}", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                shell_template_draw_nav_inputs(mut v, i, label, url, theme)
+                v.row("template_nav_actions_${i}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                    if i > 0u64 {
+                        shell_template_button(mut v, "template_nav_up_${i}", "Up", .Outline, theme, Msg.Template(ShellTemplateMsg.NavMoveUp { index: i }))
+                    }
+                    if i + 1u64 < state.nav_entries.len() {
+                        shell_template_button(mut v, "template_nav_down_${i}", "Down", .Outline, theme, Msg.Template(ShellTemplateMsg.NavMoveDown { index: i }))
+                    }
+                    shell_template_button(mut v, "template_nav_remove_${i}", "Remove", .Outline, theme, Msg.Template(ShellTemplateMsg.NavRemove { index: i }))
+                })
+            })
+        }
+        shell_template_button(mut v, "template_nav_add", "Add link", .Outline, theme, Msg.Template(ShellTemplateMsg.NavAdd))
+        let plan = shell_template_settings_plan(state)
+        v.text_box("template_settings_targets", shell_template_plan_summary(plan), .Fill, .Hug, ui.StyleId.none())
+    })
+}
+
+priv fn shell_template_draw_section_field_input(
+    mut v: ui.View<Msg>,
+    section: u64,
+    field_id: str,
+    label: str,
+    help: str,
+    value: str,
+    theme: blood_ui.styles.theme.Theme,
+) {
+    let input_key = "template_section_field_${section}_${field_id}"
+    let field_style = shell_template_field_style(mut v, theme)
+    let col = v.open_col(input_key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 })
+    defer { v.end(move col) }
+    v.text("label", label, ui.StyleId.none())
+    v.field("input", label, value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_style },
+        |move value| Msg.Template(ShellTemplateMsg.SectionField { section: section, field_id: field_id.clone(), value: move value }))
+    if !help.is_empty() { v.text("help", help, ui.StyleId.none()) }
+}
+
+priv fn shell_template_draw_list_item_field_input(
+    mut v: ui.View<Msg>,
+    section: u64,
+    list_id: str,
+    item: u64,
+    field_id: str,
+    label: str,
+    value: str,
+    theme: blood_ui.styles.theme.Theme,
+) {
+    let input_key = "template_section_item_field_${section}_${list_id}_${item}_${field_id}"
+    let field_style = shell_template_field_style(mut v, theme)
+    let col = v.open_col(input_key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 })
+    defer { v.end(move col) }
+    v.text("label", label, ui.StyleId.none())
+    v.field("input", label, value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_style },
+        |move value| Msg.Template(ShellTemplateMsg.ListItemField {
+            section: section,
+            list_id: list_id.clone(),
+            item: item,
+            field_id: field_id.clone(),
+            value: move value,
+        }))
+}
+
+priv fn shell_template_draw_sections(
+    mut v: ui.View<Msg>,
+    state: ShellTemplateState,
+    theme: blood_ui.styles.theme.Theme,
+) {
+    if !shell_template_sections_available(state) {
+        blood_ui.components.alert.alert(
+            mut v,
+            "template_sections_unavailable",
+            "Structured sections unavailable",
+            shell_template_sections_unavailable_message(state),
+            .Info,
+            theme,
+        )
+        return
+    }
+    v.col("template_sections_panel", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+        if state.form.section_drafts.len() == 0u64 {
+            v.text("template_sections_empty", "This page has no structured sections yet.", ui.StyleId.none())
+        } else {
+            v.col("template_section_list", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                for i in 0..state.form.section_drafts.len() {
+                    let schema_id = state.form.section_drafts[i].schema_id.clone()
+                    let label = shell_template_section_label(state, schema_id)
+                    let selected = match state.selected_section.clone() {
+                        .Some(index) => index == i,
+                        .None => false,
+                    }
+                    v.row("template_section_row_${i}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        shell_template_button(
+                            mut v,
+                            "template_section_select_${i}",
+                            if selected { "${i + 1u64}. ${label} (selected)" } else { "${i + 1u64}. ${label}" },
+                            if selected { .Default } else { .Outline },
+                            theme,
+                            Msg.Template(ShellTemplateMsg.SectionSelect { index: i }),
+                        )
+                        if i > 0u64 {
+                            shell_template_button(mut v, "template_section_up_${i}", "Up", .Outline, theme, Msg.Template(ShellTemplateMsg.SectionMoveUp { index: i }))
+                        }
+                        if i + 1u64 < state.form.section_drafts.len() {
+                            shell_template_button(mut v, "template_section_down_${i}", "Down", .Outline, theme, Msg.Template(ShellTemplateMsg.SectionMoveDown { index: i }))
+                        }
+                        shell_template_button(mut v, "template_section_remove_${i}", "Remove", .Outline, theme, Msg.Template(ShellTemplateMsg.SectionRemove { index: i }))
+                    })
+                }
+            })
+        }
+
+        let schemas = shell_template_available_section_schemas(state)
+        if schemas.len() > 0u64 {
+            v.row("template_section_add_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                v.text("template_section_add_label", "Add section:", ui.StyleId.none())
+                for schema in schemas {
+                    let schema_id = schema.id.clone()
+                    let label = schema.label.clone()
+                    shell_template_button(
+                        mut v,
+                        "template_section_add_${schema_id}",
+                        "Add ${label}",
+                        .Outline,
+                        theme,
+                        Msg.Template(ShellTemplateMsg.SectionAdd { schema_id: schema_id.clone() }),
+                    )
+                }
+            })
+        }
+
+        match state.selected_section.clone() {
+            .Some(index) => {
+                if index < state.form.section_drafts.len() {
+                    let section_index = index
+                    let draft = state.form.section_drafts[index].clone()
+                    v.col("template_section_editor", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                        for field in draft.fields {
+                            let field_id = field.id.clone()
+                            let info = shell_template_section_field_info(state, draft.schema_id.clone(), field_id)
+                            shell_template_draw_section_field_input(
+                                mut v, section_index, field_id, info.0, info.1, field.value.clone(), theme,
+                            )
+                        }
+                        for list in draft.lists {
+                            let list_id = list.id.clone()
+                            let info = shell_template_repeater_info(state, draft.schema_id.clone(), list_id)
+                            let item_field_schema = info.1.clone()
+                            v.col("template_section_list_${section_index}_${list_id}", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                                v.text("template_section_list_heading_${section_index}_${list_id}", info.0.clone(), ui.StyleId.none())
+                                for j in 0..list.items.len() {
+                                    v.col("template_section_item_${section_index}_${list_id}_${j}", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                                        for item_field in list.items[j].fields {
+                                            let field_id = item_field.id.clone()
+                                            let item_label = shell_template_item_field_label(item_field_schema.clone(), field_id)
+                                            shell_template_draw_list_item_field_input(
+                                                mut v,
+                                                section_index,
+                                                list_id.clone(),
+                                                j,
+                                                field_id,
+                                                item_label,
+                                                item_field.value.clone(),
+                                                theme,
+                                            )
+                                        }
+                                        shell_template_button(
+                                            mut v,
+                                            "template_section_item_remove_${section_index}_${list_id}_${j}",
+                                            "Remove item",
+                                            .Outline,
+                                            theme,
+                                            Msg.Template(ShellTemplateMsg.ListItemRemove { section: section_index, list_id: list_id.clone(), item: j }),
+                                        )
+                                    })
+                                }
+                                shell_template_button(
+                                    mut v,
+                                    "template_section_item_add_${section_index}_${list_id}",
+                                    "Add item",
+                                    .Outline,
+                                    theme,
+                                    Msg.Template(ShellTemplateMsg.ListItemAdd { section: section_index, list_id: list_id.clone() }),
+                                )
+                            })
+                        }
+                    })
+                }
+            },
+            .None => (),
+        }
+        let plan = shell_template_sections_plan(state)
+        v.text_box("template_sections_targets", shell_template_plan_summary(plan), .Fill, .Hug, ui.StyleId.none())
+    })
+}
+
+priv fn shell_template_draw_tab_bar(
+    mut v: ui.View<Msg>,
+    state: ShellTemplateState,
+    theme: blood_ui.styles.theme.Theme,
+) {
+    let tabs = v.open_col("template_tabs", ui.Box { w: .Fill, h: .Hug, gap: 8.0 })
+    defer { v.end(move tabs) }
+    let list_row = v.open_row("template_tabs_list", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center })
+    blood_ui.components.tabs.tabs_trigger(
+        mut v,
+        "template_tab_settings",
+        "Settings",
+        state.active_tab is sitecrafter.app.TemplateFormTab.Settings,
+        theme,
+        Msg.Template(ShellTemplateMsg.Tab(sitecrafter.app.TemplateFormTab.Settings)),
+    )
+    blood_ui.components.tabs.tabs_trigger(
+        mut v,
+        "template_tab_sections",
+        "Sections",
+        state.active_tab is sitecrafter.app.TemplateFormTab.Sections,
+        theme,
+        Msg.Template(ShellTemplateMsg.Tab(sitecrafter.app.TemplateFormTab.Sections)),
+    )
+    v.end(move list_row)
+    if state.active_tab is sitecrafter.app.TemplateFormTab.Settings {
+        let content = v.open_col("template_tab_content_settings", ui.Box { w: .Fill, h: .Hug, gap: 8.0 })
+        defer { v.end(move content) }
+        shell_template_draw_settings(mut v, state, theme)
+    } else {
+        let content = v.open_col("template_tab_content_sections", ui.Box { w: .Fill, h: .Hug, gap: 8.0 })
+        defer { v.end(move content) }
+        shell_template_draw_sections(mut v, state, theme)
+    }
+}
+
+priv fn shell_template_draw_body(
+    mut v: ui.View<Msg>,
+    state: ShellTemplateState,
+) {
+    let theme = shell_ui_theme(true)
+    blood_ui.components.dialog.dialog_header(
+        mut v,
+        "template_header",
+        "Template settings",
+        "Edit site identity, navigation, and structured sections. Changes are written to ordinary project files.",
+        theme,
+    )
+    if !state.status.is_empty() {
+        v.text_box("template_status", state.status, .Fill, .Hug, ui.StyleId.none())
+    }
+    if !state.error.is_empty() {
+        blood_ui.components.alert.alert(
+            mut v,
+            "template_error",
+            "Template settings need attention",
+            state.error,
+            .Destructive,
+            theme,
+        )
+    }
+    if !shell_template_settings_available(state) {
+        blood_ui.components.alert.alert(
+            mut v,
+            "template_unavailable",
+            "Structured template controls unavailable",
+            state.error,
+            .Info,
+            theme,
+        )
+        v.text_box(
+            "template_edit_source_note",
+            "Edit source fallback: change _data/site.yml, _data/nav.yml, styles, and page front matter directly in the source editor.",
+            .Fill,
+            .Hug,
+            ui.StyleId.none(),
+        )
+        let actions = v.open_row("template_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End })
+        defer { v.end(move actions) }
+        shell_template_button(mut v, "template_close", "Close", .Outline, theme, Msg.Template(ShellTemplateMsg.Close))
+        return
+    }
+    shell_template_draw_tab_bar(mut v, state, theme)
+    v.text_box(
+        "template_edit_source_note",
+        "Edit source fallback: edit ${shell_template_edit_source_path(state)} directly in the source editor at any time.",
+        .Fill,
+        .Hug,
+        ui.StyleId.none(),
+    )
+    let actions = v.open_row("template_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End })
+    defer { v.end(move actions) }
+    shell_template_button(
+        mut v,
+        "template_edit_source",
+        "Edit source",
+        .Outline,
+        theme,
+        Msg.Template(ShellTemplateMsg.EditSource { path: shell_template_edit_source_path(state) }),
+    )
+    if state.active_tab is sitecrafter.app.TemplateFormTab.Settings {
+        shell_template_button(mut v, "template_reset_settings", "Reset settings", .Outline, theme, Msg.Template(ShellTemplateMsg.ResetSettings))
+        shell_template_button(mut v, "template_apply_settings", "Apply settings", .Default, theme, Msg.Template(ShellTemplateMsg.ApplySettings))
+    } else {
+        shell_template_button(mut v, "template_reset_sections", "Reset sections", .Outline, theme, Msg.Template(ShellTemplateMsg.ResetSections))
+        shell_template_button(mut v, "template_apply_sections", "Apply sections", .Default, theme, Msg.Template(ShellTemplateMsg.ApplySections))
+    }
+    shell_template_button(mut v, "template_close", "Close", .Outline, theme, Msg.Template(ShellTemplateMsg.Close))
+}
+
+/// Draw the template settings and structured sections dialog when open.
+pub fn shell_template_draw(
+    mut v: ui.View<Msg>,
+    state: ShellTemplateState,
+) {
+    if !state.open { return }
+    let theme = shell_ui_theme(true)
+    let props = blood_ui.components.dialog.DialogProps {
+        open: true
+        variant: .Default
+        size: .Lg
+        modal: true
+        show_close_button: true
+        dismiss_on_escape: true
+        dismiss_on_outside: true
+    }
+    blood_ui.components.dialog.dialog(
+        mut v,
+        "template_dialog",
+        props,
+        theme,
+        Msg.Template(ShellTemplateMsg.Dismiss),
+        |mut v| {
+            shell_template_draw_body(mut v, state)
+        },
+    )
+}

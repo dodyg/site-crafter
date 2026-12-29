@@ -1,0 +1,253 @@
+namespace sitecrafter.desktop
+
+pub enum ShellMediaMsg {
+    Open
+    Close
+    Source(str)
+    AssetFolder(str)
+    Alt(str)
+    Browse
+    Import
+}
+
+pub struct ShellMediaState {
+    pub open: bool = false
+    pub source_path: str = ""
+    pub asset_folder: str = ""
+    pub alt: str = ""
+    pub info: str = ""
+    pub note: str = ""
+    pub error: str = ""
+}
+
+pub fn shell_media_open(mut s: ShellMediaState, default_folder: str) {
+    s.open = true
+    s.source_path = ""
+    s.asset_folder = default_folder.clone()
+    s.alt = ""
+    s.info = ""
+    s.note = ""
+    s.error = ""
+}
+
+pub fn shell_media_draw(mut v: ui.View<Msg>, s: ShellMediaState) {
+    if !s.open { return }
+    let theme = shell_ui_theme(true)
+    let props = blood_ui.components.dialog.DialogProps {
+        open: true
+        variant: .Default
+        size: .Lg
+        modal: true
+        show_close_button: true
+        dismiss_on_escape: true
+        dismiss_on_outside: true
+    }
+    blood_ui.components.dialog.dialog(mut v, "shell_media_dialog", props, theme,
+        Msg.Media(ShellMediaMsg.Close),
+        |mut v| {
+            blood_ui.components.dialog.dialog_header(mut v, "header", "Import media",
+                "Copy an image or asset into the project and insert its relative reference into the active page.", theme)
+            v.row("media_source_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                v.field("media_source", "Source file path", s.source_path,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
+                    |move value| Msg.Media(ShellMediaMsg.Source(move value)))
+                blood_ui.components.button.button(mut v, "media_browse", "Browse…",
+                    blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
+                    Msg.Media(ShellMediaMsg.Browse))
+            })
+            v.row("media_folder_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                v.text("media_folder_label", "Asset folder", ui.StyleId.none())
+                v.field("media_folder", "Asset folder (project-relative)", s.asset_folder,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
+                    |move value| Msg.Media(ShellMediaMsg.AssetFolder(move value)))
+            })
+            v.row("media_alt_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                v.text("media_alt_label", "Alt text", ui.StyleId.none())
+                v.field("media_alt", "Alt text for the image", s.alt,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
+                    |move value| Msg.Media(ShellMediaMsg.Alt(move value)))
+            })
+            if !s.info.is_empty() {
+                v.text("media_info", s.info, ui.StyleId.none())
+            }
+            if !s.note.is_empty() {
+                v.text("media_note", s.note, ui.StyleId.none())
+            }
+            if !s.error.is_empty() {
+                v.text("media_error", s.error, ui.StyleId.none())
+            }
+            v.row("media_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+                blood_ui.components.button.button(mut v, "media_close", "Close",
+                    blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
+                    Msg.Media(ShellMediaMsg.Close))
+                blood_ui.components.button.button(mut v, "media_import", "Import asset",
+                    blood_ui.components.button.ButtonProps { size: .Sm }, theme,
+                    Msg.Media(ShellMediaMsg.Import))
+            })
+        })
+}
+
+priv fn shell_media_kind_label(kind: sitecrafter.app.MediaKind) -> str {
+    match kind {
+        .Image => "Image",
+        .Font => "Font",
+        .Audio => "Audio",
+        .Video => "Video",
+        .Document => "Document",
+        .Static => "Static asset",
+    }
+}
+
+priv fn shell_media_source_info(path: str) -> str needs { std.sys.Fs } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return "" }
+    let kind_opt = sitecrafter.app.media_classify_path(trimmed)
+    let stat_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(trimmed)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let stat = match stat_opt {
+        Option.Some(found) => found,
+        Option.None => return "",
+    }
+    let size_label = sitecrafter.app.media_flow_size_label(stat.len)
+    match kind_opt {
+        Option.None => "Unsupported asset type",
+        Option.Some(kind) => {
+            if kind is .Image {
+                let bytes_opt: Option<std.bytes.Bytes> = try {
+                    Option.Some(std.sys.Fs.read_regular_bounded(trimmed, 65536u64)?)
+                } catch {
+                    std.sys.IoError { .. } => Option.None,
+                }
+                match bytes_opt {
+                    Option.Some(bytes) => match sitecrafter.app.media_flow_image_info(bytes.view_of(), kind) {
+                        Option.Some(info) => "${info.format} ${info.dimensions_label} - ${info.size_label}",
+                        Option.None => "Image - ${size_label}",
+                    },
+                    Option.None => "Image - ${size_label}",
+                }
+            } else {
+                "${shell_media_kind_label(kind)} - ${size_label}"
+            }
+        },
+    }
+}
+
+priv fn shell_media_import(mut s: ShellState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let source = s.media.source_path.trim().clone()
+    if source.is_empty() {
+        s.media.error = "Choose a source file to import."
+        return
+    }
+    if s.active_id == 0u64 || sitecrafter.app.TabSession.count(s.session) == 0u64 {
+        s.media.error = "Open a Markdown or HTML page before importing, so the reference can be inserted."
+        return
+    }
+    let path = sitecrafter.app.TabSession.tab_path(s.session, s.active_id) ?? ""
+    let rel = shell_project_relative(s.project_root, path)
+    if rel.is_empty() {
+        s.media.error = "The active file is outside the project; open a project page before importing."
+        return
+    }
+    let page_text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+    let start = if s.selection_anchor < s.selection_caret { s.selection_anchor } else { s.selection_caret }
+    let end = if s.selection_anchor < s.selection_caret { s.selection_caret } else { s.selection_anchor }
+    let request = sitecrafter.app.MediaFlowRequest {
+        project_root: s.project_root.clone()
+        page_path: rel
+        page_text: page_text.clone()
+        selection: sitecrafter.editor.Span.new(start, end)
+        source_path: source
+        asset_folder: s.media.asset_folder.trim().clone()
+        alt: s.media.alt.clone()
+    }
+    let outcome = sitecrafter.app.media_flow_import(request)
+    if !outcome.ok {
+        s.media.error = if outcome.diagnostics.len() > 0u64 {
+            outcome.diagnostics[0u64].message.clone()
+        } else {
+            "Could not import the asset."
+        }
+        return
+    }
+    let dest_path = outcome.destination_path.clone()
+    let renamed = outcome.renamed
+    let byte_size = outcome.byte_size
+    let applied = false
+    match outcome.edit_plan {
+        Option.Some(plan) => {
+            if !plan.edits.is_empty() {
+                let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+                match sitecrafter.app.TabSession.apply_edits(mut s.session, s.active_id, revision, plan.edits) {
+                    .Applied { .. } => {
+                        s.selection_anchor = plan.selection.start
+                        s.selection_caret = plan.selection.end
+                        if shell_reload_editor(mut s, s.editor_generation + 1u64) { applied = true }
+                    },
+                    .Rejected(_) => s.media.error = "The asset was copied, but the page changed before the reference could be inserted.",
+                    .MissingTab => (),
+                }
+            }
+        },
+        Option.None => (),
+    }
+    let rename_note = if renamed { " (renamed to avoid a collision)" } else { "" }
+    let size_text = sitecrafter.app.media_flow_size_label(byte_size)
+    let note = "Imported ${dest_path}${rename_note} (${size_text})."
+    s.media.note = note.clone()
+    s.media.error = ""
+    shell_refresh_content_tree(mut s)
+    if applied {
+        s.media.open = false
+        s.editor_note = "Imported ${dest_path} and inserted its reference. Save writes the file and triggers preview."
+        shell_ui_show_toast(mut s.ui, .Success, "Media imported", s.editor_note.clone())
+    } else {
+        s.media.note = "${note} Open a Markdown or HTML page to insert it."
+    }
+    let _ = cmds
+}
+
+pub fn shell_media_handle(
+    mut s: ShellState,
+    move message: ShellMediaMsg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match move message {
+        ShellMediaMsg.Open => {
+            let folder = if s.content_roots.content.trim().is_empty() {
+                "_content/assets"
+            } else {
+                "${s.content_roots.content.trim()}/assets"
+            }
+            shell_media_open(mut s.media, folder)
+            s.authoring.dialog = ShellAuthoringDialog.None
+            s.production.dialog = ShellProductionDialog.None
+            s.workspace.projects_open = false
+        },
+        ShellMediaMsg.Close => s.media.open = false,
+        ShellMediaMsg.Source(value) => {
+            s.media.source_path = value.clone()
+            s.media.error = ""
+            s.media.info = shell_media_source_info(value)
+        },
+        ShellMediaMsg.AssetFolder(value) => {
+            s.media.asset_folder = value.clone()
+            s.media.error = ""
+        },
+        ShellMediaMsg.Alt(value) => s.media.alt = value.clone(),
+        ShellMediaMsg.Browse => {
+            match shell_workspace_pick_asset() {
+                Option.Some(path) => {
+                    s.media.source_path = path.clone()
+                    s.media.error = ""
+                    s.media.info = shell_media_source_info(path)
+                },
+                Option.None => (),
+            }
+        },
+        ShellMediaMsg.Import => shell_media_import(mut s, mut cmds),
+    }
+}
+

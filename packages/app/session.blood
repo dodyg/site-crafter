@@ -108,6 +108,38 @@ pub fn TabSession.active_id(session: TabSession) -> Option<u64> { session.active
 
 pub fn TabSession.count(session: TabSession) -> u64 { session.tabs.len() }
 
+/// Tab ids in open order for the tab strip and host polling.
+pub fn TabSession.tab_ids(session: TabSession) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..session.tabs.len() {
+        out.push(session.tabs[i].id)
+    }
+    out
+}
+
+/// Open a tab whose document holds recovered text while the disk baseline stays at disk_text.
+/// A recovered buffer differs from disk, so it starts dirty with a fresh revision.
+pub fn TabSession.open_recovered(mut session: TabSession, path: str, disk_text: str, recovered_text: str) -> OpenOutcome {
+    match TabSession.open(mut session, path, disk_text) {
+        .Opened { id } => {
+            if recovered_text != disk_text {
+                let index = st_find_index(session.tabs, id) ?? 0u64
+                let next = sitecrafter.editor.TextDocument.reloaded(session.tabs[index].document, recovered_text)
+                session.tabs[index].document = next
+            }
+            .Opened { id }
+        },
+        .Existing { id } => {
+            if recovered_text != disk_text {
+                let index = st_find_index(session.tabs, id) ?? 0u64
+                let next = sitecrafter.editor.TextDocument.reloaded(session.tabs[index].document, recovered_text)
+                session.tabs[index].document = next
+            }
+            .Existing { id }
+        },
+    }
+}
+
 /// Match a resolved path against open buffers, including Windows spelling variants.
 pub fn TabSession.find_path(session: TabSession, path: str) -> Option<u64> {
     let target = production_normalize_path(path)
