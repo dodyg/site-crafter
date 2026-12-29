@@ -178,6 +178,7 @@ struct ShellState {
     references: ShellReferencesState = ShellReferencesState {}
     advisory: ShellAdvisoryState = ShellAdvisoryState {}
     completion: ShellCompletionState = ShellCompletionState {}
+    completion_site: ShellCompletionSite = ShellCompletionSite {}
     quit: ShellQuitState = ShellQuitState {}
     search: ShellSearchState = ShellSearchState {}
     bundled_program: str = ""
@@ -2506,6 +2507,7 @@ pub fn main() -> u8 {
                 }
                 if !(msg is .Tick | .TogglePageMenu) { s.page_menu_open = false }
                 let completion = if s.completion.open { shell_completion_effect(msg) } else { ShellCompletionEffect.Keep }
+                let typed = msg is .Text { .. } && !s.completion.open
                 if completion is .Close { s.completion = ShellCompletionState {} }
                 match msg {
                     .Source { .. } | .SourceScroll => (),
@@ -2716,7 +2718,8 @@ pub fn main() -> u8 {
                     .Appearance(message) => shell_appearance_handle(mut s, move message),
                     .Help(message) => shell_help_handle(mut s, move message),
                 }
-                if completion is .Narrow { shell_completion_narrow(mut s) }
+                if completion is .Narrow { shell_completion_retype(mut s) }
+                if typed { shell_completion_typed(mut s) }
             },
         ) {
             state.host_handle = runner.window_handle(Win.Main)

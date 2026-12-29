@@ -13,6 +13,10 @@ pub enum EditorCompletionKind {
     Collection
     Tag
     ConfigKey
+    LiquidTag
+    LiquidFilter
+    LiquidVariable
+    LiquidValue
 }
 
 @derive(Eq, Show)
@@ -22,6 +26,10 @@ pub struct EditorCompletionItem {
     pub kind: EditorCompletionKind
     /// What to write when it is not the label itself, such as a key with its colon.
     pub insert: str = ""
+    /// How far before the end of what was written the caret goes.
+    pub back: u64 = 0u64
+    /// Whether another list may follow, such as the files after `render`.
+    pub more: bool = false
 }
 
 @derive(Eq, Show)
@@ -52,11 +60,7 @@ pub fn editor_completions(input: EditorCompletionInput) -> Option<EditorCompleti
         let plan_opt = ec_frontmatter_plan(input)
         if plan_opt is .Some(_) { return plan_opt }
     }
-    let include_opt = ec_include_plan(input)
-    if include_opt is .Some(_) { return include_opt }
-    let data_opt = ec_data_plan(input)
-    if data_opt is .Some(_) { return data_opt }
-    .None
+    liquid_completions(input)
 }
 
 priv fn ec_frontmatter_context(text: str, caret: u64) -> bool {
@@ -127,57 +131,6 @@ priv fn ec_frontmatter_plan(input: EditorCompletionInput) -> Option<EditorComple
         items.push(EditorCompletionItem { label: key.clone(), detail: "front matter", kind: .FrontMatterKey, insert: ec_key_insert(text, input.caret, key, false) })
     }
     ec_make_plan(.FrontMatterKey, start, input.caret, query, items)
-}
-
-priv fn ec_include_plan(input: EditorCompletionInput) -> Option<EditorCompletionPlan> {
-    let text = input.source_text
-    let open_opt = ec_last_token_before(text, "{%", input.caret)
-    if open_opt is .None { return .None }
-    let open = open_opt ?? 0u64
-    let close_opt = ec_last_token_before(text, "%}", input.caret)
-    if close_opt is .Some(closed) && closed > open { return .None }
-    let tag_start = open + 2u64
-    let tag = text[tag_start..input.caret].clone()
-    let trimmed = ec_trim_start(tag)
-    let kw_offset = tag_start + (tag.len() - trimmed.len())
-    let keyword = if trimmed.starts_with("include") {
-        "include"
-    } else if trimmed.starts_with("render") {
-        "render"
-    } else {
-        return .None
-    }
-    let rest = trimmed[keyword.len()..].clone()
-    if rest.is_empty() { return .None }
-    let first = rest.byte(0u64)
-    if first != 32u8 && first != 9u8 && first != 10u8 && first != 13u8 { return .None }
-    let rest_start = kw_offset + keyword.len()
-    let quote_opt = ec_first_quote(text, rest_start, input.caret)
-    if quote_opt is .None { return .None }
-    let (quote_at, quote) = quote_opt ?? (0u64, 34u8)
-    let after_quote = quote_at + 1u64
-    let closed = ec_has_byte_between(text, after_quote, input.caret, quote)
-    if closed { return .None }
-    let query = text[after_quote..input.caret].clone()
-    let items = ec_items_for_kind(.Include, input)
-    ec_make_plan(.Include, after_quote, input.caret, query, items)
-}
-
-priv fn ec_data_plan(input: EditorCompletionInput) -> Option<EditorCompletionPlan> {
-    let text = input.source_text
-    let marker = "site.data."
-    let pos_opt = ec_last_token_before(text, marker, input.caret)
-    if pos_opt is .None { return .None }
-    let pos = pos_opt ?? 0u64
-    let start = pos + marker.len()
-    if start > input.caret { return .None }
-    let query = text[start..input.caret].clone()
-    for i in 0..query.len() {
-        let b = query.byte(i)
-        if !ec_ident_byte(b) && b != 45u8 { return .None }
-    }
-    let items = ec_items_for_kind(.DataRoot, input)
-    ec_make_plan(.DataRoot, start, input.caret, query, items)
 }
 
 priv fn ec_config_plan(input: EditorCompletionInput) -> Option<EditorCompletionPlan> {
@@ -453,47 +406,16 @@ priv fn ec_kind_detail(kind: EditorCompletionKind) -> str {
         .Collection => "collection",
         .Tag => "tag",
         .ConfigKey => "config key",
+        .LiquidTag => "Liquid tag",
+        .LiquidFilter => "filter",
+        .LiquidVariable => "value",
+        .LiquidValue => "value",
     }
 }
 
 priv fn ec_is_config_path(path: str) -> bool {
     let name = ec_basename(ec_lower(path.replace("\\", "/")))
     name == "bouze.yml" || name == "douze.yml"
-}
-
-priv fn ec_first_quote(text: str, start: u64, limit: u64) -> Option<(u64, u8)> {
-    let i = start
-    while i < limit {
-        let b = text.byte(i)
-        if b == 34u8 || b == 39u8 { return .Some((i, b)) }
-        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 && b != 44u8 { return .None }
-        i += 1u64
-    }
-    .None
-}
-
-priv fn ec_has_byte_between(text: str, start: u64, end: u64, needle: u8) -> bool {
-    let i = start
-    while i < end {
-        if text.byte(i) == needle { return true }
-        i += 1u64
-    }
-    false
-}
-
-priv fn ec_last_token_before(text: str, needle: str, limit: u64) -> Option<u64> {
-    let n = needle.len()
-    if n == 0u64 || limit < n { return .None }
-    let end = if limit > text.len() { text.len() } else { limit }
-    let mut_found: Option<u64> = .None
-    let last_start = end - n
-    for i in 0..(last_start + 1u64) {
-        let mut_matches = for j in 0..n {
-            if text.byte(i + j) != needle.byte(j) { break false }
-        } else { true }
-        if mut_matches { mut_found = .Some(i) }
-    }
-    mut_found
 }
 
 priv fn ec_item_order(a: EditorCompletionItem, b: EditorCompletionItem) -> std.Ordering {

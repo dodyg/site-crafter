@@ -1,0 +1,184 @@
+namespace sitecrafter.app
+
+/// Suggestions at the `^` in `marked`.
+priv fn lq_plan(marked: str) -> Option<EditorCompletionPlan> {
+    let caret = lc_find(marked, "^", 0u64, marked.len()) ?? 0u64
+    let files = ec_test_files()
+    files.push(sitecrafter.editor.ContentFileInput.new("_data/people.yml", "- name: Ada\n  links:\n    - label: Home\n      url: https://example.com\n- name: Ben\n  team: Web\n"))
+    files.push(sitecrafter.editor.ContentFileInput.new("_content/home.md", "---\ntitle: Home\nsections:\n  - type: hero\n    lede: Hi\n---\n"))
+    editor_completions(EditorCompletionInput {
+        source_path: "_includes/page.html"
+        source_text: "${marked[0u64..caret]}${marked[caret + 1u64..]}"
+        caret
+        files
+    })
+}
+
+priv fn lq_labels(marked: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if lq_plan(marked) is .Some(plan) { for item in plan.items { out.push(item.label.clone()) } }
+    out
+}
+
+priv fn lq_has(marked: str, label: str) -> bool {
+    for found in lq_labels(marked) { if found == label { return true } }
+    false
+}
+
+/// The text after taking `label`, with `^` where the caret goes.
+priv fn lq_take(marked: str, label: str) -> str {
+    let caret = lc_find(marked, "^", 0u64, marked.len()) ?? 0u64
+    let text = "${marked[0u64..caret]}${marked[caret + 1u64..]}"
+    let .Some(plan) = lq_plan(marked) else { return "no list" }
+    for item in plan.items {
+        if item.label != label { continue }
+        let insert = if item.insert.is_empty() { item.label.clone() } else { item.insert.clone() }
+        let split = insert.len() - item.back
+        return "${text[0u64..plan.start]}${insert[0u64..split]}^${insert[split..]}${text[plan.end..]}"
+    }
+    "not in the list"
+}
+
+priv fn lq_now(marked: str) -> bool {
+    let caret = lc_find(marked, "^", 0u64, marked.len()) ?? 0u64
+    liquid_suggests_now("_includes/page.html", "${marked[0u64..caret]}${marked[caret + 1u64..]}", caret)
+}
+
+test "a Liquid tag is written whole, with the caret where its value goes" {
+    // The editor has paired the first brace.
+    assert lq_take("{%^}", "if") == "{% if ^ %}"
+    assert lq_take("{% un^", "unless") == "{% unless ^ %}"
+    assert lq_take("{%- fo^ -%}", "for") == "{%- for ^ -%}"
+    assert lq_take("{%^%}", "for") == "{% for ^ %}"
+    assert lq_take("{% re^}", "render") == "{% render \"^\" %}"
+    assert lq_take("{% if a %}{%^}", "endif") == "{% if a %}{% endif %}^"
+    assert lq_take("{% if a %}{% el^ %}", "else") == "{% if a %}{% else^ %}"
+}
+
+test "the end of the block that is open comes first" {
+    assert lq_labels("{% for a in b %}{% if a %}x{% ^ %}")[0u64] == "endif"
+    assert lq_labels("{% for a in b %}{% if a %}x{% endif %}{% ^ %}")[0u64] == "endfor"
+    assert lq_labels("{% case a %}{% ^ %}")[1u64] == "when"
+    assert lq_labels("{% ^ %}")[0u64] == "if"
+    // Leaving a loop only makes sense in one.
+    assert !lq_has("{% ^ %}", "break")
+    assert lq_has("{% for a in b %}{% ^ %}", "break")
+}
+
+test "nothing but the end tag is offered in raw and comment" {
+    assert lq_labels("{% raw %}{% ^ %}") == ["endraw"]
+    assert lq_labels("{% comment %}{{ ti^ }}").is_empty()
+    assert lq_labels("{% raw %}{% if %}{% endraw %}{% ^ %}")[0u64] == "if"
+}
+
+test "a pipe brings the filters, and those with a value get room for it" {
+    assert lq_labels("{{ title | up^ }}") == ["upcase", "group_by"]
+    assert lq_take("{{ title |^}}", "upcase") == "{{ title | upcase^}}"
+    assert lq_take("{{ d | da^ }}", "date") == "{{ d | date: \"^\" }}"
+    assert lq_take("{{ d | da^: \"%Y\" }}", "date") == "{{ d | date^: \"%Y\" }}"
+    assert lq_has("{{ d | date: \"^\" }}", "%Y-%m-%d")
+    assert lq_labels("{{ collections.posts | feed: \"^\" }}") == ["rss", "atom", "json"]
+    assert lq_has("{{ collections.posts | feed: \"rss\", ^ }}", "limit")
+    // A pipe in quotes is text.
+    assert lq_labels("{{ title | append: \" | ^\" }}").is_empty()
+    assert lq_has("{% assign x = title | ^ %}", "strip")
+}
+
+test "values are the names in reach, and a loop's own name first" {
+    assert lq_take("{{^}}", "title") == "{{ title^ }}"
+    assert lq_take("{{ ti^ }}", "title") == "{{ title^ }}"
+    assert lq_has("{{ ^ }}", "people")
+    assert lq_labels("{% for post in collections.posts %}{{ ^ }}")[0u64] == "post"
+    assert lq_labels("{% for post in collections.posts %}{{ ^ }}")[1u64] == "forloop"
+    assert !lq_has("{% for post in collections.posts %}{% endfor %}{{ ^ }}", "post")
+    assert lq_has("{% assign total = 3 %}{% if ^ %}", "total")
+    assert lq_has("{% capture box %}x{% endcapture %}{{ ^ }}", "box")
+}
+
+test "a dot lists what the value holds" {
+    assert lq_labels("{{ site.^ }}") == ["title", "url"]
+    assert lq_has("{{ collections.^ }}", "posts") && lq_has("{{ collections.^ }}", "release") && lq_has("{{ collections.^ }}", "all")
+    assert lq_has("{% for post in collections.posts reversed %}{{ post.^ }}", "url")
+    assert lq_has("{% for post in collections.posts %}{{ post.data.^ }}", "title")
+    assert lq_has("{% for p in x %}{{ forloop.^ }}", "last")
+    assert lq_labels("{% for person in people %}{{ person.^ }}") == ["name", "links", "team"]
+    assert lq_labels("{% for person in people %}{% for link in person.links %}{{ link.^ }}") == ["label", "url"]
+    assert lq_labels("{% for section in sections %}{{ section.^ }}") == ["type", "lede"]
+    assert lq_labels("{{ people[0].li^ }}") == ["links"]
+    assert lq_labels("{{ nav.^ }}") == ["menu"]
+    assert lq_labels("{{ nav.menu.^ }}") == ["title"]
+    assert lq_has("{% assign older = collections.posts | previous_item %}{{ older.data.^ }}", "title")
+    assert lq_has("{% assign years = collections.posts | group_by: \"date\" %}{% for year in years %}{% for p in year.items %}{{ p.^ }}", "inputPath")
+    assert lq_labels("{{ pagination.page.next.^ }}") == ["href", "pageNumber"]
+    assert lq_labels("{{ unknown.^ }}").is_empty()
+}
+
+test "between two values come the words that join them" {
+    assert lq_labels("{% if title ^ %}")[0u64] == "=="
+    assert lq_has("{% if title == ^ %}", "description")
+    assert lq_has("{% if a and ^ %}", "title")
+    assert lq_labels("{% for post ^ %}") == ["in"]
+    assert lq_has("{% for post in ^ %}", "collections")
+    assert lq_labels("{% for post in collections.posts ^ %}") == ["reversed", "limit", "offset"]
+    assert lq_labels("{% assign ^ %}").is_empty()
+    assert lq_has("{% assign a = ^ %}", "title")
+}
+
+test "files are offered in quotes after render and include only" {
+    assert lq_labels("{% render \"ca^\" %}") == ["cards/card.html"]
+    assert lq_labels("{% if a == \"^\" %}").is_empty()
+    assert lq_has("{% render \"cards/card.html\", item: ^ %}", "title")
+}
+
+test "text outside Liquid and tags left open further up offer nothing" {
+    assert lq_labels("title ^").is_empty()
+    assert lq_labels("{{ title }} ^").is_empty()
+    assert lq_labels("{{ title\n\nmore text ^\n{{ x }}").is_empty()
+    assert lq_has("{{ title\n  | ^ }}", "date")
+    assert lq_has("{% liquid\n  assign a = title\n  ^\n%}", "if")
+    assert lq_take("{% liquid\n  ec^\n%}", "echo") == "{% liquid\n  echo ^\n%}"
+}
+
+test "the list opens by itself only where a name begins" {
+    assert lq_now("{%^}") && lq_now("{{^}}") && lq_now("{% ^ %}") && lq_now("{{ t^ }}")
+    assert lq_now("{{ title |^ }}") && lq_now("{{ title | ^ }}") && lq_now("{{ site.^ }}")
+    assert lq_now("{% render \"^\" %}")
+    assert !lq_now("{% if title ^ %}") && !lq_now("{% if n > 1^ %}") && !lq_now("{% render \"a\"^ %}")
+    assert !lq_now("some text^") && !lq_now("{{ title }}^") && !lq_now("{^}")
+    // Braces mean something else in a script or a data file.
+    assert !liquid_suggests_now("_content/app.js", "{{ a", 4u64)
+    assert !liquid_suggests_now("bouze.yml", "{{ a", 4u64)
+    assert liquid_suggests_now("_content/app.js.liquid", "{{ a", 4u64)
+}
+
+test "YAML names come from every entry of a list, however it is indented" {
+    assert lc_yaml_names("a: 1\nb:\n- c: 1\n  d: 2\n- e: http://x\n", "b") == ["c", "d", "e"]
+    assert lc_yaml_names("# note\na:\r\n  b: 1\r\nc: 2\r\n", "") == ["a", "c"]
+}
+
+test "an end tag that is there already is not offered first" {
+    assert lq_labels("{% for a in b %}{% ^ %}{% if c %}{% endif %}{% endfor %}")[0u64] == "else"
+    assert lq_take("{% for a in b %}{% endf^ %}{% endfor %}", "endfor") == "{% for a in b %}{% endfor^ %}{% endfor %}"
+    // The end further on belongs to the loop, not to what was just opened in it.
+    assert lq_labels("{% for a in b %}{% if a %}{% ^ %}{% endfor %}")[0u64] == "endif"
+    assert lq_labels("{% if a %}{% ^ %}{% if b %}{% endif %}")[0u64] == "endif"
+}
+
+test "a folder's data file names collections and values" {
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        sitecrafter.editor.ContentFileInput.new("_content/posts/posts.yml", "collection: writing\nseries: One\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/posts/a.md", "---\ntitle: A\n---\n"),
+    ]
+    let source = "{{ collections.wr"
+    let .Some(plan) = editor_completions(EditorCompletionInput { source_path: "_content/x.md", source_text: source.clone(), caret: source.len(), files }) else { assert false; return }
+    assert ec_test_has(plan, "writing")
+}
+
+test "the help covers every Liquid tag that is suggested" {
+    let topics = help_topics()
+    let .Some(at) = help_topic_index(topics, "liquid") else { assert false; return }
+    let body = topics[at].body.clone()
+    let missing: Vec<str> = []
+    for (name, _) in liquid_tag_catalog() { if !body.contains("`${name}`") { missing.push(name.clone()) } }
+    std.test.assert_eq("tags missing from the help", missing.len(), 0u64)
+}

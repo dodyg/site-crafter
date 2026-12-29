@@ -1,6 +1,7 @@
 namespace sitecrafter.desktop
 
-// DEV-05 deterministic source completion: Ctrl+Space lists suggestions beside the caret.
+// DEV-05 deterministic source completion: Ctrl+Space lists suggestions beside the caret, and
+// typing in a Liquid tag does too.
 
 @derive(Copy, Eq, Show)
 pub enum ShellCompletionMsg {
@@ -17,9 +18,18 @@ pub struct ShellCompletionState {
     pub plan: Option<sitecrafter.app.EditorCompletionPlan> = Option.None
     pub selected: u64 = 0u64
     pub note: str = ""
-    /// The site's files, read when the list opens and kept while it narrows.
+    /// It opened by itself while typing, so it goes away more easily.
+    pub auto: bool = false
+}
+
+/// The site's files as suggestions need them. Reading them all for each letter would be slow.
+pub struct ShellCompletionSite {
+    pub root: str = ""
+    pub read_ms: u64 = 0u64
     pub files: Vec<sitecrafter.editor.ContentFileInput> = []
 }
+
+priv const COMPLETION_SITE_MS: u64 = 10_000u64
 
 /// What a message does to an open list: typing narrows it, moving away closes it.
 @derive(Copy, Eq, Show)
@@ -54,11 +64,37 @@ fn shell_completion_key(input: sitecrafter.editor.ui.SourceInput) -> Option<Shel
 
 pub fn shell_completion_open(mut s: ShellState) needs { std.sys.Fs } {
     if s.mode != .Source || shell_project_relative(s.project_root, s.path).is_empty() { return }
-    let files: Vec<sitecrafter.editor.ContentFileInput> = []
-    shell_collect_content_files(s.project_root, "", s.content_roots, s.content_rules, mut files)
-    s.completion = ShellCompletionState { open: true, files: move files }
+    shell_completion_read_site(mut s, 0u64)
+    s.completion = ShellCompletionState { open: true }
     shell_completion_plan(mut s)
     if s.completion.plan is .None { s.completion.note = "No suggestions here" }
+}
+
+/// Read the site's files, unless that was done less than `keep_ms` ago.
+priv fn shell_completion_read_site(mut s: ShellState, keep_ms: u64) needs { std.sys.Fs } {
+    let now_ms = std.perf.now_ns() / 1_000_000u64
+    if s.completion_site.root == s.project_root && now_ms < s.completion_site.read_ms + keep_ms { return }
+    let files: Vec<sitecrafter.editor.ContentFileInput> = []
+    shell_collect_content_files(s.project_root, "", s.content_roots, s.content_rules, mut files)
+    for i in 0..files.len() {
+        let kind = sitecrafter.editor.content_classify_path_with_roots(files[i].path, s.content_roots)
+        if kind != .SiteData && kind != .FolderData { continue }
+        if !files[i].path.ends_with(".yml") && !files[i].path.ends_with(".yaml") { continue }
+        files[i].text = sitecrafter.app.read_text_file("${s.project_root}/${files[i].path}") ?? ""
+    }
+    s.completion_site = ShellCompletionSite { root: s.project_root.clone(), read_ms: now_ms, files: move files }
+}
+
+/// Open the list when the last letter typed was in a Liquid tag or output.
+fn shell_completion_typed(mut s: ShellState) needs { std.sys.Fs } {
+    if s.mode != .Source || s.selection_anchor != s.selection_caret { return }
+    let path = shell_project_relative(s.project_root, s.path)
+    if path.is_empty() { return }
+    let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+    if !sitecrafter.app.liquid_suggests_now(path, text, s.selection_caret) { return }
+    shell_completion_read_site(mut s, COMPLETION_SITE_MS)
+    s.completion = ShellCompletionState { open: true, auto: true }
+    shell_completion_narrow(mut s)
 }
 
 /// Look the text before the caret up again.
@@ -68,7 +104,7 @@ priv fn shell_completion_plan(mut s: ShellState) {
         source_path: shell_project_relative(s.project_root, s.path)
         source_text: sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
         caret: s.selection_caret
-        files: s.completion.files.clone()
+        files: s.completion_site.files.clone()
         roots: sitecrafter.editor.ContentRoots.duplicate(s.content_roots)
     })
     s.completion.plan = match plan_opt {
@@ -80,7 +116,28 @@ priv fn shell_completion_plan(mut s: ShellState) {
 /// Narrow the list to what was typed. It closes once nothing fits.
 fn shell_completion_narrow(mut s: ShellState) {
     shell_completion_plan(mut s)
-    if s.completion.plan is .None { s.completion = ShellCompletionState {} }
+    let keep = match s.completion.plan {
+        Option.Some(plan) => !s.completion.auto || !shell_completion_done(plan),
+        Option.None => false,
+    }
+    if !keep { s.completion = ShellCompletionState {} }
+}
+
+/// The only suggestion is what is already written.
+fn shell_completion_done(plan: sitecrafter.app.EditorCompletionPlan) -> bool {
+    plan.items.len() == 1u64 && plan.items[0u64].label == plan.query
+}
+
+/// After typing with the list open: one that opened by itself closes where it would not open.
+fn shell_completion_retype(mut s: ShellState) {
+    if s.completion.auto {
+        let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+        if !sitecrafter.app.liquid_suggests_now(shell_project_relative(s.project_root, s.path), text, s.selection_caret) {
+            s.completion = ShellCompletionState {}
+            return
+        }
+    }
+    shell_completion_narrow(mut s)
 }
 
 /// The list for the Source view to draw, when it is open.
@@ -143,7 +200,6 @@ priv fn shell_completion_accept(
     if index >= plan.items.len() { return }
     let item = plan.items[index].clone()
     let label = if item.insert.is_empty() { item.label.clone() } else { item.insert.clone() }
-    let files = s.completion.files.clone()
     let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
     s.completion = ShellCompletionState {}
     let edit = sitecrafter.editor.Edit.replace(
@@ -152,15 +208,16 @@ priv fn shell_completion_accept(
     )
     match sitecrafter.app.TabSession.apply_edits(mut s.session, s.active_id, revision, [edit]) {
         .Applied { .. } => {
-            s.selection_anchor = plan.start + label.len()
-            s.selection_caret = plan.start + label.len()
+            let caret = plan.start + label.len() - item.back
+            s.selection_anchor = caret
+            s.selection_caret = caret
             s.inline_state.active = Option.None
             if shell_reload_editor(mut s, s.editor_generation + 1u64) {
                 cmds.focus(shell_editor_field_key())
                 s.editor_note = "Inserted '${item.label}'."
                 // A new key goes straight on to its values, when there are any to offer.
-                if label.ends_with(": ") {
-                    s.completion = ShellCompletionState { open: true, files: move files }
+                if item.more || label.ends_with(": ") {
+                    s.completion = ShellCompletionState { open: true, auto: item.more }
                     shell_completion_narrow(mut s)
                 }
             } else {
@@ -180,5 +237,8 @@ priv fn shell_completion_kind_label(kind: sitecrafter.app.EditorCompletionKind) 
         .Collection => "Collection",
         .Tag => "Tag",
         .ConfigKey => "Config key",
+        .LiquidTag => "Liquid tag",
+        .LiquidFilter => "Filter",
+        .LiquidVariable | .LiquidValue => "Value",
     }
 }
