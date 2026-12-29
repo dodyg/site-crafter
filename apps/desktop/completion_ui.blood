@@ -101,7 +101,7 @@ fn shell_completion_typed(mut s: ShellState) needs { std.sys.Fs } {
     let path = shell_project_relative(s.project_root, s.path)
     if path.is_empty() { return }
     let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
-    if !shell_completion_wanted(path, text, s.selection_caret) { return }
+    if !shell_completion_wanted(path, text, s.selection_caret) && !shell_script_suggests(s, text) { return }
     shell_completion_read_site(mut s, COMPLETION_SITE_MS)
     s.completion = ShellCompletionState { open: true, auto: true }
     shell_completion_narrow(mut s)
@@ -122,9 +122,11 @@ priv fn shell_completion_plan(mut s: ShellState, replace: bool) {
     if found && plan_opt is Option.Some(plan) && replace {
         for i in 0..plan.items.len() { if plan.items[i].label == plan.query { s.completion.selected = i; break } }
     }
-    s.completion.plan = if found { plan_opt } else if s.completion.auto { Option.None } else {
-        sitecrafter.app.plugin_snippet_completions(shell_project_relative(s.project_root, s.path),
-            sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? "", s.selection_caret, shell_plugin_snippets(s))
+    let asked = !s.completion.auto
+    let plan = shell_script_join(if found { plan_opt } else { Option.None }, shell_script_suggest(mut s, asked, replace))
+    s.completion.plan = if found || !asked { plan } else {
+        shell_script_join(move plan, sitecrafter.app.plugin_snippet_completions(shell_project_relative(s.project_root, s.path),
+            sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? "", s.selection_caret, shell_plugin_snippets(s)))
     }
 }
 
@@ -141,14 +143,16 @@ fn shell_completion_narrow(mut s: ShellState) {
 /// The only suggestion is what is already written, or a value of the settings file is complete.
 fn shell_completion_done(plan: sitecrafter.app.EditorCompletionPlan) -> bool {
     if plan.kind == .ConfigKey && !plan.items.is_empty() && plan.items[0u64].label == plan.query && plan.items[0u64].insert.is_empty() { return true }
-    plan.items.len() == 1u64 && plan.items[0u64].label == plan.query
+    if plan.items.len() != 1u64 { return false }
+    let only = plan.items[0u64]
+    only.label == plan.query || (only.kind == .Plugin && only.insert == plan.query)
 }
 
 /// After typing with the list open: one that opened by itself closes where it would not open.
 fn shell_completion_retype(mut s: ShellState) {
     if s.completion.auto {
         let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
-        if !shell_completion_wanted(shell_project_relative(s.project_root, s.path), text, s.selection_caret) {
+        if !shell_completion_wanted(shell_project_relative(s.project_root, s.path), text, s.selection_caret) && !shell_script_suggests(s, text) {
             s.completion = ShellCompletionState {}
             return
         }
@@ -267,5 +271,6 @@ priv fn shell_completion_kind_label(kind: sitecrafter.app.EditorCompletionKind) 
         .LiquidFilter => "Filter",
         .LiquidVariable | .LiquidValue => "Value",
         .Snippet => "Snippet",
+        .Plugin => "Plugin",
     }
 }
