@@ -1,6 +1,7 @@
 namespace sitecrafter.app
 
 // What a plugin says about itself in `plugin.yml`, and the themes and snippets it adds.
+// Starters, recipes and help topics are in plugin_site.blood.
 // See docs/plugin-design.md.
 
 /// This version of Site Crafter, as in apps/desktop/package.blood. Plugins name the one they need.
@@ -42,6 +43,11 @@ pub struct Plugin {
     pub description: str = ""
     pub themes: Vec<PluginTheme> = []
     pub snippets: Vec<PluginSnippet> = []
+    pub starters: Vec<PluginStarter> = []
+    pub recipes: Vec<PluginRecipe> = []
+    pub help: Vec<PluginHelp> = []
+    /// Those of its files that put JavaScript in a site.
+    pub scripts: Vec<str> = []
     /// Files that are part of it. Others in the folder or ZIP file are left out.
     pub files: Vec<str> = []
     pub issues: Vec<PluginIssue> = []
@@ -83,8 +89,7 @@ pub fn plugin_language_for_path(path: str) -> str {
 /// Parts of the design that a later version will read.
 priv fn plugin_later_keys() -> Vec<(str, str)> {
     [
-        ("starters", "Site starters"), ("recipes", "Recipes"), ("help", "Help topics"), ("script", "Scripts"),
-        ("commands", "Commands"), ("checks", "Checks"), ("suggestions", "Suggestions"),
+        ("script", "Scripts"), ("commands", "Commands"), ("checks", "Checks"), ("suggestions", "Suggestions"),
     ]
 }
 
@@ -121,7 +126,8 @@ pub fn plugin_check(files: Vec<PluginFile>) -> Plugin {
     let later = plugin_later_keys()
     for item in root.items {
         if item.key == "format" || item.key == "id" || item.key == "name" || item.key == "version" || item.key == "author"
-            || item.key == "description" || item.key == "app" || item.key == "themes" || item.key == "snippets" { continue }
+            || item.key == "description" || item.key == "app" || item.key == "themes" || item.key == "snippets"
+            || item.key == "starters" || item.key == "recipes" || item.key == "help" { continue }
         let known = for (key, label) in later { if key == item.key { break label.clone() } } else { "" }
         pm_issue(mut plugin, item.line, if known.is_empty() {
             "`${item.key}` is not something a plugin can have. Check the spelling."
@@ -132,12 +138,18 @@ pub fn plugin_check(files: Vec<PluginFile>) -> Plugin {
     plugin.files.push(PLUGIN_MANIFEST.clone())
     pm_themes(root, files, mut plugin)
     pm_snippets(root, mut plugin)
-    if plugin.issues.is_empty() && plugin.themes.is_empty() && plugin.snippets.is_empty() {
+    pm_starters(root, files, mut plugin)
+    pm_recipes(root, files, mut plugin)
+    pm_help(root, files, mut plugin)
+    if plugin.issues.is_empty() && plugin.themes.is_empty() && plugin.snippets.is_empty() && plugin.starters.is_empty()
+        && plugin.recipes.is_empty() && plugin.help.is_empty() {
         pm_issue(mut plugin, 0u64, "This plugin does not add anything.")
     }
     for file in files {
         let name = starter_lower_ascii(file.path)
-        if name == "readme.md" || name == "readme.txt" || name == "license" || name == "license.txt" || name == "license.md" { plugin.files.push(file.path.clone()) }
+        if name == "readme.md" || name == "readme.txt" || name == "license" || name == "license.txt" || name == "license.md" {
+            if !plugin.files.contains(file.path) { plugin.files.push(file.path.clone()) }
+        }
     }
     plugin
 }

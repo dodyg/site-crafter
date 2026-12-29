@@ -118,10 +118,12 @@ priv fn pf_zip_end(data: [u8]) -> Option<u64> {
     }
 }
 
-/// Files that Windows, macOS and Git leave behind.
+/// Files that Windows, macOS and other tools leave behind. Of the hidden ones, only those that
+/// belong in a site are kept.
 priv fn pf_ignored(path: str) -> bool {
     for part in path.split("/") {
-        if part == "__MACOSX" || part == ".DS_Store" || part == ".git" || part == "Thumbs.db" || part == "desktop.ini" { return true }
+        if part == "__MACOSX" || part == "Thumbs.db" || part == "desktop.ini" { return true }
+        if part.starts_with(".") && part != ".gitignore" && part != ".nojekyll" && part != ".well-known" && part != "." && part != ".." { return true }
     }
     false
 }
@@ -182,7 +184,7 @@ priv fn pf_list(root: str, prefix: str, limits: PluginLimits, depth: u64, mut ou
     }
     for entry in entries {
         let path = if prefix.is_empty() { entry.name.clone() } else { "${prefix}/${entry.name}" }
-        if entry.name.starts_with(".") || pf_ignored(path) { continue }
+        if pf_ignored(path) { continue }
         match entry.kind {
             .Dir => if pf_list(root, path, limits, depth + 1u64, mut out) is .Some(problem) { return .Some(problem) },
             .File => out.push(path),

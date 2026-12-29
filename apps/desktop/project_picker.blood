@@ -35,12 +35,32 @@ priv fn shell_recent_rows<Msg>(
     }
 }
 
-priv fn shell_starter_rows<Msg>(mut v: ui.View<Msg>, prefix: str, selected: str, pick: |str| -> Msg) needs { serum.Appearance } {
+/// `extra` are the starters of plugins, listed after the app's own.
+priv fn shell_starter_rows<Msg>(mut v: ui.View<Msg>, prefix: str, extra: Vec<sitecrafter.app.StarterDescriptor>, selected: str, pick: |str| -> Msg) needs { serum.Appearance } {
     let catalog = sitecrafter.app.starter_catalog()
+    for starter in extra { catalog.push(starter.clone()) }
     for i in 0..catalog.len() {
         let starter = catalog[i]
         serum.components.choice_row(mut v, "${prefix}_${starter.id}", starter.label, starter.description,
             starter.id == selected, pick(starter.id))
+    }
+}
+
+/// The folder a new site is copied from, or why there is none.
+fn shell_starter_folder(plugins: ShellPluginsState, data_dir: str, id: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if id.contains("/") {
+        return match shell_plugin_starter_folder(plugins, data_dir, id) {
+            .Some(found) => .Ok(found),
+            .None => .Err("The plugin with this starter is off or was removed. Choose another one."),
+        }
+    }
+    let templates = match shell_workspace_templates_root() {
+        .Some(found) => found,
+        .None => return .Err("Starter templates were not found. Set SITECRAFTER_TEMPLATES to the templates folder."),
+    }
+    match sitecrafter.app.starter_resolve_template_root(templates, id) {
+        .Some(found) => .Ok(found),
+        .None => .Err("Unknown starter template '${id}'."),
     }
 }
 

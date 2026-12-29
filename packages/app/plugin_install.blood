@@ -181,25 +181,24 @@ pub fn plugin_changes(old: Plugin, new: Plugin) -> Vec<str> {
     if old.author != new.author && !old.version.is_empty() {
         out.push("The author changes from ${pi_author(old)} to ${pi_author(new)}.")
     }
-    for theme in new.themes {
-        let before = for was in old.themes { if was.id == theme.id { break if was == theme { "same" } else { "changed" } } } else { "" }
-        if before.is_empty() { out.push("Adds the theme ${theme.label}.") }
-        if before == "changed" { out.push("Changes the theme ${theme.label}.") }
-    }
-    for was in old.themes {
-        let kept = for theme in new.themes { if theme.id == was.id { break true } } else { false }
-        if !kept { out.push("Removes the theme ${was.label}.") }
-    }
-    for snippet in new.snippets {
-        let before = for was in old.snippets { if was.id == snippet.id { break if was == snippet { "same" } else { "changed" } } } else { "" }
-        if before.is_empty() { out.push("Adds the snippet ${snippet.label}.") }
-        if before == "changed" { out.push("Changes the snippet ${snippet.label}.") }
-    }
-    for was in old.snippets {
-        let kept = for snippet in new.snippets { if snippet.id == was.id { break true } } else { false }
-        if !kept { out.push("Removes the snippet ${was.label}.") }
-    }
+    pi_changes(old.themes, new.themes, "theme", |it| it.id.clone(), |it| it.label.clone(), mut out)
+    pi_changes(old.snippets, new.snippets, "snippet", |it| it.id.clone(), |it| it.label.clone(), mut out)
+    pi_changes(old.starters, new.starters, "site starter", |it| it.id.clone(), |it| it.label.clone(), mut out)
+    pi_changes(old.recipes, new.recipes, "recipe", |it| it.id.clone(), |it| it.label.clone(), mut out)
+    pi_changes(old.help, new.help, "help topic", |it| it.id.clone(), |it| it.title.clone(), mut out)
     out
+}
+
+priv fn pi_changes<T: Eq>(old: Vec<T>, new: Vec<T>, kind: str, id: |T| -> str, label: |T| -> str, mut out: Vec<str>) {
+    for item in new {
+        let before = for was in old { if id(was) == id(item) { break if was == item { "same" } else { "changed" } } } else { "" }
+        if before.is_empty() { out.push("Adds the ${kind} ${label(item)}.") }
+        if before == "changed" { out.push("Changes the ${kind} ${label(item)}.") }
+    }
+    for was in old {
+        let kept = for item in new { if id(item) == id(was) { break true } } else { false }
+        if !kept { out.push("Removes the ${kind} ${label(was)}.") }
+    }
 }
 
 priv fn pi_author(plugin: Plugin) -> str { if plugin.author.is_empty() { "nobody" } else { plugin.author.clone() } }

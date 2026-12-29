@@ -9,7 +9,7 @@ priv fn plugins_test_example(name: str) -> sitecrafter.app.Plugin needs { std.sy
 
 priv fn plugins_test_state() -> ShellPluginsState needs { std.sys.Fs } {
     let s = ShellPluginsState {}
-    for name in ["fjord", "writing-kit"] {
+    for name in ["fjord", "writing-kit", "notice-box", "landing-site"] {
         let plugin = plugins_test_example(name)
         s.items.push(sitecrafter.app.PluginInstalled { id: plugin.id.clone(), plugin, problem: "" })
     }
@@ -92,5 +92,101 @@ test "the Plugins page shows what is installed and what is wrong" {
             plugin: sitecrafter.app.Plugin { issues: [sitecrafter.app.PluginIssue { file: "plugin.yml", line: 1u64, message: "no" }] }, files: [], installed: "", changes: []
         })
         assert pages_test_rect(shown, ["page", "plugins_scroll", "plugins_body", "review", "actions", "review_install"]) is .None
+    }
+}
+
+test "starters, recipes and help come from plugins that are on" {
+    provide { std.sys.SystemFs } {
+        let s = plugins_test_state()
+        assert shell_plugin_starters(s).is_empty() && shell_plugin_recipes(s, "C:/site").is_empty() && shell_plugin_help(s).is_empty()
+        assert shell_plugin_starter_folder(s, "C:/data", "landing-site/landing") is .None
+        for item in s.items { sitecrafter.app.plugin_switch(mut s.switches, item.id, true) }
+        assert shell_plugin_starters(s)[0u64].id == "landing-site/landing"
+        assert shell_plugin_starter_folder(s, "C:/data", "landing-site/landing") == .Some("C:/data/plugins/landing-site/starters/landing")
+        assert shell_plugin_recipes(s, "C:/site")[0u64].id == "notice-box/notice"
+        // Recipes can be off for one site. Starters and help are the app's.
+        sitecrafter.app.plugin_switch_site(mut s.switches, "C:/site", "notice-box", false)
+        assert shell_plugin_recipes(s, "C:/site").is_empty() && shell_plugin_recipes(s, "C:/other").len() == 1u64
+        assert shell_plugin_help(s)[0u64].id == "notice-box/use"
+    }
+}
+
+test "help from a plugin comes and goes with it" {
+    provide { std.sys.SystemFs } {
+        let s = plugins_test_state()
+        sitecrafter.app.plugin_switch(mut s.switches, "notice-box", true)
+        let help = ShellHelpState { extra: shell_plugin_help(s) }
+        shell_help_go(mut help, "plugins")
+        shell_help_update(mut help, .Topic("notice-box/use"))
+        assert help.topics[help.index].source == "Notice box" && help.group == .Some(sitecrafter.app.HelpGroup.Plugins)
+        shell_help_update(mut help, .Topic("start"))
+        shell_help_extra(mut help, [])
+        // The topic on screen stays, and nothing leads to the one that is gone.
+        assert help.topics[help.index].id == "start" && help.trail == ["plugins"]
+        shell_help_extra(mut help, shell_plugin_help(s))
+        shell_help_update(mut help, .Topic("notice-box/use"))
+        shell_help_extra(mut help, [])
+        assert help.index == 0u64 && help.topics.len() == sitecrafter.app.help_topics().len()
+    }
+}
+
+test "the message after installing says where to look" {
+    let plugin = sitecrafter.app.Plugin {}
+    assert shell_plugin_where(plugin).is_empty()
+    plugin.help = [sitecrafter.app.PluginHelp { id: "a", title: "A", body: "a" }]
+    assert shell_plugin_where(plugin) == "Look for its help under Plugins on the Help page."
+    plugin.themes = [sitecrafter.app.PluginTheme { id: "a", label: "A", detail: "", light: [], dark: [] }]
+    assert shell_plugin_where(plugin) == "Look for its themes on the Appearance page and help under Plugins on the Help page."
+    plugin.starters = [sitecrafter.app.PluginStarter { id: "a", label: "A", description: "", folder: "a", files: [], sum: 0u32 }]
+    assert shell_plugin_where(plugin) == "It adds themes, site starters and help."
+}
+
+test "the workflow page lists recipes from plugins and shows new files whole" {
+    provide { serum.Appearance.Standard, std.sys.SystemFs } {
+        let plugins = plugins_test_state()
+        let model = sitecrafter.app.workflow_model_inferred_default(sitecrafter.app.BouzeSitePaths.default(), "", false)
+        let result = sitecrafter.app.WorkflowHostResult {
+            model, source: .InferredFallback, status: .Unavailable, reason: "", command: "", exit_code: .None, stdout: "", stderr: "", config_kind: .InferredDefault
+        }
+        let shown = PagesTestState { page: .Workflow, plugins, workflow: ShellWorkflowState { result: .Some(result), pane: .Recipe, recipe: "notice-box/notice" } }
+        assert pages_test_rect(shown, ["page", "page_split", "page_detail", "workflow_detail", "workflow_recipe_source"]) is .None
+        sitecrafter.app.plugin_switch(mut shown.plugins.switches, "notice-box", true)
+        assert pages_test_rect(shown, ["page", "page_split", "page_detail", "workflow_detail", "workflow_recipe_source"]) is .Some(_)
+        assert pages_test_rect(shown, ["page", "page_split", "page_list", "workflow_recipe_notice-box/notice"]) is .Some(_)
+        shown.workflow.pane = .Review
+        shown.workflow.pending_ok = true
+        shown.workflow.pending_files = [sitecrafter.app.FeatureRecipeFile { path: "_includes/a.html", content: "<script>go()</script>\n" }]
+        assert pages_test_rect(shown, ["page", "page_split", "page_detail", "workflow_detail", "workflow_pending_text_0"]) is .Some(_)
+        assert pages_test_rect(shown, ["page", "page_split", "page_detail", "workflow_detail", "workflow_pending_script_0"]) is .Some(_)
+        shown.workflow.pending_files[0u64].content = "<p>calm</p>\n"
+        assert pages_test_rect(shown, ["page", "page_split", "page_detail", "workflow_detail", "workflow_pending_script_0"]) is .None
+    }
+}
+
+test "the review names files that run in a browser" {
+    provide { serum.Appearance.Standard, std.sys.SystemFs } {
+        let plugin = plugins_test_example("notice-box")
+        plugin.scripts = ["files/notice.html"]
+        let shown = PagesTestState { page: .Plugins }
+        shown.plugins.review = .Some(sitecrafter.app.PluginReview { plugin, files: [], installed: "", changes: [] })
+        assert pages_test_rect(shown, ["page", "plugins_scroll", "plugins_body", "review", "scripts"]) is .Some(_) && pages_test_rect(shown, ["page", "plugins_scroll", "plugins_body", "review", "files"]) is .None
+        shown.plugins.review_files = true
+        assert pages_test_rect(shown, ["page", "plugins_scroll", "plugins_body", "review", "files", "file_1"]) is .Some(_)
+    }
+}
+
+test "starters from plugins can be picked in both places that make a site" {
+    provide { serum.Appearance.Standard, std.sys.SystemFs } {
+        let s = plugins_test_state()
+        sitecrafter.app.plugin_switch(mut s.switches, "landing-site", true)
+        let ws = ShellWorkspaceState { projects_open: true, projects_extra: shell_plugin_starters(s) }
+        let app = WsTestState { ws }
+        let w = ui.Scene.open<Msg>(64u64, 900.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, ws_test_draw)
+        let base = ui.key("shell_projects_dialog").child("center").child("middle").child("panel").child("panel_stack").child("body")
+        ws_click(mut w, mut app, base.child("projects_extra").child("projects_starter_landing-site/landing"), mut sh)
+        assert app.events == ["starter:landing-site/landing"]
     }
 }
