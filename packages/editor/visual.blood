@@ -62,11 +62,14 @@ pub fn parse_visual(text: str) -> VisualDocument {
 
     let items: Vec<VisualItemContext> = []
     let quote_depth = 0u64
+    // Open list items when the innermost quote began: a paragraph at that level is quoted.
+    let quote_items = 0u64
     for i in 0..md.blocks.len() {
         let block = md.blocks[i].clone()
         match block.kind {
             .Quote { count } => {
                 quote_depth += count
+                quote_items = items.len()
                 continue
             },
             .EndQuote { count } => {
@@ -81,8 +84,12 @@ pub fn parse_visual(text: str) -> VisualDocument {
                 if items.len() > 0u64 { let _ = items.pop() ?? VisualItemContext { kind: .Bullet, task: .None, marker_span: empty, has_block: false } }
                 continue
             },
-            .ListEnd { .. } => {
-                if items.len() > 0u64 { let _ = items.pop() ?? VisualItemContext { kind: .Bullet, task: .None, marker_span: empty, has_block: false } }
+            // One event can close several nested lists, each with its last item still open.
+            .ListEnd { count, .. } => {
+                for _ in 0..count {
+                    if items.len() == 0u64 { break }
+                    let _ = items.pop() ?? VisualItemContext { kind: .Bullet, task: .None, marker_span: empty, has_block: false }
+                }
                 continue
             },
             _ => (),
@@ -114,7 +121,9 @@ pub fn parse_visual(text: str) -> VisualDocument {
                 content_span = block.span
             },
             .Paragraph { .. } => {
-                if items.len() > 0u64 {
+                if quote_depth > 0u64 && items.len() <= quote_items {
+                    kind = .Quote { depth: quote_depth }
+                } else if items.len() > 0u64 {
                     let index = items.len() - 1u64
                     let context = items[index]
                     let task_kind: VisualBlockKind = if context.task == .None { .ListItem { kind: context.kind } } else { .Task { kind: context.kind, state: context.task } }
@@ -124,8 +133,6 @@ pub fn parse_visual(text: str) -> VisualDocument {
                         span = Span.new(if context.marker_span.start < block.span.start { context.marker_span.start } else { block.span.start }, block.span.end)
                         items[index].has_block = true
                     }
-                } else if quote_depth > 0u64 {
-                    kind = .Quote { depth: quote_depth }
                 }
             },
             _ => (),
@@ -191,6 +198,9 @@ pub fn visual_source_text(text: str, block: VisualBlock) -> str {
 pub fn visual_detail_text(text: str, block: VisualBlock) -> str {
     slice_text(text, block.detail_span) ?? ""
 }
+
+/// Name shown for a callout, such as `Tip`.
+pub fn visual_alert_name(kind: AlertKind) -> str { vis_alert_label(kind) }
 
 pub fn visual_block_label(block: VisualBlock) -> str {
     match block.kind {

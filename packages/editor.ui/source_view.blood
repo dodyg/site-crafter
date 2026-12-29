@@ -19,6 +19,10 @@ pub enum SourceInput {
     Caret { offset: u64, extend: bool }
     Drag { offset: u64 }
     Release
+    /// Move the caret by keyboard, following the wrapped rows on screen.
+    MoveTo { offset: u64, extend: bool }
+    /// The view scrolled; the new position is in the viewport sent alongside.
+    Scroll
 }
 
 /// State supplied by the host to the plain v.editor source baseline.
@@ -55,9 +59,11 @@ pub fn draw_source_mapped<Msg>(
         false,
         true,
         false,
+        v.width(),
+        SourceViewport {},
         |_show: bool| -> Option<Msg> { .None },
         wrap,
-        |move _input: SourceInput| -> ui.Reply<Msg> { .Pass },
+        |move _input: SourceInput, _view: SourceViewport| -> ui.Reply<Msg> { .Pass },
         mut v,
     )
 }
@@ -74,8 +80,9 @@ pub fn draw_source_editable<Msg>(
     on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
     mut v: ui.View<Msg>,
 ) {
-    draw_source_core(book, pane, path, outline, [], [], text, composition, false, true, false,
-        |_show: bool| -> Option<Msg> { .None }, wrap, on_input, mut v)
+    draw_source_core(book, pane, path, outline, [], [], text, composition, false, true, false, v.width(), SourceViewport {},
+        |_show: bool| -> Option<Msg> { .None }, wrap,
+        |move input: SourceInput, _view: SourceViewport| -> ui.Reply<Msg> { on_input(move input) }, mut v)
 }
 
 /// Paint the interactive syntax surface and keep the native editable field mounted
@@ -94,8 +101,9 @@ pub fn draw_source_with_highlights<Msg>(
     on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
     mut v: ui.View<Msg>,
 ) {
-    draw_source_core(book, pane, path, outline, [], [], text, composition, highlighted, true, false,
-        |show: bool| -> Option<Msg> { .Some(set_highlighted(show)) }, wrap, on_input, mut v)
+    draw_source_core(book, pane, path, outline, [], [], text, composition, highlighted, true, false, v.width(), SourceViewport {},
+        |show: bool| -> Option<Msg> { .Some(set_highlighted(show)) }, wrap,
+        |move input: SourceInput, _view: SourceViewport| -> ui.Reply<Msg> { on_input(move input) }, mut v)
 }
 
 /// Draw the Source view with structural fold state and clickable outline entries.
@@ -111,12 +119,14 @@ pub fn draw_source_polished<Msg>(
     highlighted: bool,
     focused: bool,
     inserting: bool,
+    width: f32,
+    view: SourceViewport,
     set_highlighted: |bool| -> Msg from { set_highlighted },
     wrap: |SourceMsg| -> Msg from { wrap },
-    on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
+    on_input: |move SourceInput, SourceViewport| -> ui.Reply<Msg> from { on_input },
     mut v: ui.View<Msg>,
 ) {
-    draw_source_core(book, pane, path, outline, folds, folded, text, composition, highlighted, focused, inserting,
+    draw_source_core(book, pane, path, outline, folds, folded, text, composition, highlighted, focused, inserting, width, view,
         |show: bool| -> Option<Msg> { .Some(set_highlighted(show)) }, wrap, on_input, mut v)
 }
 
@@ -132,9 +142,11 @@ priv fn draw_source_core<Msg>(
     highlighted: bool,
     focused: bool,
     inserting: bool,
+    width: f32,
+    view: SourceViewport,
     toggle: |bool| -> Option<Msg> from { toggle },
     wrap: |SourceMsg| -> Msg from { wrap },
-    on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
+    on_input: |move SourceInput, SourceViewport| -> ui.Reply<Msg> from { on_input },
     mut v: ui.View<Msg>,
 ) {
     let t = serum.theme(.Dark)
@@ -163,7 +175,7 @@ priv fn draw_source_core<Msg>(
             draw_source_inserts(inserts, wrap, mut v)
         }
         v.row("source_body", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
-            let outline_width = if v.width() < 720.0 { 120.0 } else { 180.0 }
+            let outline_width = if width < 720.0 { 120.0 } else { 180.0 }
             v.col("outline_panel", ui.Box { w: .Fixed { pt: outline_width }, h: .Fill, gap: 4.0 }) { mut v =>
                 v.text("outline_title", "Outline", muted)
                 v.scroll("outline_scroll", ui.Box { h: .Fill, w: .Fill, gap: 0.0 }, |mut v| {
@@ -185,7 +197,9 @@ priv fn draw_source_core<Msg>(
             }
             v.col("editor_panel", ui.Box { h: .Fill, w: .Fill }) { mut v =>
                 let font = ui.Font.sized(13.0, ui.FACE_MONO)
-                let editor_width = v.width()
+                // Layout runs after drawing, so the pane width follows from the fixed parts:
+                // the root padding on both sides, the outline, and the gap beside it.
+                let editor_width = (width - 16.0 - outline_width - 8.0).max(80.0)
                 let measured = v.measure_text("M", font)
                 let cell_width = if measured > 0.0 && std.f32.is_finite(measured) { measured } else { 8.0 }
                 let surface = source_surface_new(
@@ -201,6 +215,9 @@ priv fn draw_source_core<Msg>(
                     Option.Some(session) => session.selection,
                     Option.None => ui.doc.Selection {},
                 }
+                let window_height = v.height()
+                let height = if view.height > 0.0 { view.height.min(window_height) } else { (window_height - 200.0).max(60.0) }
+                let top = source_scroll_top(surface, text, selection.caret, view, height)
                 let rich_style = v.style(ui.Style { bg: .Some(t.surface), clip_children: true })
                 let editor_style = v.style(ui.Style {
                     font: font
@@ -215,28 +232,49 @@ priv fn draw_source_core<Msg>(
                 })
                 v.stack("editor_stack", ui.Box { h: .Fill, w: .Fill }) { mut v =>
                     v.col("source_rich", ui.Box { h: .Fill, w: .Fill, style: rich_style }) { mut v =>
-                        draw_source_surface(text, surface, tokens, selection, focused, font, mut v)
+                        draw_source_surface(text, surface, tokens, selection, focused, font, top, editor_width, height, mut v)
                     }
                     v.editor_in_styled("source_editor", path, .Fill, .Fill, editor_style, book, pane)
                     v.on_input(|move event: ui.InputEvent| -> ui.Reply<Msg> {
-                        if event.kind is .Down { button: .Left, .. } {
-                            let offset = source_hit_offset(surface, text, event.x, event.y)
-                            return on_input(SourceInput.Caret { offset, extend: event.mods.shift })
+                        let pane_h = if event.rect.h > 0.0 { event.rect.h } else { height }
+                        let now = SourceViewport {
+                            top: source_clamp_top(surface, top, pane_h)
+                            height: pane_h
+                            seen_caret: .Some(selection.caret)
+                            seen_len: text.len()
                         }
-                        if event.kind is .Move {
-                            let offset = source_hit_offset(surface, text, event.x, event.y)
-                            return on_input(SourceInput.Drag { offset })
+                        match event.kind {
+                            .Down { button: .Left, .. } => {
+                                let offset = source_hit_offset(surface, text, event.x, event.y + top)
+                                return on_input(SourceInput.Caret { offset, extend: event.mods.shift }, now)
+                            },
+                            .Move => {
+                                let offset = source_hit_offset(surface, text, event.x, event.y + top)
+                                return on_input(SourceInput.Drag { offset }, now)
+                            },
+                            .Up { button: .Left } | .Cancel => return on_input(SourceInput.Release, now),
+                            .Wheel { dy, .. } => {
+                                let next = source_clamp_top(surface, now.top + dy, pane_h)
+                                if next == now.top { return .Pass }
+                                return on_input(SourceInput.Scroll, SourceViewport { top: next, ..now })
+                            },
+                            .Key { key, .. } => {
+                                let rows = source_key_rows(key, pane_h)
+                                if rows != 0i64 && !event.mods.ctrl && !event.mods.cmd && !event.mods.opt {
+                                    let goal_x = if view.goal_x >= 0.0 { view.goal_x } else { source_caret(surface, text, selection.caret).x }
+                                    let offset = source_move_rows(surface, text, selection.caret, goal_x, rows)
+                                    return on_input(SourceInput.MoveTo { offset, extend: event.mods.shift }, SourceViewport { goal_x, ..now })
+                                }
+                            },
+                            _ => (),
                         }
-                        if event.kind is .Up { button: .Left } || event.kind is .Cancel {
-                            return on_input(SourceInput.Release)
-                        }
-                        on_input(SourceInput.Event(event))
+                        on_input(SourceInput.Event(event), now)
                     })
                     if !composition.is_empty() {
                         let bounded = source_clamp_offset(text, selection.caret)
                         let caret = source_caret(surface, text, bounded)
                         let preedit_x = caret.x
-                        let preedit_y = caret.y + 3.0
+                        let preedit_y = (caret.y - top + 3.0).max(0.0)
                         let preedit_style = v.style(ui.Style {
                             font: font
                             bg: .Some(t.surface)
@@ -257,6 +295,18 @@ priv fn draw_source_core<Msg>(
                 }
             }
         }
+    }
+}
+
+/// Visual rows a navigation key moves by; zero for every other key.
+priv fn source_key_rows(key: ui.KeyIn, height: f32) -> i64 {
+    let page = ((height / SOURCE_LINE_HEIGHT) - 1.0).max(1.0).to_i64()
+    match key {
+        .Up => -1i64,
+        .Down => 1i64,
+        .PageUp => -page,
+        .PageDown => page,
+        _ => 0i64,
     }
 }
 

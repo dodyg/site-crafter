@@ -54,3 +54,35 @@ test "source surface selection splits across CRLF visual lines" {
     assert rects[0u64].w == 16.0
     assert rects[1u64].w == 16.0 && rects[1u64].y == 26.0
 }
+
+test "source view scrolls to a moved caret and leaves a wheel position alone" {
+    let text = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9"
+    let surface = source_surface_new(text, 320.0, 8.0, 20.0, 8.0, 6.0)
+    assert source_content_height(surface) == 212.0
+    let height = 72.0f32
+    assert source_scroll_top(surface, text, 0u64, SourceViewport {}, height) == 0.0
+    // Row 4 sits just below the pane: scroll only as far as needed.
+    let near = source_scroll_top(surface, text, 8u64, SourceViewport {}, height)
+    assert near == 40.0
+    let end = source_scroll_top(surface, text, text.len(), SourceViewport {}, height)
+    assert end == 140.0
+    let wheeled = SourceViewport { top: 100.0, seen_caret: .Some(0u64), seen_len: text.len() }
+    assert source_scroll_top(surface, text, 0u64, wheeled, height) == 100.0
+    assert source_scroll_top(surface, text, 2u64, wheeled, height) < 100.0
+    assert source_clamp_top(surface, 999.0, height) == 140.0
+}
+
+test "source rows move by wrapped line and keep their column" {
+    let text = "abcdef ghijkl\nx\nabcdef"
+    let surface = source_surface_new(text, 7.0 * 8.0 + 16.0, 8.0, 20.0, 8.0, 6.0)
+    assert surface.lines.len() == 4u64
+    let goal = source_caret(surface, text, 4u64).x
+    assert source_move_rows(surface, text, 4u64, goal, 1i64) == 11u64
+    assert source_move_rows(surface, text, 11u64, goal, 1i64) == 15u64
+    assert source_move_rows(surface, text, 15u64, goal, 1i64) == 20u64
+    assert source_move_rows(surface, text, 4u64, goal, -1i64) == 0u64
+    assert source_move_rows(surface, text, 20u64, goal, 5i64) == text.len()
+    // Clicking past a wrapped row stays on that row.
+    let hit = source_hit_offset(surface, text, 500.0, 10.0)
+    assert source_caret(surface, text, hit).row == 0u64
+}

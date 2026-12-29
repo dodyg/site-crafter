@@ -40,6 +40,10 @@ enum Msg {
     CycleContainer { index: u64 }
     EditContainerTitle { index: u64 }
     Command(sitecrafter.editor.EditorCommand)
+    /// Source input together with where the pane was scrolled when it arrived. Holds one message.
+    Source { view: sitecrafter.editor.ui.SourceViewport, input: Vec<Msg> }
+    SourceScroll
+    MoveTo { offset: u64, extend: bool }
     Text { text: str }
     Key(sitecrafter.app.DocumentInputKey)
     ExtendKey(sitecrafter.app.DocumentInputKey)
@@ -106,6 +110,9 @@ struct ShellState {
     mode: EditorMode
     highlighted: bool = true
     source_focused: bool = false
+    source_view: sitecrafter.editor.ui.SourceViewport = sitecrafter.editor.ui.SourceViewport {}
+    /// Tab that `source_view` belongs to; another tab starts at its own caret.
+    source_view_tab: u64 = 0u64
     preview: sitecrafter.app.PreviewControlState = sitecrafter.app.PreviewControlState.new()
     preview_parallelism_text: str = ""
     viewport: sitecrafter.app.PreviewViewportState = sitecrafter.app.PreviewViewportState.new()
@@ -224,6 +231,7 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
                             },
                             |move edit: sitecrafter.editor.ui.VisctlEditMsg| -> Msg { .VisctlEdit(move edit) },
                             s.inline_state,
+                            shell_editor_width(s, mut v),
                             |move input: sitecrafter.editor.ui.VisualInlineMsg| -> Option<Msg> {
                                 .Some(Msg.Inline { tab: s.active_id, input: move input })
                             },
@@ -242,6 +250,8 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
                             s.highlighted,
                             s.source_focused,
                             s.inserting,
+                            shell_editor_width(s, mut v),
+                            shell_source_view(s),
                             |show: bool| -> Msg { .SetHighlighted(show) },
                             |msg: sitecrafter.editor.ui.SourceMsg| -> Msg {
                                 match msg {
@@ -251,8 +261,11 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
                                     .ToggleInsert => .ToggleInsert,
                                 }
                             },
-                            |move input: sitecrafter.editor.ui.SourceInput| -> ui.Reply<Msg> {
-                                shell_source_input_reply(move input)
+                            |move input: sitecrafter.editor.ui.SourceInput, view: sitecrafter.editor.ui.SourceViewport| -> ui.Reply<Msg> {
+                                match shell_source_input_reply(move input) {
+                                    .Send(msg) => .Send(Msg.Source { view, input: [move msg] }),
+                                    other => other,
+                                }
                             },
                             mut v,
                         )
@@ -1001,6 +1014,8 @@ priv fn shell_source_input_reply(move input: sitecrafter.editor.ui.SourceInput) 
         .Caret { offset, extend } => .Send(.Caret { offset, extend }),
         .Drag { offset } => .Send(.Drag { offset }),
         .Release => .Send(.Release),
+        .MoveTo { offset, extend } => .Send(.MoveTo { offset, extend }),
+        .Scroll => .Send(.SourceScroll),
         .Event(event) => match event.kind {
             .Text { text } => .Send(.Text { text: text.clone() }),
             .Composing { text, caret } => .Send(.Composing { text: text.clone(), caret }),
@@ -1051,6 +1066,24 @@ priv fn shell_source_input_reply(move input: sitecrafter.editor.ui.SourceInput) 
     }
 }
 
+/// Width left for the editor beside the sidebar and its rule.
+priv fn shell_editor_width(s: ShellState, mut v: ui.View<Msg>) -> f32 {
+    v.width() - if s.sidebar_open { SHELL_SIDEBAR_WIDTH + 1.0 } else { 0.0 }
+}
+
+priv fn shell_source_view(s: ShellState) -> sitecrafter.editor.ui.SourceViewport {
+    if s.source_view_tab == s.active_id { return s.source_view }
+    sitecrafter.editor.ui.SourceViewport { height: s.source_view.height }
+}
+
+priv fn shell_move_caret(mut s: ShellState, offset: u64, extend: bool) {
+    if !extend { s.selection_anchor = offset }
+    s.selection_caret = offset
+    s.dragging = false
+    s.source_focused = true
+    let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: s.selection_anchor, caret: s.selection_caret }, 0.0)
+}
+
 priv fn shell_place_caret(mut s: ShellState, offset: u64, extend: bool, mut cmds: ui.Cmds<Msg>) {
     let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
     let text = text_opt ?? ""
@@ -1065,7 +1098,7 @@ priv fn shell_place_caret(mut s: ShellState, offset: u64, extend: bool, mut cmds
     s.composition_caret = 0u64
     let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: s.selection_anchor, caret: s.selection_caret }, 0.0)
     cmds.focus(shell_editor_field_key())
-    s.editor_note = if extend { "Selection extended." } else { "Caret placed." }
+    s.editor_note = ""
 }
 
 priv fn shell_drag_selection(mut s: ShellState, offset: u64, mut cmds: ui.Cmds<Msg>) {
@@ -1077,7 +1110,7 @@ priv fn shell_drag_selection(mut s: ShellState, offset: u64, mut cmds: ui.Cmds<M
     s.source_focused = true
     let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: s.selection_anchor, caret: s.selection_caret }, 0.0)
     cmds.focus(shell_editor_field_key())
-    s.editor_note = "Selecting text."
+    s.editor_note = ""
 }
 
 priv fn shell_pointer_release(mut s: ShellState) {
@@ -1086,7 +1119,7 @@ priv fn shell_pointer_release(mut s: ShellState) {
     if s.selection_anchor != s.selection_caret {
         s.editor_note = "Selection ready."
     } else {
-        s.editor_note = "Caret placed."
+        s.editor_note = ""
     }
 }
 
@@ -1162,6 +1195,7 @@ priv fn shell_open_source_at(mut s: ShellState, offset: u64, note: str, mut cmds
     s.selection_anchor = bounded
     s.selection_caret = bounded
     s.mode = .Source
+    s.source_view.seen_caret = Option.None
     s.source_focused = true
     s.dragging = false
     s.composition_text = ""
@@ -1498,7 +1532,7 @@ priv fn shell_apply_document_input(mut s: ShellState, input: sitecrafter.app.Doc
                 }
             } else {
                 let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: s.selection_anchor, caret: s.selection_caret }, 0.0)
-                s.editor_note = "Caret moved."
+                s.editor_note = ""
             }
         },
         Option.None => s.editor_note = "Input could not be applied.",
@@ -2401,7 +2435,17 @@ pub fn main() -> u8 {
                 shell_draw(wid, s, mut v)
             },
             |mut s: ShellState, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
+                let msg = match move msg {
+                    .Source { view, input } => {
+                        s.source_view = view
+                        s.source_view_tab = s.active_id
+                        input.pop() ?? Msg.SourceScroll
+                    },
+                    other => other,
+                }
                 match msg {
+                    .Source { .. } | .SourceScroll => (),
+                    .MoveTo { offset, extend } => shell_move_caret(mut s, offset, extend),
                     .Tick => {
                         let now_ms = std.perf.now_ns() / 1_000_000u64
                         shell_host_poll(mut s, now_ms)
@@ -2528,6 +2572,7 @@ pub fn main() -> u8 {
                         let bounded = if offset > text.len() { text.len() } else { offset }
                         s.selection_anchor = bounded
                         s.selection_caret = bounded
+                        s.source_view.seen_caret = Option.None
                         s.source_focused = true
                         s.dragging = false
                         let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: bounded, caret: bounded }, 0.0)

@@ -1,0 +1,47 @@
+namespace sitecrafter.editor
+
+test "visual parsing leaves a list before a quote that follows nested items" {
+    let text = "- one\n  - two\n\n> quoted\n\nafter\n"
+    let doc = parse_visual(text)
+    assert doc.blocks.len() == 4u64
+    assert doc.blocks[1u64].kind is .ListItem { .. }
+    assert visual_list_indent(text, doc.blocks[0u64]) == 0u64
+    assert visual_list_indent(text, doc.blocks[1u64]) == 2u64
+    assert doc.blocks[2u64].kind is .Quote { .. }
+    assert doc.blocks[3u64].kind == .Paragraph
+}
+
+test "visual parsing keeps a list inside a quote as list items" {
+    let doc = parse_visual("> - one\n> - two\n")
+    assert doc.blocks.len() == 2u64
+    assert doc.blocks[0u64].kind is .ListItem { .. }
+}
+
+test "only the first paragraph of a list item carries its marker" {
+    let doc = parse_visual("- one\n\n  more\n")
+    assert doc.blocks.len() == 2u64
+    assert visual_starts_item(doc.blocks[0u64])
+    assert !visual_starts_item(doc.blocks[1u64])
+}
+
+test "callout prose drops quote markers and joins soft breaks" {
+    let text = "> [!TIP]\n> Write to [us](mailto:a@example.com).\n> Second line.\n>\n> - item\n"
+    let doc = parse_visual(text)
+    assert doc.blocks[0u64].kind is .Callout { .. }
+    let lines = visual_prose(text, doc.blocks[0u64])
+    assert lines.len() == 2u64
+    assert lines[0u64].text == "Write to [us](mailto:a@example.com). Second line."
+    assert lines[1u64].marker == "•" && lines[1u64].text == "item"
+    let runs = inline_display_runs(lines[0u64].text)
+    assert runs.len() == 3u64
+    assert runs[1u64].kind == .Link && runs[1u64].text == "us"
+}
+
+test "display runs handle nesting and escapes without showing syntax" {
+    let runs = inline_display_runs("a \\* **b [c](d)** `x\\*`")
+    assert runs.len() == 5u64
+    assert runs[0u64].text == "a * "
+    assert runs[1u64].kind == .Strong && runs[1u64].text == "b "
+    assert runs[2u64].kind == .Link && runs[2u64].text == "c"
+    assert runs[4u64].kind == .InlineCode && runs[4u64].text == "x\\*"
+}

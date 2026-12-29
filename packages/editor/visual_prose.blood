@@ -1,0 +1,152 @@
+namespace sitecrafter.editor
+
+/// One rendered line of a prose block: soft source breaks are joined, hard breaks and list
+/// markers inside a quote or callout start a new line.
+pub struct VisualProseLine {
+    pub marker: str
+    pub text: str
+    pub code: bool
+}
+
+/// The readable lines of a prose block, without quote markers or source indentation.
+/// This is for display only; edits still go through exact source spans.
+pub fn visual_prose(text: str, block: VisualBlock) -> Vec<VisualProseLine> {
+    let body = visual_content_text(text, block)
+    let out: Vec<VisualProseLine> = []
+    let in_code = false
+    let join = false
+    for raw in body.split("\n") {
+        let line = prose_unquote(raw)
+        if line.starts_with("```") || line.starts_with("~~~") {
+            in_code = !in_code
+            join = false
+            continue
+        }
+        if in_code {
+            out.push(VisualProseLine { marker: "", text: line.trim_end().clone(), code: true })
+            continue
+        }
+        let hard = line.ends_with("  ") || line.ends_with("  \r") || line.trim_end().ends_with("\\")
+        let clean = line.trim()
+        if clean.is_empty() {
+            join = false
+            continue
+        }
+        if clean.ends_with("\\") { clean = clean[..clean.len() - 1u64].trim_end() }
+        let marker_len = if block.kind is .Callout { .. } { prose_marker(clean) } else { 0u64 }
+        if marker_len > 0u64 {
+            let mark = clean[..marker_len]
+            let shown = if mark == "-" || mark == "*" || mark == "+" { "•" } else { mark }
+            out.push(VisualProseLine { marker: shown.clone(), text: clean[marker_len..].trim().clone(), code: false })
+        } else if join && out.len() > 0u64 {
+            out[out.len() - 1u64].text.push(" ")
+            out[out.len() - 1u64].text.push(clean)
+        } else {
+            out.push(VisualProseLine { marker: "", text: clean.clone(), code: false })
+        }
+        join = !hard
+    }
+    out
+}
+
+/// Columns of indentation before a list item's marker.
+pub fn visual_list_indent(text: str, block: VisualBlock) -> u64 {
+    let columns = 0u64
+    let at = block.marker_span.start
+    while at > 0u64 && at <= text.len() {
+        let b = text.byte(at - 1u64)
+        if b == 32u8 { columns += 1u64 } else if b == 9u8 { columns += 4u64 } else { break }
+        at -= 1u64
+    }
+    columns
+}
+
+/// Whether this block carries its item's marker; later paragraphs of the same item do not.
+pub fn visual_starts_item(block: VisualBlock) -> bool {
+    block.span.start <= block.marker_span.start
+}
+
+/// Styled runs for display. Unlike `inline_projection` this never refuses: nested styles take
+/// the inner style, and syntax it does not know stays as written.
+pub fn inline_display_runs(source: str) -> Vec<InlineRun> {
+    let out: Vec<InlineRun> = []
+    prose_runs(source, 0u64, source.len(), .Plain, mut out)
+    out
+}
+
+priv fn prose_runs(source: str, from: u64, to: u64, outer: InlineRunKind, mut out: Vec<InlineRun>) {
+    let items = scan_markdown_inlines(source, from, to, MarkdownProtection { front_matter: .None, ranges: [] })
+    let cursor = from
+    for i in 0..items.len() {
+        let item = items[i]
+        if item.span.start < cursor { continue }
+        let kind: Option<InlineRunKind> = match item.kind {
+            .Strong => .Some(.Strong),
+            .Emphasis => .Some(.Emphasis),
+            .Highlight => .Some(.Highlight),
+            .Strike => .Some(.Strike),
+            .InlineCode => .Some(.InlineCode),
+            .Link | .Image => .Some(.Link),
+            _ => .None,
+        }
+        let .Some(style) = kind else { continue }
+        prose_push(source, Span.new(cursor, item.span.start), outer, mut out)
+        if style == .InlineCode || item.kind == .Image || item.content_span.is_empty() {
+            prose_push(source, item.content_span, style, mut out)
+        } else {
+            prose_runs(source, item.content_span.start, item.content_span.end, if outer == .Link { .Link } else { style }, mut out)
+        }
+        cursor = item.span.end
+    }
+    prose_push(source, Span.new(cursor, to), outer, mut out)
+}
+
+priv fn prose_push(source: str, span: Span, kind: InlineRunKind, mut out: Vec<InlineRun>) {
+    let raw = slice_text(source, span) ?? ""
+    if raw.is_empty() { return }
+    let shown = if kind == .InlineCode { raw.clone() } else { prose_unescape(raw) }
+    out.push(InlineRun { kind, text: shown, span, full_span: span, display_span: span })
+}
+
+/// Drop the backslash from escaped ASCII punctuation.
+priv fn prose_unescape(raw: str) -> str {
+    if !raw.contains("\\") { return raw.clone() }
+    let out = ""
+    let start = 0u64
+    let i = 0u64
+    while i + 1u64 < raw.len() {
+        let next = raw.byte(i + 1u64)
+        let punctuation = (next >= 33u8 && next <= 47u8) || (next >= 58u8 && next <= 64u8)
+            || (next >= 91u8 && next <= 96u8) || (next >= 123u8 && next <= 126u8)
+        if raw.byte(i) == 92u8 && punctuation {
+            out.push(raw[start..i])
+            start = i + 1u64
+            i += 2u64
+        } else { i += 1u64 }
+    }
+    out.push(raw[start..])
+    out
+}
+
+/// The line without its leading `>` markers.
+priv fn prose_unquote(raw: str) -> str {
+    let at = 0u64
+    let end = 0u64
+    while at < raw.len() {
+        let b = raw.byte(at)
+        if b == 62u8 {
+            end = at + 1u64
+            if end < raw.len() && raw.byte(end) == 32u8 { end += 1u64 }
+            at = end
+        } else if b == 32u8 { at += 1u64 } else { break }
+    }
+    raw[end..].clone()
+}
+
+/// Length of a list marker that starts `line`, or zero.
+priv fn prose_marker(line: str) -> u64 {
+    if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") { return 1u64 }
+    let i = 0u64
+    while i < line.len() && line.byte(i) >= 48u8 && line.byte(i) <= 57u8 { i += 1u64 }
+    if i > 0u64 && i + 1u64 < line.len() && line.byte(i) == 46u8 && line.byte(i + 1u64) == 32u8 { i + 1u64 } else { 0u64 }
+}

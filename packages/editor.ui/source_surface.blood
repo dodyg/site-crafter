@@ -37,6 +37,21 @@ pub struct SourceSurface {
     pub pad_y: f32
 }
 
+/// Where the Source view is scrolled. The host stores the value sent with each input
+/// and passes it back, because only an input event reports the height of the pane.
+@derive(Copy)
+pub struct SourceViewport {
+    pub top: f32 = 0.0
+    /// Pane height from the last input event; `0.0` until one arrives.
+    pub height: f32 = 0.0
+    /// The caret and text length that were already on screen (or deliberately scrolled
+    /// away from). Any other caret is brought into view.
+    pub seen_caret: Option<u64> = .None
+    pub seen_len: u64 = 0u64
+    /// Column kept while moving up or down through shorter rows; negative when unset.
+    pub goal_x: f32 = -1.0
+}
+
 priv fn source_next_grapheme(text: str, at: u64, end: u64) -> u64 {
     if at >= end { return end }
     let next = text.next_grapheme(at)
@@ -181,6 +196,57 @@ pub fn source_surface_new(
     }
 }
 
+/// Total height of the wrapped text.
+pub fn source_content_height(surface: SourceSurface) -> f32 {
+    surface.lines.len().to_f32() * surface.line_height + surface.pad_y * 2.0
+}
+
+/// Keep a scroll offset inside the content.
+pub fn source_clamp_top(surface: SourceSurface, top: f32, height: f32) -> f32 {
+    let most = (source_content_height(surface) - height).max(0.0)
+    if !std.f32.is_finite(top) { return 0.0 }
+    top.max(0.0).min(most)
+}
+
+/// The scroll offset to draw with. A caret that moved since `view` is brought into view:
+/// by the smallest step when it is near, or with context above it after a jump.
+pub fn source_scroll_top(surface: SourceSurface, text: str, caret: u64, view: SourceViewport, height: f32) -> f32 {
+    let top = source_clamp_top(surface, view.top, height)
+    if view.seen_caret == .Some(caret) && view.seen_len == text.len() { return top }
+    let at = source_caret(surface, text, caret)
+    let above = at.y - surface.pad_y
+    let below = at.y + at.height + surface.pad_y - height
+    if above >= top && below <= top { return top }
+    let distance = if above < top { top - above } else { below - top }
+    let next = if distance > height { above - height / 3.0 } else if above < top { above } else { below }
+    source_clamp_top(surface, next, height)
+}
+
+/// Offset reached by moving `rows` visual rows from `caret`, keeping column `goal_x`.
+/// Moving past the first or last row goes to the start or end of the text.
+pub fn source_move_rows(surface: SourceSurface, text: str, caret: u64, goal_x: f32, rows: i64) -> u64 {
+    let count = surface.lines.len()
+    if count == 0u64 { return 0u64 }
+    let target = source_line_index(surface, caret).to_i64() + rows
+    if target < 0i64 { return 0u64 }
+    if target >= count.to_i64() { return text.len() }
+    source_hit_offset(surface, text, goal_x, surface.pad_y + (target.to_f32() + 0.5) * surface.line_height)
+}
+
+/// The last caret position on visual row `row`. At a soft wrap the row's end offset
+/// belongs to the next row, so this stops one grapheme earlier.
+priv fn source_row_end(surface: SourceSurface, text: str, row: u64) -> u64 {
+    let line = surface.lines[row]
+    if row + 1u64 >= surface.lines.len() || surface.lines[row + 1u64].start != line.end { return line.end }
+    let at = line.start
+    while at < line.end {
+        let next = source_next_grapheme(text, at, line.end)
+        if next >= line.end { break }
+        at = next
+    }
+    at
+}
+
 /// Visual row containing `offset`, preferring the next row at a soft-wrap seam.
 pub fn source_line_index(surface: SourceSurface, offset: u64) -> u64 {
     let n = surface.lines.len()
@@ -260,7 +326,7 @@ pub fn source_hit_offset(surface: SourceSurface, text: str, x: f32, y: f32) -> u
     let local_x = x - surface.pad_x
     if local_x <= 0.0 { return line.start }
     let target_cells = local_x / surface.cell_width
-    if target_cells >= line.cells.to_f32() { return line.end }
+    if target_cells >= line.cells.to_f32() { return source_row_end(surface, text, row) }
     let at = line.start
     let cells = 0u64
     while at < line.end {
@@ -271,7 +337,7 @@ pub fn source_hit_offset(surface: SourceSurface, text: str, x: f32, y: f32) -> u
         cells += w
         at = next
     }
-    line.end
+    source_row_end(surface, text, row)
 }
 
 /// Keep a caret offset inside the available source text without splitting UTF-8.

@@ -35,9 +35,11 @@ priv fn polish_draw(s: PolishState, mut v: ui.View<SourceMsg>) {
         false,
         true,
         true,
+        v.width(),
+        SourceViewport {},
         |_show: bool| -> SourceMsg { .Command(.Save) },
         |msg: SourceMsg| -> SourceMsg { msg },
-        |move _input: SourceInput| -> ui.Reply<SourceMsg> { .Pass },
+        |move _input: SourceInput, _view: SourceViewport| -> ui.Reply<SourceMsg> { .Pass },
         mut v,
     )
 }
@@ -59,4 +61,18 @@ test "source view renders clickable outline and fold controls" {
     assert w.rect_of(scroll.child("outline_row_0").child("outline_fold_0")) is .Some
     assert w.rect_of(ui.key("source_root").child("source_toolbar_scroll")) is .Some
     assert w.rect_of(ui.key("source_root").child("source_inserts").child("insert_row_0").child("insert_0")) is .Some
+}
+
+test "source text wraps to the editor pane rather than the window" {
+    let w = ui.Scene.open_in<SourceMsg>(1u64, 128u64, 900.0, 600.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = "word word\n"
+    let .Some(book) = ui.SharedDocument.new(ui.key("pane_book"), text.clone(), ui.doc.HistoryLimit {}, 1u64) else { assert false; return }
+    let .Some(pane) = book.mount(ui.key("pane_editor"), 1u64) else { assert false; return }
+    let state = PolishState { book: move book, pane, text, structure: sitecrafter.editor.structure_for(text, .Markdown) }
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, polish_draw)
+    let stack = ui.key("source_root").child("source_body").child("editor_panel").child("editor_stack")
+    let .Some(rect) = w.rect_of(stack) else { assert false; return }
+    // draw_source_core derives the wrap width from these fixed parts.
+    assert rect.w == 900.0 - 16.0 - 180.0 - 8.0
 }

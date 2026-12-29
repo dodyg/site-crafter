@@ -31,7 +31,14 @@ priv const VISUAL_PAGE_WIDTH: f32 = 860.0
 
 /// Prose blocks read as a page and only show their edges on hover. Blocks that hold
 /// structured source keep a visible card.
-priv fn visual_block_style(boxed: bool) -> ui.Style {
+priv fn visual_block_style(kind: sitecrafter.editor.VisualBlockKind) -> ui.Style {
+    let boxed = visual_is_card(kind)
+    let pad = match kind {
+        _ if boxed => 10.0,
+        // Items of one list sit together.
+        .ListItem { .. } | .Task { .. } => 1.0,
+        _ => 6.0,
+    }
     let p = serum.palette(.Dark)
     ui.Style {
         bg: .Some(if boxed { p.surface } else { ui.Color.clear() })
@@ -40,8 +47,19 @@ priv fn visual_block_style(boxed: bool) -> ui.Style {
         border: .Some(if boxed { p.border } else { ui.Color.clear() })
         hover_border: .Some(p.field_border)
         radius: 8.0
-        pad: ui.Insets.xy(12.0, if boxed { 10.0 } else { 5.0 })
+        pad: ui.Insets.xy(12.0, pad)
     }
+}
+
+priv fn visual_is_card(kind: sitecrafter.editor.VisualBlockKind) -> bool {
+    kind is .FrontMatter { .. } || kind is .Code { .. } || kind is .Table || kind is .Protected { .. }
+        || kind is .Callout { .. } || kind is .Container { .. }
+}
+
+/// Text width inside a block: the page less the root padding, block padding and border,
+/// and a little slack for rounding in text measurement.
+priv fn visual_room(width: f32) -> f32 {
+    ((width - 16.0).min(VISUAL_PAGE_WIDTH) - 26.0 - 8.0).max(60.0)
 }
 
 /// Source shown inside a card keeps its columns.
@@ -59,12 +77,11 @@ pub fn draw_visual<Msg>(
     let t = serum.theme(.Dark)
     let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(8.0) })
     let muted = v.style(ui.Style { color: .Some(t.muted) })
-    let card = v.style(visual_block_style(false))
-    let protected_card = v.style(visual_block_style(true))
+    let room = visual_room(v.width())
     v.col("visual_root", ui.Box { h: .Fill, w: .Fill, gap: 8.0, align: .Center, style: root }) { mut v =>
         v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { ctrl: true }, wrap(VisualMsg.Save))
         v.row("visual_header", ui.Box { h: .Hug, max_w: VISUAL_PAGE_WIDTH, gap: 4.0, align: .Center }) { mut v =>
-            v.text("visual_hint", "${blocks.len()} block(s) · click a block to edit source", muted)
+            v.text("visual_hint", "Click a block to edit it", muted)
         }
         if blocks.len() == 0u64 {
             v.text("visual_empty", "This page is empty. Switch to Source to start writing.", muted)
@@ -72,10 +89,9 @@ pub fn draw_visual<Msg>(
             v.scroll("visual_scroll", ui.Box { h: .Fill, w: .Fill, max_w: VISUAL_PAGE_WIDTH, gap: 4.0 }) { mut v =>
                 for i in 0..blocks.len() {
                     let block = blocks[i]
-                    let is_source_card = block.kind is .FrontMatter { .. } || block.kind is .Code { .. } || block.kind is .Table || block.kind is .Protected { .. } || block.kind is .Callout { .. } || block.kind is .Container { .. }
-                    let style = if is_source_card { protected_card } else { card }
+                    let style = v.style(visual_block_style(block.kind))
                     v.col("visual_block_${i}", ui.Box { h: .Hug, w: .Fill, gap: 4.0, style }) { mut v =>
-                        visual_render_block(text, block, i, wrap, mut v)
+                        visual_render_block(text, block, i, room, wrap, mut v)
                     }
                     v.on_click(wrap(VisualMsg.ActivateBlock { index: i }))
                 }
@@ -88,6 +104,7 @@ priv fn visual_render_block<Msg>(
     text: str,
     block: sitecrafter.editor.VisualBlock,
     index: u64,
+    room: f32,
     wrap: |VisualMsg| -> Msg from { wrap },
     mut v: ui.View<Msg>,
 ) {
@@ -101,41 +118,8 @@ priv fn visual_render_block<Msg>(
             v.text("block_label_${index}", label, muted)
             v.text("block_body_${index}", body.trim_end(), visual_code_style(mut v))
         },
-        .Heading { level } => {
-            let size = visual_heading_size(level)
-            let heading_style = v.style(ui.Style {
-                font: ui.Font.sized(size, ui.FACE_SEMIBOLD)
-                color: .Some(t.text)
-            })
-            v.text("block_body_${index}", body, heading_style)
-        },
-        .Paragraph => {
-            v.text("block_body_${index}", body, ui.StyleId.none())
-        },
-        .ListItem { kind } => {
-            let prefix = match kind {
-                .Bullet => "•"
-                .Ordered { start } => "${start}."
-            }
-            v.row("block_item_${index}", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                v.text("block_marker_${index}", prefix, muted)
-                v.text("block_body_${index}", body, ui.StyleId.none())
-            }
-        },
-        .Task { state, .. } => {
-            let mark = if state == .Checked { "[x]" } else { "[ ]" }
-            v.row("block_task_${index}", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                v.button_box("block_task_toggle_${index}", mark, ui.Sizing.Fixed { pt: 36.0 }, ui.Sizing.Fixed { pt: 26.0 }, ui.StyleId.none(), wrap(VisualMsg.ToggleTask { index }))
-                v.text("block_body_${index}", body, ui.StyleId.none())
-            }
-        },
-        .Quote { .. } => {
-            v.text("block_label_${index}", label, muted)
-            v.text("block_body_${index}", body, ui.StyleId.none())
-        },
-        .Callout { .. } => {
-            v.text("block_label_${index}", label, muted)
-            v.text("block_body_${index}", body.trim(), ui.StyleId.none())
+        .Heading { .. } | .Paragraph | .ListItem { .. } | .Task { .. } | .Quote { .. } | .Callout { .. } => {
+            visual_prose_block(text, block, index, room, wrap, mut v)
         },
         .Container { kind } => {
             let detail_style = v.style(ui.Style {
@@ -236,7 +220,8 @@ priv fn visual_render_block<Msg>(
             }
         },
         .Rule => {
-            v.text("block_body_${index}", "────────", muted)
+            let line = v.style(ui.Style { bg: .Some(serum.palette(.Dark).field_border) })
+            v.rect("block_body_${index}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line })
         },
         .Protected { .. } => {
             v.text("block_label_${index}", label, muted)
@@ -260,7 +245,7 @@ pub fn visctl_draw_visual_editable<Msg>(
     on_edit: |move VisctlEditMsg| -> Msg from { on_edit },
     mut v: ui.View<Msg>,
 ) {
-    draw_visual_document(text, blocks, wrap, on_edit, VisualInlineState {},
+    draw_visual_document(text, blocks, wrap, on_edit, VisualInlineState {}, v.width(),
         |move _input: VisualInlineMsg| -> Option<Msg> { .None }, mut v)
 }
 
@@ -270,18 +255,18 @@ pub fn draw_visual_document<Msg>(
     wrap: |VisualMsg| -> Msg from { wrap },
     on_edit: |move VisctlEditMsg| -> Msg from { on_edit },
     inline_state: VisualInlineState,
+    width: f32,
     inline_msg: |move VisualInlineMsg| -> Option<Msg> from { inline_msg },
     mut v: ui.View<Msg>,
 ) {
     let t = serum.theme(.Dark)
     let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(8.0) })
     let muted = v.style(ui.Style { color: .Some(t.muted) })
-    let card = v.style(visual_block_style(false))
-    let protected_card = v.style(visual_block_style(true))
+    let room = visual_room(width)
     v.col("visual_root", ui.Box { h: .Fill, w: .Fill, gap: 8.0, align: .Center, style: root }) { mut v =>
         v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { ctrl: true }, wrap(VisualMsg.Save))
         v.row("visual_header", ui.Box { h: .Hug, max_w: VISUAL_PAGE_WIDTH, gap: 4.0, align: .Center }) { mut v =>
-            v.text("visual_hint", if blocks.len() == 1u64 { "1 block" } else { "${blocks.len()} blocks" }, muted)
+            v.text("visual_hint", "Click a block to edit it", muted)
             v.space()
             if inline_msg(move VisualInlineMsg.History { redo: false }) is .Some(undo) {
                 serum.components.action(mut v, "undo", "Undo", .Ghost, move undo)
@@ -296,18 +281,23 @@ pub fn draw_visual_document<Msg>(
             v.scroll("visual_scroll", ui.Box { h: .Fill, w: .Fill, max_w: VISUAL_PAGE_WIDTH, gap: 4.0 }) { mut v =>
                 for i in 0..blocks.len() {
                     let block = blocks[i]
-                    let is_source_card = block.kind is .FrontMatter { .. } || block.kind is .Code { .. } || block.kind is .Table || block.kind is .Protected { .. } || block.kind is .Callout { .. } || block.kind is .Container { .. }
-                    let style = if is_source_card { protected_card } else { card }
+                    let style = v.style(visual_block_style(block.kind))
                     v.col("visual_block_${i}", ui.Box { h: .Hug, w: .Fill, gap: 4.0, style }) { mut v =>
-                        if inline_msg(move VisualInlineMsg.Begin { index: i }) is .Some(_) {
-                            let view = sitecrafter.editor.inline_projection(text, block)
-                            if view.supported {
-                                visual_inline_block(view, block, i, inline_state, wrap, inline_msg, mut v)
-                            } else {
-                                visctl_v_render_block_editable(text, block, i, wrap, on_edit, mut v)
+                        visctl_v_render_block_editable(text, block, i, room, wrap, on_edit, mut v)
+                        if inline_state.active == .Some(i) {
+                            let size = match block.kind {
+                                .Heading { level } => visual_heading_size(level),
+                                _ => 14.0f32,
                             }
-                        } else {
-                            visctl_v_render_block_editable(text, block, i, wrap, on_edit, mut v)
+                            visual_inline_field(inline_state, i, visual_run_font(.Plain, size, block.kind is .Heading { .. }), inline_msg, wrap, mut v)
+                        }
+                    }
+                    // Prose the inline field can edit safely opens in place; the rest opens in Source.
+                    if inline_state.active == .Some(i) { continue }
+                    if sitecrafter.editor.inline_projection(text, block).supported {
+                        if inline_msg(move VisualInlineMsg.Begin { index: i }) is .Some(begin) {
+                            v.on_click(move begin)
+                            continue
                         }
                     }
                     v.on_click(wrap(VisualMsg.ActivateBlock { index: i }))
@@ -321,6 +311,7 @@ priv fn visctl_v_render_block_editable<Msg>(
     text: str,
     block: sitecrafter.editor.VisualBlock,
     index: u64,
+    room: f32,
     wrap: |VisualMsg| -> Msg from { wrap },
     on_edit: |move VisctlEditMsg| -> Msg from { on_edit },
     mut v: ui.View<Msg>,
@@ -328,7 +319,7 @@ priv fn visctl_v_render_block_editable<Msg>(
     match block.kind {
         .Container { kind } => visctl_v_render_container_editable(text, block, kind, index, wrap, on_edit, mut v),
         .Table => visctl_v_render_table_editable(text, block, index, wrap, on_edit, mut v),
-        _ => visual_render_block(text, block, index, wrap, mut v),
+        _ => visual_render_block(text, block, index, room, wrap, mut v),
     }
 }
 
