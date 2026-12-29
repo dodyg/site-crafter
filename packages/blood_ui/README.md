@@ -22,6 +22,6 @@ Upstream BloodUI is MIT licensed; see `LICENSE`. Icon geometry follows Lucide (I
 
 ## Integration notes
 
-- Components use `blood_ui.styles.theme.Theme`; adapt Site Crafter's current `ui.Theme` colors before using them in the shell.
+- [The desktop app](../../apps/desktop/package.blood) depends on this local `blood_ui` package. The [export view](../../apps/desktop/export_ui.blood) uses BloodUI buttons to choose how to handle existing files. The [save history view](../../apps/desktop/history_ui.blood) displays a BloodUI dialog with a button for each saved version.
+- [`shell_ui_theme(dark)`](../../apps/desktop/shell_ui.blood) maps the light or dark `ui.Theme` palette to the semantic colors in `blood_ui.styles.theme.Theme`. Both views call `shell_ui_theme(true)` for the dark theme.
 - `dialog`, `alert_dialog`, `select`, and `combobox` require a full-viewport root overlay `stack` and their overlay state. Several generic entry points require `Msg: std.Clone`. On Blood 0.0.26, `combobox_overlay` also requires `std.Storable` because the search field can store a message in the view before the results callback runs.
-- The package is deliberately not wired into `apps/desktop` yet.
