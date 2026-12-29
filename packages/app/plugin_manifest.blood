@@ -1,0 +1,573 @@
+namespace sitecrafter.app
+
+// What a plugin says about itself in `plugin.yml`, and the themes and snippets it adds.
+// See docs/plugin-design.md.
+
+/// This version of Site Crafter, as in apps/desktop/package.blood. Plugins name the one they need.
+pub const SITE_CRAFTER_VERSION: str = "0.1.0"
+pub const PLUGIN_MANIFEST: str = "plugin.yml"
+const PLUGIN_FORMAT: str = "1"
+priv const PLUGIN_ID_MAX: u64 = 31u64
+priv const PLUGIN_ITEMS_MAX: u64 = 100u64
+priv const PLUGIN_SNIPPET_MAX: u64 = 20_000u64
+
+/// A theme as 0xRRGGBB values, in the order of `plugin_theme_colors`.
+@derive(Eq, Show)
+pub struct PluginTheme {
+    pub id: str
+    pub label: str
+    pub detail: str
+    pub light: Vec<u32>
+    pub dark: Vec<u32>
+}
+
+@derive(Eq, Show)
+pub struct PluginSnippet {
+    pub id: str
+    pub label: str
+    pub detail: str
+    pub icon: str
+    /// Where it is offered, by the names in `plugin_languages`.
+    pub languages: Vec<str>
+    pub text: str
+}
+
+/// A plugin that was read and checked. It can be used when there are no issues.
+@derive(Eq, Show)
+pub struct Plugin {
+    pub id: str = ""
+    pub name: str = ""
+    pub version: str = ""
+    pub author: str = ""
+    pub description: str = ""
+    pub themes: Vec<PluginTheme> = []
+    pub snippets: Vec<PluginSnippet> = []
+    /// Files that are part of it. Others in the folder or ZIP file are left out.
+    pub files: Vec<str> = []
+    pub issues: Vec<PluginIssue> = []
+    /// Worth knowing, but no reason to refuse it.
+    pub warnings: Vec<str> = []
+}
+
+/// The colors of a theme, in the order they are kept.
+pub fn plugin_theme_colors() -> Vec<str> {
+    [
+        "bg", "surface", "border", "text", "muted", "subtle", "accent", "on_accent", "link", "ok", "warn", "danger",
+        "comment", "keyword", "string", "number", "tag", "attribute", "variable", "invalid", "punctuation",
+    ]
+}
+
+/// The icons a snippet can have.
+pub fn plugin_icons() -> Vec<str> {
+    ["file", "image", "link", "code", "table", "list", "quote", "chart", "graph", "columns", "note", "tip", "info", "idea", "warning"]
+}
+
+/// The kinds of file a snippet can be for.
+pub fn plugin_languages() -> Vec<str> { ["markdown", "html", "css", "javascript", "yaml", "toml", "json", "xml", "text"] }
+
+/// The name in `plugin.yml` for the kind of file at `path`.
+pub fn plugin_language_for_path(path: str) -> str {
+    match sitecrafter.editor.language_for_path(path) {
+        .Markdown => "markdown",
+        .Html => "html",
+        .Css => "css",
+        .JavaScript => "javascript",
+        .Yaml => "yaml",
+        .Toml => "toml",
+        .Json => "json",
+        .Xml => "xml",
+        .Csv | .Tsv | .PlainText => "text",
+    }
+}
+
+/// Parts of the design that a later version will read.
+priv fn plugin_later_keys() -> Vec<(str, str)> {
+    [
+        ("starters", "Site starters"), ("recipes", "Recipes"), ("help", "Help topics"), ("script", "Scripts"),
+        ("commands", "Commands"), ("checks", "Checks"), ("suggestions", "Suggestions"),
+    ]
+}
+
+/// Read and check a plugin's files.
+pub fn plugin_check(files: Vec<PluginFile>) -> Plugin {
+    let plugin = Plugin {}
+    let text = match plugin_file_text(files, PLUGIN_MANIFEST) {
+        .Some(found) => found,
+        .None => {
+            plugin.issues.push(plugin_issue(PLUGIN_MANIFEST, 0u64, "There is no readable `plugin.yml`, so this is not a Site Crafter plugin."))
+            return plugin
+        },
+    }
+    let (root, issues) = plugin_yaml_read(PLUGIN_MANIFEST, text)
+    plugin.issues = issues
+    if !plugin.issues.is_empty() { return plugin }
+    // An unknown format may use names this version does not know, so it is reported alone.
+    let format = pm_text(root, "format", 10u64, true, mut plugin)
+    if !plugin.issues.is_empty() { return plugin }
+    if format != PLUGIN_FORMAT {
+        pm_issue(mut plugin, pm_line(root, "format"), "This plugin was made for a newer Site Crafter. Update the app to use it.")
+        return plugin
+    }
+    plugin.id = pm_text(root, "id", PLUGIN_ID_MAX, true, mut plugin)
+    if !plugin.id.is_empty() && !plugin_id_ok(plugin.id) { pm_issue(mut plugin, pm_line(root, "id"), PM_ID_RULE) }
+    plugin.name = pm_text(root, "name", 60u64, true, mut plugin)
+    plugin.version = pm_text(root, "version", 30u64, true, mut plugin)
+    if !plugin.version.is_empty() && plugin_version_parts(plugin.version) is .None {
+        pm_issue(mut plugin, pm_line(root, "version"), "Write the version as three numbers, such as 1.0.0.")
+    }
+    plugin.author = pm_text(root, "author", 80u64, false, mut plugin)
+    plugin.description = pm_text(root, "description", 300u64, false, mut plugin)
+    pm_app(root, mut plugin)
+    let later = plugin_later_keys()
+    for item in root.items {
+        if item.key == "format" || item.key == "id" || item.key == "name" || item.key == "version" || item.key == "author"
+            || item.key == "description" || item.key == "app" || item.key == "themes" || item.key == "snippets" { continue }
+        let known = for (key, label) in later { if key == item.key { break label.clone() } } else { "" }
+        pm_issue(mut plugin, item.line, if known.is_empty() {
+            "`${item.key}` is not something a plugin can have. Check the spelling."
+        } else {
+            "${known} need a newer Site Crafter than ${SITE_CRAFTER_VERSION}."
+        })
+    }
+    plugin.files.push(PLUGIN_MANIFEST.clone())
+    pm_themes(root, files, mut plugin)
+    pm_snippets(root, mut plugin)
+    if plugin.issues.is_empty() && plugin.themes.is_empty() && plugin.snippets.is_empty() {
+        pm_issue(mut plugin, 0u64, "This plugin does not add anything.")
+    }
+    for file in files {
+        let name = starter_lower_ascii(file.path)
+        if name == "readme.md" || name == "readme.txt" || name == "license" || name == "license.txt" || name == "license.md" { plugin.files.push(file.path.clone()) }
+    }
+    plugin
+}
+
+priv const PM_ID_RULE: str = "An id uses small letters, digits and hyphens, such as `recipe-card`, and has up to 31 of them."
+
+priv fn pm_issue(mut plugin: Plugin, line: u64, message: str) { plugin.issues.push(plugin_issue(PLUGIN_MANIFEST, line, message)) }
+
+priv fn pm_line(node: PluginNode, key: str) -> u64 {
+    for item in node.items { if item.key == key { return item.line } }
+    node.line
+}
+
+pub fn plugin_id_ok(id: str) -> bool {
+    if id.is_empty() || id.len() > PLUGIN_ID_MAX || id.starts_with("-") || id.ends_with("-") || plugin_reserved_name(id) { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !((b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8) { return false }
+    }
+    true
+}
+
+/// A one-line value. What is wrong with it is noted in the plugin.
+priv fn pm_text(node: PluginNode, key: str, most: u64, needed: bool, mut plugin: Plugin) -> str {
+    let item = match plugin_node_get(node, key) {
+        .Some(found) => found,
+        .None => {
+            if needed { pm_issue(mut plugin, node.line, "`${key}` is missing.") }
+            return ""
+        },
+    }
+    if item.kind == .Empty && !needed { return "" }
+    if item.kind != .Text || item.text.trim().is_empty() {
+        pm_issue(mut plugin, item.line, "`${key}` needs a value on the same line.")
+        return ""
+    }
+    let text = item.text.trim().clone()
+    let plain = for i in 0..text.len() { if text.byte(i) < 32u8 || text.byte(i) == 127u8 { break false } } else { true }
+    if text.len() > most || !plain {
+        pm_issue(mut plugin, item.line, "`${key}` must be one line of at most ${most} letters.")
+        return ""
+    }
+    text
+}
+
+/// Three numbers, such as 1.2.0.
+pub fn plugin_version_parts(version: str) -> Option<[u64; 3]> {
+    let parts = version.split(".")
+    if parts.len() != 3u64 { return .None }
+    let out: [u64; 3] = [0u64, 0u64, 0u64]
+    for i in 0..3u64 {
+        let part = parts[i]
+        if part.is_empty() || part.len() > 6u64 { return .None }
+        for j in 0..part.len() {
+            let b = part.byte(j)
+            if b < 48u8 || b > 57u8 { return .None }
+            out[i] = out[i] * 10u64 + (b - 48u8).to_u64()
+        }
+    }
+    .Some(out)
+}
+
+/// Whether version `a` comes before `b`.
+pub fn plugin_version_older(a: str, b: str) -> bool {
+    let left = plugin_version_parts(a) ?? [0u64, 0u64, 0u64]
+    let right = plugin_version_parts(b) ?? [0u64, 0u64, 0u64]
+    for i in 0..3u64 { if left[i] != right[i] { return left[i] < right[i] } }
+    false
+}
+
+priv fn pm_app(root: PluginNode, mut plugin: Plugin) {
+    let rule = pm_text(root, "app", 30u64, false, mut plugin)
+    if rule.is_empty() { return }
+    let wanted = if rule.starts_with(">=") { rule[2u64..].trim().clone() } else { "" }
+    if plugin_version_parts(wanted) is .None {
+        pm_issue(mut plugin, pm_line(root, "app"), "Write the app version the plugin needs as `\">=${SITE_CRAFTER_VERSION}\"`.")
+        return
+    }
+    if plugin_version_older(SITE_CRAFTER_VERSION, wanted) {
+        pm_issue(mut plugin, pm_line(root, "app"), "This plugin needs Site Crafter ${wanted} or newer. This is ${SITE_CRAFTER_VERSION}.")
+    }
+}
+
+/// The entries of a list of maps, each with an id that is used once.
+priv fn pm_entries(root: PluginNode, key: str, known: [str], mut plugin: Plugin) -> Vec<PluginNode> {
+    let out: Vec<PluginNode> = []
+    let list = match plugin_node_get(root, key) {
+        .Some(found) => found,
+        .None => return out,
+    }
+    if list.kind == .Empty { return out }
+    if list.kind != .List {
+        pm_issue(mut plugin, list.line, "`${key}` must be a list. Start each entry with `- id:`.")
+        return out
+    }
+    if list.items.len() > PLUGIN_ITEMS_MAX {
+        pm_issue(mut plugin, list.line, "A plugin can have up to ${PLUGIN_ITEMS_MAX} ${key}.")
+        return out
+    }
+    let seen: Vec<str> = []
+    for entry in list.items {
+        if entry.kind != .Map {
+            pm_issue(mut plugin, entry.line, "Start each entry of `${key}` with `- id:`.")
+            continue
+        }
+        for item in entry.items {
+            let fine = for name in known { if name == item.key { break true } } else { false }
+            if !fine { pm_issue(mut plugin, item.line, "`${item.key}` does not belong in `${key}`. Check the spelling.") }
+        }
+        let id = pm_text(entry, "id", PLUGIN_ID_MAX, true, mut plugin)
+        if !id.is_empty() && !plugin_id_ok(id) { pm_issue(mut plugin, pm_line(entry, "id"), PM_ID_RULE) }
+        if !id.is_empty() && seen.contains(id) { pm_issue(mut plugin, pm_line(entry, "id"), "The id `${id}` is used twice in `${key}`.") }
+        seen.push(id)
+        out.push(entry.clone())
+    }
+    out
+}
+
+priv fn pm_themes(root: PluginNode, files: Vec<PluginFile>, mut plugin: Plugin) {
+    for entry in pm_entries(root, "themes", ["id", "label", "detail", "file"], mut plugin) {
+        let label = pm_text(entry, "label", 40u64, true, mut plugin)
+        let detail = pm_text(entry, "detail", 100u64, false, mut plugin)
+        let path = pm_text(entry, "file", 180u64, true, mut plugin)
+        if path.is_empty() { continue }
+        if pf_path_problem(path, PluginLimits {}) is .Some(problem) {
+            pm_issue(mut plugin, pm_line(entry, "file"), problem)
+            continue
+        }
+        let text = match plugin_file_text(files, path) {
+            .Some(found) => found,
+            .None => {
+                pm_issue(mut plugin, pm_line(entry, "file"), "`${path}` is not in the plugin. Capital letters count.")
+                continue
+            },
+        }
+        if !plugin.files.contains(path) { plugin.files.push(path.clone()) }
+        let (theme, issues) = plugin_theme_read(path, text)
+        let sound = issues.is_empty()
+        for issue in issues { plugin.issues.push(issue.clone()) }
+        if !sound { continue }
+        let made = PluginTheme { id: pm_id(entry), label, detail, light: theme.light, dark: theme.dark }
+        for warning in plugin_theme_warnings(made) { plugin.warnings.push(warning.clone()) }
+        plugin.themes.push(move made)
+    }
+}
+
+priv fn pm_id(entry: PluginNode) -> str {
+    match plugin_node_get(entry, "id") { .Some(node) => node.text.trim().clone(), .None => "" }
+}
+
+/// Read a theme file. Its label is in `plugin.yml`.
+pub fn plugin_theme_read(file: str, text: str) -> (PluginTheme, Vec<PluginIssue>) {
+    let theme = PluginTheme { id: "", label: "", detail: "", light: [], dark: [] }
+    let (root, issues) = plugin_yaml_read(file, text)
+    if !issues.is_empty() { return (theme, issues) }
+    let colors = plugin_theme_colors()
+    for side in root.items {
+        if side.key != "light" && side.key != "dark" { issues.push(plugin_issue(file, side.line, "A theme has only `light` and `dark`, not `${side.key}`.")) }
+    }
+    for name in ["light", "dark"] {
+        let side = match plugin_node_get(root, name) {
+            .Some(found) => found,
+            .None => {
+                issues.push(plugin_issue(file, 0u64, "The theme has no `${name}` side."))
+                continue
+            },
+        }
+        let values: Vec<u32> = []
+        for color in colors {
+            match plugin_node_get(side, color) {
+                .Some(node) => match pm_color(node.text) {
+                    .Some(rgb) => values.push(rgb),
+                    .None => issues.push(plugin_issue(file, node.line, "Write `${color}` as six digits in quotes, such as `\"#1f2933\"`.")),
+                },
+                .None => issues.push(plugin_issue(file, side.line, "`${name}` has no `${color}` color.")),
+            }
+        }
+        for item in side.items {
+            if !colors.contains(item.key) { issues.push(plugin_issue(file, item.line, "`${item.key}` is not one of the theme colors.")) }
+        }
+        if name == "light" { theme.light = values } else { theme.dark = values }
+    }
+    (theme, issues)
+}
+
+priv fn pm_color(text: str) -> Option<u32> {
+    let digits = if text.starts_with("#") { text[1u64..].clone() } else { text.clone() }
+    if digits.len() != 6u64 { return .None }
+    let out = 0u32
+    for i in 0..6u64 {
+        let b = digits.byte(i)
+        let value = if b >= 48u8 && b <= 57u8 { b - 48u8 } else if b >= 97u8 && b <= 102u8 { b - 87u8 } else if b >= 65u8 && b <= 70u8 { b - 55u8 } else { return .None }
+        out = (out << 4u32) | value.to_u32()
+    }
+    .Some(out)
+}
+
+priv fn pm_channel(rgb: u32, shift: u32) -> f32 {
+    let v = ((rgb >> shift) & 255u32).to_f32() / 255.0
+    if v <= 0.04045 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+priv fn pm_luminance(rgb: u32) -> f32 {
+    0.2126 * pm_channel(rgb, 16u32) + 0.7152 * pm_channel(rgb, 8u32) + 0.0722 * pm_channel(rgb, 0u32)
+}
+
+/// How far apart two colors are, from 1 to 21. Text needs at least 4.5.
+pub fn plugin_contrast(a: u32, b: u32) -> f32 {
+    let x = pm_luminance(a)
+    let y = pm_luminance(b)
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// Colors that are hard to read. A theme with some can still be used.
+pub fn plugin_theme_warnings(theme: PluginTheme) -> Vec<str> {
+    let out: Vec<str> = []
+    let colors = plugin_theme_colors()
+    if theme.light.len() != colors.len() || theme.dark.len() != colors.len() { return out }
+    for dark in [false, true] {
+        let names = pm_weak_colors(colors, if dark { theme.dark } else { theme.light })
+        if names.is_empty() { continue }
+        out.push("${theme.label} may be hard to read in ${if dark { "dark" } else { "light" }} mode: ${names}.")
+    }
+    out
+}
+
+/// The names of the colors that are hard to read on this side's backgrounds.
+priv fn pm_weak_colors(colors: Vec<str>, side: Vec<u32>) -> str {
+    let names = ""
+    for i in 0..colors.len() {
+        let name = colors[i]
+        // These are not text on the background.
+        if name == "bg" || name == "surface" || name == "border" || name == "subtle" || name == "accent" { continue }
+        let clear = if name == "on_accent" {
+            plugin_contrast(side[i], side[6u64]) >= 4.5
+        } else {
+            plugin_contrast(side[i], side[0u64]) >= 4.5 && plugin_contrast(side[i], side[1u64]) >= 4.5
+        }
+        if clear { continue }
+        if !names.is_empty() { names.push(", ") }
+        names.push(name)
+    }
+    names
+}
+
+priv fn pm_snippets(root: PluginNode, mut plugin: Plugin) {
+    let icons = plugin_icons()
+    let languages = plugin_languages()
+    for entry in pm_entries(root, "snippets", ["id", "label", "detail", "icon", "in", "text"], mut plugin) {
+        let label = pm_text(entry, "label", 40u64, true, mut plugin)
+        let detail = pm_text(entry, "detail", 100u64, false, mut plugin)
+        let icon = pm_text(entry, "icon", 20u64, false, mut plugin)
+        if icon.is_empty() {
+            icon = "file"
+        } else if !icons.contains(icon) {
+            pm_issue(mut plugin, pm_line(entry, "icon"), "There is no icon named `${icon}`.")
+        }
+        let wanted: Vec<str> = []
+        if plugin_node_get(entry, "in") is .Some(list) {
+            if list.kind != .List || list.items.is_empty() { pm_issue(mut plugin, list.line, "Write `in` as a list, such as `[markdown, html]`.") }
+            for item in list.items {
+                if languages.contains(item.text) {
+                    wanted.push(item.text.clone())
+                } else {
+                    pm_issue(mut plugin, item.line, "`${item.text}` is not a kind of file that snippets can be for.")
+                }
+            }
+        } else {
+            wanted.push("markdown")
+        }
+        let text = match plugin_node_get(entry, "text") { .Some(node) => if node.kind == .Text { node.text } else { "" }, .None => "" }
+        if text.is_empty() {
+            pm_issue(mut plugin, pm_line(entry, "text"), "`text` is missing. Write `text: |` with the snippet on the lines under it.")
+            continue
+        }
+        if text.len() > PLUGIN_SNIPPET_MAX { pm_issue(mut plugin, pm_line(entry, "text"), "This snippet is too long.") }
+        plugin.snippets.push(PluginSnippet { id: pm_id(entry), label, detail, icon, languages: wanted, text })
+    }
+}
+
+/// A snippet's text ready to write, and where the caret goes in it. `$1` holds the text that was
+/// selected, if there was any. The caret goes to `$1`, or else to `$0`, or else to the end.
+pub fn plugin_snippet_fill(snippet: str, chosen: str, indent: str, newline: str) -> (str, u64) {
+    let out = ""
+    let first: Option<u64> = .None
+    let last: Option<u64> = .None
+    let i = 0u64
+    let from = 0u64
+    while i < snippet.len() {
+        let b = snippet.byte(i)
+        if b == 10u8 {
+            out.push(snippet[from..i])
+            out.push(newline)
+            // An empty line stays empty.
+            if i + 1u64 < snippet.len() && snippet.byte(i + 1u64) != 10u8 { out.push(indent) }
+            i += 1u64
+            from = i
+            continue
+        }
+        if b != 36u8 || i + 1u64 >= snippet.len() {
+            i += 1u64
+            continue
+        }
+        let next = snippet.byte(i + 1u64)
+        if next == 36u8 {
+            out.push(snippet[from..i + 1u64])
+            i += 2u64
+            from = i
+            continue
+        }
+        if next < 48u8 || next > 57u8 {
+            i += 1u64
+            continue
+        }
+        out.push(snippet[from..i])
+        if next == 49u8 {
+            out.push(chosen)
+            if first is .None { first = .Some(out.len()) }
+        }
+        if next == 48u8 { last = .Some(out.len()) }
+        i += 2u64
+        from = i
+    }
+    out.push(snippet[from..])
+    let caret = first ?? (last ?? out.len())
+    (out, caret)
+}
+
+/// Put a snippet in place of the selection. Text that was selected is kept: in `$1`, or before the snippet.
+/// Page details stay whole: a snippet for the page goes below them.
+pub fn plugin_snippet_plan(path: str, text: str, selection: sitecrafter.editor.Span, snippet: str) -> sitecrafter.editor.EditPlan {
+    let end = std.num.min(selection.end, text.len())
+    let start = std.num.min(selection.start, end)
+    let first = plugin_page_start(text)
+    if start < first {
+        start = first
+        end = first
+    }
+    let takes = plugin_snippet_takes_text(snippet)
+    let at = if takes { start } else { end }
+    let (written, caret) = plugin_snippet_write(path, text, at, end, if takes { text[start..end].clone() } else { "" }, snippet)
+    let place = at + caret
+    sitecrafter.editor.EditPlan {
+        edits: [sitecrafter.editor.Edit.replace(sitecrafter.editor.Span.new(at, end), written)]
+        selection: sitecrafter.editor.Span.new(place, place)
+    }
+}
+
+/// Where the page itself starts: on the line below its details, if it has any.
+priv fn plugin_page_start(text: str) -> u64 {
+    match sitecrafter.editor.detect_front_matter(text) {
+        .Some(details) => {
+            let at = details.span.end
+            if at > 0u64 && text.byte(at - 1u64) == 10u8 { return at }
+            while at < text.len() && text.byte(at) != 10u8 { at += 1u64 }
+            std.num.min(at + 1u64, text.len())
+        },
+        .None => 0u64,
+    }
+}
+
+/// What to write in place of `start..end`, and where the caret goes in it. A snippet of several
+/// lines gets lines of its own, and in Markdown an empty line on each side.
+priv fn plugin_snippet_write(path: str, text: str, start: u64, end: u64, chosen: str, snippet: str) -> (str, u64) {
+    let newline = plugin_newline(text)
+    let (written, caret) = plugin_snippet_fill(snippet, chosen, plugin_line_indent(text, start), newline)
+    if start > 0u64 && start == plugin_page_start(text) && text.byte(start - 1u64) != 10u8 {
+        // The page details end the file, with no line below them yet.
+        return ("${newline}${written}", newline.len() + caret)
+    }
+    if !snippet.contains("\n") { return (written, caret) }
+    let wanted = if sitecrafter.editor.language_for_path(path) is .Markdown { 2u64 } else { 1u64 }
+    let first = plugin_page_start(text)
+    let before = 0u64
+    let i = start
+    while i > first && (ec_hspace(text.byte(i - 1u64)) || text.byte(i - 1u64) == 13u8 || text.byte(i - 1u64) == 10u8) {
+        i -= 1u64
+        if text.byte(i) == 10u8 { before += 1u64 }
+    }
+    let after = 0u64
+    let k = end
+    while k < text.len() && (ec_hspace(text.byte(k)) || text.byte(k) == 13u8 || text.byte(k) == 10u8) {
+        if text.byte(k) == 10u8 { after += 1u64 }
+        k += 1u64
+    }
+    let lead = if i <= first { "" } else { newline.repeat(wanted.saturating_sub(before)) }
+    let tail = if k >= text.len() { "" } else { newline.repeat(wanted.saturating_sub(after)) }
+    let at = lead.len() + caret
+    ("${lead}${written}${tail}", at)
+}
+
+priv fn plugin_snippet_takes_text(snippet: str) -> bool {
+    let i = 0u64
+    while i + 1u64 < snippet.len() {
+        if snippet.byte(i) == 36u8 {
+            if snippet.byte(i + 1u64) == 49u8 { return true }
+            i += 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// The spaces and tabs that start the line at `at`, up to it.
+fn plugin_line_indent(text: str, at: u64) -> str {
+    let start = at
+    while start > 0u64 && text.byte(start - 1u64) != 10u8 { start -= 1u64 }
+    let end = start
+    while end < at && (text.byte(end) == 32u8 || text.byte(end) == 9u8) { end += 1u64 }
+    text[start..end].clone()
+}
+
+fn plugin_newline(text: str) -> str { if text.contains("\r\n") { "\r\n" } else { "\n" } }
+
+/// Snippets that fit the word before the caret, for when there is nothing better to suggest.
+/// None are offered in page details or inside a Liquid tag.
+pub fn plugin_snippet_completions(path: str, text: str, caret: u64, snippets: Vec<PluginSnippet>) -> Option<EditorCompletionPlan> {
+    if snippets.is_empty() || caret > text.len() || !sitecrafter.editor.is_utf8_boundary(text, caret) { return .None }
+    if ec_is_config_path(path) || ec_frontmatter_context(text, caret) || lc_spot(text, caret) is .Some(_) { return .None }
+    let start = caret
+    while start > 0u64 && (ec_ident_byte(text.byte(start - 1u64)) || text.byte(start - 1u64) == 45u8) { start -= 1u64 }
+    let query = text[start..caret].clone()
+    let wanted = ec_lower(query)
+    let items: Vec<EditorCompletionItem> = []
+    for snippet in snippets {
+        let fits = snippet.id.starts_with(wanted) || for word in ec_lower(snippet.label).split(" ") { if word.starts_with(wanted) { break true } } else { false }
+        if !fits { continue }
+        let (insert, at) = plugin_snippet_write(path, text, start, caret, "", snippet.text)
+        items.push(EditorCompletionItem { label: snippet.label.clone(), detail: snippet.detail.clone(), kind: .Snippet, back: insert.len() - at, insert })
+    }
+    if items.is_empty() { return .None }
+    .Some(EditorCompletionPlan { kind: .Snippet, start, end: caret, query, items })
+}

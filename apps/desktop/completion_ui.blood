@@ -107,9 +107,10 @@ priv fn shell_completion_plan(mut s: ShellState) {
         files: s.completion_site.files.clone()
         roots: sitecrafter.editor.ContentRoots.duplicate(s.content_roots)
     })
-    s.completion.plan = match plan_opt {
-        Option.Some(plan) => if plan.items.is_empty() { Option.None } else { Option.Some(plan) },
-        Option.None => Option.None,
+    let found = match plan_opt { Option.Some(plan) => !plan.items.is_empty(), Option.None => false }
+    s.completion.plan = if found { plan_opt } else if s.completion.auto { Option.None } else {
+        sitecrafter.app.plugin_snippet_completions(shell_project_relative(s.project_root, s.path),
+            sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? "", s.selection_caret, shell_plugin_snippets(s))
     }
 }
 
@@ -240,5 +241,6 @@ priv fn shell_completion_kind_label(kind: sitecrafter.app.EditorCompletionKind) 
         .LiquidTag => "Liquid tag",
         .LiquidFilter => "Filter",
         .LiquidVariable | .LiquidValue => "Value",
+        .Snippet => "Snippet",
     }
 }

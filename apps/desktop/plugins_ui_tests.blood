@@ -1,0 +1,96 @@
+namespace sitecrafter.desktop
+
+priv fn plugins_test_example(name: str) -> sitecrafter.app.Plugin needs { std.sys.Fs } {
+    match sitecrafter.app.plugin_read_folder("examples/plugins/${name}", sitecrafter.app.PluginLimits {}) {
+        .Ok(files) => sitecrafter.app.plugin_check(files),
+        .Err(problem) => sitecrafter.app.Plugin { name: problem },
+    }
+}
+
+priv fn plugins_test_state() -> ShellPluginsState needs { std.sys.Fs } {
+    let s = ShellPluginsState {}
+    for name in ["fjord", "writing-kit"] {
+        let plugin = plugins_test_example(name)
+        s.items.push(sitecrafter.app.PluginInstalled { id: plugin.id.clone(), plugin, problem: "" })
+    }
+    s
+}
+
+test "the built-in Fjord theme comes through the plugin format unchanged" {
+    provide { std.sys.SystemFs } {
+        let plugin = plugins_test_example("fjord")
+        std.test.assert_eq("issues", "${plugin.name} ${plugin.issues}", "Fjord as a plugin []")
+        assert plugin.warnings == []
+        assert shell_plugin_tones(plugin.themes[0u64].light) == serum.Preset.tones(.Fjord, false)
+        assert shell_plugin_tones(plugin.themes[0u64].dark) == serum.Preset.tones(.Fjord, true)
+    }
+}
+
+test "only plugins that are on add themes and snippets" {
+    provide { std.sys.SystemFs } {
+        let s = plugins_test_state()
+        assert s.items[1u64].plugin.issues == []
+        assert shell_plugin_themes(s).is_empty() && shell_plugin_snippets_for(s, "C:/site", "markdown").is_empty()
+        sitecrafter.app.plugin_switch(mut s.switches, "fjord-copy", true)
+        sitecrafter.app.plugin_switch(mut s.switches, "writing-kit", true)
+        assert shell_plugin_themes(s)[0u64].id == "fjord-copy/fjord"
+        assert shell_plugin_snippets_for(s, "C:/site", "markdown").len() == 3u64
+        assert shell_plugin_snippets_for(s, "C:/site", "html").len() == 1u64 && shell_plugin_snippets_for(s, "C:/site", "css").is_empty()
+        sitecrafter.app.plugin_switch_site(mut s.switches, "C:/site", "writing-kit", false)
+        assert shell_plugin_snippets_for(s, "C:/site", "markdown").is_empty() && shell_plugin_snippets_for(s, "C:/other", "markdown").len() == 3u64
+        s.items[0u64].problem = "damaged"
+        assert shell_plugin_themes(s).is_empty()
+    }
+}
+
+test "a plugin's theme is used while its plugin is on, and Crafter after" {
+    provide { std.sys.SystemFs } {
+        let s = plugins_test_state()
+        sitecrafter.app.plugin_switch(mut s.switches, "fjord-copy", true)
+        let a = ShellAppearanceState { prefs: sitecrafter.app.Preferences.default(), themes: shell_plugin_themes(s) }
+        a.prefs.theme = "fjord-copy/fjord"
+        assert shell_appearance_look(a).custom == .Some(serum.Preset.tones(.Fjord, true))
+        a.prefs.ui_theme = .Light
+        assert shell_appearance_look(a).custom == .Some(serum.Preset.tones(.Fjord, false))
+        provide { serum.Appearance.Of(shell_appearance_look(a)) } { assert serum.palette().bg == serum.tones_palette(serum.Preset.tones(.Fjord, false)).bg }
+        assert shell_appearance_themes(a).len() == serum.presets().len() + 1u64
+        a.themes = []
+        assert shell_appearance_look(a).custom is .None && shell_appearance_look(a).preset is .Crafter
+    }
+}
+
+test "names in messages are quoted" {
+    assert shell_plugin_quotes("`a` is not `b`.") == "“a” is not “b”."
+    assert shell_plugin_quotes("plain") == "plain"
+}
+
+test "every icon a plugin can name is known" {
+    // An unknown name gives the page icon, which only `file` should.
+    let plain = 0u64
+    for name in sitecrafter.app.plugin_icons() { if shell_plugin_icon(name) is .Page { plain += 1u64 } }
+    assert plain == 1u64
+}
+
+test "the Plugins page shows what is installed and what is wrong" {
+    provide { serum.Appearance.Standard, std.sys.SystemFs } {
+        let s = plugins_test_state()
+        s.items.push(sitecrafter.app.PluginInstalled { id: "broken", plugin: sitecrafter.app.Plugin {}, problem: "plugin.yml, line 2: ..." })
+        let base = ["page", "plugins_scroll", "plugins_body"]
+        assert pages_test_rect(PagesTestState { page: .Plugins }, ["page", "plugins_scroll", "plugins_body", "none"]) is .Some(_)
+        let shown = PagesTestState { page: .Plugins, plugins: s }
+        assert pages_test_rect(shown, base) is .Some(_)
+        assert pages_test_rect(shown, ["page", "plugins_scroll", "plugins_body", "install"]) is .Some(_)
+        assert pages_test_rect(shown, ["page", "plugins_scroll", "plugins_body", "plugin_writing-kit", "on"]) is .Some(_)
+        assert pages_test_rect(shown, ["page", "plugins_scroll", "plugins_body", "plugin_broken", "problem"]) is .Some(_)
+        assert pages_test_rect(shown, ["page", "plugins_scroll", "plugins_body", "plugin_broken", "on"]) is .None
+        assert pages_test_rect(shown, ["page", "page_head", "plugins_all_off"]) is .None
+        shown.plugins.switches.on = ["writing-kit"]
+        assert pages_test_rect(shown, ["page", "page_head", "plugins_all_off"]) is .Some(_)
+        shown.plugins.review = .Some(sitecrafter.app.PluginReview { plugin: plugins_test_example("fjord"), files: [], installed: "", changes: [] })
+        assert pages_test_rect(shown, ["page", "plugins_scroll", "plugins_body", "review", "actions", "review_install"]) is .Some(_)
+        shown.plugins.review = .Some(sitecrafter.app.PluginReview {
+            plugin: sitecrafter.app.Plugin { issues: [sitecrafter.app.PluginIssue { file: "plugin.yml", line: 1u64, message: "no" }] }, files: [], installed: "", changes: []
+        })
+        assert pages_test_rect(shown, ["page", "plugins_scroll", "plugins_body", "review", "actions", "review_install"]) is .None
+    }
+}

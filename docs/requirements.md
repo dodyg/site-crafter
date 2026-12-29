@@ -274,6 +274,10 @@ Conventions: **MUST** and **MUST NOT** are normative. Each requirement carries a
   The app SHOULD validate the detected Bouze version's documented configuration schema, statically resolvable `frontmatter.require` keys, and literal layout/include references, reporting warnings with file/line locations. Warnings MUST NOT block saving or builds, and the real Bouze build remains authoritative. It SHOULD also provide go-to-file for referenced layouts, includes, data files, and links, plus completion for documented config keys, layouts, includes, data roots, collections, and tags where deterministic.
   *Acceptance:* Introduce an unknown config key, a missing literal layout, and an unmet `frontmatter.require` key; warnings appear with line references without blocking saves or builds.
 
+- **DEV-06 · V1 · Plugins.**
+  A person SHOULD be able to install themes and snippets from a local ZIP file or folder, after seeing what they contain, and turn off, update or remove them. Plugins MUST be kept outside the site, a site MUST NOT be able to install one, and a plugin that cannot be read MUST NOT stop the app from starting. The design, including later parts, is in [plugin-design.md](plugin-design.md).
+  *Acceptance:* Install a plugin with a theme and one with snippets, use both, then remove them; the app returns to its own theme and the site's files have only the text the person inserted. A ZIP file with a path outside its folder is refused before anything is written.
+
 ## 8. Bouze integration contract
 
 ### 8.1 What Bouze provides

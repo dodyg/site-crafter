@@ -1,0 +1,317 @@
+namespace sitecrafter.app
+
+// Installed plugins: where they are kept, which are on, and installing, updating and removing them.
+// They live in `plugins/<id>/` in the app's data folder, never in a site.
+
+priv const PI_FOLDER: str = "plugins"
+/// Folders with these starts are steps of an install, and are never read as plugins.
+priv const PI_NEW: str = ".new-"
+priv const PI_OLD: str = ".old-"
+
+/// Which plugins are on. A plugin that is on can be off for some sites.
+@derive(Eq, Show, std.Json)
+pub struct PluginSwitches {
+    pub format: u64 = 1u64
+    pub on: Vec<str> = []
+    pub site_off: Vec<PluginSiteOff> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginSiteOff {
+    pub site: str = ""
+    pub ids: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct PluginInstalled {
+    pub id: str
+    pub plugin: Plugin
+    /// Why it cannot be used, or empty.
+    pub problem: str
+}
+
+/// A plugin that is ready to install, for the person to look at first.
+@derive(Eq, Show)
+pub struct PluginReview {
+    pub plugin: Plugin
+    pub files: Vec<PluginFile>
+    /// The version that is installed now, or empty.
+    pub installed: str
+    /// What installing would change, when it is installed already.
+    pub changes: Vec<str>
+}
+
+pub fn plugins_folder(data_dir: str) -> str { "${local_settings_normalize_path(data_dir)}/${PI_FOLDER}" }
+
+priv fn pi_switch_file(data_dir: str) -> str { "${local_settings_normalize_path(data_dir)}/plugins.json" }
+
+/// Everything is off when the file is missing or cannot be read.
+pub fn plugin_switches_load(data_dir: str) -> PluginSwitches needs { std.sys.Fs } {
+    if data_dir.is_empty() { return PluginSwitches {} }
+    let text = read_text_file(pi_switch_file(data_dir)) ?? ""
+    let read = try { std.json.decode<PluginSwitches>(text)? } catch { std.json.Bad { .. } => PluginSwitches {} }
+    if read.format == 1u64 { read } else { PluginSwitches {} }
+}
+
+pub fn plugin_switches_save(data_dir: str, switches: PluginSwitches) -> bool needs { std.sys.Fs } {
+    if data_dir.is_empty() { return false }
+    if !pi_make_dir(local_settings_normalize_path(data_dir)) { return false }
+    write_text_atomic(pi_switch_file(data_dir), std.json.encode(switches))
+}
+
+pub fn plugin_switch(mut s: PluginSwitches, id: str, on: bool) {
+    s.on = pi_without(s.on, id)
+    if on { s.on.push(id.clone()) }
+}
+
+pub fn plugin_switch_site(mut s: PluginSwitches, site: str, id: str, on: bool) {
+    let key = local_settings_normalize_path(site)
+    if key.is_empty() { return }
+    let ids: Vec<str> = []
+    let others: Vec<PluginSiteOff> = []
+    for entry in s.site_off { if entry.site == key { ids = entry.ids.clone() } else { others.push(entry.clone()) } }
+    ids = pi_without(ids, id)
+    if !on { ids.push(id.clone()) }
+    if !ids.is_empty() { others.push(PluginSiteOff { site: key, ids }) }
+    s.site_off = others
+}
+
+/// Forget a plugin that was removed.
+pub fn plugin_switch_forget(mut s: PluginSwitches, id: str) {
+    s.on = pi_without(s.on, id)
+    let kept: Vec<PluginSiteOff> = []
+    for entry in s.site_off {
+        let ids = pi_without(entry.ids, id)
+        if !ids.is_empty() { kept.push(PluginSiteOff { site: entry.site.clone(), ids }) }
+    }
+    s.site_off = kept
+}
+
+pub fn plugin_is_on(s: PluginSwitches, id: str) -> bool { s.on.contains(id) }
+
+pub fn plugin_is_off_for_site(s: PluginSwitches, site: str, id: str) -> bool {
+    let key = local_settings_normalize_path(site)
+    for entry in s.site_off { if entry.site == key { return entry.ids.contains(id) } }
+    false
+}
+
+priv fn pi_without(list: Vec<str>, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in list { if item != id { out.push(item.clone()) } }
+    out
+}
+
+/// What is in the plugins folder, by name. Ones that cannot be read say why.
+pub fn plugins_installed(data_dir: str) -> Vec<PluginInstalled> needs { std.sys.Fs } {
+    let out: Vec<PluginInstalled> = []
+    if data_dir.is_empty() { return out }
+    let folder = plugins_folder(data_dir)
+    pi_recover(folder)
+    for entry in pi_entries(folder) {
+        if entry.kind == .File || entry.name.starts_with(".") { continue }
+        out.push(pi_read(folder, entry))
+    }
+    out.sort_by(|a: PluginInstalled, b: PluginInstalled| -> std.Ordering { export_zip_name_order(starter_lower_ascii(pi_name(a)), starter_lower_ascii(pi_name(b))) })
+    out
+}
+
+priv fn pi_name(item: PluginInstalled) -> str { if item.plugin.name.is_empty() { item.id.clone() } else { item.plugin.name.clone() } }
+
+priv fn pi_read(folder: str, entry: std.sys.DirEntry) -> PluginInstalled needs { std.sys.Fs } {
+    let id = entry.name.clone()
+    if entry.kind != .Dir { return PluginInstalled { id, plugin: Plugin {}, problem: "This is a link to another folder. Install the plugin from that folder instead." } }
+    match plugin_read_folder("${folder}/${id}", PluginLimits {}) {
+        .Err(problem) => PluginInstalled { id, plugin: Plugin {}, problem },
+        .Ok(files) => {
+            let plugin = plugin_check(files)
+            let problem = if !plugin.issues.is_empty() {
+                plugin_issue_text(plugin.issues[0u64])
+            } else if plugin.id != id {
+                "Its folder is named `${id}`, but the plugin's id is `${plugin.id}`."
+            } else {
+                ""
+            }
+            PluginInstalled { id, plugin, problem }
+        },
+    }
+}
+
+pub fn plugin_issue_text(issue: PluginIssue) -> str {
+    if issue.line == 0u64 { "${issue.file}: ${issue.message}" } else { "${issue.file}, line ${issue.line}: ${issue.message}" }
+}
+
+/// Read a ZIP file or folder to install from. Nothing is written.
+pub fn plugin_review(data_dir: str, source: str) -> Result<PluginReview, str> needs { std.sys.Fs } {
+    let path = local_settings_normalize_path(source.trim())
+    if path.is_empty() { return .Err("Choose a ZIP file or a folder first.") }
+    let kind: Option<std.sys.FileKind> = try { .Some(std.sys.Fs.stat(path)?.kind) } catch { std.sys.IoError { .. } => .None }
+    let read = match kind {
+        .None => return .Err("There is nothing at ${path}."),
+        .Some(found) => if found == .Dir {
+            plugin_read_folder(path, PluginLimits {})
+        } else {
+            let limits = PluginLimits {}
+            let data: Option<std.bytes.Bytes> = try { .Some(std.sys.Fs.read_regular_bounded(path, limits.zip_bytes)?) } catch { std.sys.IoError { .. } => .None }
+            match data {
+                .Some(bytes) => plugin_read_zip(bytes.view_of(), limits),
+                .None => return .Err("The file could not be read. It may be in use, or larger than ${limits.zip_bytes / 1_048_576u64} MB."),
+            }
+        },
+    }
+    match read {
+        .Err(problem) => .Err(problem),
+        .Ok(files) => {
+            let plugin = plugin_check(files)
+            let review = PluginReview { plugin, files, installed: "", changes: [] }
+            if review.plugin.issues.is_empty() {
+                for item in plugins_installed(data_dir) {
+                    if item.id != review.plugin.id { continue }
+                    review.installed = if item.plugin.version.is_empty() { "unreadable" } else { item.plugin.version.clone() }
+                    review.changes = plugin_changes(item.plugin, review.plugin)
+                }
+            }
+            .Ok(review)
+        },
+    }
+}
+
+/// What a person would notice after changing from one version to another.
+pub fn plugin_changes(old: Plugin, new: Plugin) -> Vec<str> {
+    let out: Vec<str> = []
+    if old.author != new.author && !old.version.is_empty() {
+        out.push("The author changes from ${pi_author(old)} to ${pi_author(new)}.")
+    }
+    for theme in new.themes {
+        let before = for was in old.themes { if was.id == theme.id { break if was == theme { "same" } else { "changed" } } } else { "" }
+        if before.is_empty() { out.push("Adds the theme ${theme.label}.") }
+        if before == "changed" { out.push("Changes the theme ${theme.label}.") }
+    }
+    for was in old.themes {
+        let kept = for theme in new.themes { if theme.id == was.id { break true } } else { false }
+        if !kept { out.push("Removes the theme ${was.label}.") }
+    }
+    for snippet in new.snippets {
+        let before = for was in old.snippets { if was.id == snippet.id { break if was == snippet { "same" } else { "changed" } } } else { "" }
+        if before.is_empty() { out.push("Adds the snippet ${snippet.label}.") }
+        if before == "changed" { out.push("Changes the snippet ${snippet.label}.") }
+    }
+    for was in old.snippets {
+        let kept = for snippet in new.snippets { if snippet.id == was.id { break true } } else { false }
+        if !kept { out.push("Removes the snippet ${was.label}.") }
+    }
+    out
+}
+
+priv fn pi_author(plugin: Plugin) -> str { if plugin.author.is_empty() { "nobody" } else { plugin.author.clone() } }
+
+/// Write a reviewed plugin. The files go to a folder of their own first, which then takes the
+/// place of the installed one, so stopping halfway leaves the old version or the new one.
+pub fn plugin_install(data_dir: str, review: PluginReview) -> Option<str> needs { std.sys.Fs } {
+    let plugin = review.plugin
+    if data_dir.is_empty() || !plugin.issues.is_empty() || !plugin_id_ok(plugin.id) { return .Some("This plugin cannot be installed.") }
+    let folder = plugins_folder(data_dir)
+    if !pi_make_dir(folder) { return .Some("The plugins folder could not be made.") }
+    pi_recover(folder)
+    let fresh = "${folder}/${PI_NEW}${plugin.id}"
+    let place = "${folder}/${plugin.id}"
+    let old = "${folder}/${PI_OLD}${plugin.id}"
+    let written = try {
+        std.sys.Fs.make_dir_all(fresh)?
+        for file in review.files {
+            if !plugin.files.contains(file.path) { continue }
+            if file.path.contains("/") { std.sys.Fs.make_dir_all("${fresh}/${local_settings_parent_dir(file.path)}")? }
+            std.sys.Fs.write("${fresh}/${file.path}", file.data)?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !written {
+        let _ = pi_remove_tree(fresh)
+        return .Some("The plugin could not be written. Check that there is room on the disk.")
+    }
+    // What was written is read again, as the app will read it from now on.
+    match plugin_read_folder(fresh, PluginLimits {}) {
+        .Ok(files) => if plugin_check(files) != plugin {
+            let _ = pi_remove_tree(fresh)
+            return .Some("The plugin did not arrive whole. Try again.")
+        },
+        .Err(problem) => {
+            let _ = pi_remove_tree(fresh)
+            return .Some(problem)
+        },
+    }
+    let replaces = pi_exists(place)
+    if replaces && !pi_rename(place, old) {
+        let _ = pi_remove_tree(fresh)
+        return .Some("The installed version is in use. Close any program that has its folder open, then try again.")
+    }
+    if !pi_rename(fresh, place) {
+        if replaces { let _ = pi_rename(old, place) }
+        let _ = pi_remove_tree(fresh)
+        return .Some("The plugin could not be moved into place. Nothing has changed.")
+    }
+    if replaces { let _ = pi_remove_tree(old) }
+    .None
+}
+
+/// Delete a plugin's folder.
+pub fn plugin_remove(data_dir: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    let folder = plugins_folder(data_dir)
+    // Only a folder that is listed can be removed, so an id can never point elsewhere.
+    let listed = for entry in pi_entries(folder) { if entry.name == id && !id.starts_with(".") { break entry.kind == .Dir } } else { false }
+    if data_dir.is_empty() || !listed { return .Some("This plugin has no folder of its own to remove.") }
+    // It is renamed first, so that removing cannot leave half a plugin behind.
+    let old = "${folder}/${PI_OLD}${id}"
+    if pi_exists(old) && !pi_remove_tree(old) { return .Some("An earlier version could not be deleted. Close any program that has its folder open.") }
+    if !pi_rename("${folder}/${id}", old) { return .Some("The plugin's folder is in use. Close any program that has it open, then try again.") }
+    if pi_write_mark(old) { let _ = pi_remove_tree(old) }
+    .None
+}
+
+/// Marks a folder as removed on purpose, not one that an update stopped halfway through.
+priv const PI_GONE: str = ".removed"
+
+priv fn pi_write_mark(folder: str) -> bool needs { std.sys.Fs } { write_text_atomic("${folder}/${PI_GONE}", "") }
+
+/// Finish or undo an install that was stopped halfway.
+priv fn pi_recover(folder: str) needs { std.sys.Fs } {
+    for entry in pi_entries(folder) {
+        if entry.kind != .Dir { continue }
+        let path = "${folder}/${entry.name}"
+        if entry.name.starts_with(PI_NEW) { let _ = pi_remove_tree(path) }
+        if !entry.name.starts_with(PI_OLD) { continue }
+        let place = "${folder}/${entry.name[PI_OLD.len()..]}"
+        if pi_exists(place) || pi_exists("${path}/${PI_GONE}") { let _ = pi_remove_tree(path) } else { let _ = pi_rename(path, place) }
+    }
+}
+
+priv fn pi_entries(folder: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => [] }
+}
+
+priv fn pi_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn pi_make_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn pi_rename(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.rename(from, to)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn pi_remove_tree(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

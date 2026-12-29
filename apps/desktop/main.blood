@@ -97,6 +97,7 @@ enum Msg {
     Panel(ShellPanelMsg)
     ToggleOutline
     Appearance(ShellAppearanceMsg)
+    Plugins(ShellPluginsMsg)
     Help(ShellHelpMsg)
 }
 
@@ -190,6 +191,7 @@ struct ShellState {
     last_host_poll_ms: u64 = 0u64
     host_handle: u64 = 0u64
     appearance: ShellAppearanceState
+    plugins: ShellPluginsState = ShellPluginsState {}
     help: ShellHelpState = ShellHelpState {}
     appearance_checked_ms: u64 = 0u64
     /// The typed font to look for in the window.
@@ -280,6 +282,7 @@ priv fn shell_main_area(s: ShellState, mut v: ui.View<Msg>) needs { serum.Appear
                             shell_source_view(s),
                             shell_completion_popup(s.completion),
                             if s.split && visual_supported { .Some(s.visual_doc.blocks.clone()) } else { .None },
+                            shell_plugin_buttons(s),
                             |show: bool| -> Msg { .SetHighlighted(show) },
                             |msg: sitecrafter.editor.ui.SourceMsg| -> Msg {
                                 match msg {
@@ -292,6 +295,7 @@ priv fn shell_main_area(s: ShellState, mut v: ui.View<Msg>) needs { serum.Appear
                                     .Page(.ToggleTask { index }) => .ToggleTask { index },
                                     .Page(_) => .SourceScroll,
                                     .Pick { index } => .Completion(.Accept { index }),
+                                    .Snippet { index } => .Plugins(.Snippet(index)),
                                 }
                             },
                             |move input: sitecrafter.editor.ui.SourceInput, view: sitecrafter.editor.ui.SourceViewport| -> ui.Reply<Msg> {
@@ -356,6 +360,7 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) needs { serum.
         shell_github_pages_draw(mut v, s.github_pages)
         shell_search_draw(mut v, s.search)
         shell_quit_draw(mut v, s.quit)
+        shell_plugins_remove_draw(mut v, s.plugins)
         shell_ui_draw_toast(mut v, s.ui, Msg.DismissToast, Msg.UndoDelete)
     }
 }
@@ -2480,6 +2485,7 @@ pub fn main() -> u8 {
             workspace: initial_workspace,
             preview_root: staging_root,
         }
+        shell_plugins_refresh(mut state)
         let _ = shell_session_restore(mut state)
         sitecrafter.app.PreviewRuntime.request_initial_build(mut runtime, std.perf.now_ns() / 1_000_000u64)
         let build_slot = BuildSlot {}
@@ -2716,6 +2722,7 @@ pub fn main() -> u8 {
                     .Panel(message) => shell_side_handle(mut s, message),
                     .Appearance(.OtherUse(group)) => s.font_wanted = .Some(group),
                     .Appearance(message) => shell_appearance_handle(mut s, move message),
+                    .Plugins(message) => shell_plugins_handle(mut s, move message, mut cmds),
                     .Help(message) => shell_help_handle(mut s, move message),
                 }
                 if completion is .Narrow { shell_completion_retype(mut s) }

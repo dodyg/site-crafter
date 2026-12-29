@@ -16,6 +16,16 @@ pub enum SourceMsg {
     Page(VisualMsg)
     /// A suggestion in the popup was clicked.
     Pick { index: u64 }
+    /// One of the host's own snippets in the Insert panel was pressed.
+    Snippet { index: u64 }
+}
+
+/// Text that the host can put into the page, offered below the app's own inserts.
+@derive(Eq, Show)
+pub struct SourceSnippet {
+    pub label: str
+    pub detail: str
+    pub icon: serum.icons.Icon
 }
 
 /// Input surfaced from the Source view editor to a host-owned document projection.
@@ -68,6 +78,7 @@ pub fn draw_source_mapped<Msg>(
         SourceViewport {},
         .None,
         .None,
+        [],
         |_show: bool| -> Option<Msg> { .None },
         wrap,
         |move _input: SourceInput, _view: SourceViewport| -> ui.Reply<Msg> { .Pass },
@@ -87,7 +98,7 @@ pub fn draw_source_editable<Msg>(
     on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
     mut v: ui.View<Msg>,
 ) needs { serum.Appearance } {
-    draw_source_core(book, pane, path, outline, [], text, composition, false, true, false, true, v.width(), SourceViewport {}, .None, .None,
+    draw_source_core(book, pane, path, outline, [], text, composition, false, true, false, true, v.width(), SourceViewport {}, .None, .None, [],
         |_show: bool| -> Option<Msg> { .None }, wrap,
         |move input: SourceInput, _view: SourceViewport| -> ui.Reply<Msg> { on_input(move input) }, mut v)
 }
@@ -108,7 +119,7 @@ pub fn draw_source_with_highlights<Msg>(
     on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
     mut v: ui.View<Msg>,
 ) needs { serum.Appearance } {
-    draw_source_core(book, pane, path, outline, [], text, composition, highlighted, true, false, true, v.width(), SourceViewport {}, .None, .None,
+    draw_source_core(book, pane, path, outline, [], text, composition, highlighted, true, false, true, v.width(), SourceViewport {}, .None, .None, [],
         |show: bool| -> Option<Msg> { .Some(set_highlighted(show)) }, wrap,
         |move input: SourceInput, _view: SourceViewport| -> ui.Reply<Msg> { on_input(move input) }, mut v)
 }
@@ -132,12 +143,13 @@ pub fn draw_source_polished<Msg>(
     view: SourceViewport,
     popup: Option<SourcePopup>,
     page: Option<Vec<sitecrafter.editor.VisualBlock>>,
+    snippets: Vec<SourceSnippet>,
     set_highlighted: |bool| -> Msg from { set_highlighted },
     wrap: |SourceMsg| -> Msg from { wrap },
     on_input: |move SourceInput, SourceViewport| -> ui.Reply<Msg> from { on_input },
     mut v: ui.View<Msg>,
 ) needs { serum.Appearance } {
-    draw_source_core(book, pane, path, outline, folded, text, composition, highlighted, focused, inserting, outlined, width, view, popup, page,
+    draw_source_core(book, pane, path, outline, folded, text, composition, highlighted, focused, inserting, outlined, width, view, popup, page, snippets,
         |show: bool| -> Option<Msg> { .Some(set_highlighted(show)) }, wrap, on_input, mut v)
 }
 
@@ -157,6 +169,7 @@ priv fn draw_source_core<Msg>(
     view: SourceViewport,
     popup: Option<SourcePopup>,
     page: Option<Vec<sitecrafter.editor.VisualBlock>>,
+    snippets: Vec<SourceSnippet>,
     toggle: |bool| -> Option<Msg> from { toggle },
     wrap: |SourceMsg| -> Msg from { wrap },
     on_input: |move SourceInput, SourceViewport| -> ui.Reply<Msg> from { on_input },
@@ -195,7 +208,7 @@ priv fn draw_source_core<Msg>(
                     detail: source_command_detail(commands[i])
                 }, wrap(SourceMsg.Command(commands[i])))
             }
-            if inserts.len() > 0u64 {
+            if !inserts.is_empty() || !snippets.is_empty() {
                 serum.components.icon_action(mut v, serum.components.IconAction {
                     key: "toolbar_insert", label: "Insert", icon: .Plus, text: true, opens: true, on: inserting
                 }, wrap(SourceMsg.ToggleInsert))
@@ -208,8 +221,8 @@ priv fn draw_source_core<Msg>(
                 }, move msg)
             }
         }
-        if inserting && inserts.len() > 0u64 {
-            draw_source_inserts(inserts, width, wrap, mut v)
+        if inserting && (!inserts.is_empty() || !snippets.is_empty()) {
+            draw_source_inserts(inserts, snippets, width, wrap, mut v)
         }
         if page is .Some(_) && !split {
             let muted = v.style(ui.Style { font: serum.font(12.0, ui.FACE_REGULAR), color: .Some(t.muted), pad: ui.Insets.xy(8.0, 0.0) })
@@ -488,6 +501,7 @@ priv fn source_insert_starts_group(command: sitecrafter.editor.EditorCommand) ->
 /// Lay the insert commands out in as many rows as the editor column needs.
 priv fn draw_source_inserts<Msg>(
     inserts: Vec<sitecrafter.editor.EditorCommand>,
+    snippets: Vec<SourceSnippet>,
     width: f32,
     wrap: |SourceMsg| -> Msg from { wrap },
     mut v: ui.View<Msg>,
@@ -528,6 +542,30 @@ priv fn draw_source_inserts<Msg>(
                         // Names are wide, so near an edge they reach inward.
                         tip: if left < 110.0 { .Start } else if left + 140.0 > room { .End } else { .Middle }
                     }, wrap(SourceMsg.Command(command)))
+                }
+            }
+            first = end
+        }
+        if snippets.is_empty() { return }
+        if !inserts.is_empty() { v.rect("snippet_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule }) }
+        // Several can have the same icon, so these show their names.
+        let font = serum.font_aligned(12.5, ui.FACE_MEDIUM, .Left)
+        first = 0u64
+        while first < snippets.len() {
+            let end = first
+            let used = 0.0f32
+            while end < snippets.len() {
+                let each = v.measure_text(snippets[end].label, font).ceil() + serum.scaled(serum.components.ICON_SIZE) + 29.0
+                if end > first && used + each > room { break }
+                used += each
+                end += 1u64
+            }
+            v.row("snippet_row_${first}", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                for i in first..end {
+                    serum.components.icon_action(mut v, serum.components.IconAction {
+                        key: "snippet_${i}", label: snippets[i].label.clone(), icon: snippets[i].icon, text: true, detail: snippets[i].detail.clone()
+                        tip: if i == first { .Start } else if i + 1u64 == end && end - first > 2u64 { .End } else { .Middle }
+                    }, wrap(SourceMsg.Snippet { index: i }))
                 }
             }
             first = end

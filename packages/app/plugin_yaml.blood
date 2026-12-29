@@ -1,0 +1,241 @@
+namespace sitecrafter.app
+
+// The part of YAML that plugin files use: nested maps, lists, quoted and plain values, lists in
+// brackets, and blocks of text after `|`. Anything else is an error with its line.
+
+@derive(Copy, Eq, Show)
+pub enum PluginNodeKind {
+    Empty
+    Text
+    List
+    Map
+}
+
+/// One value. Entries of a map have a key, and items of a list do not.
+@derive(Eq, Show)
+pub struct PluginNode {
+    pub key: str = ""
+    pub line: u64 = 1u64
+    pub kind: PluginNodeKind = .Empty
+    pub text: str = ""
+    pub items: Vec<PluginNode> = []
+}
+
+/// Something wrong in one of a plugin's files. Line 0 stands for the whole file.
+@derive(Eq, Show)
+pub struct PluginIssue {
+    pub file: str
+    pub line: u64
+    pub message: str
+}
+
+fn plugin_issue(file: str, line: u64, message: str) -> PluginIssue {
+    PluginIssue { file: file.clone(), line, message: message.clone() }
+}
+
+priv const PLUGIN_YAML_DEPTH: u64 = 12u64
+
+priv struct PluginLines {
+    file: str
+    lines: Vec<SiteConfigLineSpan>
+    at: u64
+    issues: Vec<PluginIssue>
+}
+
+/// Read a file whose top level is a map.
+fn plugin_yaml_read(file: str, text: str) -> (PluginNode, Vec<PluginIssue>) {
+    let start = if text.starts_with("\u{feff}") { 3u64 } else { 0u64 }
+    let r = PluginLines { file: file.clone(), lines: site_config_scan_lines(text[start..]), at: 0u64, issues: [] }
+    py_skip(mut r)
+    if r.at < r.lines.len() && r.lines[r.at].text.trim() == "---" { r.at += 1u64 }
+    let root = PluginNode { kind: .Map }
+    py_skip(mut r)
+    if r.at < r.lines.len() {
+        root = py_block(mut r, 0u64, 0u64)
+        py_skip(mut r)
+        if r.issues.is_empty() && r.at < r.lines.len() { py_problem(mut r, "This line does not line up with the lines above.") }
+        if r.issues.is_empty() && root.kind != .Map { r.issues.push(plugin_issue(file, 1u64, "This file must be a list of `name: value` lines.")) }
+    }
+    (root, r.issues)
+}
+
+priv fn py_problem(mut r: PluginLines, message: str) {
+    r.issues.push(plugin_issue(r.file, r.at + 1u64, message))
+}
+
+priv fn py_skip(mut r: PluginLines) {
+    while r.at < r.lines.len() && site_config_line_is_blank_or_comment(r.lines[r.at].text) { r.at += 1u64 }
+}
+
+/// The colon that ends a key: one with a space or nothing after it.
+priv fn py_colon(line: str) -> Option<u64> {
+    let from = 0u64
+    while site_config_find_colon(line, from) is .Some(at) {
+        if at + 1u64 >= line.len() || line.byte(at + 1u64) == 32u8 { return .Some(at) }
+        from = at + 1u64
+    }
+    .None
+}
+
+priv fn py_is_item(line: str) -> bool { line == "-" || line.starts_with("- ") }
+
+/// Read the map or list that starts on the current line, whose lines have `indent` spaces.
+/// It stops at the first line with fewer, and at any problem.
+priv fn py_block(mut r: PluginLines, indent: u64, depth: u64) -> PluginNode {
+    let out = PluginNode { line: r.at + 1u64 }
+    if depth > PLUGIN_YAML_DEPTH {
+        py_problem(mut r, "This is nested too deeply.")
+        return out
+    }
+    while r.issues.is_empty() {
+        py_skip(mut r)
+        if r.at >= r.lines.len() { break }
+        let line = r.lines[r.at].text.clone()
+        let spaces = site_config_leading_spaces(line)
+        if spaces < line.len() && line.byte(spaces) == 9u8 {
+            py_problem(mut r, "Indent with spaces. YAML does not accept tabs.")
+            break
+        }
+        if spaces < indent { break }
+        if spaces > indent {
+            py_problem(mut r, "This line does not line up with the lines above.")
+            break
+        }
+        let content = line[spaces..].clone()
+        let item = py_is_item(content)
+        let kind = if item { PluginNodeKind.List } else { PluginNodeKind.Map }
+        if out.kind == .Empty { out.kind = kind }
+        if out.kind != kind {
+            // A list may sit at the same depth as the key it belongs to.
+            if out.kind == .List { break }
+            py_problem(mut r, "A list item cannot follow a `name: value` line here.")
+            break
+        }
+        if item {
+            out.items.push(py_item(mut r, content, spaces, depth))
+            continue
+        }
+        let entry = py_entry(mut r, content, spaces, depth)
+        for earlier in out.items {
+            if earlier.key == entry.key { r.issues.push(plugin_issue(r.file, entry.line, "`${entry.key}` is already set on line ${earlier.line}.")) }
+        }
+        out.items.push(move entry)
+    }
+    out
+}
+
+priv fn py_item(mut r: PluginLines, content: str, spaces: u64, depth: u64) -> PluginNode {
+    let line = r.at + 1u64
+    let rest = if content.len() > 1u64 { content[1u64..].clone() } else { "" }
+    let gap = site_config_leading_spaces(rest)
+    let value = site_config_value_token(rest, 0u64)
+    if value.is_empty() {
+        r.at += 1u64
+        return py_below(mut r, spaces, line, depth)
+    }
+    let quoted = value.starts_with("\"") || value.starts_with("'") || value.starts_with("[")
+    if !quoted && py_colon(rest[gap..]) is .Some(_) {
+        // `- name: value` starts a map whose other lines are under the name.
+        let inner = spaces + 1u64 + gap
+        r.lines[r.at].text = "${" ".repeat(inner)}${rest[gap..]}"
+        return PluginNode { line, ..py_block(mut r, inner, depth + 1u64) }
+    }
+    let node = py_value(mut r, value, spaces, line)
+    node
+}
+
+priv fn py_entry(mut r: PluginLines, content: str, spaces: u64, depth: u64) -> PluginNode {
+    let line = r.at + 1u64
+    let colon = match py_colon(content) {
+        .Some(at) => at,
+        .None => {
+            py_problem(mut r, "Expected `name: value`.")
+            return PluginNode { line }
+        },
+    }
+    let key = site_config_decode_key(content[0u64..colon])
+    if key.is_empty() {
+        py_problem(mut r, "There is no name before the colon.")
+        return PluginNode { line }
+    }
+    let value = site_config_value_token(content, colon + 1u64)
+    if value.is_empty() {
+        r.at += 1u64
+        let below = py_below(mut r, spaces, line, depth)
+        return PluginNode { key, line, kind: below.kind, text: below.text, items: below.items }
+    }
+    let node = py_value(mut r, value, spaces, line)
+    PluginNode { key, line, kind: node.kind, text: node.text, items: node.items }
+}
+
+/// What is under a key or dash that has nothing on its own line.
+priv fn py_below(mut r: PluginLines, spaces: u64, line: u64, depth: u64) -> PluginNode {
+    py_skip(mut r)
+    if r.at >= r.lines.len() { return PluginNode { line } }
+    let next = r.lines[r.at].text.clone()
+    let deeper = site_config_leading_spaces(next)
+    if deeper > spaces || (deeper == spaces && py_is_item(next[deeper..])) { return py_block(mut r, deeper, depth + 1u64) }
+    PluginNode { line }
+}
+
+/// A value on the line itself. Moves on to the next line.
+priv fn py_value(mut r: PluginLines, value: str, spaces: u64, line: u64) -> PluginNode {
+    if value == "|" || value == "|-" || value == "|+" { return py_text_block(mut r, spaces, line) }
+    let first = value.byte(0u64)
+    // > & * ! { % @ `
+    if first == 62u8 || first == 124u8 || first == 38u8 || first == 42u8 || first == 33u8 || first == 123u8 || first == 37u8
+        || first == 64u8 || first == 96u8 {
+        py_problem(mut r, "Put this value in quotes. Plugin files do not use this kind of YAML.")
+        return PluginNode { line }
+    }
+    if first == 91u8 {
+        let list = site_config_parse_flow_list(value)
+        if !list.ok { py_problem(mut r, "This list is not finished. Write it as `[one, two]`.") }
+        r.at += 1u64
+        let out = PluginNode { line, kind: .List }
+        for text in list.items { out.items.push(PluginNode { line, kind: .Text, text: text.clone() }) }
+        return out
+    }
+    let parsed = site_config_parse_scalar(value)
+    if !parsed.ok { py_problem(mut r, "This value has a quote that is not closed, or text after it.") }
+    r.at += 1u64
+    PluginNode { line, kind: .Text, text: parsed.text }
+}
+
+/// The lines under `|`, without the indent they share and without empty lines at the end.
+priv fn py_text_block(mut r: PluginLines, spaces: u64, line: u64) -> PluginNode {
+    r.at += 1u64
+    let own: Option<u64> = .None
+    let kept: Vec<str> = []
+    while r.at < r.lines.len() {
+        let text = r.lines[r.at].text.clone()
+        if text.trim().is_empty() {
+            kept.push("")
+            r.at += 1u64
+            continue
+        }
+        let lead = site_config_leading_spaces(text)
+        let from = own ?? lead
+        if lead <= spaces { break }
+        if lead < from {
+            py_problem(mut r, "This line does not line up with the lines above.")
+            break
+        }
+        own = .Some(from)
+        kept.push(text[from..].clone())
+        r.at += 1u64
+    }
+    while !kept.is_empty() && kept[kept.len() - 1u64].is_empty() { kept.truncate(kept.len() - 1u64) }
+    let out = ""
+    for i in 0..kept.len() {
+        if i > 0u64 { out.push("\n") }
+        out.push(kept[i])
+    }
+    PluginNode { line, kind: .Text, text: out }
+}
+
+/// The entry with this name in a map.
+fn plugin_node_get(node: PluginNode, key: str) -> Option<PluginNode> {
+    for item in node.items { if item.key == key { return .Some(item.clone()) } }
+    .None
+}
