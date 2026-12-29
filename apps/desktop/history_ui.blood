@@ -1,0 +1,187 @@
+namespace sitecrafter.desktop
+
+// PRJ-06 local save history dialog over sitecrafter.app.save_history.
+
+@derive(Copy, Eq, Show)
+pub enum ShellHistoryMsg {
+    Open
+    Close
+    Select(u64)
+    Restore
+    ClearFile
+    ClearAll
+}
+
+pub struct ShellHistoryState {
+    pub open: bool = false
+    pub path: str = ""
+    pub history: sitecrafter.app.SaveHistory = sitecrafter.app.SaveHistory.new()
+    pub entries: Vec<sitecrafter.app.SaveHistoryEntry> = []
+    pub selected: Option<u64> = Option.None
+    pub diff: Vec<sitecrafter.app.SaveHistoryDiffLine> = []
+    pub notice: str = ""
+    pub error: str = ""
+}
+
+pub fn shell_history_record_save(mut s: ShellState) needs { std.sys.Fs } {
+    let path = sitecrafter.app.TabSession.tab_path(s.session, s.active_id) ?? ""
+    if path.is_empty() { return }
+    let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+    let loaded = sitecrafter.app.save_history_load(s.data_dir, s.project_root)
+    let updated = sitecrafter.app.SaveHistory.record(loaded, path, std.perf.now_ns() / 1_000_000u64, text)
+    let _ = sitecrafter.app.save_history_save(s.data_dir, s.project_root, updated)
+}
+
+priv fn shell_history_reload(mut s: ShellState) needs { std.sys.Fs } {
+    s.history.history = sitecrafter.app.save_history_load(s.data_dir, s.project_root)
+    s.history.entries = sitecrafter.app.SaveHistory.entries_for(s.history.history, s.history.path)
+    if s.history.entries.len() == 0u64 {
+        s.history.selected = Option.None
+        s.history.diff = []
+        return
+    }
+    let index = match s.history.selected {
+        Option.Some(found) => if found < s.history.entries.len() { found } else { 0u64 },
+        Option.None => 0u64,
+    }
+    s.history.selected = Option.Some(index)
+    let current = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+    s.history.diff = sitecrafter.app.save_history_diff(s.history.entries[index].text, current)
+}
+
+pub fn shell_history_open(mut s: ShellState) needs { std.sys.Fs } {
+    let path = sitecrafter.app.TabSession.tab_path(s.session, s.active_id) ?? ""
+    s.history.open = true
+    s.history.path = path.clone()
+    s.history.selected = Option.None
+    s.history.notice = ""
+    s.history.error = if path.is_empty() { "Open a file before viewing save history." } else { "" }
+    shell_history_reload(mut s)
+    s.authoring.dialog = ShellAuthoringDialog.None
+    s.production.dialog = ShellProductionDialog.None
+    s.workspace.projects_open = false
+    s.project.open = false
+    s.site_settings.open = false
+    s.workflow.open = false
+}
+
+pub fn shell_history_draw(mut v: ui.View<Msg>, s: ShellHistoryState) {
+    if !s.open { return }
+    let theme = shell_ui_theme(true)
+    let props = blood_ui.components.dialog.DialogProps {
+        open: true
+        variant: .Default
+        size: .Lg
+        modal: true
+        show_close_button: true
+        dismiss_on_escape: true
+        dismiss_on_outside: true
+    }
+    blood_ui.components.dialog.dialog(mut v, "shell_history_dialog", props, theme,
+        Msg.History(ShellHistoryMsg.Close),
+        |mut v| {
+            blood_ui.components.dialog.dialog_header(mut v, "header", "Save history",
+                "Recent saves stay in app data and are never required for builds. Restoring loads an earlier save into the editor buffer; Save writes it to disk.", theme)
+            v.text_box("history_path", s.path, .Fill, .Hug, ui.StyleId.none())
+            if s.entries.len() == 0u64 {
+                v.text_box("history_empty", "No saved history for this file yet.", .Fill, .Hug, ui.StyleId.none())
+            } else {
+                v.scroll("history_entries_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 130.0 }, gap: 3.0 }, |mut v| {
+                    for i in 0..s.entries.len() {
+                        let entry = s.entries[i]
+                        let selected = match s.selected {
+                            Option.Some(index) => index == i,
+                            Option.None => false,
+                        }
+                        let label = "Save ${i + 1u64} - ${entry.size} bytes - ${entry.saved_ms}"
+                        blood_ui.components.button.button(mut v, "history_entry_${i}", label,
+                            blood_ui.components.button.ButtonProps { size: .Sm, variant: if selected { .Default } else { .Outline } }, theme,
+                            Msg.History(ShellHistoryMsg.Select(i)))
+                    }
+                })
+                let diff_text = ""
+                for i in 0..s.diff.len() {
+                    let line = s.diff[i]
+                    let prefix = match line.kind {
+                        .Same => "  "
+                        .Added => "+ "
+                        .Removed => "- "
+                    }
+                    diff_text = "${diff_text}${prefix}${line.text}\n"
+                    if diff_text.len() > 4000u64 { diff_text = "${diff_text}...\n"; break }
+                }
+                if diff_text.is_empty() { diff_text = "(no text differences)" }
+                v.scroll("history_diff_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 180.0 } }, |mut v| {
+                    v.text_box("history_diff", diff_text, .Fill, .Hug, ui.StyleId.none())
+                })
+            }
+            if !s.notice.is_empty() { v.text_box("history_notice", s.notice, .Fill, .Hug, ui.StyleId.none()) }
+            if !s.error.is_empty() { v.text_box("history_error", s.error, .Fill, .Hug, ui.StyleId.none()) }
+            v.row("history_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+                let outline = blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }
+                blood_ui.components.button.button(mut v, "history_clear_file", "Clear file history", outline, theme,
+                    Msg.History(ShellHistoryMsg.ClearFile))
+                blood_ui.components.button.button(mut v, "history_clear_all", "Clear all history", outline, theme,
+                    Msg.History(ShellHistoryMsg.ClearAll))
+                blood_ui.components.button.button(mut v, "history_restore", "Restore selected save",
+                    blood_ui.components.button.ButtonProps { size: .Sm }, theme,
+                    Msg.History(ShellHistoryMsg.Restore))
+                blood_ui.components.button.button(mut v, "history_close", "Close", outline, theme,
+                    Msg.History(ShellHistoryMsg.Close))
+            })
+        })
+}
+
+pub fn shell_history_handle(
+    mut s: ShellState,
+    move message: ShellHistoryMsg,
+) needs { std.sys.Fs } {
+    match move message {
+        ShellHistoryMsg.Open => shell_history_open(mut s),
+        ShellHistoryMsg.Close => s.history.open = false,
+        ShellHistoryMsg.Select(index) => {
+            if index < s.history.entries.len() {
+                s.history.selected = Option.Some(index)
+                let current = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+                s.history.diff = sitecrafter.app.save_history_diff(s.history.entries[index].text, current)
+            }
+        },
+        ShellHistoryMsg.Restore => {
+            let index = match s.history.selected {
+                Option.Some(found) => found,
+                Option.None => return,
+            }
+            if index >= s.history.entries.len() { return }
+            let entry = s.history.entries[index]
+            let current = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+            let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+            let plan = sitecrafter.app.save_history_restore_plan(current, entry)
+            match sitecrafter.app.TabSession.apply_edits(mut s.session, s.active_id, revision, plan.edits) {
+                .Applied { .. } => {
+                    s.selection_anchor = plan.selection.start
+                    s.selection_caret = plan.selection.end
+                    let _ = shell_reload_editor(mut s, s.editor_generation + 1u64)
+                    s.editor_note = "Restored a saved version into the buffer; Save writes it to disk."
+                    shell_ui_show_toast(mut s.ui, .Success, "Save restored", "Save writes the restored buffer to disk.")
+                    s.history.open = false
+                },
+                .Rejected(_) => s.history.error = "The document changed before the saved version could be restored.",
+                .MissingTab => s.history.error = "No active file tab.",
+            }
+        },
+        ShellHistoryMsg.ClearFile => {
+            let _ = sitecrafter.app.save_history_clear_path(s.data_dir, s.project_root, s.history.path)
+            s.history.selected = Option.None
+            s.history.notice = "Cleared saved history for this file."
+            s.history.error = ""
+            shell_history_reload(mut s)
+        },
+        ShellHistoryMsg.ClearAll => {
+            let _ = sitecrafter.app.save_history_clear_project(s.data_dir, s.project_root)
+            s.history.selected = Option.None
+            s.history.notice = "Cleared all saved history for this project."
+            s.history.error = ""
+            shell_history_reload(mut s)
+        },
+    }
+}

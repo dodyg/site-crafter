@@ -1,0 +1,1426 @@
+namespace sitecrafter.app
+
+// Pure BLD-06 guided feature recipes over the CFG-03 workflow mutation layer.
+//
+// Recipes are additive and reviewable: `feature_recipe_plan` never touches the
+// filesystem or project state. It returns the proposed workflow `config_text`,
+// a `diff_preview`, new non-workflow `file_changes` (path + exact content), validation
+// `issues`, and `ok`/`changed`. Cancelling a plan changes nothing; applying the plan is
+// the host's job after confirmation.
+//
+// All `steps` additions, wiring updates, diffs, and validation go through workflow_edit
+// (which delegates validation to workflow_model_validate and materialization to
+// workflow_model_materialization_plan). Recipes never write YAML themselves. Every
+// recipe uses only the documented 19 built-in `uses` values from
+// workflow_model_documented_uses and never generates shell `run:` steps.
+//
+// Bouze 0.2.0 conventions used here (from Bouze's documented step references/recipes):
+// - checks: `check-markdown` before `markdown`; `check-code` after `markdown`; `links`
+//   after `layout`, `check-links` on a validation side branch needing `links` (and
+//   generated branches such as `redirects`/`minisearch`/`sitemap` when present).
+// - search: `headings` between `markdown` and `layout`; `minisearch` after `layout` (or
+//   `links`), with `write` needing both the page branch and the search branch.
+// - redirects: `redirects` needs `layout` (or `links`), reads `with.data` (a YAML list)
+//   and may emit a manifest; `write` and `check-links` include it when present.
+// - sitemap/robots: `sitemap` needs `layout`/`links`, requires `site.url`, and emits
+//   `sitemap.xml` plus `robots.txt` itself; no source robots.txt file is invented.
+// - highlighting: `highlight` after `markdown` (and after `check-code` if used) and
+//   before downstream layout; style sheet is generated at `assets/code.css`.
+// - feeds: a documented Liquid `feed` filter, not a workflow step; the recipe adds a
+//   standard `feed.xml.liquid` template (`collections.post | feed: "rss"`) and requires
+//   existing `collect` and `liquid` steps plus `site.url`.
+// - taxonomies: collections/taxonomies come from `collect`; optional term labels/slugs
+//   use Bouze's documented `_data/taxonomies.yml` file (empty mapping by default).
+// - redirects file: Bouze's documented `_data/redirects.yml` list, created as an empty
+//   list with usage comments so stock Bouze builds cleanly until rules are added.
+//
+// Optional new files are only created when not already present in
+// `FeatureRecipeContext.existing_files`; existing files are left untouched.
+
+/// One exact file proposed by a recipe (new source file or reported file change).
+@derive(Eq, Show)
+pub struct FeatureRecipeFile {
+    pub path: str
+    pub content: str
+}
+
+/// Guided additive recipe catalog entry.
+@derive(Eq, Show)
+pub struct FeatureRecipe {
+    pub id: str
+    pub label: str
+    pub description: str
+    /// Plain-language explanation of what applying the recipe changes.
+    pub effect: str
+    /// Project-relative files the recipe inspects or changes (workflow + source files).
+    pub files: Vec<str>
+    /// Documented built-in step `uses` values required or added by the recipe.
+    pub required_uses: Vec<str>
+    /// Workflow wiring expectations that the recipe creates or requires.
+    pub required_needs: Vec<str>
+    /// Optional source files with exact content (default project paths; custom site
+    /// directories adjust the path in the plan).
+    pub new_files: Vec<FeatureRecipeFile>
+    /// True when the capability cannot build without a configured `site.url`.
+    pub requires_site_url: bool
+    /// Follow-up guidance for layout/content integration that the pure model does not edit.
+    pub notes: Vec<str>
+}
+
+/// Project facts supplied to a pure recipe plan. `existing_files` and `site` are
+/// read-only inputs; the planner never mutates the context.
+@derive(Eq, Show)
+pub struct FeatureRecipeContext {
+    pub site: BouzeSitePaths = BouzeSitePaths.default()
+    pub site_url: str = ""
+    pub sitemap_enabled: bool = true
+    pub existing_files: Vec<str> = []
+    pub workflow_path: str = "bouze.yml"
+}
+
+/// Reviewable result of planning one recipe. `config_text` is the proposed workflow
+/// configuration (unchanged on refusal or no-op); `diff_preview` is the workflow diff
+/// from the CFG-03 layer; `file_changes` lists proposed non-workflow source files with
+/// exact content. `issues` are workflow_model validation findings for the resulting
+/// effective workflow. Cancelling/declining the plan changes nothing by construction.
+@derive(Eq, Show)
+pub struct FeatureRecipeApplyPlan {
+    pub ok: bool
+    pub recipe_id: str
+    pub changed: bool
+    pub config_text: str
+    pub workflow_path: str
+    pub diff_preview: str
+    pub file_changes: Vec<FeatureRecipeFile>
+    pub issues: Vec<WorkflowModelIssue>
+    pub notes: Vec<str>
+    pub reason: str
+}
+
+/// Default context for the standard Bouze folders and `bouze.yml`.
+pub fn FeatureRecipeContext.default() -> FeatureRecipeContext {
+    FeatureRecipeContext {
+        site: BouzeSitePaths.default(),
+        site_url: "",
+        sitemap_enabled: true,
+        existing_files: [],
+        workflow_path: "bouze.yml",
+    }
+}
+
+/// Build a context from configuration text plus known project files. Uses the parsed
+/// `site` paths, `site.url`, and `site.sitemap` defaults; callers may override fields.
+pub fn feature_recipe_context_from_config(
+    config_text: str,
+    existing_files: Vec<str>,
+    workflow_path: str,
+) -> FeatureRecipeContext {
+    let doc = site_config_parse(config_text, "")
+    let path = if workflow_path.trim().is_empty() { "bouze.yml" } else { workflow_path.trim().clone() }
+    FeatureRecipeContext {
+        site: project_parse_site_paths(config_text),
+        site_url: doc.site.url.clone(),
+        sitemap_enabled: doc.site.sitemap,
+        existing_files: existing_files.clone(),
+        workflow_path: path,
+    }
+}
+
+const FR_REDIRECTS_TEMPLATE: str = "# Redirect rules for Bouze's redirects step.\n# Each entry maps an old path (from) to a new path (to), for example:\n# - from: /old-page/\n#   to: /new-page/\n[]\n"
+const FR_TAXONOMIES_TEMPLATE: str = "# Optional taxonomy labels and slugs used by group_by, terms, and term.\n# Example:\n# tags:\n#   ssg:\n#     label: Static Site Generators\n{}\n"
+const FR_FEED_TEMPLATE: str = "{{ collections.post | feed: \"rss\" }}\n"
+
+/// All BLD-06 recipe IDs in catalog order.
+pub fn feature_recipe_ids() -> Vec<str> {
+    let ids: Vec<str> = [
+        "check-markdown",
+        "check-code",
+        "check-links",
+        "search",
+        "redirects",
+        "sitemap-robots",
+        "feeds",
+        "syntax-highlighting",
+        "taxonomies",
+    ]
+    ids
+}
+
+/// The BLD-06 guided recipe catalog.
+pub fn feature_recipes() -> Vec<FeatureRecipe> {
+    let recipes: Vec<FeatureRecipe> = []
+
+    recipes.push(FeatureRecipe {
+        id: "check-markdown",
+        label: "Check Markdown fences",
+        description: "Run Bouze's check-markdown validation before Markdown pages are converted.",
+        effect: "Adds a documented check-markdown step that receives the same inputs/needs as your markdown step, and rewires markdown to depend on it. Unclosed fenced code blocks fail the build with a file reference.",
+        files: ["bouze.yml"],
+        required_uses: ["check-markdown", "markdown"],
+        required_needs: ["check-markdown needs markdown's previous needs or inputs", "markdown needs check-markdown"],
+        new_files: [],
+        requires_site_url: false,
+        notes: [],
+    })
+    recipes.push(FeatureRecipe {
+        id: "check-code",
+        label: "Check code fences",
+        description: "Validate JSON, YAML, and TOML fenced code blocks in rendered HTML with check-code.",
+        effect: "Adds a documented check-code step after markdown and rewires steps that consumed markdown to consume check-code, so broken documentation samples fail the build before highlighting.",
+        files: ["bouze.yml"],
+        required_uses: ["check-code", "markdown"],
+        required_needs: ["check-code needs markdown", "downstream consumers of markdown now need check-code"],
+        new_files: [],
+        requires_site_url: false,
+        notes: [],
+    })
+    recipes.push(FeatureRecipe {
+        id: "check-links",
+        label: "Check internal links",
+        description: "Extract page links with links and verify internal URLs and anchors with check-links.",
+        effect: "Adds a links step after layout when missing (rewiring layout consumers through it), adds a validation-side check-links step needing links plus any redirects/minisearch/sitemap branches, and leaves write output unchanged besides the links pass-through.",
+        files: ["bouze.yml"],
+        required_uses: ["links", "check-links", "layout"],
+        required_needs: ["links needs layout", "check-links needs links (and generated branches when present)", "write needs links when links is added"],
+        new_files: [],
+        requires_site_url: false,
+        notes: [],
+    })
+    recipes.push(FeatureRecipe {
+        id: "search",
+        label: "Add site search",
+        description: "Add heading anchors and a self-contained MiniSearch index and browser UI.",
+        effect: "Adds headings after markdown (rewiring markdown consumers through headings) when missing, adds a minisearch step after layout or links, and connects it to write so generated search files are published.",
+        files: ["bouze.yml"],
+        required_uses: ["headings", "minisearch", "markdown", "layout"],
+        required_needs: ["headings needs markdown", "layout consumes headings", "minisearch needs layout or links", "write needs minisearch"],
+        new_files: [],
+        requires_site_url: false,
+        notes: ["Load /search/search.css and /search/search.js and initialize DouzeSearchUI in your layout or search page (the search step generates these files at build time)."],
+    })
+    recipes.push(FeatureRecipe {
+        id: "redirects",
+        label: "Add redirects",
+        description: "Generate HTML redirect stub pages and an optional manifest from a YAML redirects list.",
+        effect: "Adds a redirects step after layout (or links), connects it to write and check-links when present, and creates the documented redirects YAML list file if missing.",
+        files: ["bouze.yml", "_data/redirects.yml"],
+        required_uses: ["redirects", "layout"],
+        required_needs: ["redirects needs layout or links", "write needs redirects", "check-links needs redirects when check-links exists"],
+        new_files: [FeatureRecipeFile { path: "_data/redirects.yml", content: FR_REDIRECTS_TEMPLATE.clone() }],
+        requires_site_url: false,
+        notes: ["Add from/to entries to the redirects YAML file; rules with no entries are a valid empty list."],
+    })
+    recipes.push(FeatureRecipe {
+        id: "sitemap-robots",
+        label: "Add sitemap and robots.txt",
+        description: "Generate sitemap.xml and robots.txt from the public HTML pages.",
+        effect: "Adds a sitemap step after layout or links (when missing) and connects it to write. Bouze emits sitemap.xml and robots.txt itself; no source robots.txt file is created.",
+        files: ["bouze.yml"],
+        required_uses: ["sitemap"],
+        required_needs: ["sitemap needs layout or links", "write needs sitemap"],
+        new_files: [],
+        requires_site_url: true,
+        notes: ["Bouze writes sitemap.xml and robots.txt into the build output from this step; set site.url first so absolute URLs are valid."],
+    })
+    recipes.push(FeatureRecipe {
+        id: "feeds",
+        label: "Add RSS feed",
+        description: "Create a Liquid feed template using Bouze's documented feed filter.",
+        effect: "Adds a standard feed.xml.liquid content template that renders collections.post as RSS with the Liquid feed filter; requires existing collect and liquid steps and site.url. No workflow step is added because feeds are a Liquid filter.",
+        files: ["_content/feed.xml.liquid"],
+        required_uses: ["collect", "liquid"],
+        required_needs: ["collect in the workflow", "liquid step renders the feed template"],
+        new_files: [FeatureRecipeFile { path: "_content/feed.xml.liquid", content: FR_FEED_TEMPLATE.clone() }],
+        requires_site_url: true,
+        notes: ["The template uses collections.post; adjust the collection name or feed filter arguments in feed.xml.liquid if your site uses a different collection."],
+    })
+    recipes.push(FeatureRecipe {
+        id: "syntax-highlighting",
+        label: "Add syntax highlighting",
+        description: "Highlight fenced code blocks at build time with bundled TextMate grammars.",
+        effect: "Adds a highlight step after markdown (or check-code when it feeds downstream) and rewires downstream consumers through highlight; emits assets/code.css at build time.",
+        files: ["bouze.yml"],
+        required_uses: ["highlight", "markdown"],
+        required_needs: ["highlight needs markdown or check-code", "downstream consumers of that step now need highlight"],
+        new_files: [],
+        requires_site_url: false,
+        notes: ["Link the generated /assets/code.css stylesheet in your layout head (for example in _includes/base.html)."],
+    })
+    recipes.push(FeatureRecipe {
+        id: "taxonomies",
+        label: "Configure taxonomies",
+        description: "Use collections and taxonomy term helpers with optional term labels and slugs.",
+        effect: "Requires the existing collect step and creates the documented taxonomies YAML mapping file if missing; no workflow step is added because collect already publishes collections and taxonomies.",
+        files: ["_data/taxonomies.yml"],
+        required_uses: ["collect"],
+        required_needs: ["collect in the workflow"],
+        new_files: [FeatureRecipeFile { path: "_data/taxonomies.yml", content: FR_TAXONOMIES_TEMPLATE.clone() }],
+        requires_site_url: false,
+        notes: ["Add tags or collection front matter to pages and optionally fill in term labels/slugs in the taxonomies YAML file."],
+    })
+    recipes
+}
+
+/// Look up one recipe by ID (with friendly aliases sitemap/highlight/feed/taxonomy).
+pub fn feature_recipe(recipe_id: str) -> Option<FeatureRecipe> {
+    let requested = fr_canonical_recipe_id(recipe_id.trim())
+    for recipe in feature_recipes() {
+        if recipe.id == requested { return .Some(recipe.clone()) }
+    }
+    .None
+}
+
+/// Plan one guided recipe against configuration text and project context. Pure: returns
+/// proposed workflow text/diff and new file contents; refusing or cancelling changes
+/// nothing. Applying an already-applied recipe is a safe no-op (`ok == true`,
+/// `changed == false`) unless the existing workflow cannot satisfy the recipe.
+pub fn feature_recipe_plan(
+    recipe_id: str,
+    config_text: str,
+    context: FeatureRecipeContext,
+) -> FeatureRecipeApplyPlan {
+    let recipe_opt = feature_recipe(recipe_id)
+    let recipe = match recipe_opt {
+        .Some(found) => found,
+        .None => {
+            let available = fr_join(feature_recipe_ids(), ", ")
+            return fr_plan_fail(
+                recipe_id,
+                config_text,
+                fr_workflow_path(context),
+                [],
+                "Unknown feature recipe '${recipe_id}'. Available recipes: ${available}.",
+            )
+        },
+    }
+    let workflow_path = fr_workflow_path(context)
+    let original = config_text.clone()
+
+    let prepared = fr_prepare_workflow(recipe.id, original, context, workflow_path)
+    if !prepared.ok {
+        return fr_plan_fail(recipe.id, original, workflow_path, prepared.issues, prepared.reason)
+    }
+    let applied = fr_apply_recipe(recipe.id, prepared.text, context, workflow_path)
+    if !applied.ok {
+        return fr_plan_fail(recipe.id, original, workflow_path, applied.issues, applied.reason)
+    }
+
+    let final_text = applied.text
+    let issues = workflow_edit_validate_effective(final_text, fr_inferred_model(final_text, context))
+    if fr_has_errors(issues) {
+        return fr_plan_fail(
+            recipe.id,
+            original,
+            workflow_path,
+            issues,
+            "The resulting workflow has validation errors; no changes were planned.",
+        )
+    }
+
+    let notes: Vec<str> = []
+    for note in prepared.notes {
+        notes.push(note.clone())
+    }
+    for note in recipe.notes {
+        notes.push(note.clone())
+    }
+    for note in applied.notes {
+        notes.push(note.clone())
+    }
+
+    let changed = final_text != original || applied.files.len() > 0u64
+    let diff_preview = if final_text != original {
+        workflow_edit_diff_preview(original, final_text)
+    } else {
+        ""
+    }
+    if !changed && notes.len() == 0u64 {
+        notes.push("Recipe '${recipe.id}' is already applied; no changes are needed.".clone())
+    }
+    FeatureRecipeApplyPlan {
+        ok: true,
+        recipe_id: recipe.id.clone(),
+        changed,
+        config_text: final_text.clone(),
+        workflow_path,
+        diff_preview,
+        file_changes: applied.files,
+        issues,
+        notes,
+        reason: "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Private implementation (fr_ prefix to keep package-wide names distinct)
+// ---------------------------------------------------------------------------
+
+priv struct FrResult {
+    ok: bool
+    text: str
+    files: Vec<FeatureRecipeFile>
+    issues: Vec<WorkflowModelIssue>
+    notes: Vec<str>
+    reason: str
+}
+
+priv struct FrPrepare {
+    ok: bool
+    text: str
+    issues: Vec<WorkflowModelIssue>
+    notes: Vec<str>
+    reason: str
+}
+
+priv struct FrEditResult {
+    ok: bool
+    text: str
+    issues: Vec<WorkflowModelIssue>
+    reason: str
+}
+
+priv fn fr_has_errors(issues: Vec<WorkflowModelIssue>) -> bool {
+    for issue in issues {
+        if issue.severity is .Error { return true }
+    }
+    false
+}
+
+priv fn fr_join(items: Vec<str>, separator: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let i = 0u64
+    for item in items {
+        if i > 0u64 { out.push_str(separator) }
+        out.push_str(item)
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn fr_workflow_path(context: FeatureRecipeContext) -> str {
+    let path = context.workflow_path.trim()
+    if path.is_empty() { "bouze.yml" } else { path.clone() }
+}
+
+priv fn fr_canonical_recipe_id(id: str) -> str {
+    if id == "sitemap" { return "sitemap-robots" }
+    if id == "highlight" { return "syntax-highlighting" }
+    if id == "feed" { return "feeds" }
+    if id == "taxonomy" { return "taxonomies" }
+    id.clone()
+}
+
+priv fn fr_plan_fail(
+    recipe_id: str,
+    original: str,
+    workflow_path: str,
+    issues: Vec<WorkflowModelIssue>,
+    reason: str,
+) -> FeatureRecipeApplyPlan {
+    FeatureRecipeApplyPlan {
+        ok: false,
+        recipe_id: recipe_id.clone(),
+        changed: false,
+        config_text: original.clone(),
+        workflow_path: workflow_path.clone(),
+        diff_preview: "",
+        file_changes: [],
+        issues: issues.clone(),
+        notes: [],
+        reason: reason.clone(),
+    }
+}
+
+priv fn fr_recipe_edits_workflow(recipe_id: str) -> bool {
+    if recipe_id == "feeds" { return false }
+    if recipe_id == "taxonomies" { return false }
+    true
+}
+
+priv fn fr_effective_site_url(config_text: str, context: FeatureRecipeContext) -> str {
+    let from_context = context.site_url.trim()
+    if !from_context.is_empty() { return from_context.clone() }
+    let doc = site_config_parse(config_text, "")
+    doc.site.url.trim().clone()
+}
+
+priv fn fr_effective_sitemap_enabled(config_text: str, context: FeatureRecipeContext) -> bool {
+    let doc = site_config_parse(config_text, "")
+    context.sitemap_enabled && doc.site.sitemap
+}
+
+priv fn fr_inferred_model(config_text: str, context: FeatureRecipeContext) -> WorkflowModel {
+    let url = fr_effective_site_url(config_text, context)
+    let sitemap_enabled = fr_effective_sitemap_enabled(config_text, context)
+    workflow_model_inferred_default(context.site, url, sitemap_enabled)
+}
+
+priv fn fr_effective_model(config_text: str, context: FeatureRecipeContext) -> WorkflowModel {
+    if workflow_edit_has_steps_section(config_text) {
+        return workflow_model_parse_source_steps(config_text)
+    }
+    fr_inferred_model(config_text, context)
+}
+
+priv fn fr_prepare_workflow(
+    recipe_id: str,
+    config_text: str,
+    context: FeatureRecipeContext,
+    workflow_path: str,
+) -> FrPrepare {
+    let notes: Vec<str> = []
+    if !fr_recipe_edits_workflow(recipe_id) {
+        return FrPrepare { ok: true, text: config_text.clone(), issues: [], notes, reason: "" }
+    }
+    if workflow_edit_has_steps_section(config_text) {
+        return FrPrepare { ok: true, text: config_text.clone(), issues: [], notes, reason: "" }
+    }
+    let url = fr_effective_site_url(config_text, context)
+    let sitemap_enabled = fr_effective_sitemap_enabled(config_text, context)
+    let inferred = workflow_model_inferred_default(context.site, url, sitemap_enabled)
+    let materialized = workflow_edit_materialize(config_text, inferred, workflow_path)
+    if !materialized.ok {
+        return FrPrepare {
+            ok: false,
+            text: config_text.clone(),
+            issues: materialized.issues,
+            notes: [],
+            reason: materialized.reason,
+        }
+    }
+    notes.push("Materialized the inferred default workflow first so recipe changes are explicit and reviewable.")
+    FrPrepare {
+        ok: true,
+        text: materialized.config_text,
+        issues: materialized.issues,
+        notes,
+        reason: "",
+    }
+}
+
+priv fn fr_result_fail(
+    text: str,
+    files: Vec<FeatureRecipeFile>,
+    issues: Vec<WorkflowModelIssue>,
+    reason: str,
+) -> FrResult {
+    FrResult {
+        ok: false,
+        text: text.clone(),
+        files: files.clone(),
+        issues: issues.clone(),
+        notes: [],
+        reason: reason.clone(),
+    }
+}
+
+priv fn fr_result_ok(text: str, files: Vec<FeatureRecipeFile>, notes: Vec<str>) -> FrResult {
+    FrResult {
+        ok: true,
+        text: text.clone(),
+        files: files.clone(),
+        issues: [],
+        notes: notes.clone(),
+        reason: "",
+    }
+}
+
+priv fn fr_apply_recipe(
+    recipe_id: str,
+    config_text: str,
+    context: FeatureRecipeContext,
+    workflow_path: str,
+) -> FrResult {
+    match recipe_id {
+        "check-markdown" => fr_apply_check_markdown(config_text, context, workflow_path),
+        "check-code" => fr_apply_check_code(config_text, context, workflow_path),
+        "check-links" => fr_apply_check_links(config_text, context, workflow_path),
+        "search" => fr_apply_search(config_text, context, workflow_path),
+        "redirects" => fr_apply_redirects(config_text, context, workflow_path),
+        "sitemap-robots" => fr_apply_sitemap_robots(config_text, context, workflow_path),
+        "feeds" => fr_apply_feeds(config_text, context),
+        "syntax-highlighting" => fr_apply_syntax_highlighting(config_text, context, workflow_path),
+        "taxonomies" => fr_apply_taxonomies(config_text, context),
+        _ => fr_result_fail(config_text, [], [], "Unknown feature recipe '${recipe_id}'."),
+    }
+}
+
+priv fn fr_step_name_in(model: WorkflowModel, name: str) -> bool {
+    for step in model.steps {
+        if step.name == name { return true }
+    }
+    false
+}
+
+priv fn fr_unique_step_name(model: WorkflowModel, preferred: str) -> str {
+    if !fr_step_name_in(model, preferred) { return preferred.clone() }
+    let suffix = 2u64
+    while true {
+        let candidate = "${preferred}-${suffix}"
+        if !fr_step_name_in(model, candidate) { return candidate }
+        suffix += 1u64
+    }
+    preferred.clone()
+}
+
+priv fn fr_step_index_uses(model: WorkflowModel, uses: str) -> Option<u64> {
+    let i = 0u64
+    for step in model.steps {
+        if step.uses == uses { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn fr_step_index_name(model: WorkflowModel, name: str) -> Option<u64> {
+    let i = 0u64
+    for step in model.steps {
+        if step.name == name { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn fr_step_names_with_uses(model: WorkflowModel, uses: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for step in model.steps {
+        if step.uses == uses { names.push(step.name.clone()) }
+    }
+    names
+}
+
+priv fn fr_step_enabled(model: WorkflowModel, index: u64) -> bool {
+    model.steps[index].enabled
+}
+
+priv fn fr_existing_uses_text(
+    config_text: str,
+    model: WorkflowModel,
+    uses: str,
+    workflow_path: str,
+) -> Option<FrResult> {
+    let idx_opt = fr_step_index_uses(model, uses)
+    if idx_opt is .None { return .None }
+    let idx = idx_opt ?? 0u64
+    let step = model.steps[idx]
+    if !step.enabled {
+        return .Some(fr_result_fail(
+            config_text,
+            [],
+            [],
+            "Step '${step.name}' (uses: ${uses}) already exists but is disabled. Enable it or remove it before applying this recipe.",
+        ))
+    }
+    .Some(fr_result_ok(config_text, [], []))
+}
+
+priv fn fr_list_contains(items: Vec<str>, value: str) -> bool {
+    for item in items {
+        if item == value { return true }
+    }
+    false
+}
+
+priv fn fr_list_append(items: Vec<str>, value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        out.push(item.clone())
+    }
+    if !fr_list_contains(items, value) {
+        out.push(value.clone())
+    }
+    out
+}
+
+priv fn fr_list_replace(items: Vec<str>, old_value: str, new_value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        let mapped = if item == old_value { new_value.clone() } else { item.clone() }
+        if !fr_list_contains(out, mapped) {
+            out.push(mapped)
+        }
+    }
+    if !fr_list_contains(out, new_value) && fr_list_contains(items, old_value) {
+        out.push(new_value.clone())
+    }
+    out
+}
+
+priv fn fr_make_step(name: str, uses: str) -> WorkflowModelStep {
+    WorkflowModelStep {
+        name: name.clone(),
+        uses: uses.clone(),
+        inputs: [],
+        needs: [],
+        match_globs: [],
+        with_raw: "",
+        run_command: "",
+        enabled: true,
+        enabled_explicit: false,
+        source_line: 0u64,
+        from_source: false,
+    }
+}
+
+priv fn fr_rewire_consumers(
+    current: str,
+    model: WorkflowModel,
+    old_name: str,
+    new_name: str,
+    workflow_path: str,
+) -> FrEditResult {
+    let text = current.clone()
+    for step in model.steps {
+        if step.name == old_name || step.name == new_name { continue }
+        if !fr_list_contains(step.needs, old_name) { continue }
+        let next_needs = fr_list_replace(step.needs, old_name, new_name)
+        if next_needs == step.needs { continue }
+        let update = WorkflowEditStepUpdate.new(step.name)
+        update.needs = .Some(next_needs)
+        let plan = workflow_edit_update_step(text, update, workflow_path)
+        if !plan.ok {
+            return FrEditResult { ok: false, text: current.clone(), issues: plan.issues.clone(), reason: plan.reason.clone() }
+        }
+        text = plan.config_text
+    }
+    FrEditResult { ok: true, text, issues: [], reason: "" }
+}
+
+priv fn fr_append_need_to_names(
+    current: str,
+    model: WorkflowModel,
+    names: Vec<str>,
+    need_name: str,
+    workflow_path: str,
+) -> FrEditResult {
+    let text = current.clone()
+    for target in names {
+        let idx_opt = fr_step_index_name(model, target)
+        if idx_opt is .None { continue }
+        let idx = idx_opt ?? 0u64
+        let step = model.steps[idx]
+        if fr_list_contains(step.needs, need_name) { continue }
+        let next_needs = fr_list_append(step.needs, need_name)
+        let update = WorkflowEditStepUpdate.new(step.name)
+        update.needs = .Some(next_needs)
+        let plan = workflow_edit_update_step(text, update, workflow_path)
+        if !plan.ok {
+            return FrEditResult { ok: false, text: current.clone(), issues: plan.issues.clone(), reason: plan.reason.clone() }
+        }
+        text = plan.config_text
+    }
+    FrEditResult { ok: true, text, issues: [], reason: "" }
+}
+
+priv fn fr_apply_check_markdown(
+    config_text: str,
+    context: FeatureRecipeContext,
+    workflow_path: str,
+) -> FrResult {
+    let model = workflow_model_parse_source_steps(config_text)
+    let existing = fr_existing_uses_text(config_text, model, "check-markdown", workflow_path)
+    if existing is .Some(result) { return result }
+    let md_opt = fr_step_index_uses(model, "markdown")
+    if md_opt is .None {
+        return fr_result_fail(
+            config_text,
+            [],
+            [],
+            "The check-markdown recipe needs an existing step with uses: markdown to place validation before Markdown conversion.",
+        )
+    }
+    let md_idx = md_opt ?? 0u64
+    let md_step = model.steps[md_idx]
+    if md_step.needs.len() == 0u64 && md_step.inputs.len() == 0u64 {
+        return fr_result_fail(
+            config_text,
+            [],
+            [],
+            "Step '${md_step.name}' (uses: markdown) has no needs or inputs to pass through to check-markdown.",
+        )
+    }
+    let new_name = fr_unique_step_name(model, "check-markdown")
+    let step = fr_make_step(new_name, "check-markdown")
+    step.needs = md_step.needs.clone()
+    step.inputs = md_step.inputs.clone()
+    let add_plan = workflow_edit_add_step(config_text, step, workflow_path)
+    if !add_plan.ok {
+        return fr_result_fail(config_text, [], add_plan.issues, add_plan.reason)
+    }
+    let current = add_plan.config_text
+    let update = WorkflowEditStepUpdate.new(md_step.name)
+    update.needs = .Some([new_name.clone()])
+    update.inputs = .Some([])
+    let update_plan = workflow_edit_update_step(current, update, workflow_path)
+    if !update_plan.ok {
+        return fr_result_fail(config_text, [], update_plan.issues, update_plan.reason)
+    }
+    fr_result_ok(update_plan.config_text, [], [])
+}
+
+priv fn fr_apply_check_code(
+    config_text: str,
+    context: FeatureRecipeContext,
+    workflow_path: str,
+) -> FrResult {
+    let model = workflow_model_parse_source_steps(config_text)
+    let existing = fr_existing_uses_text(config_text, model, "check-code", workflow_path)
+    if existing is .Some(result) { return result }
+    let md_opt = fr_step_index_uses(model, "markdown")
+    if md_opt is .None {
+        return fr_result_fail(
+            config_text,
+            [],
+            [],
+            "The check-code recipe needs an existing step with uses: markdown to place validation after Markdown conversion.",
+        )
+    }
+    let md_idx = md_opt ?? 0u64
+    let md_step = model.steps[md_idx]
+    let new_name = fr_unique_step_name(model, "check-code")
+    let step = fr_make_step(new_name, "check-code")
+    step.needs = [md_step.name.clone()]
+    let add_plan = workflow_edit_add_step(config_text, step, workflow_path)
+    if !add_plan.ok {
+        return fr_result_fail(config_text, [], add_plan.issues, add_plan.reason)
+    }
+    let current = add_plan.config_text
+    let rewired = fr_rewire_consumers(current, model, md_step.name, new_name, workflow_path)
+    if !rewired.ok {
+        return fr_result_fail(config_text, [], rewired.issues, rewired.reason)
+    }
+    fr_result_ok(rewired.text, [], [])
+}
+
+priv fn fr_apply_syntax_highlighting(
+    config_text: str,
+    context: FeatureRecipeContext,
+    workflow_path: str,
+) -> FrResult {
+    let model = workflow_model_parse_source_steps(config_text)
+    let existing = fr_existing_uses_text(config_text, model, "highlight", workflow_path)
+    if existing is .Some(result) { return result }
+    let md_opt = fr_step_index_uses(model, "markdown")
+    if md_opt is .None {
+        return fr_result_fail(
+            config_text,
+            [],
+            [],
+            "The syntax-highlighting recipe needs an existing step with uses: markdown to highlight rendered code blocks.",
+        )
+    }
+    let md_idx = md_opt ?? 0u64
+    let md_step = model.steps[md_idx]
+    let mut_upstream = md_step.name.clone()
+    let cc_opt = fr_step_index_uses(model, "check-code")
+    if cc_opt is .Some(cc_found) {
+        let cc_idx = cc_found
+        let cc_step = model.steps[cc_idx]
+        if cc_step.enabled {
+            let mut_has_consumer = false
+            for other in model.steps {
+                if other.name != cc_step.name && fr_list_contains(other.needs, cc_step.name) {
+                    mut_has_consumer = true
+                }
+            }
+            if mut_has_consumer {
+                mut_upstream = cc_step.name.clone()
+            }
+        }
+    }
+    let new_name = fr_unique_step_name(model, "highlight")
+    let step = fr_make_step(new_name, "highlight")
+    step.needs = [mut_upstream.clone()]
+    step.with_raw = "{\"themes\":[\"github-light\",\"github-dark\"],\"stylesheet\":\"assets/code.css\"}"
+    let add_plan = workflow_edit_add_step(config_text, step, workflow_path)
+    if !add_plan.ok {
+        return fr_result_fail(config_text, [], add_plan.issues, add_plan.reason)
+    }
+    let current = add_plan.config_text
+    let rewired = fr_rewire_consumers(current, model, mut_upstream, new_name, workflow_path)
+    if !rewired.ok {
+        return fr_result_fail(config_text, [], rewired.issues, rewired.reason)
+    }
+    fr_result_ok(rewired.text, [], [])
+}
+
+priv fn fr_apply_search(
+    config_text: str,
+    context: FeatureRecipeContext,
+    workflow_path: str,
+) -> FrResult {
+    let original_model = workflow_model_parse_source_steps(config_text)
+    let mut_current = config_text.clone()
+    let headings_opt = fr_step_index_uses(original_model, "headings")
+    if headings_opt is .Some(h_idx) {
+        let h_idx_value = h_idx
+        let heading_step = original_model.steps[h_idx_value]
+        if !heading_step.enabled {
+            return fr_result_fail(
+                config_text,
+                [],
+                [],
+                "Step '${heading_step.name}' (uses: headings) exists but is disabled. Enable it before applying the search recipe.",
+            )
+        }
+    } else {
+        let md_opt = fr_step_index_uses(original_model, "markdown")
+        if md_opt is .None {
+            return fr_result_fail(
+                config_text,
+                [],
+                [],
+                "The search recipe needs a step with uses: markdown (for headings) or an existing headings step.",
+            )
+        }
+        let md_idx = md_opt ?? 0u64
+        let md_step = original_model.steps[md_idx]
+        let new_headings = fr_unique_step_name(original_model, "headings")
+        let step = fr_make_step(new_headings, "headings")
+        step.needs = [md_step.name.clone()]
+        step.with_raw = "{\"anchors\":true}"
+        let add_plan = workflow_edit_add_step(mut_current, step, workflow_path)
+        if !add_plan.ok {
+            return fr_result_fail(config_text, [], add_plan.issues, add_plan.reason)
+        }
+        let after_add = add_plan.config_text
+        let rewired = fr_rewire_consumers(after_add, original_model, md_step.name, new_headings, workflow_path)
+        if !rewired.ok {
+            return fr_result_fail(config_text, [], rewired.issues, rewired.reason)
+        }
+        mut_current = rewired.text
+    }
+
+    let model_after_headings = workflow_model_parse_source_steps(mut_current)
+    let search_opt = fr_step_index_uses(model_after_headings, "minisearch")
+    let search_name = if search_opt is .Some(s_idx) {
+        let s_idx_value = s_idx
+        let search_step = model_after_headings.steps[s_idx_value]
+        if !search_step.enabled {
+            return fr_result_fail(
+                config_text,
+                [],
+                [],
+                "Step '${search_step.name}' (uses: minisearch) exists but is disabled. Enable it before applying the search recipe.",
+            )
+        }
+        search_step.name.clone()
+    } else {
+        let upstream_opt = fr_search_upstream_name(model_after_headings)
+        if upstream_opt is .None {
+            return fr_result_fail(
+                config_text,
+                [],
+                [],
+                "The search recipe needs an enabled layout or links step to feed minisearch.",
+            )
+        }
+        let upstream_name = upstream_opt ?? ""
+        let new_search = fr_unique_step_name(model_after_headings, "search")
+        let step = fr_make_step(new_search, "minisearch")
+        step.needs = [upstream_name]
+        step.with_raw = "{\"output\":\"search\",\"skip\":[\"index.html\",\"404.html\"]}"
+        let add_plan = workflow_edit_add_step(mut_current, step, workflow_path)
+        if !add_plan.ok {
+            return fr_result_fail(config_text, [], add_plan.issues, add_plan.reason)
+        }
+        mut_current = add_plan.config_text
+        new_search
+    }
+
+    let write_names = fr_step_names_with_uses(model_after_headings, "write")
+    if write_names.len() == 0u64 {
+        return fr_result_fail(
+            config_text,
+            [],
+            [],
+            "The search recipe needs an existing write step so generated search files are published.",
+        )
+    }
+    let write_edit = fr_append_need_to_names(mut_current, model_after_headings, write_names, search_name, workflow_path)
+    if !write_edit.ok {
+        return fr_result_fail(config_text, [], write_edit.issues, write_edit.reason)
+    }
+    fr_result_ok(write_edit.text, [], [])
+}
+
+priv fn fr_search_upstream_name(model: WorkflowModel) -> Option<str> {
+    let links_opt = fr_step_index_uses(model, "links")
+    if links_opt is .Some(idx) {
+        let i = idx
+        if model.steps[i].enabled { return .Some(model.steps[i].name.clone()) }
+    }
+    let layout_opt = fr_step_index_uses(model, "layout")
+    if layout_opt is .Some(idx) {
+        let i = idx
+        if model.steps[i].enabled { return .Some(model.steps[i].name.clone()) }
+    }
+    .None
+}
+
+priv fn fr_apply_redirects(
+    config_text: str,
+    context: FeatureRecipeContext,
+    workflow_path: str,
+) -> FrResult {
+    let model = workflow_model_parse_source_steps(config_text)
+    let mut_text = config_text.clone()
+    let existing_opt = fr_step_index_uses(model, "redirects")
+    let redirects_name = if existing_opt is .Some(r_idx) {
+        let idx = r_idx
+        let step = model.steps[idx]
+        if !step.enabled {
+            return fr_result_fail(
+                config_text,
+                [],
+                [],
+                "Step '${step.name}' (uses: redirects) exists but is disabled. Enable it before applying the redirects recipe.",
+            )
+        }
+        step.name.clone()
+    } else {
+        let upstream_opt = fr_step_index_uses(model, "layout")
+        let links_opt = fr_step_index_uses(model, "links")
+        let mut_upstream = ""
+        if upstream_opt is .Some(l_idx) {
+            let idx = l_idx
+            if model.steps[idx].enabled { mut_upstream = model.steps[idx].name.clone() }
+        }
+        if mut_upstream.is_empty() && links_opt is .Some(k_idx) {
+            let idx = k_idx
+            if model.steps[idx].enabled { mut_upstream = model.steps[idx].name.clone() }
+        }
+        if mut_upstream.is_empty() {
+            return fr_result_fail(
+                config_text,
+                [],
+                [],
+                "The redirects recipe needs an enabled layout or links step to place redirects after rendered pages.",
+            )
+        }
+        let data_path = fr_path_under(context.site.data, "redirects.yml")
+        let new_name = fr_unique_step_name(model, "redirects")
+        let step = fr_make_step(new_name, "redirects")
+        step.needs = [mut_upstream]
+        step.with_raw = "{\"data\":${fr_quote_json(data_path)},\"manifest\":\"redirects.json\"}"
+        let add_plan = workflow_edit_add_step(mut_text, step, workflow_path)
+        if !add_plan.ok {
+            return fr_result_fail(config_text, [], add_plan.issues, add_plan.reason)
+        }
+        mut_text = add_plan.config_text
+        new_name
+    }
+
+    let write_names = fr_step_names_with_uses(model, "write")
+    if write_names.len() == 0u64 {
+        return fr_result_fail(
+            config_text,
+            [],
+            [],
+            "The redirects recipe needs an existing write step so generated redirect stubs are published.",
+        )
+    }
+    let write_edit = fr_append_need_to_names(mut_text, model, write_names, redirects_name, workflow_path)
+    if !write_edit.ok {
+        return fr_result_fail(config_text, [], write_edit.issues, write_edit.reason)
+    }
+    mut_text = write_edit.text
+
+    let check_names = fr_step_names_with_uses(model, "check-links")
+    if check_names.len() > 0u64 {
+        let check_edit = fr_append_need_to_names(mut_text, model, check_names, redirects_name, workflow_path)
+        if !check_edit.ok {
+            return fr_result_fail(config_text, [], check_edit.issues, check_edit.reason)
+        }
+        mut_text = check_edit.text
+    }
+
+    let files: Vec<FeatureRecipeFile> = []
+    let notes: Vec<str> = []
+    let file_path = fr_path_under(context.site.data, "redirects.yml")
+    if fr_existing_file(context.existing_files, file_path) {
+        notes.push("Existing '${file_path}' was left unchanged; add or edit redirect rules there.".clone())
+    } else {
+        files.push(FeatureRecipeFile { path: file_path.clone(), content: FR_REDIRECTS_TEMPLATE.clone() })
+    }
+    notes.push("Redirects are configured in '${file_path}' with from/to entries; the file starts as a valid empty list.".clone())
+    fr_result_ok(mut_text, files, notes)
+}
+
+priv fn fr_apply_sitemap_robots(
+    config_text: str,
+    context: FeatureRecipeContext,
+    workflow_path: str,
+) -> FrResult {
+    let site_url = fr_effective_site_url(config_text, context)
+    if site_url.is_empty() {
+        return fr_result_fail(
+            config_text,
+            [],
+            [],
+            "The sitemap/robots recipe needs site.url configured (site.url in bouze.yml or url in site data) because sitemap entries use absolute URLs.",
+        )
+    }
+    let model = workflow_model_parse_source_steps(config_text)
+    let mut_text = config_text.clone()
+    let existing_opt = fr_step_index_uses(model, "sitemap")
+    let sitemap_name = if existing_opt is .Some(s_idx) {
+        let idx = s_idx
+        let step = model.steps[idx]
+        if !step.enabled {
+            return fr_result_fail(
+                config_text,
+                [],
+                [],
+                "Step '${step.name}' (uses: sitemap) exists but is disabled. Enable it before applying the sitemap recipe.",
+            )
+        }
+        step.name.clone()
+    } else {
+        let upstream_opt = fr_step_index_uses(model, "links")
+        let layout_opt = fr_step_index_uses(model, "layout")
+        let mut_upstream = ""
+        if upstream_opt is .Some(k_idx) {
+            let idx = k_idx
+            if model.steps[idx].enabled { mut_upstream = model.steps[idx].name.clone() }
+        }
+        if mut_upstream.is_empty() && layout_opt is .Some(l_idx) {
+            let idx = l_idx
+            if model.steps[idx].enabled { mut_upstream = model.steps[idx].name.clone() }
+        }
+        if mut_upstream.is_empty() {
+            return fr_result_fail(
+                config_text,
+                [],
+                [],
+                "The sitemap recipe needs an enabled layout or links step to list rendered pages after rendering.",
+            )
+        }
+        let new_name = fr_unique_step_name(model, "sitemap")
+        let step = fr_make_step(new_name, "sitemap")
+        step.needs = [mut_upstream]
+        step.with_raw = "{\"output\":\"sitemap.xml\",\"robots\":true}"
+        let add_plan = workflow_edit_add_step(mut_text, step, workflow_path)
+        if !add_plan.ok {
+            return fr_result_fail(config_text, [], add_plan.issues, add_plan.reason)
+        }
+        mut_text = add_plan.config_text
+        new_name
+    }
+    let write_names = fr_step_names_with_uses(model, "write")
+    if write_names.len() == 0u64 {
+        return fr_result_fail(
+            config_text,
+            [],
+            [],
+            "The sitemap recipe needs an existing write step so sitemap.xml and robots.txt are published.",
+        )
+    }
+    let write_edit = fr_append_need_to_names(mut_text, model, write_names, sitemap_name, workflow_path)
+    if !write_edit.ok {
+        return fr_result_fail(config_text, [], write_edit.issues, write_edit.reason)
+    }
+    let notes: Vec<str> = ["Bouze writes sitemap.xml and robots.txt into the build output from the sitemap step; no source robots.txt file is added."]
+    fr_result_ok(write_edit.text, [], notes)
+}
+
+priv fn fr_apply_feeds(config_text: str, context: FeatureRecipeContext) -> FrResult {
+    let model = fr_effective_model(config_text, context)
+    let issues = workflow_edit_validate_effective(config_text, fr_inferred_model(config_text, context))
+    if fr_has_errors(issues) {
+        return fr_result_fail(
+            config_text,
+            [],
+            issues,
+            "The current workflow has validation errors; resolve them before applying the feeds recipe.",
+        )
+    }
+    let missing = fr_missing_uses(model, ["collect", "liquid"])
+    if !missing.is_empty() {
+        return fr_result_fail(
+            config_text,
+            [],
+            [],
+            "The feeds recipe needs existing ${fr_join(missing, " and ")} step(s) because Bouze's feed filter runs in Liquid with collections from collect.",
+        )
+    }
+    let site_url = fr_effective_site_url(config_text, context)
+    if site_url.is_empty() {
+        return fr_result_fail(
+            config_text,
+            [],
+            [],
+            "The feeds recipe needs site.url configured (site.url in bouze.yml or url in site data) because Bouze's feed filter emits absolute URLs.",
+        )
+    }
+    let files: Vec<FeatureRecipeFile> = []
+    let notes: Vec<str> = []
+    let file_path = fr_path_under(context.site.content, "feed.xml.liquid")
+    if fr_existing_file(context.existing_files, file_path) {
+        notes.push("Existing '${file_path}' was left unchanged.".clone())
+    } else {
+        files.push(FeatureRecipeFile { path: file_path.clone(), content: FR_FEED_TEMPLATE.clone() })
+    }
+    notes.push("The feed template renders collections.post with the documented Liquid feed filter into feed.xml at build time.")
+    fr_result_ok(config_text, files, notes)
+}
+
+priv fn fr_apply_taxonomies(config_text: str, context: FeatureRecipeContext) -> FrResult {
+    let model = fr_effective_model(config_text, context)
+    let issues = workflow_edit_validate_effective(config_text, fr_inferred_model(config_text, context))
+    if fr_has_errors(issues) {
+        return fr_result_fail(
+            config_text,
+            [],
+            issues,
+            "The current workflow has validation errors; resolve them before applying the taxonomies recipe.",
+        )
+    }
+    let missing = fr_missing_uses(model, ["collect"])
+    if !missing.is_empty() {
+        return fr_result_fail(
+            config_text,
+            [],
+            [],
+            "The taxonomies recipe needs an existing collect step (uses: collect) to publish collections and taxonomies.",
+        )
+    }
+    let files: Vec<FeatureRecipeFile> = []
+    let notes: Vec<str> = []
+    let file_path = fr_path_under(context.site.data, "taxonomies.yml")
+    if fr_existing_file(context.existing_files, file_path) {
+        notes.push("Existing '${file_path}' was left unchanged.".clone())
+    } else {
+        files.push(FeatureRecipeFile { path: file_path.clone(), content: FR_TAXONOMIES_TEMPLATE.clone() })
+    }
+    notes.push("Taxonomies use page tags/collection front matter and this optional labels/slugs mapping file.")
+    fr_result_ok(config_text, files, notes)
+}
+
+priv fn fr_apply_check_links(
+    config_text: str,
+    context: FeatureRecipeContext,
+    workflow_path: str,
+) -> FrResult {
+    let model = workflow_model_parse_source_steps(config_text)
+    let mut_text = config_text.clone()
+    let links_opt = fr_step_index_uses(model, "links")
+    let links_name = if links_opt is .Some(l_idx) {
+        let idx = l_idx
+        let step = model.steps[idx]
+        if !step.enabled {
+            return fr_result_fail(
+                config_text,
+                [],
+                [],
+                "Step '${step.name}' (uses: links) exists but is disabled. Enable it before applying the check-links recipe.",
+            )
+        }
+        step.name.clone()
+    } else {
+        let layout_opt = fr_step_index_uses(model, "layout")
+        if layout_opt is .None {
+            return fr_result_fail(
+                config_text,
+                [],
+                [],
+                "The check-links recipe needs an existing layout step (to add links) or an existing links step.",
+            )
+        }
+        let layout_idx = layout_opt ?? 0u64
+        let layout_step = model.steps[layout_idx]
+        if !layout_step.enabled {
+            return fr_result_fail(
+                config_text,
+                [],
+                [],
+                "Step '${layout_step.name}' (uses: layout) is disabled; enable it or add links before applying the check-links recipe.",
+            )
+        }
+        let new_links = fr_unique_step_name(model, "links")
+        let step = fr_make_step(new_links, "links")
+        step.needs = [layout_step.name.clone()]
+        let add_plan = workflow_edit_add_step(mut_text, step, workflow_path)
+        if !add_plan.ok {
+            return fr_result_fail(config_text, [], add_plan.issues, add_plan.reason)
+        }
+        let rewired = fr_rewire_consumers(add_plan.config_text, model, layout_step.name, new_links, workflow_path)
+        if !rewired.ok {
+            return fr_result_fail(config_text, [], rewired.issues, rewired.reason)
+        }
+        mut_text = rewired.text
+        new_links
+    }
+
+    let desired_extra = fr_generated_branch_names(model)
+    let existing_check_opt = fr_step_index_uses(model, "check-links")
+    if existing_check_opt is .Some(c_idx) {
+        let idx = c_idx
+        let step = model.steps[idx]
+        if !step.enabled {
+            return fr_result_fail(
+                config_text,
+                [],
+                [],
+                "Step '${step.name}' (uses: check-links) exists but is disabled. Enable it before applying the check-links recipe.",
+            )
+        }
+        let mut_needs = step.needs.clone()
+        mut_needs = fr_list_append(mut_needs, links_name)
+        for extra in desired_extra {
+            mut_needs = fr_list_append(mut_needs, extra)
+        }
+        if mut_needs == step.needs {
+            return fr_result_ok(mut_text, [], [])
+        }
+        let update = WorkflowEditStepUpdate.new(step.name)
+        update.needs = .Some(mut_needs)
+        let plan = workflow_edit_update_step(mut_text, update, workflow_path)
+        if !plan.ok {
+            return fr_result_fail(config_text, [], plan.issues, plan.reason)
+        }
+        return fr_result_ok(plan.config_text, [], [])
+    }
+
+    let check_name = fr_unique_step_name(model, "check-links")
+    let needs: Vec<str> = []
+    needs.push(links_name)
+    for extra in desired_extra {
+        if !fr_list_contains(needs, extra) {
+            needs.push(extra.clone())
+        }
+    }
+    let step = fr_make_step(check_name, "check-links")
+    step.needs = needs
+    let add_plan = workflow_edit_add_step(mut_text, step, workflow_path)
+    if !add_plan.ok {
+        return fr_result_fail(config_text, [], add_plan.issues, add_plan.reason)
+    }
+    fr_result_ok(add_plan.config_text, [], [])
+}
+
+priv fn fr_generated_branch_names(model: WorkflowModel) -> Vec<str> {
+    let names: Vec<str> = []
+    for step in model.steps {
+        if step.uses == "redirects" || step.uses == "minisearch" || step.uses == "sitemap" {
+            names.push(step.name.clone())
+        }
+    }
+    names
+}
+
+priv fn fr_missing_uses(model: WorkflowModel, required: Vec<str>) -> Vec<str> {
+    let missing: Vec<str> = []
+    for required_uses in required {
+        let found = fr_step_index_uses(model, required_uses) is .Some(_)
+        if !found {
+            missing.push(required_uses.clone())
+        }
+    }
+    missing
+}
+
+priv fn fr_existing_file(files: Vec<str>, path: str) -> bool {
+    let normalized = fr_normalize_path(path)
+    for file in files {
+        if fr_normalize_path(file) == normalized { return true }
+    }
+    false
+}
+
+priv fn fr_normalize_path(path: str) -> str {
+    let t = path.trim()
+    let mut_start = 0u64
+    while mut_start < t.len() {
+        let b = t.byte(mut_start)
+        if b == 47u8 || b == 92u8 {
+            mut_start += 1u64
+        } else if b == 46u8 && mut_start + 1u64 < t.len() && (t.byte(mut_start + 1u64) == 47u8 || t.byte(mut_start + 1u64) == 92u8) {
+            mut_start += 2u64
+        } else {
+            break
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    let i = mut_start
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == 92u8 {
+            out.push_byte(47u8)
+        } else if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn fr_folder_segment(path: str) -> str {
+    let p = path.trim()
+    let mut_start = 0u64
+    while mut_start < p.len() {
+        let b = p.byte(mut_start)
+        if b == 47u8 || b == 92u8 {
+            mut_start += 1u64
+        } else if b == 46u8 && mut_start + 1u64 < p.len() && (p.byte(mut_start + 1u64) == 47u8 || p.byte(mut_start + 1u64) == 92u8) {
+            mut_start += 2u64
+        } else {
+            break
+        }
+    }
+    let mut_end = p.len()
+    while mut_end > mut_start {
+        let b = p.byte(mut_end - 1u64)
+        if b == 47u8 || b == 92u8 { mut_end -= 1u64 } else { break }
+    }
+    if mut_end <= mut_start { return "" }
+    let out = std.bytes.Bytes.with_capacity(mut_end - mut_start)
+    let i = mut_start
+    while i < mut_end {
+        let b = p.byte(i)
+        if b == 92u8 { out.push_byte(47u8) } else { out.push_byte(b) }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn fr_path_under(root: str, file_name: str) -> str {
+    let segment = fr_folder_segment(root)
+    if segment.is_empty() {
+        file_name.clone()
+    } else {
+        "${segment}/${file_name}"
+    }
+}
+
+priv fn fr_quote_json(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2u64)
+    out.push_byte(34u8)
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte(34u8)
+    out.to_str() ?? ""
+}

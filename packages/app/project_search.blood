@@ -1,0 +1,508 @@
+namespace sitecrafter.app
+
+// DEV-01 project-wide search and command palette.
+//
+// Pure model: search over caller-supplied text file inputs and filter a
+// deterministic command palette catalogue. No filesystem or UI access.
+
+@derive(Copy, Eq, Show)
+pub enum ProjectSearchMatchKind {
+    Filename
+    Title
+    Text
+}
+
+@derive(Eq, Show)
+pub struct ProjectSearchFile {
+    pub path: str
+    pub text: str
+    /// Optional explicit title; when empty, front matter `title:` or the first
+    /// Markdown heading is used.
+    pub title: str = "",
+}
+
+@derive(Eq, Show)
+pub struct ProjectSearchResult {
+    pub path: str
+    pub kind: ProjectSearchMatchKind
+    /// 1-based line number; 0 for filename matches.
+    pub line: u64
+    /// 1-based Unicode-scalar column of the match start.
+    pub column: u64
+    pub snippet: str
+    pub score: u64
+}
+
+@derive(Eq, Show)
+pub struct ProjectPaletteCommand {
+    pub id: str
+    pub label: str
+    pub shortcut: str
+    pub keywords: Vec<str>
+}
+
+@derive(Eq, Show)
+priv struct PsTitle {
+    pub text: str
+    pub line: u64
+}
+
+@derive(Eq, Show)
+priv struct PsPaletteHit {
+    pub index: u64
+    pub score: u64
+    pub item: ProjectPaletteCommand
+}
+
+/// Search project files by filename, title, and text. Query matching is
+/// case-insensitive (ASCII plus common Latin-1 letters), results are ranked
+/// filename > title > text, and generated, dependency, VCS, app-state, binary,
+/// and binary-content files are skipped.
+pub fn project_search(files: Vec<ProjectSearchFile>, query: str) -> Vec<ProjectSearchResult> {
+    let needle = ps_lower(query.trim())
+    if needle.is_empty() { return Vec<ProjectSearchResult>.new() }
+    let results: Vec<ProjectSearchResult> = []
+    for i in 0..files.len() {
+        let file = files[i]
+        if project_search_should_skip(file.path) { continue }
+        if ps_text_looks_binary(file.text) { continue }
+        ps_search_one(file, needle, mut results)
+    }
+    results.sort_by(|a: ProjectSearchResult, b: ProjectSearchResult| -> std.Ordering {
+        ps_result_order(a, b)
+    })
+    results
+}
+
+/// True for paths that should not be searched: VCS, dependency, generated
+/// output, app-state, and binary or minified asset paths.
+pub fn project_search_should_skip(path: str) -> bool {
+    let normalized = path.trim().replace("\\", "/")
+    let lower = ps_lower(normalized)
+    let segments = lower.split("/")
+    for segment in segments {
+        if segment.is_empty() || segment == "." || segment == ".." { continue }
+        if segment == ".git" || segment == ".hg" || segment == ".svn" { return true }
+        if segment == "node_modules" || segment == "__pycache__" { return true }
+        if segment == "_site" || segment == "dist" || segment == "build" { return true }
+        if segment == ".bouze" || segment == ".site-crafter" || segment == ".cache" { return true }
+    }
+    let base = ps_lower(ps_basename(normalized))
+    if base == ".ds_store" || base == "thumbs.db" { return true }
+    if base.ends_with(".min.js") || base.ends_with(".min.css") || base.ends_with(".map") { return true }
+    let ext = ps_extension(base)
+    ps_binary_extension(ext)
+}
+
+/// Deterministic command palette catalogue for the developer workbench.
+pub fn project_palette_catalog() -> Vec<ProjectPaletteCommand> {
+    let commands: Vec<ProjectPaletteCommand> = [
+        ProjectPaletteCommand {
+            id: "open-page",
+            label: "Open page",
+            shortcut: "Ctrl+P",
+            keywords: ["page", "open", "navigate", "content"],
+        },
+        ProjectPaletteCommand {
+            id: "rebuild",
+            label: "Rebuild",
+            shortcut: "Ctrl+B",
+            keywords: ["build", "rebuild", "preview", "refresh"],
+        },
+        ProjectPaletteCommand {
+            id: "show-workflow",
+            label: "Show workflow",
+            shortcut: "Ctrl+Shift+W",
+            keywords: ["workflow", "steps", "dag", "config"],
+        },
+        ProjectPaletteCommand {
+            id: "open-diagnostics",
+            label: "Open diagnostics",
+            shortcut: "Ctrl+Shift+D",
+            keywords: ["diagnostics", "errors", "log", "problems"],
+        },
+        ProjectPaletteCommand {
+            id: "build-for-production",
+            label: "Build for production",
+            shortcut: "Ctrl+Shift+B",
+            keywords: ["production", "publish", "export", "build"],
+        },
+    ]
+    commands
+}
+
+/// Filter the palette catalogue by case-insensitive id, label, shortcut, or
+/// keyword matches. An empty query returns the full catalogue in order.
+pub fn project_palette_filter(query: str) -> Vec<ProjectPaletteCommand> {
+    let catalog = project_palette_catalog()
+    let needle = ps_lower(query.trim())
+    if needle.is_empty() { return catalog }
+    let hits: Vec<PsPaletteHit> = []
+    for i in 0..catalog.len() {
+        let item = catalog[i]
+        let score = ps_palette_score(item, needle)
+        if score > 0u64 {
+            hits.push(PsPaletteHit {
+                index: i,
+                score,
+                item: item.clone(),
+            })
+        }
+    }
+    hits.sort_by(|a: PsPaletteHit, b: PsPaletteHit| -> std.Ordering {
+        if a.score != b.score {
+            if a.score > b.score { return .Less }
+            return .Greater
+        }
+        if a.index < b.index { return .Less }
+        if a.index > b.index { return .Greater }
+        .Equal
+    })
+    let results: Vec<ProjectPaletteCommand> = []
+    for hit in move hits {
+        results.push(hit.item)
+    }
+    results
+}
+
+priv fn ps_search_one(file: ProjectSearchFile, needle: str, mut results: Vec<ProjectSearchResult>) {
+    let basename = ps_basename(file.path)
+    let lower_base = ps_lower(basename)
+    let name_match = ps_find_substr(lower_base, needle)
+    if name_match is .Some(index) {
+        let column = ps_char_count_until(basename, index) + 1u64
+        let score = if lower_base == needle {
+            1000u64
+        } else if lower_base.starts_with(needle) {
+            950u64
+        } else {
+            900u64
+        }
+        results.push(ProjectSearchResult {
+            path: file.path.clone(),
+            kind: .Filename,
+            line: 0u64,
+            column,
+            snippet: basename.clone(),
+            score,
+        })
+    }
+
+    let title = ps_extract_title(file)
+    if !title.text.is_empty() {
+        let lower_title = ps_lower(title.text)
+        let title_match = ps_find_substr(lower_title, needle)
+        if title_match is .Some(index) {
+            let column = ps_char_count_until(title.text, index) + 1u64
+            let score = if lower_title == needle {
+                800u64
+            } else if lower_title.starts_with(needle) {
+                760u64
+            } else {
+                720u64
+            }
+            results.push(ProjectSearchResult {
+                path: file.path.clone(),
+                kind: .Title,
+                line: title.line,
+                column,
+                snippet: title.text.clone(),
+                score,
+            })
+        }
+    }
+
+    let lines = file.text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let lower_line = ps_lower(line)
+        let line_match = ps_find_substr(lower_line, needle)
+        if line_match is .Some(index) {
+            let line_number = i + 1u64
+            let column = ps_char_count_until(line, index) + 1u64
+            let score = if line_number < 100u64 { 400u64 - line_number } else { 300u64 }
+            results.push(ProjectSearchResult {
+                path: file.path.clone(),
+                kind: .Text,
+                line: line_number,
+                column,
+                snippet: ps_snippet(line, needle),
+                score,
+            })
+        }
+    }
+}
+
+priv fn ps_extract_title(file: ProjectSearchFile) -> PsTitle {
+    let provided = file.title.trim()
+    if !provided.is_empty() {
+        return PsTitle { text: provided.clone(), line: 0u64 }
+    }
+    let lines = file.text.lines()
+    if lines.len() > 0u64 && lines[0u64].trim() == "---" {
+        let index = 1u64
+        while index < lines.len() {
+            let trimmed = lines[index].trim()
+            if trimmed == "---" || trimmed == "..." { break }
+            let colon_opt = ps_find_byte(trimmed, 58u8)
+            if colon_opt is .Some(colon) {
+                let key = trimmed[0u64..colon].trim()
+                if key == "title" {
+                    let raw_value = trimmed[colon + 1u64..trimmed.len()].trim()
+                    let value = ps_unquote(raw_value)
+                    if !value.is_empty() {
+                        return PsTitle { text: value, line: index + 1u64 }
+                    }
+                }
+            }
+            index += 1u64
+        }
+    }
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.starts_with("# ") {
+            let heading = trimmed[2u64..trimmed.len()].trim()
+            if !heading.is_empty() {
+                return PsTitle { text: heading.clone(), line: i + 1u64 }
+            }
+        }
+    }
+    PsTitle { text: "", line: 0u64 }
+}
+
+priv fn ps_unquote(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() >= 2u64 {
+        let first = trimmed.byte(0u64)
+        let last = trimmed.byte(trimmed.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return trimmed[1u64..trimmed.len() - 1u64].clone()
+        }
+    }
+    trimmed.clone()
+}
+
+priv fn ps_palette_score(command: ProjectPaletteCommand, needle: str) -> u64 {
+    let label = ps_lower(command.label)
+    let id = ps_lower(command.id)
+    let shortcut = ps_lower(command.shortcut)
+    if label == needle { return 100u64 }
+    if label.starts_with(needle) { return 90u64 }
+    if ps_find_substr(label, needle) is .Some(_) { return 80u64 }
+    if id == needle { return 70u64 }
+    if id.starts_with(needle) { return 65u64 }
+    if ps_find_substr(id, needle) is .Some(_) { return 60u64 }
+    if ps_find_substr(shortcut, needle) is .Some(_) { return 55u64 }
+    let best = 0u64
+    for keyword in command.keywords {
+        let kw = ps_lower(keyword)
+        let score = if kw == needle {
+            52u64
+        } else if kw.starts_with(needle) {
+            50u64
+        } else if ps_find_substr(kw, needle) is .Some(_) {
+            40u64
+        } else {
+            0u64
+        }
+        if score > best { best = score }
+    }
+    best
+}
+
+priv fn ps_result_order(a: ProjectSearchResult, b: ProjectSearchResult) -> std.Ordering {
+    if a.score != b.score {
+        if a.score > b.score { return .Less }
+        return .Greater
+    }
+    let path_order = ps_str_order(a.path, b.path)
+    if path_order is .Equal {
+        if a.line != b.line {
+            if a.line < b.line { return .Less }
+            return .Greater
+        }
+        if a.column != b.column {
+            if a.column < b.column { return .Less }
+            return .Greater
+        }
+        let ak = ps_kind_rank(a.kind)
+        let bk = ps_kind_rank(b.kind)
+        if ak < bk { return .Less }
+        if ak > bk { return .Greater }
+        return .Equal
+    }
+    path_order
+}
+
+priv fn ps_kind_rank(kind: ProjectSearchMatchKind) -> u64 {
+    match kind {
+        .Filename => 0u64,
+        .Title => 1u64,
+        .Text => 2u64,
+    }
+}
+
+priv fn ps_str_order(a: str, b: str) -> std.Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb {
+            if ab < bb { return .Less }
+            return .Greater
+        }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn ps_snippet(line: str, needle: str) -> str {
+    let trimmed = line.trim()
+    if trimmed.len() <= 160u64 { return trimmed.clone() }
+    let lower = ps_lower(trimmed)
+    let match_index = match ps_find_substr(lower, needle) {
+        .Some(index) => index,
+        .None => 0u64,
+    }
+    let start_raw = if match_index > 60u64 { match_index - 40u64 } else { 0u64 }
+    let start = ps_floor_boundary(trimmed, start_raw)
+    let end_raw = if start + 160u64 < trimmed.len() { start + 160u64 } else { trimmed.len() }
+    let end = ps_floor_boundary(trimmed, end_raw)
+    let out = std.bytes.Bytes.with_capacity(end - start + 16u64)
+    if start > 0u64 { out.push_str("...") }
+    out.push_str(trimmed[start..end])
+    if end < trimmed.len() { out.push_str("...") }
+    out.to_str() ?? ""
+}
+
+priv fn ps_floor_boundary(text: str, index: u64) -> u64 {
+    if index >= text.len() { return text.len() }
+    let result = index
+    while result > 0u64 && (text.byte(result) & 192u8) == 128u8 {
+        result -= 1u64
+    }
+    result
+}
+
+priv fn ps_char_count_until(text: str, byte_index: u64) -> u64 {
+    let limit = if byte_index > text.len() { text.len() } else { byte_index }
+    let count = 0u64
+    for i in 0..limit {
+        let b = text.byte(i)
+        if (b & 192u8) != 128u8 { count += 1u64 }
+    }
+    count
+}
+
+priv fn ps_text_looks_binary(text: str) -> bool {
+    let limit = if text.len() < 8192u64 { text.len() } else { 8192u64 }
+    for i in 0..limit {
+        if text.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn ps_binary_extension(ext: str) -> bool {
+    if ext.is_empty() { return false }
+    ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" || ext == "webp"
+        || ext == "bmp" || ext == "ico" || ext == "tif" || ext == "tiff"
+        || ext == "pdf" || ext == "zip" || ext == "gz" || ext == "tar" || ext == "7z"
+        || ext == "rar" || ext == "exe" || ext == "dll" || ext == "so" || ext == "dylib"
+        || ext == "bin" || ext == "wasm" || ext == "woff" || ext == "woff2"
+        || ext == "ttf" || ext == "otf" || ext == "eot" || ext == "mp3"
+        || ext == "mp4" || ext == "mov" || ext == "avi" || ext == "mkv"
+        || ext == "webm" || ext == "ogg" || ext == "wav" || ext == "flac"
+        || ext == "class" || ext == "jar" || ext == "o" || ext == "a"
+        || ext == "pdb" || ext == "sqlite" || ext == "db"
+}
+
+priv fn ps_extension(base: str) -> str {
+    let last_dot = ps_last_byte(base, 46u8)
+    match last_dot {
+        .Some(at) => {
+            if at + 1u64 < base.len() {
+                return base[at + 1u64..base.len()].clone()
+            }
+            ""
+        },
+        .None => "",
+    }
+}
+
+priv fn ps_basename(path: str) -> str {
+    let last_sep = ps_last_separator(path)
+    match last_sep {
+        .Some(at) => {
+            if at + 1u64 < path.len() {
+                return path[at + 1u64..path.len()].clone()
+            }
+            ""
+        },
+        .None => path.clone(),
+    }
+}
+
+priv fn ps_last_separator(path: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 { found = .Some(i) }
+    }
+    found
+}
+
+priv fn ps_last_byte(text: str, wanted: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..text.len() {
+        if text.byte(i) == wanted { found = .Some(i) }
+    }
+    found
+}
+
+priv fn ps_find_byte(text: str, wanted: u8) -> Option<u64> {
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == wanted { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ps_find_substr(haystack: str, needle: str) -> Option<u64> {
+    if needle.is_empty() { return .Some(0u64) }
+    if needle.len() > haystack.len() { return .None }
+    let limit = haystack.len() - needle.len()
+    let i = 0u64
+    while i <= limit {
+        let same = for j in 0..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if same { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ps_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+            i += 1u64
+        } else if b == 195u8 && i + 1u64 < text.len() {
+            let next = text.byte(i + 1u64)
+            out.push_byte(b)
+            if next >= 128u8 && next <= 158u8 && next != 151u8 {
+                out.push_byte(next + 32u8)
+            } else {
+                out.push_byte(next)
+            }
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}

@@ -1,0 +1,434 @@
+namespace sitecrafter.app
+
+// Focused tests for PRJ-07 verified runtime release parsing, platform asset
+// selection, pure SHA-256 verification, checksum sidecars, and download plans.
+
+priv fn rr_test_asset(name: str, url: str, sha: str, size: u64) -> RuntimeReleaseAsset {
+    RuntimeReleaseAsset {
+        name: name.clone(),
+        url: url.clone(),
+        sha256: sha.clone(),
+        size,
+    }
+}
+
+priv fn rr_test_hex64(pattern: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for _ in 0..8u64 {
+        out.push_str(pattern)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn rr_test_bouze_release_json() -> str {
+    r#"{
+  "url": "https://api.github.com/repos/example/bouze/releases/1",
+  "tag_name": "v0.2.0",
+  "draft": false,
+  "prerelease": false,
+  "assets": [
+    {
+      "name": "bouze-0.2.0-win-x64.zip",
+      "browser_download_url": "https://github.com/example/bouze/releases/download/v0.2.0/bouze-0.2.0-win-x64.zip",
+      "size": 1234567,
+      "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      "content_type": "application/zip"
+    },
+    {
+      "name": "bouze-0.2.0-osx-arm64.tar.gz",
+      "browser_download_url": "https://github.com/example/bouze/releases/download/v0.2.0/bouze-0.2.0-osx-arm64.tar.gz",
+      "size": 2234567,
+      "digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "content_type": "application/gzip"
+    },
+    {
+      "name": "bouze-0.2.0-linux-x64.tar.gz",
+      "browser_download_url": "https://github.com/example/bouze/releases/download/v0.2.0/bouze-0.2.0-linux-x64.tar.gz",
+      "size": 3234567,
+      "digest": "sha256:248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    },
+    {
+      "name": "bouze-0.2.0-linux-arm64.tar.gz",
+      "browser_download_url": "https://github.com/example/bouze/releases/download/v0.2.0/bouze-0.2.0-linux-arm64.tar.gz",
+      "size": 4234567,
+      "digest": "sha256:cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    }
+  ],
+  "extra": [1, {"ignored": true}, null]
+}"#
+}
+
+test "runtime release SHA-256 matches standard vectors" {
+    let empty = std.bytes.of_str("")
+    assert sha256_hex(empty.view_of()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    let abc = std.bytes.of_str("abc")
+    assert sha256_hex(abc.view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    let two_block = std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    assert two_block.len() == 56u64
+    assert sha256_hex(two_block.view_of()) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+    let million = std.bytes.Bytes.with_capacity(1000000u64)
+    for _ in 0..1000000u64 {
+        million.push_byte(97u8)
+    }
+    assert sha256_hex(million.view_of()) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+}
+
+test "runtime release checksum validation tolerates case and whitespace" {
+    let abc = std.bytes.of_str("abc")
+    let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert normalize_sha256(expected) == .Some(expected.clone())
+    assert normalize_sha256("  SHA256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD \n") == .Some(expected.clone())
+    assert normalize_sha256(" BA78 16BF 8F01 CFEA 4141 40DE 5DAE 2223 B003 61A3 9617 7A9C B410 FF61 F200 15AD ") == .Some(expected.clone())
+    assert normalize_sha256("") is .None
+    assert normalize_sha256("   ") is .None
+    assert normalize_sha256("ba7816bf") is .None
+    assert normalize_sha256("md5:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") is .None
+    assert normalize_sha256("za7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") is .None
+
+    assert verify_asset(abc.view_of(), expected)
+    assert verify_asset(abc.view_of(), "  SHA256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  ")
+    assert !verify_asset(abc.view_of(), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert !verify_asset(abc.view_of(), "")
+    assert !verify_asset(abc.view_of(), "not-a-checksum")
+}
+
+test "runtime release platforms map names and executable selectors" {
+    assert runtime_platform_name(.WindowsArm64) == "windows-arm64"
+    assert runtime_platform_name(.WindowsX64) == "windows-x64"
+    assert runtime_platform_name(.MacArm64) == "macos-arm64"
+    assert runtime_platform_name(.LinuxX64) == "linux-x64"
+    assert runtime_platform_name(.LinuxArm64) == "linux-arm64"
+
+    assert runtime_platform_from_name("windows-arm64") == .Some(.WindowsArm64)
+    assert runtime_platform_from_name("win-arm64") == .Some(.WindowsArm64)
+    assert runtime_platform_from_name("WIN-X64") == .Some(.WindowsX64)
+    assert runtime_platform_from_name("osx-arm64") == .Some(.MacArm64)
+    assert runtime_platform_from_name("macos-arm64") == .Some(.MacArm64)
+    assert runtime_platform_from_name("linux-x64") == .Some(.LinuxX64)
+    assert runtime_platform_from_name("linux-arm64") == .Some(.LinuxArm64)
+    assert runtime_platform_from_name("linux-x86") is .None
+    assert runtime_platform_from_name("") is .None
+
+    assert runtime_platform_executable_name(.WindowsArm64) == "bouze.exe"
+    assert runtime_platform_executable_name(.WindowsX64) == "bouze.exe"
+    assert runtime_platform_executable_name(.MacArm64) == "bouze"
+    assert runtime_platform_executable_name(.LinuxX64) == "bouze"
+    assert runtime_platform_executable_name(.LinuxArm64) == "bouze"
+}
+
+test "runtime release parses GitHub metadata and selects actual Bouze assets" {
+    let parsed_opt = runtime_release_parse(rr_test_bouze_release_json())
+    if parsed_opt is .None {
+        assert false
+        return
+    }
+    let release = parsed_opt ?? RuntimeRelease { tag: "", assets: [] }
+    assert release.tag == "v0.2.0"
+    assert release.assets.len() == 4u64
+    assert release.assets[0u64].name == "bouze-0.2.0-win-x64.zip"
+    assert release.assets[0u64].url == "https://github.com/example/bouze/releases/download/v0.2.0/bouze-0.2.0-win-x64.zip"
+    assert release.assets[0u64].sha256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert release.assets[0u64].size == 1234567u64
+    assert release.assets[2u64].sha256 == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+    let from_bytes = runtime_release_parse_bytes(std.bytes.of_str(rr_test_bouze_release_json()).view_of())
+    if from_bytes is .Some(byte_release) {
+        assert byte_release.tag == "v0.2.0"
+        assert byte_release.assets.len() == 4u64
+    } else {
+        assert false
+    }
+
+    assert runtime_release_select_asset_index(release, .WindowsX64) == .Some(0u64)
+    assert runtime_release_select_asset_index(release, .WindowsArm64) == .Some(0u64)
+    assert runtime_release_select_asset_index(release, .MacArm64) == .Some(1u64)
+    assert runtime_release_select_asset_index(release, .LinuxX64) == .Some(2u64)
+    assert runtime_release_select_asset_index(release, .LinuxArm64) == .Some(3u64)
+
+    let selected_opt = runtime_release_select_asset(release, .LinuxArm64)
+    if selected_opt is .Some(selected) {
+        assert selected.name == "bouze-0.2.0-linux-arm64.tar.gz"
+        assert selected.size == 4234567u64
+    } else {
+        assert false
+    }
+    assert runtime_release_select_asset(release, .WindowsArm64).is_some()
+
+    assert runtime_asset_matches_platform("bouze-0.2.0-win-x64.zip", .WindowsX64)
+    assert runtime_asset_matches_platform("bouze-0.2.0-windows-x64.zip", .WindowsX64)
+    assert runtime_asset_matches_platform("bouze-0.2.0-win-arm64.zip", .WindowsArm64)
+    assert runtime_asset_matches_platform("bouze-0.2.0-windows-arm64.tar.gz", .WindowsArm64)
+    assert runtime_asset_matches_platform("bouze-0.2.0-osx-arm64.tar.gz", .MacArm64)
+    assert runtime_asset_matches_platform("bouze-0.2.0-linux-x64.tar.gz", .LinuxX64)
+    assert runtime_asset_matches_platform("bouze-0.2.0-linux-arm64.tar.gz", .LinuxArm64)
+    assert !runtime_asset_matches_platform("bouze-0.2.0-win-x64.zip", .WindowsArm64)
+    assert !runtime_asset_matches_platform("bouze-0.2.0-win-x64.zip.sha256", .WindowsX64)
+    assert !runtime_asset_matches_platform("checksums.txt", .WindowsX64)
+    assert !runtime_asset_matches_platform("other-0.2.0-win-x64.zip", .WindowsX64)
+    assert !runtime_asset_matches_platform("bouze-0.2.0-osx-x64.tar.gz", .MacArm64)
+
+    assert runtime_asset_requires_emulation("bouze-0.2.0-win-x64.zip", .WindowsArm64)
+    assert !runtime_asset_requires_emulation("bouze-0.2.0-win-x64.zip", .WindowsX64)
+    assert !runtime_asset_requires_emulation("bouze-0.2.0-win-arm64.zip", .WindowsArm64)
+}
+
+test "runtime release prefers native Windows ARM64 asset over x64 fallback" {
+    let sha = rr_test_hex64("01234567")
+    let release = RuntimeRelease {
+        tag: "v0.2.0",
+        assets: [
+            rr_test_asset("bouze-0.2.0-win-x64.zip", "https://example/bouze-0.2.0-win-x64.zip", sha, 10u64),
+            rr_test_asset("bouze-0.2.0-win-arm64.zip", "https://example/bouze-0.2.0-win-arm64.zip", sha, 20u64),
+        ],
+    }
+    assert runtime_release_select_asset_index(release, .WindowsArm64) == .Some(1u64)
+    let alias_release = RuntimeRelease {
+        tag: "v0.2.0",
+        assets: [
+            rr_test_asset("bouze-0.2.0-win-x64.zip", "https://example/bouze-0.2.0-win-x64.zip", sha, 10u64),
+            rr_test_asset("bouze-0.2.0-windows-arm64.zip", "https://example/bouze-0.2.0-windows-arm64.zip", sha, 30u64),
+        ],
+    }
+    assert runtime_release_select_asset_index(alias_release, .WindowsArm64) == .Some(1u64)
+    let no_fallback = RuntimeRelease {
+        tag: "v0.2.0",
+        assets: [
+            rr_test_asset("bouze-0.2.0-osx-arm64.tar.gz", "https://example/bouze-0.2.0-osx-arm64.tar.gz", sha, 10u64),
+        ],
+    }
+    assert runtime_release_select_asset_index(no_fallback, .WindowsArm64) is .None
+}
+
+test "runtime release parser rejects malformed and empty metadata" {
+    assert runtime_release_parse("") is .None
+    assert runtime_release_parse("   ") is .None
+    assert runtime_release_parse("{}") is .None
+    assert runtime_release_parse(r#"{"tag_name":"v0.2.0"}"#) is .None
+    assert runtime_release_parse(r#"{"assets":[]}"#) is .None
+    assert runtime_release_parse(r#"{"tag_name":"","assets":[{"name":"bouze-0.2.0-win-x64.zip","browser_download_url":"https://example/a.zip","size":1}]}"#) is .None
+    assert runtime_release_parse(r#"{"tag_name":"v0.2.0","assets":[]}"#) is .None
+    assert runtime_release_parse(r#"{"tag_name":"v0.2.0","assets":[{"name":"bouze-0.2.0-win-x64.zip","browser_download_url":"https://example/a.zip"}]}"#) is .None
+    assert runtime_release_parse(r#"{"tag_name":"v0.2.0","assets":[{"name":"bouze-0.2.0-win-x64.zip","browser_download_url":"","size":1}]}"#) is .None
+    assert runtime_release_parse(r#"{"tag_name":"v0.2.0","assets":[{"name":"bouze-0.2.0-win-x64.zip","browser_download_url":"https://example/a.zip","size":1,"digest":"md5:abc"}]}"#) is .None
+    assert runtime_release_parse(r#"{"tag_name":"v0.2.0","assets":[{"name":"bouze-0.2.0-win-x64.zip","browser_download_url":"https://example/a.zip","size":1,"digest":"sha256:xyz"}]}"#) is .None
+    assert runtime_release_parse(r#"{"tag_name":"v0.2.0","assets":[{"name":"bouze-0.2.0-win-x64.zip","browser_download_url":"https://example/a.zip","size":1,"digest":123}]}"#) is .None
+    assert runtime_release_parse(r#"{"tag_name":"v0.2.0","assets":[1]}"#) is .None
+    assert runtime_release_parse(r#"{"tag_name":123,"assets":[{"name":"bouze-0.2.0-win-x64.zip","browser_download_url":"https://example/a.zip","size":1}]}"#) is .None
+    assert runtime_release_parse(r#"{"tag_name":"v0.2.0","tag_name":"v0.3.0","assets":[{"name":"bouze-0.2.0-win-x64.zip","browser_download_url":"https://example/a.zip","size":1}]}"#) is .None
+    assert runtime_release_parse(r#"{"tag_name":"v0.2.0","assets":[{"name":"bouze-0.2.0-win-x64.zip","name":"other.zip","browser_download_url":"https://example/a.zip","size":1}]}"#) is .None
+    assert runtime_release_parse(r#"{"tag_name":"v0.2.0","assets":[{"name":"bouze-0.2.0-win-x64.zip","browser_download_url":"https://example/a.zip","size":1}]} true"#) is .None
+    assert runtime_release_parse("{bad") is .None
+}
+
+test "runtime release sidecar checksums resolve missing digests" {
+    let json = r#"{"tag_name":"v0.2.0","assets":[{"name":"bouze-0.2.0-win-x64.zip","browser_download_url":"https://example/bouze-0.2.0-win-x64.zip","size":10,"digest":null},{"name":"checksums.txt","browser_download_url":"https://example/checksums.txt","size":5}]}"#
+    let parsed_opt = runtime_release_parse(json)
+    if parsed_opt is .None {
+        assert false
+        return
+    }
+    let release = parsed_opt ?? RuntimeRelease { tag: "", assets: [] }
+    assert release.assets.len() == 2u64
+    assert release.assets[0u64].sha256.is_empty()
+    assert release.assets[1u64].sha256.is_empty()
+
+    let win_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let osx_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let checksums = "# Bouze release checksums\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  bouze-0.2.0-win-x64.zip\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 *dist/bouze-0.2.0-osx-arm64.tar.gz\nmalformed line\n"
+    let entries = runtime_checksums_parse(checksums)
+    assert entries.len() == 2u64
+    assert entries[0u64].name == "bouze-0.2.0-win-x64.zip"
+    assert entries[0u64].sha256 == win_sha
+    assert entries[1u64].name == "bouze-0.2.0-osx-arm64.tar.gz"
+    assert entries[1u64].sha256 == osx_sha
+    assert runtime_checksums_lookup(entries, "bouze-0.2.0-win-x64.zip") == .Some(win_sha.clone())
+    assert runtime_checksums_lookup(entries, "missing.zip") is .None
+
+    let conflicting = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  bouze.zip\n\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  bouze.zip\n"
+    let conflict_entries = runtime_checksums_parse(conflicting)
+    assert runtime_checksums_lookup(conflict_entries, "bouze.zip") is .None
+
+    let resolved = runtime_release_resolve_checksums(release, checksums)
+    assert resolved.tag == "v0.2.0"
+    assert resolved.assets[0u64].sha256 == win_sha
+    assert resolved.assets[1u64].sha256.is_empty()
+    assert runtime_checksum_from_sidecar("bouze-0.2.0-win-x64.zip", checksums) == .Some(win_sha.clone())
+    assert runtime_checksum_from_sidecar("bouze-0.2.0-osx-arm64.tar.gz", checksums) == .Some(osx_sha.clone())
+    assert runtime_checksum_from_sidecar("bouze-0.2.0-win-x64.zip", "  SHA256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  \n") == .Some(win_sha.clone())
+    assert runtime_checksum_from_sidecar("bouze-0.2.0-win-x64.zip", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n") is .None
+    assert runtime_checksum_from_sidecar("bouze-0.2.0-win-x64.zip", "") is .None
+
+    let plan = runtime_download_plan_for_release(resolved, .WindowsX64, "C:\\Users\\test\\AppData\\Local\\SiteCrafter", .UserInstall)
+    assert plan.ok
+    assert plan.expected_sha256 == win_sha
+    assert plan.target_path == "C:/Users/test/AppData/Local/SiteCrafter/runtime/bouze/windows-x64/v0.2.0/bouze-0.2.0-win-x64.zip"
+}
+
+test "runtime release download plan builds verified target under app data runtime dir" {
+    let release = runtime_release_parse(rr_test_bouze_release_json()) ?? RuntimeRelease { tag: "", assets: [] }
+    assert release.assets.len() == 4u64
+
+    let windows_plan = runtime_download_plan_for_release(release, .WindowsArm64, "C:\\Users\\test\\AppData\\Local\\SiteCrafter", .UserInstall)
+    assert windows_plan.ok
+    assert windows_plan.url == "https://github.com/example/bouze/releases/download/v0.2.0/bouze-0.2.0-win-x64.zip"
+    assert windows_plan.asset_name == "bouze-0.2.0-win-x64.zip"
+    assert windows_plan.expected_sha256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert windows_plan.target_path == "C:/Users/test/AppData/Local/SiteCrafter/runtime/bouze/windows-arm64/v0.2.0/bouze-0.2.0-win-x64.zip"
+    assert windows_plan.diagnostics.is_empty()
+
+    let linux_plan = runtime_download_plan_for_release(release, .LinuxArm64, "/home/test/.local/share/SiteCrafter", .UserUpdate)
+    assert linux_plan.ok
+    assert linux_plan.asset_name == "bouze-0.2.0-linux-arm64.tar.gz"
+    assert linux_plan.expected_sha256 == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    assert linux_plan.target_path == "/home/test/.local/share/SiteCrafter/runtime/bouze/linux-arm64/v0.2.0/bouze-0.2.0-linux-arm64.tar.gz"
+    assert linux_plan.diagnostics.is_empty()
+
+    assert runtime_release_runtime_dir("C:\\Users\\test\\AppData\\Local\\SiteCrafter") == "C:/Users/test/AppData/Local/SiteCrafter/runtime/bouze"
+    assert runtime_release_runtime_dir("") == ""
+    assert runtime_release_runtime_dir("relative/appdata") == ""
+    assert runtime_installed_platform_dir("C:/AppData/SiteCrafter", .WindowsX64, "v0.2.0") == .Some("C:/AppData/SiteCrafter/runtime/bouze/windows-x64/v0.2.0")
+    assert runtime_installed_program_path("C:/AppData/SiteCrafter", .WindowsX64, "v0.2.0") == .Some("C:/AppData/SiteCrafter/runtime/bouze/windows-x64/v0.2.0/bouze.exe")
+    assert runtime_installed_program_path("C:/AppData/SiteCrafter", .LinuxArm64, "v0.2.0") == .Some("C:/AppData/SiteCrafter/runtime/bouze/linux-arm64/v0.2.0/bouze")
+    assert runtime_installed_program_path("C:/AppData/SiteCrafter", .WindowsX64, "../escape") is .None
+    assert runtime_download_target_path("C:/AppData/SiteCrafter", .WindowsX64, "v0.2.0", "bouze-0.2.0-win-x64.zip") == .Some("C:/AppData/SiteCrafter/runtime/bouze/windows-x64/v0.2.0/bouze-0.2.0-win-x64.zip")
+    assert runtime_download_target_path("C:/AppData/SiteCrafter", .WindowsX64, "v0.2.0", "../escape.zip") is .None
+    assert runtime_download_target_path("C:/AppData/SiteCrafter", .WindowsX64, "../v0.2.0", "bouze.zip") is .None
+    assert runtime_download_target_path("relative", .WindowsX64, "v0.2.0", "bouze.zip") is .None
+}
+
+test "runtime release download plan refuses implicit actions bad metadata and unsafe paths" {
+    let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let good = rr_test_asset("bouze-0.2.0-win-x64.zip", "https://github.com/example/bouze/releases/download/v0.2.0/bouze-0.2.0-win-x64.zip", sha, 100u64)
+    let root = "C:\\AppData\\SiteCrafter"
+
+    let none_plan = runtime_download_plan(good, .WindowsX64, root, "v0.2.0", .None)
+    assert !none_plan.ok
+    assert !none_plan.diagnostics.is_empty()
+    assert none_plan.diagnostics[0u64].contains("explicit")
+    assert none_plan.diagnostics[0u64].contains("never")
+    assert !runtime_update_action_explicit(.None)
+    assert !runtime_update_action_explicit(.Build)
+    assert runtime_update_action_explicit(.UserInstall)
+    assert runtime_update_action_explicit(.UserUpdate)
+
+    let build_plan = runtime_download_plan(good, .WindowsX64, root, "v0.2.0", .Build)
+    assert !build_plan.ok
+    assert !build_plan.diagnostics.is_empty()
+    assert build_plan.diagnostics[0u64].contains("build")
+    assert build_plan.diagnostics[0u64].contains("never")
+
+    let empty_url = rr_test_asset("bouze-0.2.0-win-x64.zip", "   ", sha, 100u64)
+    let url_plan = runtime_download_plan(empty_url, .WindowsX64, root, "v0.2.0", .UserInstall)
+    assert !url_plan.ok
+    assert url_plan.url.is_empty()
+    assert url_plan.diagnostics[0u64].contains("URL")
+
+    let http_url = rr_test_asset("bouze-0.2.0-win-x64.zip", "http://example/bouze.zip", sha, 100u64)
+    let insecure_plan = runtime_download_plan(http_url, .WindowsX64, root, "v0.2.0", .UserInstall)
+    assert !insecure_plan.ok
+    assert insecure_plan.diagnostics[0u64].contains("https://")
+
+    let missing_sha = rr_test_asset("bouze-0.2.0-win-x64.zip", "https://example/bouze-0.2.0-win-x64.zip", "  ", 100u64)
+    let sha_plan = runtime_download_plan(missing_sha, .WindowsX64, root, "v0.2.0", .UserInstall)
+    assert !sha_plan.ok
+    assert sha_plan.expected_sha256.is_empty()
+    assert sha_plan.diagnostics[0u64].contains("SHA-256")
+
+    let bad_sha = rr_test_asset("bouze-0.2.0-win-x64.zip", "https://example/bouze-0.2.0-win-x64.zip", "xyz", 100u64)
+    let bad_sha_plan = runtime_download_plan(bad_sha, .WindowsX64, root, "v0.2.0", .UserInstall)
+    assert !bad_sha_plan.ok
+    assert bad_sha_plan.diagnostics[0u64].contains("64")
+
+    let bad_names: Vec<str> = ["../bouze.zip", "C:\\bouze.zip", "bouze/win.zip", "bouze.zip ", ""]
+    for name in bad_names {
+        let asset = rr_test_asset(name, "https://example/a.zip", sha, 10u64)
+        let plan = runtime_download_plan(asset, .WindowsX64, root, "v0.2.0", .UserInstall)
+        assert !plan.ok
+        assert !plan.diagnostics.is_empty()
+        assert plan.target_path.is_empty()
+    }
+
+    let bad_tags: Vec<str> = ["..", "v0.2.0/../../escape", "v 0.2", ""]
+    for bad_tag in bad_tags {
+        let plan = runtime_download_plan(good, .WindowsX64, root, bad_tag, .UserInstall)
+        assert !plan.ok
+        assert !plan.diagnostics.is_empty()
+        assert plan.target_path.is_empty()
+    }
+
+    let relative_root = runtime_download_plan(good, .WindowsX64, "relative/appdata", "v0.2.0", .UserInstall)
+    assert !relative_root.ok
+    assert relative_root.target_path.is_empty()
+    assert relative_root.diagnostics[0u64].contains("absolute")
+
+    let empty_root = runtime_download_plan(good, .WindowsX64, "", "v0.2.0", .UserInstall)
+    assert !empty_root.ok
+    assert empty_root.diagnostics[0u64].contains("absolute")
+
+    let no_asset_release = RuntimeRelease {
+        tag: "v0.2.0",
+        assets: [
+            rr_test_asset("bouze-0.2.0-osx-arm64.tar.gz", "https://example/bouze-0.2.0-osx-arm64.tar.gz", sha, 10u64),
+        ],
+    }
+    let missing_platform = runtime_download_plan_for_release(no_asset_release, .WindowsX64, root, .UserInstall)
+    assert !missing_platform.ok
+    assert missing_platform.diagnostics[0u64].contains("windows-x64")
+    assert missing_platform.diagnostics[0u64].contains("Retry")
+}
+
+test "runtime release verification and recovery explain retry and manual location" {
+    let abc = std.bytes.of_str("abc")
+    let good_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let other_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let location = "C:/AppData/SiteCrafter/runtime/bouze"
+
+    let verified = runtime_verification(abc.view_of(), " SHA256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD ", "bouze-0.2.0-win-x64.zip", location)
+    assert verified.status is .Verified
+    assert verified.expected_sha256 == good_sha
+    assert verified.actual_sha256 == good_sha
+    assert verified.diagnostics.is_empty()
+
+    let mismatch = runtime_verification(abc.view_of(), other_sha, "bouze-0.2.0-win-x64.zip", location)
+    assert mismatch.status is .ChecksumMismatch
+    assert mismatch.expected_sha256 == other_sha
+    assert mismatch.actual_sha256 == good_sha
+    assert !mismatch.diagnostics.is_empty()
+    assert mismatch.diagnostics[0u64].contains("retry")
+    assert mismatch.diagnostics[0u64].contains(location)
+
+    let missing = runtime_verification(abc.view_of(), "   ", "bouze-0.2.0-win-x64.zip", location)
+    assert missing.status is .ChecksumMissing
+    assert !missing.diagnostics.is_empty()
+    assert missing.diagnostics[0u64].contains(location)
+
+    let invalid = runtime_verification(abc.view_of(), "not-hex", "bouze-0.2.0-win-x64.zip", location)
+    assert invalid.status is .ChecksumInvalid
+    assert !invalid.diagnostics.is_empty()
+    assert invalid.diagnostics[0u64].contains("64")
+
+    let network = runtime_download_recovery(.Network, "  C:/AppData/SiteCrafter/runtime/bouze  ")
+    assert network.retry
+    assert network.manual_location == location
+    assert !network.diagnostics.is_empty()
+    assert network.diagnostics[0u64].contains("retry")
+    assert network.diagnostics[0u64].contains("manually")
+    assert network.diagnostics[0u64].contains(location)
+
+    let checksum_missing = runtime_download_recovery(.ChecksumMissing, location)
+    assert checksum_missing.retry
+    assert checksum_missing.diagnostics[0u64].contains("Retry")
+
+    let checksum_mismatch = runtime_download_recovery(.ChecksumMismatch, location)
+    assert checksum_mismatch.retry
+    assert checksum_mismatch.diagnostics[0u64].contains("retry")
+    assert checksum_mismatch.diagnostics[0u64].contains(location)
+
+    let unsafe_target = runtime_download_recovery(.UnsafeTarget, location)
+    assert !unsafe_target.retry
+    assert !unsafe_target.diagnostics.is_empty()
+    assert unsafe_target.diagnostics[0u64].contains(location)
+}

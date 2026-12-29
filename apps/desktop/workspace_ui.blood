@@ -147,9 +147,11 @@ pub fn shell_workspace_open_url(url: str) -> bool needs { std.sys.Process } {
     shell_workspace_spawn_detached(cmd)
 }
 
-/// Show the native Windows file picker for an image or asset. Empty when cancelled.
-pub fn shell_workspace_pick_asset() -> Option<str> needs { std.sys.Process } {
-    let script = r#"Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.OpenFileDialog; $f.Title = 'Import asset'; $f.Filter = 'Images and assets|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.svg;*.ico;*.bmp;*.avif;*.pdf|All files|*.*'; if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Out.Write($f.FileName) }"#
+/// Show the native Windows file picker with a title and filter. Empty when cancelled.
+pub fn shell_workspace_pick_file(title: str, filter: str) -> Option<str> needs { std.sys.Process } {
+    let safe_title = title.replace("'", "''")
+    let safe_filter = filter.replace("'", "''")
+    let script = "Add-Type -AssemblyName System.Windows.Forms; $$f = New-Object System.Windows.Forms.OpenFileDialog; $$f.Title = '${safe_title}'; $$f.Filter = '${safe_filter}'; if ($$f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Out.Write($$f.FileName) }"
     let cmd = std.sys.command("powershell.exe")
     cmd.args = ["-NoProfile", "-STA", "-Command", script]
     let output_opt: Option<std.sys.Output> = try {
@@ -165,6 +167,108 @@ pub fn shell_workspace_pick_asset() -> Option<str> needs { std.sys.Process } {
             if chosen.is_empty() { Option.None } else { Option.Some(chosen.clone()) }
         },
     }
+}
+
+/// Show the native Windows file picker for an image or asset. Empty when cancelled.
+pub fn shell_workspace_pick_asset() -> Option<str> needs { std.sys.Process } {
+    shell_workspace_pick_file("Import asset", "Images and assets|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.svg;*.ico;*.bmp;*.avif;*.pdf|All files|*.*")
+}
+
+/// Atomically write a UTF-8 file, creating missing parent directories first.
+pub fn shell_workspace_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let parent = shell_workspace_dirname(path)
+    if !parent.is_empty() {
+        let made = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !made { return false }
+    }
+    sitecrafter.app.write_text_atomic(path, text)
+}
+
+/// Download an explicit URL to a local file with PowerShell; returns an error message on failure.
+pub fn shell_workspace_http_download(url: str, dest_path: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let dest = dest_path.trim()
+    if dest.is_empty() { return "No download destination was provided." }
+    let parent = shell_workspace_dirname(dest)
+    if !parent.is_empty() {
+        let made = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !made { return "Could not create the download folder '${parent}'." }
+    }
+    let safe_url = url.trim().replace("'", "''")
+    let safe_dest = dest.replace("'", "''")
+    let script = "$$ProgressPreference = 'SilentlyContinue'; try { Invoke-WebRequest -Uri '${safe_url}' -OutFile '${safe_dest}' -UseBasicParsing -ErrorAction Stop } catch { [Console]::Error.Write($$_.Exception.Message); exit 1 }"
+    let cmd = std.sys.command("powershell.exe")
+    cmd.args = ["-NoProfile", "-Command", script]
+    let output_opt: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.Nonzero { output } => {
+            if !output.stderr.trim().is_empty() { return output.stderr.trim().clone() }
+            return "The download failed."
+        },
+        std.sys.IoError { kind, .. } => return "Could not start the download: ${std.sys.IoKind.message(kind)}.",
+    }
+    match output_opt {
+        Option.Some(_) => "",
+        Option.None => "The download failed.",
+    }
+}
+
+/// Extract a ZIP archive into dest_dir and return the path of bouze.exe inside it.
+pub fn shell_workspace_extract_bouze_zip(zip_path: str, dest_dir: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let target = dest_dir.trim()
+    if target.is_empty() { return Option.None }
+    let made = try {
+        std.sys.Fs.make_dir_all(target)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made { return Option.None }
+    let safe_zip = zip_path.trim().replace("'", "''")
+    let safe_dest = target.replace("'", "''")
+    // Use .NET ZipFile rather than Expand-Archive: Windows PowerShell module autoloading is not reliable in the desktop host environment.
+    let script = "$$ErrorActionPreference = 'Stop'; $$ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.IO.Compression.FileSystem; $$stage = Join-Path '${safe_dest}' '.extract'; if (Test-Path -LiteralPath $$stage) { Remove-Item -LiteralPath $$stage -Recurse -Force }; [System.IO.Compression.ZipFile]::ExtractToDirectory('${safe_zip}', $$stage); $$found = Get-ChildItem -LiteralPath $$stage -Recurse -Filter 'bouze.exe' | Select-Object -First 1; if (-not $$found) { throw 'bouze.exe not found in archive' }; $$target = Join-Path '${safe_dest}' 'bouze.exe'; Move-Item -LiteralPath $$found.FullName -Destination $$target -Force; Remove-Item -LiteralPath $$stage -Recurse -Force; exit 0"
+    let cmd = std.sys.command("powershell.exe")
+    cmd.args = ["-NoProfile", "-Command", script]
+    let ran: bool = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.Nonzero { output: _ } => false,
+        std.sys.IoError { .. } => false,
+    }
+    if !ran { return Option.None }
+    let program = "${target}/bouze.exe"
+    let stat_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(program)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match stat_opt {
+        Option.Some(stat) => if stat.kind is .File { Option.Some(program) } else { Option.None },
+        Option.None => Option.None,
+    }
+}
+
+/// Open a file with the user's default application for previewing common image formats.
+pub fn shell_workspace_open_file(path: str) -> bool needs { std.sys.Process } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return false }
+    let safe = trimmed.replace("'", "''")
+    let script = "Start-Process -LiteralPath '${safe}'"
+    let cmd = std.sys.command("powershell.exe")
+    cmd.args = ["-NoProfile", "-Command", script]
+    shell_workspace_spawn_detached(cmd)
 }
 
 pub enum ShellWorkspaceMsg {

@@ -8,6 +8,14 @@ enum EditorMode {
     Visual
 }
 
+@derive(Copy, Eq, Show)
+enum ShellClipboardOp {
+    SelectAll
+    Copy
+    Cut
+    Paste
+}
+
 enum Msg {
     Tick
     Quit
@@ -48,6 +56,15 @@ enum Msg {
     Tab(sitecrafter.editor.ui.TabStripMsg)
     Find(sitecrafter.editor.ui.FindBarMsg)
     Template(ShellTemplateMsg)
+    Project(ShellProjectMsg)
+    SiteSettings(ShellSiteSettingsMsg)
+    Workflow(ShellWorkflowMsg)
+    History(ShellHistoryMsg)
+    RuntimeUpdate(ShellRuntimeUpdateMsg)
+    GitHubPages(ShellGitHubPagesMsg)
+    MissingPage(ShellMissingPageMsg)
+    Search(ShellSearchMsg)
+    Clipboard(ShellClipboardOp)
 }
 
 @derive(Copy, Eq, Show)
@@ -99,8 +116,21 @@ struct ShellState {
     media: ShellMediaState = ShellMediaState {}
     find: sitecrafter.editor.ui.FindBarState = sitecrafter.editor.ui.FindBarState {}
     template: ShellTemplateState = ShellTemplateState {}
+    project: ShellProjectState = ShellProjectState {}
+    site_settings: ShellSiteSettingsState = ShellSiteSettingsState {}
+    workflow: ShellWorkflowState = ShellWorkflowState {}
+    history: ShellHistoryState = ShellHistoryState {}
+    runtime_update: ShellRuntimeUpdateState = ShellRuntimeUpdateState {}
+    github_pages: ShellGitHubPagesState = ShellGitHubPagesState {}
+    missing_page: ShellMissingPageState = ShellMissingPageState {}
+    search: ShellSearchState = ShellSearchState {}
+    bundled_program: str = ""
+    local_bouze_override: str = ""
+    local_workflow_override: str = ""
+    watched_workflow: str = ""
     recovery_payload: str = ""
     last_host_poll_ms: u64 = 0u64
+    host_handle: u64 = 0u64
 }
 
 priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
@@ -121,8 +151,25 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
 
     v.stack("shell_root_stack", ui.Box { h: .Fill, w: .Fill }) { mut v =>
         v.col("shell_root", ui.Box { h: .Fill, w: .Fill, gap: 10.0, style: root }) { mut v =>
-        if s.authoring.dialog is ShellAuthoringDialog.None && s.production.dialog is ShellProductionDialog.None {
+        let modal_open = !(s.authoring.dialog is ShellAuthoringDialog.None)
+            || !(s.production.dialog is ShellProductionDialog.None)
+            || s.workspace.projects_open
+            || s.workspace.recovery_open
+            || s.workspace.conflict_open
+            || s.workspace.close_tab is .Some(_)
+            || s.media.open
+            || s.template.open
+            || s.project.open
+            || s.site_settings.open
+            || s.workflow.open
+            || s.history.open
+            || s.runtime_update.open
+            || s.github_pages.open
+            || s.missing_page.open
+            || s.search.open
+        if !modal_open {
             v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+            v.key(ui.KeyIn.Char { ch: 112u32 }, ui.Mods { ctrl: true }, Msg.Search(ShellSearchMsg.Open))
         }
         let active_lang = sitecrafter.editor.language_for_path(s.path)
         let visual_supported = sitecrafter.editor.supports_visual_mode(active_lang)
@@ -161,6 +208,11 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
                 if sitecrafter.app.PreviewControlState.has_overrides(s.preview) {
                     v.button("preview_clear_overrides", "Clear overrides", Msg.PreviewClearOverrides)
                 }
+                v.button("shell_site_settings", "Settings", Msg.SiteSettings(ShellSiteSettingsMsg.Open))
+                v.button("shell_workflow_view", "Workflow", Msg.Workflow(ShellWorkflowMsg.Open))
+                v.button("shell_runtime", "Runtime", Msg.Project(ShellProjectMsg.Open))
+                v.button("shell_history", "History", Msg.History(ShellHistoryMsg.Open))
+                v.button("shell_search", "Search", Msg.Search(ShellSearchMsg.Open))
                 v.space()
                 v.button("preview_viewport_prev", "<", Msg.PreviewViewportPrevious)
                 v.text("preview_viewport_label", sitecrafter.app.preview_viewport_option_label(s.viewport.preset), muted)
@@ -260,6 +312,14 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
         shell_workspace_draw(mut v, s.workspace)
         shell_media_draw(mut v, s.media)
         shell_template_draw(mut v, s.template)
+        shell_project_draw(mut v, s.project)
+        shell_site_settings_draw(mut v, s.site_settings)
+        shell_workflow_draw(mut v, s.workflow)
+        shell_history_draw(mut v, s.history)
+        shell_runtime_update_draw(mut v, s.runtime_update)
+        shell_github_pages_draw(mut v, s.github_pages)
+        shell_missing_page_draw(mut v, s.missing_page)
+        shell_search_draw(mut v, s.search)
         shell_ui_draw_toast(mut v, s.ui, true, Msg.DismissToast)
     }
 }
@@ -922,7 +982,7 @@ priv fn shell_authoring_host_handle(
     mut s: ShellState,
     move message: ShellAuthoringMsg,
     mut cmds: ui.Cmds<Msg>,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     match move message {
         ShellAuthoringMsg.OpenMetadata => {
             if !sitecrafter.editor.supports_visual_mode(sitecrafter.editor.language_for_path(s.path)) {
@@ -958,6 +1018,7 @@ priv fn shell_authoring_host_handle(
         ShellAuthoringMsg.PageMoveSubmit => shell_auth_host_submit_relocate(mut s, false),
         ShellAuthoringMsg.RelocateConfirm { update_links } => shell_auth_host_confirm_relocate(mut s, update_links, mut cmds),
         ShellAuthoringMsg.DeleteConfirm => shell_auth_host_confirm_delete(mut s, mut cmds),
+        ShellAuthoringMsg.PageExplain => shell_missing_page_open(mut s),
     }
 }
 
@@ -977,6 +1038,12 @@ priv fn shell_source_input_reply(move input: sitecrafter.editor.ui.SourceInput) 
             .Blur => .Send(.Blur),
             .Key { key, .. } => {
                 if event.mods.ctrl || event.mods.cmd {
+                    if !event.mods.shift && !event.mods.opt {
+                        if key is .Char { ch: 97u32 } { return .Send(.Clipboard(.SelectAll)) }
+                        if key is .Char { ch: 99u32 } { return .Send(.Clipboard(.Copy)) }
+                        if key is .Char { ch: 120u32 } { return .Send(.Clipboard(.Cut)) }
+                        if key is .Char { ch: 118u32 } { return .Send(.Clipboard(.Paste)) }
+                    }
                     if key is .Char { ch: 115u32 } { return .Send(.Save) }
                     if key is .Char { ch: 122u32 } {
                         if event.mods.shift { return .Send(.Command(.Redo)) }
@@ -1363,6 +1430,70 @@ priv fn shell_find_query_key() -> ui.Id {
     ui.key("shell_root_stack").child("shell_root").child("workspace").child("editor_column").child("find_bar").child("find_query")
 }
 
+priv fn shell_clipboard_selection_bounds(s: ShellState) -> (u64, u64) {
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    let limit = text.len()
+    let a = if s.selection_anchor > limit { limit } else { s.selection_anchor }
+    let c = if s.selection_caret > limit { limit } else { s.selection_caret }
+    if a < c { (a, c) } else { (c, a) }
+}
+
+priv fn shell_clipboard_action(
+    mut s: ShellState,
+    op: ShellClipboardOp,
+    mut cmds: ui.Cmds<Msg>,
+) needs { ui.WindowHost } {
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    let (start, end) = shell_clipboard_selection_bounds(s)
+    match op {
+        .SelectAll => {
+            s.selection_anchor = 0u64
+            s.selection_caret = text.len()
+            s.dragging = false
+            let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: 0u64, caret: text.len() }, 0.0)
+            cmds.focus(shell_editor_field_key())
+            s.editor_note = "Selected all text."
+        },
+        .Copy => {
+            if start >= end { s.editor_note = "Nothing selected to copy."; return }
+            let selected = text[start..end].clone()
+            if s.host_handle == 0u64 || !ui.engine.host_clipboard_write(s.host_handle, selected) {
+                s.editor_note = "Clipboard is unavailable."
+                return
+            }
+            s.editor_note = "Copied the selection to the clipboard."
+        },
+        .Cut => {
+            if start >= end { s.editor_note = "Nothing selected to cut."; return }
+            let selected = text[start..end].clone()
+            if s.host_handle == 0u64 || !ui.engine.host_clipboard_write(s.host_handle, selected) {
+                s.editor_note = "Clipboard is unavailable."
+                return
+            }
+            shell_apply_document_input(mut s, .Text { text: "" }, mut cmds)
+            s.editor_note = "Cut the selection to the clipboard."
+        },
+        .Paste => {
+            if s.host_handle == 0u64 {
+                s.editor_note = "Clipboard is unavailable."
+                return
+            }
+            let clip_opt = ui.engine.host_clipboard_read(s.host_handle)
+            match clip_opt {
+                Option.Some(clip) => if clip.is_empty() {
+                    s.editor_note = "The clipboard is empty."
+                } else {
+                    shell_apply_document_input(mut s, .Text { text: clip }, mut cmds)
+                    s.editor_note = "Pasted from the clipboard."
+                },
+                Option.None => s.editor_note = "Clipboard is unavailable.",
+            }
+        },
+    }
+}
+
 priv fn shell_apply_document_input(mut s: ShellState, input: sitecrafter.app.DocumentInput, mut cmds: ui.Cmds<Msg>) {
     s.dragging = false
     let selection = sitecrafter.app.DocumentSelection { anchor: s.selection_anchor, caret: s.selection_caret }
@@ -1390,6 +1521,7 @@ priv fn shell_apply_document_input(mut s: ShellState, input: sitecrafter.app.Doc
 priv fn shell_save_active(mut s: ShellState) needs { std.sys.Fs } {
     match sitecrafter.app.save_tab(mut s.session, s.active_id) {
         .Saved { .. } => {
+            shell_history_record_save(mut s)
             s.dirty = false
             s.editor_note = "Saved; the preview watcher will rebuild."
             shell_ui_show_toast(mut s.ui, .Success, "Saved", "The preview watcher will rebuild.")
@@ -1429,7 +1561,7 @@ priv fn shell_drain_stdout(mut child: std.sys.IoChild, mut out: std.bytes.Bytes)
     let reading = true
     while reading {
         let read_opt: Option<u64> = try {
-            Option.Some(child.read_stdout_some(mut chunk)?)
+            Option.Some(child.read_stdout_within(mut chunk, 0u64)?)
         } catch {
             std.sys.IoError { .. } => Option.None,
         }
@@ -1451,7 +1583,7 @@ priv fn shell_drain_stderr(mut child: std.sys.IoChild, mut out: std.bytes.Bytes)
     let reading = true
     while reading {
         let read_opt: Option<u64> = try {
-            Option.Some(child.read_stderr_some(mut chunk)?)
+            Option.Some(child.read_stderr_within(mut chunk, 0u64)?)
         } catch {
             std.sys.IoError { .. } => Option.None,
         }
@@ -1521,15 +1653,15 @@ priv fn shell_build_start(
     project_root: str,
     options: sitecrafter.app.PreviewOptions,
 ) -> bool needs { std.sys.Process } {
-    let child_opt = sitecrafter.app.preview_spawn_build_job(job, program, project_root, options)
-    let previous = slot.active
-    match previous {
+    let previous = move slot.active
+    match move previous {
         Option.Some(old) => {
             let ActiveBuild { job: _, child, out: _, err: _ } = old
             std.sys.IoChild.abort(move child)
         },
         Option.None => (),
     }
+    let child_opt = sitecrafter.app.preview_spawn_build_job(job, program, project_root, options)
     match child_opt {
         Option.Some(child) => {
             slot.active = Option.Some(ActiveBuild {
@@ -2053,13 +2185,13 @@ priv fn shell_default_initial_file(
 
 pub fn main() -> u8 {
     provide { ui.WindowHost, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        let data_dir = shell_workspace_data_dir()
         let requested_project_root = match std.sys.Env.var_non_empty("SITECRAFTER_PROJECT") {
             Option.Some(root) => root,
             Option.None => {
                 if std.sys.Env.var_non_empty("SITECRAFTER_NO_LAUNCHER") is .Some(_) {
                     "."
                 } else {
-                    let data_dir = shell_workspace_data_dir()
                     match shell_run_launcher(data_dir, ".") {
                         LauncherOutcome.Open { project_root } => {
                             if shell_workspace_spawn_project(project_root, data_dir) {
@@ -2072,8 +2204,31 @@ pub fn main() -> u8 {
                 }
             },
         }
-        let explicit_workflow = std.sys.Env.var_non_empty("SITECRAFTER_WORKFLOW") ?? ""
-        let project = sitecrafter.app.project_detect(requested_project_root, explicit_workflow)
+        let env_workflow = std.sys.Env.var_non_empty("SITECRAFTER_WORKFLOW") ?? ""
+        let initial_project = sitecrafter.app.project_detect(requested_project_root, env_workflow)
+        let initial_root = initial_project.project_root.clone()
+        let stored_workflow = sitecrafter.app.local_project_settings_load(data_dir, initial_root).workflow_path
+        let stored_workflow_valid = if stored_workflow.trim().is_empty() {
+            false
+        } else {
+            try {
+                std.sys.Fs.exists(stored_workflow.trim())?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        let explicit_workflow = if !env_workflow.trim().is_empty() {
+            env_workflow.trim().clone()
+        } else if stored_workflow_valid {
+            stored_workflow.trim().clone()
+        } else {
+            ""
+        }
+        let project = if explicit_workflow.is_empty() || explicit_workflow == env_workflow.trim() {
+            initial_project
+        } else {
+            sitecrafter.app.project_detect(requested_project_root, explicit_workflow)
+        }
         let project_root = project.project_root.clone()
         let config_kind = project.config_kind
         let workflow_display = project.workflow_path.clone()
@@ -2081,20 +2236,21 @@ pub fn main() -> u8 {
             .InferredDefault => ""
             .BouzeYml => "bouze.yml"
             .DouzeYml => "douze.yml"
-            .ExplicitWorkflow => explicit_workflow.trim().clone()
+            .ExplicitWorkflow => project.workflow_path.clone()
         }
+        let local_workflow_override = if config_kind == .ExplicitWorkflow { project.workflow_path.clone() } else { "" }
         let base_path = std.sys.Env.var_non_empty("SITECRAFTER_BASE_PATH") ?? ""
         let staging_root = std.sys.Env.var_non_empty("SITECRAFTER_STAGING") ?? "${project_root}/.bouze/preview"
         let output_root = std.sys.Env.var_non_empty("SITECRAFTER_OUTPUT") ?? sitecrafter.app.ProjectDetection.output_root(project)
         let production_staging_root = shell_production_staging_root(project_root)
         let production_record_path = shell_production_record_path(project_root)
         let bundled_program = std.sys.Env.var_non_empty("SITECRAFTER_BOUZE") ?? "bouze"
-        let local_override = std.sys.Env.var_non_empty("SITECRAFTER_BOUZE_LOCAL") ?? ""
+        let env_local = std.sys.Env.var_non_empty("SITECRAFTER_BOUZE_LOCAL") ?? ""
+        let stored_local = sitecrafter.app.local_runtime_settings_load(data_dir).local_bouze_path
+        let local_override = if !env_local.trim().is_empty() { env_local.trim().clone() } else { stored_local.trim().clone() }
         let probe_program = sitecrafter.app.bouze_runtime_effective_program(bundled_program, local_override)
         let probe_output = shell_bouze_version_probe(probe_program)
         let bouze_runtime = sitecrafter.app.bouze_runtime_select(bundled_program, local_override, probe_output)
-        let bouze_program = bouze_runtime.program.clone()
-        let runtime_ready = bouze_runtime.status is .Ready
         let content_roots = sitecrafter.editor.ContentRoots {
             content: project.site.content.clone(),
             data: project.site.data.clone(),
@@ -2160,7 +2316,6 @@ pub fn main() -> u8 {
             Option.Some(runtime) => runtime,
             Option.None => return 2u8,
         }
-        let data_dir = shell_workspace_data_dir()
         let recovery_summary = sitecrafter.app.startup_state_load_recovery_summary(data_dir, project_root)
         let initial_workspace = ShellWorkspaceState {
             recovery_open: recovery_summary.available
@@ -2183,6 +2338,9 @@ pub fn main() -> u8 {
             config_kind,
             workflow_display,
             bouze_runtime,
+            bundled_program: bundled_program.clone(),
+            local_bouze_override: local_override.trim().clone(),
+            local_workflow_override,
             preview: sitecrafter.app.PreviewControlState { workflow_path: workflow_arg.clone() },
             session,
             active_id,
@@ -2233,6 +2391,10 @@ pub fn main() -> u8 {
                     .Tick => {
                         let now_ms = std.perf.now_ns() / 1_000_000u64
                         shell_host_poll(mut s, now_ms)
+                        if s.watched_workflow != s.content_rules.workflow_path {
+                            sitecrafter.app.PreviewRuntime.update_watch_rules(mut runtime, s.content_rules)
+                            s.watched_workflow = s.content_rules.workflow_path.clone()
+                        }
                         shell_export_preview_tick(mut s, mut preview_slot, now_ms)
                         let preview_options = sitecrafter.app.preview_control_options(s.preview)
                         if s.rebuild_requested {
@@ -2241,15 +2403,15 @@ pub fn main() -> u8 {
                         }
                         match shell_build_poll(mut build_slot) {
                             .Completed { job, exit_code, stdout, stderr } => {
-                                let command = sitecrafter.app.preview_command_line(bouze_program, project_root, job.staging_root, preview_options)
+                                let command = sitecrafter.app.preview_command_line(s.bouze_runtime.program, project_root, job.staging_root, preview_options)
                                 let output = sitecrafter.app.parse_build_output(command, exit_code, stdout, stderr, project_root)
                                 let ok = !output.failed
                                 shell_record_build_output(mut s.diagnostics, output, s.project_root)
                                 let _ = sitecrafter.app.PreviewRuntime.complete_build(mut runtime, job, ok)
-                                shell_try_start_build(mut build_slot, mut runtime, now_ms, bouze_program, project_root, preview_options, runtime_ready)
+                                shell_try_start_build(mut build_slot, mut runtime, now_ms, s.bouze_runtime.program, project_root, preview_options, s.bouze_runtime.status is .Ready)
                                 shell_refresh_content_tree(mut s)
                             },
-                            .Idle => shell_try_start_build(mut build_slot, mut runtime, now_ms, bouze_program, project_root, preview_options, runtime_ready),
+                            .Idle => shell_try_start_build(mut build_slot, mut runtime, now_ms, s.bouze_runtime.program, project_root, preview_options, s.bouze_runtime.status is .Ready),
                             .Running => {
                                 let _ = sitecrafter.app.PreviewRuntime.pump(mut runtime, now_ms)
                             },
@@ -2352,9 +2514,20 @@ pub fn main() -> u8 {
                     .Tab(message) => shell_tab_message(mut s, message, mut cmds),
                     .Find(message) => shell_find_message(mut s, move message, mut cmds),
                     .Template(message) => shell_template_message(mut s, move message, mut cmds),
+                    .Project(message) => shell_project_handle(mut s, move message, mut cmds),
+                    .SiteSettings(message) => shell_site_settings_handle(mut s, move message, mut cmds),
+                    .Workflow(message) => shell_workflow_handle(mut s, move message, mut cmds),
+                    .History(message) => shell_history_handle(mut s, move message),
+                    .RuntimeUpdate(message) => shell_runtime_update_handle(mut s, move message),
+                    .GitHubPages(message) => shell_github_pages_handle(mut s, move message),
+                    .MissingPage(message) => shell_missing_page_handle(mut s, move message),
+                    .Search(message) => shell_search_handle(mut s, move message, mut cmds),
+                    .Clipboard(op) => shell_clipboard_action(mut s, op, mut cmds),
                 }
             },
-        ) {}
+        ) {
+            state.host_handle = runner.window_handle(Win.Main)
+        }
 
         shell_build_close(move build_slot)
         shell_export_preview_slot_close(move preview_slot)

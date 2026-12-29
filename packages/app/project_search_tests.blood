@@ -1,0 +1,223 @@
+namespace sitecrafter.app
+
+priv fn ps_test_find_line(results: Vec<ProjectSearchResult>, path: str, kind: ProjectSearchMatchKind, line: u64) -> Option<ProjectSearchResult> {
+    for result in results {
+        if result.path == path && result.kind == kind && result.line == line {
+            return .Some(result.clone())
+        }
+    }
+    .None
+}
+
+priv fn ps_test_expect(results: Vec<ProjectSearchResult>, path: str, kind: ProjectSearchMatchKind) -> ProjectSearchResult {
+    for result in results {
+        if result.path == path && result.kind == kind {
+            return result.clone()
+        }
+    }
+    assert false
+    ProjectSearchResult {
+        path: "",
+        kind: .Text,
+        line: 0u64,
+        column: 0u64,
+        snippet: "",
+        score: 0u64,
+    }
+}
+
+priv fn ps_test_expect_line(results: Vec<ProjectSearchResult>, path: str, kind: ProjectSearchMatchKind, line: u64) -> ProjectSearchResult {
+    match ps_test_find_line(results, path, kind, line) {
+        .Some(result) => result,
+        .None => {
+            assert false
+            ProjectSearchResult {
+                path: "",
+                kind: .Text,
+                line: 0u64,
+                column: 0u64,
+                snippet: "",
+                score: 0u64,
+            }
+        },
+    }
+}
+
+test "project search ranks filename then title then text matches" {
+    let files: Vec<ProjectSearchFile> = [
+        ProjectSearchFile {
+            path: "_content/guide/install.md",
+            text: "---\ntitle: Install Site Crafter\n---\n\n# Install\n\nRun bouze to install.\n",
+        },
+        ProjectSearchFile {
+            path: "_content/about.md",
+            text: "---\ntitle: About\n---\n\nThis guide mentions install once.\n",
+        },
+    ]
+    let results = project_search(files, "install")
+    assert results.len() >= 4u64
+    assert results[0u64].path == "_content/guide/install.md"
+    assert results[0u64].kind is .Filename
+    assert results[0u64].line == 0u64
+    assert results[0u64].column == 1u64
+    assert results[0u64].snippet == "install.md"
+
+    let title = ps_test_expect(results, "_content/guide/install.md", .Title)
+    assert title.line == 2u64
+    assert title.column == 1u64
+    assert title.snippet == "Install Site Crafter"
+
+    let text = ps_test_expect(results, "_content/about.md", .Text)
+    assert text.line == 5u64
+    assert text.column == 21u64
+    assert text.snippet == "This guide mentions install once."
+
+    assert results[0u64].score > title.score
+    assert title.score > text.score
+}
+
+test "project search handles Unicode paths titles columns and case-insensitive matches" {
+    let files: Vec<ProjectSearchFile> = [
+        ProjectSearchFile {
+            path: "_content/指南/café.md",
+            text: "# Café 指南\n\n🩸 Café 指南\nNeedle BOUZE\n",
+        },
+    ]
+    let filename_results = project_search(files, "CAFÉ")
+    assert filename_results.len() >= 3u64
+    assert filename_results[0u64].path == "_content/指南/café.md"
+    assert filename_results[0u64].kind is .Filename
+    assert filename_results[0u64].column == 1u64
+    assert filename_results[0u64].snippet == "café.md"
+
+    let unicode_results = project_search(files, "指南")
+    let title = ps_test_expect(unicode_results, "_content/指南/café.md", .Title)
+    assert title.line == 1u64
+    assert title.column == 6u64
+    assert title.snippet == "Café 指南"
+    let emoji_text = ps_test_expect_line(unicode_results, "_content/指南/café.md", .Text, 3u64)
+    assert emoji_text.column == 8u64
+    assert emoji_text.snippet == "🩸 Café 指南"
+
+    let upper_query = project_search(files, "NEEDLE")
+    let matched = ps_test_expect_line(upper_query, "_content/指南/café.md", .Text, 4u64)
+    assert matched.line == 4u64
+    assert matched.column == 1u64
+    assert matched.snippet == "Needle BOUZE"
+
+    let mixed_query = project_search(files, "boUzE")
+    let mixed = ps_test_expect_line(mixed_query, "_content/指南/café.md", .Text, 4u64)
+    assert mixed.column == 8u64
+}
+
+test "project search skips binary generated dependency VCS app-state and minified hosts" {
+    let binary_bytes = std.bytes.Bytes.with_capacity(16u64)
+    binary_bytes.push_str("needle")
+    binary_bytes.push_byte(0u8)
+    binary_bytes.push_str("payload")
+    let binary_text = binary_bytes.to_str() ?? ""
+    let files: Vec<ProjectSearchFile> = [
+        ProjectSearchFile { path: "_content/page.md", text: "needle here\n" },
+        ProjectSearchFile { path: "_site/index.html", text: "needle generated\n" },
+        ProjectSearchFile { path: "node_modules/pkg/index.js", text: "needle dependency\n" },
+        ProjectSearchFile { path: ".git/config", text: "needle vcs\n" },
+        ProjectSearchFile { path: ".bouze/site-crafter/cache.json", text: "needle app state\n" },
+        ProjectSearchFile { path: "_content/logo.png", text: "needle image\n" },
+        ProjectSearchFile { path: "_content/app.min.js", text: "needle minified\n" },
+        ProjectSearchFile { path: "_content/data.txt", text: binary_text },
+    ]
+    let results = project_search(files, "needle")
+    assert results.len() == 1u64
+    assert results[0u64].path == "_content/page.md"
+    assert results[0u64].kind is .Text
+    assert results[0u64].line == 1u64
+
+    assert project_search_should_skip("_site/index.html")
+    assert project_search_should_skip("_content/logo.png")
+    assert project_search_should_skip(".bouze/site-crafter/cache.json")
+    assert project_search_should_skip(".git/config")
+    assert project_search_should_skip("node_modules/pkg/index.js")
+    assert project_search_should_skip("_content/app.min.js")
+    assert !project_search_should_skip("_content/page.md")
+    assert !project_search_should_skip(".github/workflows/bouze-pages.yml")
+    assert !project_search_should_skip("_content/指南/café.md")
+}
+
+test "project search handles empty queries missing matches and long snippets" {
+    let files: Vec<ProjectSearchFile> = [
+        ProjectSearchFile { path: "_content/page.md", text: "hello world\n" },
+    ]
+    assert project_search(files, "").is_empty()
+    assert project_search(files, "   ").is_empty()
+    assert project_search(files, "missing").is_empty()
+
+    let long_text = std.bytes.Bytes.with_capacity(512u64)
+    for _ in 0..200u64 { long_text.push_byte(97u8) }
+    long_text.push_str(" needle ")
+    for _ in 0..200u64 { long_text.push_byte(98u8) }
+    let long_files: Vec<ProjectSearchFile> = [
+        ProjectSearchFile { path: "notes.md", text: long_text.to_str() ?? "" },
+    ]
+    let results = project_search(long_files, "NEEDLE")
+    assert results.len() == 1u64
+    let result = results[0u64]
+    assert result.line == 1u64
+    assert result.column == 202u64
+    assert result.snippet.contains("needle")
+    assert result.snippet.contains("...")
+    assert result.snippet.len() < 220u64
+}
+
+test "project palette exposes required commands and filters by id label shortcut and keywords" {
+    let catalog = project_palette_catalog()
+    assert catalog.len() == 5u64
+    assert catalog[0u64].id == "open-page"
+    assert catalog[0u64].label == "Open page"
+    assert catalog[0u64].shortcut == "Ctrl+P"
+    assert catalog[1u64].id == "rebuild"
+    assert catalog[1u64].label == "Rebuild"
+    assert catalog[1u64].shortcut == "Ctrl+B"
+    assert catalog[2u64].id == "show-workflow"
+    assert catalog[2u64].label == "Show workflow"
+    assert catalog[2u64].shortcut == "Ctrl+Shift+W"
+    assert catalog[3u64].id == "open-diagnostics"
+    assert catalog[3u64].label == "Open diagnostics"
+    assert catalog[3u64].shortcut == "Ctrl+Shift+D"
+    assert catalog[4u64].id == "build-for-production"
+    assert catalog[4u64].label == "Build for production"
+    assert catalog[4u64].shortcut == "Ctrl+Shift+B"
+
+    let all = project_palette_filter("")
+    assert all.len() == 5u64
+    let all_ids: Vec<str> = []
+    for command in all {
+        all_ids.push(command.id.clone())
+    }
+    assert all_ids == ["open-page", "rebuild", "show-workflow", "open-diagnostics", "build-for-production"]
+    assert project_palette_filter("   ").len() == 5u64
+
+    let production = project_palette_filter("prod")
+    assert production.len() == 1u64
+    assert production[0u64].id == "build-for-production"
+
+    let workflow = project_palette_filter("WORKFLOW")
+    assert workflow[0u64].id == "show-workflow"
+
+    let diagnostics = project_palette_filter("diag")
+    assert diagnostics.len() == 1u64
+    assert diagnostics[0u64].id == "open-diagnostics"
+
+    let page = project_palette_filter("page")
+    assert page[0u64].id == "open-page"
+
+    let build = project_palette_filter("BUILD")
+    assert build.len() == 2u64
+    assert build[0u64].id == "build-for-production"
+    assert build[1u64].id == "rebuild"
+
+    let shortcut = project_palette_filter("ctrl+shift+b")
+    assert shortcut.len() == 1u64
+    assert shortcut[0u64].id == "build-for-production"
+
+    assert project_palette_filter("zzz").is_empty()
+}

@@ -1,0 +1,41 @@
+namespace sitecrafter.app
+
+test "local settings round-trip lossless runtime and project selections" {
+    let runtime = LocalRuntimeSettings { local_bouze_path: "C:/Tools/Bouze & Co/\u{00e9}t\u{00e9}/bouze.exe" }
+    let encoded = local_settings_encode_runtime(runtime)
+    let decoded = local_settings_decode_runtime(encoded) ?? LocalRuntimeSettings { local_bouze_path: "missing" }
+    assert decoded.local_bouze_path == runtime.local_bouze_path
+
+    let project = LocalProjectSettings { workflow_path: "flows/custom\r\nsite.yml" }
+    let project_decoded = local_settings_decode_project(local_settings_encode_project(project)) ?? LocalProjectSettings { workflow_path: "missing" }
+    assert project_decoded.workflow_path == project.workflow_path
+
+    assert local_settings_decode_runtime("bad").is_none()
+    assert local_settings_decode_project(local_settings_encode_runtime(runtime)).is_none()
+}
+
+test "local settings persist under app data and isolate projects" {
+    provide { std.sys.MemFs } {
+        let data = "C:/Users/test/AppData/Local/SiteCrafter"
+        let project_a = "C:/Work/Site A"
+        let project_b = "C:/Work/Site B"
+        assert local_runtime_settings_load(data).local_bouze_path == ""
+        assert local_project_settings_load(data, project_a).workflow_path == ""
+
+        assert local_runtime_settings_save(data, LocalRuntimeSettings { local_bouze_path: "D:/Bouze/bouze.exe" })
+        assert local_project_settings_save(data, project_a, LocalProjectSettings { workflow_path: "flows/a.yml" })
+        assert local_project_settings_save(data, project_b, LocalProjectSettings { workflow_path: "flows/b.yml" })
+
+        assert local_runtime_settings_load(data).local_bouze_path == "D:/Bouze/bouze.exe"
+        assert local_project_settings_load(data, project_a).workflow_path == "flows/a.yml"
+        assert local_project_settings_load(data, project_b).workflow_path == "flows/b.yml"
+        // Windows spelling variants resolve to the same project setting.
+        assert local_project_settings_load(data, "c:\\work\\site a").workflow_path == "flows/a.yml"
+
+        // The stored files stay inside app data, not the project.
+        assert local_runtime_settings_file(data).starts_with("C:/Users/test/AppData/Local/SiteCrafter/")
+        assert local_project_settings_file(data, project_a).contains("/project-settings/p-")
+        assert local_project_settings_file("", project_a).is_empty()
+        assert local_project_settings_file(data, "").is_empty()
+    }
+}

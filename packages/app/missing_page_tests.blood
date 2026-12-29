@@ -1,0 +1,372 @@
+namespace sitecrafter.app
+
+priv fn mp_test_workflow() -> Vec<MissingPageWorkflowStep> {
+    let steps: Vec<MissingPageWorkflowStep> = [
+        MissingPageWorkflowStep {
+            name: "pages",
+            uses: "frontmatter",
+            inputs: ["_content/**", "!_content/**/*.{yml,yaml}"],
+        },
+        MissingPageWorkflowStep {
+            name: "layout",
+            uses: "layout",
+            needs: ["pages"],
+        },
+        MissingPageWorkflowStep {
+            name: "write",
+            uses: "write",
+            needs: ["layout"],
+        },
+    ]
+    steps
+}
+
+priv fn mp_test_has(report: MissingPageReport, cause: MissingPageCause) -> bool {
+    for explanation in report.explanations {
+        if explanation.cause == cause { return true }
+    }
+    false
+}
+
+priv fn mp_test_find(report: MissingPageReport, cause: MissingPageCause) -> Option<MissingPageExplanation> {
+    for explanation in report.explanations {
+        if explanation.cause == cause { return .Some(explanation.clone()) }
+    }
+    .None
+}
+
+priv fn mp_test_primary(move report: MissingPageReport) -> MissingPageCause {
+    match move report.primary {
+        .Some(explanation) => explanation.cause,
+        .None => {
+            assert false
+            .Unknown
+        },
+    }
+}
+
+test "missing page explains draft with confirmed advisory evidence" {
+    let report = missing_page_explain_snapshot(MissingPageSnapshot {
+        metadata: MissingPageMetadata { path: "_content/post.md", draft: true },
+    })
+    assert report.advisory
+    assert report.explanations.len() == 1u64
+    let explanation = report.explanations[0u64]
+    assert explanation.cause is .Draft
+    assert explanation.certainty is .Confirmed
+    assert explanation.advisory
+    assert explanation.title.contains("draft")
+    assert explanation.detail.contains("draft: true")
+    assert explanation.evidence.contains("metadata.draft: true")
+    assert mp_test_primary(move report) is .Draft
+}
+
+test "missing page explains future date and respects future true" {
+    let report = missing_page_explain_snapshot(MissingPageSnapshot {
+        metadata: MissingPageMetadata { path: "_content/post.md", date: "2027-01-01" },
+        current_date: "2026-12-29",
+        workflow_steps: mp_test_workflow(),
+    })
+    assert report.explanations.len() == 1u64
+    let explanation = report.explanations[0u64]
+    assert explanation.cause is .FutureDate
+    assert explanation.certainty is .Confirmed
+    assert explanation.advisory
+    assert explanation.detail.contains("2027-01-01")
+    assert explanation.detail.contains("2026-12-29")
+    assert explanation.evidence.contains("metadata.date: 2027-01-01")
+
+    let allowed = missing_page_explain_snapshot(MissingPageSnapshot {
+        metadata: MissingPageMetadata { path: "_content/post.md", date: "2027-01-01", future: true },
+        current_date: "2026-12-29",
+        workflow_steps: mp_test_workflow(),
+    })
+    assert !mp_test_has(allowed, .FutureDate)
+    assert mp_test_has(allowed, .Unknown)
+
+    let same_day = missing_page_explain_snapshot(MissingPageSnapshot {
+        metadata: MissingPageMetadata { path: "_content/post.md", date: "2026-12-29T12:00:00Z" },
+        current_date: "2026-12-29",
+        workflow_steps: mp_test_workflow(),
+    })
+    assert !mp_test_has(same_day, .FutureDate)
+}
+
+test "missing page explains disabled permalink" {
+    let report = missing_page_explain_snapshot(MissingPageSnapshot {
+        metadata: MissingPageMetadata {
+            path: "_content/hidden.md",
+            permalink: "false",
+            permalink_disabled: true,
+        },
+        workflow_steps: mp_test_workflow(),
+    })
+    assert report.explanations.len() == 1u64
+    let explanation = report.explanations[0u64]
+    assert explanation.cause is .PermalinkDisabled
+    assert explanation.certainty is .Confirmed
+    assert explanation.advisory
+    assert explanation.title.contains("permalink")
+    assert explanation.detail.contains("permalink: false")
+    assert explanation.evidence.contains("metadata.permalink_disabled: true")
+}
+
+test "missing page explains unmatched frontmatter inputs" {
+    let steps: Vec<MissingPageWorkflowStep> = [
+        MissingPageWorkflowStep {
+            name: "pages",
+            uses: "frontmatter",
+            inputs: ["_content/guide/**", "!_content/guide/_data/**"],
+        },
+        MissingPageWorkflowStep { name: "write", uses: "write", needs: ["pages"] },
+    ]
+    let report = missing_page_explain_snapshot(MissingPageSnapshot {
+        metadata: MissingPageMetadata { path: "_content/blog/post.md" },
+        workflow_steps: steps,
+    })
+    assert report.explanations.len() == 1u64
+    let explanation = report.explanations[0u64]
+    assert explanation.cause is .UnmatchedInputs
+    assert explanation.certainty is .Confirmed
+    assert explanation.advisory
+    assert explanation.detail.contains("_content/blog/post.md")
+    assert explanation.evidence[0u64].contains("_content/guide/**")
+
+    let matched_steps: Vec<MissingPageWorkflowStep> = [
+        MissingPageWorkflowStep {
+            name: "pages",
+            uses: "frontmatter",
+            inputs: ["_content/**", "!_content/**/*.{yml,yaml}"],
+        },
+        MissingPageWorkflowStep { name: "write", uses: "write", needs: ["pages"] },
+    ]
+    let matched = missing_page_explain_snapshot(MissingPageSnapshot {
+        metadata: MissingPageMetadata { path: "_content/blog/post.md" },
+        workflow_steps: matched_steps,
+    })
+    assert !mp_test_has(matched, .UnmatchedInputs)
+    assert mp_test_has(matched, .Unknown)
+}
+
+test "missing page explains unmatched match rules against source or output" {
+    let excluded_steps: Vec<MissingPageWorkflowStep> = [
+        MissingPageWorkflowStep {
+            name: "pages",
+            uses: "frontmatter",
+            inputs: ["_content/**"],
+        },
+        MissingPageWorkflowStep {
+            name: "layout",
+            uses: "layout",
+            needs: ["pages"],
+            match_globs: ["docs/**"],
+        },
+        MissingPageWorkflowStep { name: "write", uses: "write", needs: ["layout"] },
+    ]
+    let report = missing_page_explain_snapshot(MissingPageSnapshot {
+        metadata: MissingPageMetadata { path: "_content/blog/post.md" },
+        output_path: "blog/post/index.html",
+        workflow_steps: excluded_steps,
+    })
+    assert report.explanations.len() == 1u64
+    let explanation = report.explanations[0u64]
+    assert explanation.cause is .UnmatchedMatch
+    assert explanation.certainty is .Likely
+    assert explanation.advisory
+    assert explanation.evidence[0u64].contains("layout")
+    assert explanation.evidence[0u64].contains("docs/**")
+
+    let allowed_steps: Vec<MissingPageWorkflowStep> = [
+        MissingPageWorkflowStep {
+            name: "pages",
+            uses: "frontmatter",
+            inputs: ["_content/**"],
+        },
+        MissingPageWorkflowStep {
+            name: "layout",
+            uses: "layout",
+            needs: ["pages"],
+            match_globs: ["**/*.html"],
+        },
+        MissingPageWorkflowStep { name: "write", uses: "write", needs: ["layout"] },
+    ]
+    let allowed = missing_page_explain_snapshot(MissingPageSnapshot {
+        metadata: MissingPageMetadata { path: "_content/blog/post.md" },
+        output_path: "blog/post/index.html",
+        workflow_steps: allowed_steps,
+    })
+    assert !mp_test_has(allowed, .UnmatchedMatch)
+    assert mp_test_has(allowed, .Unknown)
+}
+
+test "missing page explains missing needs wiring including generated steps" {
+    let unwired_steps: Vec<MissingPageWorkflowStep> = [
+        MissingPageWorkflowStep {
+            name: "pages",
+            uses: "frontmatter",
+            inputs: ["_content/**"],
+        },
+        MissingPageWorkflowStep { name: "write", uses: "write", needs: [] },
+    ]
+    let report = missing_page_explain_snapshot(MissingPageSnapshot {
+        metadata: MissingPageMetadata { path: "_content/post.md" },
+        workflow_steps: unwired_steps,
+    })
+    assert report.explanations.len() == 1u64
+    let explanation = report.explanations[0u64]
+    assert explanation.cause is .MissingNeedsWiring
+    assert explanation.certainty is .Confirmed
+    assert explanation.advisory
+    assert explanation.detail.contains("needs")
+    assert explanation.evidence[0u64].contains("pages")
+
+    let no_write: Vec<MissingPageWorkflowStep> = [
+        MissingPageWorkflowStep {
+            name: "pages",
+            uses: "frontmatter",
+            inputs: ["_content/**"],
+        },
+    ]
+    let report_no_write = missing_page_explain_snapshot(MissingPageSnapshot {
+        metadata: MissingPageMetadata { path: "_content/post.md" },
+        workflow_steps: no_write,
+    })
+    assert mp_test_has(report_no_write, .MissingNeedsWiring)
+
+    let generated_steps: Vec<MissingPageWorkflowStep> = [
+        MissingPageWorkflowStep {
+            name: "pages",
+            uses: "frontmatter",
+            inputs: ["_content/**"],
+        },
+        MissingPageWorkflowStep { name: "layout", uses: "layout", needs: ["pages"] },
+        MissingPageWorkflowStep {
+            name: "search",
+            uses: "minisearch",
+            needs: ["layout"],
+        },
+        MissingPageWorkflowStep { name: "write", uses: "write", needs: ["layout"] },
+    ]
+    let generated = missing_page_explain_snapshot(MissingPageSnapshot {
+        metadata: MissingPageMetadata { path: "_content/post.md" },
+        workflow_steps: generated_steps,
+    })
+    assert generated.explanations.len() == 1u64
+    let generated_explanation = generated.explanations[0u64]
+    assert generated_explanation.cause is .MissingNeedsWiring
+    assert generated_explanation.certainty is .Likely
+    assert generated_explanation.detail.contains("generated")
+    assert generated_explanation.evidence[0u64].contains("minisearch")
+    assert generated_explanation.evidence[0u64].contains("not connected")
+}
+
+test "missing page explains a failed build with the build error as evidence" {
+    let report = missing_page_explain_snapshot(MissingPageSnapshot {
+        metadata: MissingPageMetadata { path: "_content/post.md" },
+        workflow_steps: mp_test_workflow(),
+        build_failed: true,
+        build_error: "error: frontmatter: _content/post.md: yaml(2,1): unterminated flow collection",
+    })
+    assert report.explanations.len() == 1u64
+    let explanation = report.explanations[0u64]
+    assert explanation.cause is .FailedBuild
+    assert explanation.certainty is .Confirmed
+    assert explanation.advisory
+    assert explanation.title.contains("build failed")
+    assert explanation.detail.contains("unterminated flow collection")
+    assert explanation.evidence.contains("build_failed: true")
+
+    let error_only = missing_page_explain_snapshot(MissingPageSnapshot {
+        metadata: MissingPageMetadata { path: "_content/post.md" },
+        workflow_steps: mp_test_workflow(),
+        build_error: "workflow contains a dependency cycle",
+    })
+    assert mp_test_has(error_only, .FailedBuild)
+}
+
+test "missing page combines causes and picks a confirmed primary" {
+    let steps: Vec<MissingPageWorkflowStep> = [
+        MissingPageWorkflowStep {
+            name: "pages",
+            uses: "frontmatter",
+            inputs: ["_content/guide/**"],
+        },
+        MissingPageWorkflowStep { name: "write", uses: "write", needs: ["pages"] },
+    ]
+    let report = missing_page_explain_snapshot(MissingPageSnapshot {
+        metadata: MissingPageMetadata {
+            path: "_content/blog/post.md",
+            draft: true,
+            date: "2027-02-01",
+        },
+        current_date: "2026-12-29",
+        workflow_steps: steps,
+    })
+    assert mp_test_has(report, .Draft)
+    assert mp_test_has(report, .FutureDate)
+    assert mp_test_has(report, .UnmatchedInputs)
+    assert report.explanations.len() == 3u64
+    for explanation in report.explanations {
+        assert explanation.advisory
+        assert explanation.certainty is .Confirmed
+    }
+    assert mp_test_primary(move report) is .Draft
+}
+
+test "missing page reports uncertainty when draft preview includes drafts and another cause is weaker" {
+    let steps: Vec<MissingPageWorkflowStep> = [
+        MissingPageWorkflowStep {
+            name: "pages",
+            uses: "frontmatter",
+            inputs: ["_content/**"],
+        },
+        MissingPageWorkflowStep {
+            name: "layout",
+            uses: "layout",
+            needs: ["pages"],
+            match_globs: ["docs/**"],
+        },
+        MissingPageWorkflowStep { name: "write", uses: "write", needs: ["layout"] },
+    ]
+    let report = missing_page_explain_snapshot(MissingPageSnapshot {
+        metadata: MissingPageMetadata {
+            path: "_content/blog/post.md",
+            draft: true,
+            date: "2027-02-01",
+        },
+        current_date: "2026-12-29",
+        preview_includes_drafts: true,
+        workflow_steps: steps,
+    })
+    assert mp_test_has(report, .Draft)
+    assert mp_test_has(report, .FutureDate)
+    assert mp_test_has(report, .UnmatchedMatch)
+    let draft = mp_test_find(report, .Draft) ?? MissingPageExplanation {
+        cause: .Unknown,
+        certainty: .Uncertain,
+        advisory: true,
+        title: "",
+        detail: "",
+        evidence: [],
+    }
+    assert draft.certainty is .Uncertain
+    assert draft.detail.contains("Draft preview includes drafts")
+    let future = mp_test_find(report, .FutureDate) ?? draft
+    assert future.certainty is .Uncertain
+    assert mp_test_primary(move report) is .UnmatchedMatch
+}
+
+test "missing page reports unknown when no cause applies" {
+    let report = missing_page_explain_snapshot(MissingPageSnapshot {
+        metadata: MissingPageMetadata { path: "_content/post.md" },
+        workflow_steps: mp_test_workflow(),
+    })
+    assert report.explanations.len() == 1u64
+    let explanation = report.explanations[0u64]
+    assert explanation.cause is .Unknown
+    assert explanation.certainty is .Uncertain
+    assert explanation.advisory
+    assert explanation.title.contains("No definite")
+    assert explanation.evidence.len() > 0u64
+    assert mp_test_primary(move report) is .Unknown
+}

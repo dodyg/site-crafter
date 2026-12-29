@@ -1,0 +1,84 @@
+namespace sitecrafter.app
+
+@timeout(ms: 5000)
+test "performance: content tree stays responsive for 500 and 5000 pages" {
+    let files: Vec<sitecrafter.editor.ContentFileInput> = []
+    for i in 0..5000u64 {
+        let slug = "page-${i}"
+        files.push(sitecrafter.editor.ContentFileInput {
+            path: "_content/${slug}.md"
+            text: "---\ntitle: Page ${i}\ndate: 2026-01-15\ntags: [bulk]\n---\n# Page ${i}\n\nBody.\n"
+        })
+    }
+    let small: Vec<sitecrafter.editor.ContentFileInput> = []
+    for i in 0..500u64 { small.push(files[i].clone()) }
+    let small_tree = sitecrafter.editor.content_tree_build(".", small, "2026-12-29")
+    assert small_tree.entries.len() >= 500u64
+    let large_tree = sitecrafter.editor.content_tree_build(".", files, "2026-12-29")
+    assert large_tree.entries.len() >= 5000u64
+    assert sitecrafter.editor.content_tree_collection_paths(large_tree, "bulk").len() == 5000u64
+}
+
+@timeout(ms: 5000)
+test "performance: large Markdown parsing and highlighting stays bounded" {
+    let text = "# Heading\n\nParagraph with **bold** text and [a link](/page/).\n\n- [ ] task\n- item\n\n> [!NOTE]\n> Callout body.\n\n```mermaid\ngraph TD\n  A --> B\n```\n\n"
+    let doc = ""
+    for _ in 0..400u64 { doc = "${doc}${text}" }
+    let visual = sitecrafter.editor.parse_visual(doc)
+    assert visual.blocks.len() > 1000u64
+    let projected = sitecrafter.editor.inline_projection(doc, visual.blocks[1u64])
+    assert projected.runs.len() >= 2u64
+    let html = ""
+    for _ in 0..200u64 { html = "${html}<div class=\"a\">Hello</div>\n" }
+    let source = sitecrafter.editor.TextDocument.new(html)
+    let cache = sitecrafter.editor.HighlightCache.new(source, "page.html")
+    let tokens = sitecrafter.editor.HighlightCache.tokens_in_range(mut cache, 0u64, 800u64)
+    assert tokens.len() > 0u64
+}
+
+@timeout(ms: 3000)
+test "performance: workflow validation handles a large step graph" {
+    let steps: Vec<sitecrafter.app.WorkflowModelStep> = [
+        sitecrafter.app.WorkflowModelStep {
+            name: "write"
+            uses: "write"
+            inputs: ["_content/**/*.md"]
+            needs: ["step-198"]
+            match_globs: []
+            with_raw: ""
+            run_command: ""
+            enabled: true
+            enabled_explicit: true
+            source_line: 201u64
+            from_source: true
+        },
+    ]
+    let chain: Vec<sitecrafter.app.WorkflowModelStep> = []
+    for i in 0..199u64 {
+        let needs: Vec<str> = if i == 0u64 { [] } else { ["step-${i - 1u64}"] }
+        chain.push(sitecrafter.app.WorkflowModelStep {
+            name: "step-${i}"
+            uses: "markdown"
+            inputs: ["_content/**/*.md"]
+            needs,
+            match_globs: []
+            with_raw: ""
+            run_command: ""
+            enabled: true
+            enabled_explicit: true
+            source_line: i + 1u64
+            from_source: true
+        })
+    }
+    for step in chain { steps.push(step.clone()) }
+    let model = sitecrafter.app.WorkflowModel {
+        steps,
+        explicit: true
+        parse_issues: []
+    }
+    let issues = sitecrafter.app.workflow_model_validate(model)
+    assert issues.len() == 0u64
+    let dag = sitecrafter.app.workflow_model_dag(model)
+    assert !dag.has_cycle
+    assert dag.nodes.len() == 200u64
+}

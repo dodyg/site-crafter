@@ -1,0 +1,216 @@
+namespace sitecrafter.desktop
+
+// Runtime and explicit-workflow selection dialog (PRJ-02 / PRJ-04).
+// Machine-local choices live in app data via sitecrafter.app.local_settings.
+
+pub enum ShellProjectMsg {
+    Open
+    Close
+    BouzePath(str)
+    WorkflowPath(str)
+    BrowseBouze
+    BrowseWorkflow
+    Apply
+    UseBundled
+    RuntimeUpdate
+}
+
+pub struct ShellProjectState {
+    pub open: bool = false
+    pub bouze_path: str = ""
+    pub workflow_path: str = ""
+    pub note: str = ""
+    pub error: str = ""
+}
+
+pub fn shell_project_apply_runtime(mut s: ShellState, raw_path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let trimmed = raw_path.trim()
+    let local = if trimmed.is_empty() { "" } else { trimmed.clone() }
+    let probe_program = sitecrafter.app.bouze_runtime_effective_program(s.bundled_program, local)
+    let probe_output = shell_bouze_version_probe(probe_program)
+    let runtime = sitecrafter.app.bouze_runtime_select(s.bundled_program, local, probe_output)
+    if !(runtime.status is .Ready) {
+        return runtime.message.clone()
+    }
+    s.bouze_runtime = runtime
+    s.local_bouze_override = local.clone()
+    let _ = sitecrafter.app.local_runtime_settings_save(s.data_dir, sitecrafter.app.LocalRuntimeSettings { local_bouze_path: local })
+    s.rebuild_requested = true
+    ""
+}
+
+pub fn shell_project_apply_workflow(mut s: ShellState, raw_path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let trimmed = raw_path.trim()
+    let explicit = ""
+    if !trimmed.is_empty() {
+        let resolved = sitecrafter.app.project_workflow_path(s.project_root, trimmed, .ExplicitWorkflow)
+        if resolved.is_empty() { return "Enter a workflow file path inside the project or an absolute path." }
+        let stat_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.lstat(resolved)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match stat_opt {
+            Option.Some(stat) => if !(stat.kind is .File) {
+                return "Workflow path '${trimmed}' is not a file."
+            },
+            Option.None => return "Workflow file '${trimmed}' was not found.",
+        }
+        explicit = resolved
+    }
+    let detection = sitecrafter.app.project_detect(s.project_root, explicit)
+    let workflow_arg = match detection.config_kind {
+        .BouzeYml => "bouze.yml"
+        .DouzeYml => "douze.yml"
+        .ExplicitWorkflow => detection.workflow_path.clone()
+        .InferredDefault => ""
+    }
+    s.config_kind = detection.config_kind
+    s.workflow_display = detection.workflow_path.clone()
+    s.workflow_arg = workflow_arg.clone()
+    s.preview.workflow_path = workflow_arg
+    s.content_roots = sitecrafter.editor.ContentRoots {
+        content: detection.site.content
+        data: detection.site.data
+        includes: detection.site.includes
+    }
+    s.content_rules.workflow_path = if detection.config_kind == .InferredDefault { "" } else { detection.workflow_path.clone() }
+    s.local_workflow_override = explicit.clone()
+    let _ = sitecrafter.app.local_project_settings_save(s.data_dir, s.project_root, sitecrafter.app.LocalProjectSettings { workflow_path: explicit })
+    s.rebuild_requested = true
+    shell_refresh_content_tree(mut s)
+    ""
+}
+
+pub fn shell_project_draw(mut v: ui.View<Msg>, s: ShellProjectState) {
+    if !s.open { return }
+    let theme = shell_ui_theme(true)
+    let props = blood_ui.components.dialog.DialogProps {
+        open: true
+        variant: .Default
+        size: .Lg
+        modal: true
+        show_close_button: true
+        dismiss_on_escape: true
+        dismiss_on_outside: true
+    }
+    blood_ui.components.dialog.dialog(mut v, "shell_project_dialog", props, theme,
+        Msg.Project(ShellProjectMsg.Close),
+        |mut v| {
+            blood_ui.components.dialog.dialog_header(mut v, "header", "Runtime and workflow",
+                "Choose a compatible local Bouze executable and an explicit workflow file. Choices stay in app data and never modify project source.", theme)
+            v.row("project_bouze_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                v.field("project_bouze_path", "Bouze executable path", s.bouze_path,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
+                    |move value| Msg.Project(ShellProjectMsg.BouzePath(move value)))
+                blood_ui.components.button.button(mut v, "project_bouze_browse", "Browse…",
+                    blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
+                    Msg.Project(ShellProjectMsg.BrowseBouze))
+            })
+            v.text_box("project_bouze_help", "Leave empty to use the bundled Bouze runtime. The executable must report a compatible bouze --version.", .Fill, .Hug, ui.StyleId.none())
+            v.row("project_workflow_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                v.field("project_workflow_path", "Workflow file path", s.workflow_path,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
+                    |move value| Msg.Project(ShellProjectMsg.WorkflowPath(move value)))
+                blood_ui.components.button.button(mut v, "project_workflow_browse", "Browse…",
+                    blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
+                    Msg.Project(ShellProjectMsg.BrowseWorkflow))
+            })
+            v.text_box("project_workflow_help", "Leave empty for automatic detection (douze.yml, then bouze.yml, then the inferred default workflow).", .Fill, .Hug, ui.StyleId.none())
+            if !s.note.is_empty() {
+                v.text_box("project_note", s.note, .Fill, .Hug, ui.StyleId.none())
+            }
+            if !s.error.is_empty() {
+                v.text_box("project_error", s.error, .Fill, .Hug, ui.StyleId.none())
+            }
+            v.row("project_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+                blood_ui.components.button.button(mut v, "project_runtime_update", "Download or update runtime…",
+                    blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
+                    Msg.Project(ShellProjectMsg.RuntimeUpdate))
+                blood_ui.components.button.button(mut v, "project_use_bundled", "Use bundled runtime",
+                    blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
+                    Msg.Project(ShellProjectMsg.UseBundled))
+                blood_ui.components.button.button(mut v, "project_close", "Close",
+                    blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
+                    Msg.Project(ShellProjectMsg.Close))
+                blood_ui.components.button.button(mut v, "project_apply", "Apply",
+                    blood_ui.components.button.ButtonProps { size: .Sm }, theme,
+                    Msg.Project(ShellProjectMsg.Apply))
+            })
+        })
+}
+
+pub fn shell_project_handle(
+    mut s: ShellState,
+    move message: ShellProjectMsg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match move message {
+        ShellProjectMsg.Open => {
+            s.project.open = true
+            s.project.bouze_path = s.local_bouze_override.clone()
+            s.project.workflow_path = s.local_workflow_override.clone()
+            s.project.note = ""
+            s.project.error = ""
+            s.authoring.dialog = ShellAuthoringDialog.None
+            s.production.dialog = ShellProductionDialog.None
+            s.workspace.projects_open = false
+        },
+        ShellProjectMsg.Close => s.project.open = false,
+        ShellProjectMsg.BouzePath(value) => {
+            s.project.bouze_path = value.clone()
+            s.project.error = ""
+        },
+        ShellProjectMsg.WorkflowPath(value) => {
+            s.project.workflow_path = value.clone()
+            s.project.error = ""
+        },
+        ShellProjectMsg.BrowseBouze => {
+            match shell_workspace_pick_file("Choose Bouze executable", "Executables|*.exe|All files|*.*") {
+                Option.Some(path) => {
+                    s.project.bouze_path = path.clone()
+                    s.project.error = ""
+                },
+                Option.None => (),
+            }
+        },
+        ShellProjectMsg.BrowseWorkflow => {
+            match shell_workspace_pick_file("Choose workflow file", "Workflow files|*.yml;*.yaml|All files|*.*") {
+                Option.Some(path) => {
+                    s.project.workflow_path = path.clone()
+                    s.project.error = ""
+                },
+                Option.None => (),
+            }
+        },
+        ShellProjectMsg.UseBundled => {
+            s.project.bouze_path = ""
+            s.project.error = ""
+            s.project.note = "Bundled runtime selected; choose Apply to verify it."
+        },
+        ShellProjectMsg.RuntimeUpdate => {
+            s.project.open = false
+            shell_runtime_update_open(mut s)
+        },
+        ShellProjectMsg.Apply => {
+            let runtime_error = shell_project_apply_runtime(mut s, s.project.bouze_path)
+            if !runtime_error.is_empty() {
+                s.project.error = runtime_error
+                s.project.note = ""
+                return
+            }
+            let workflow_error = shell_project_apply_workflow(mut s, s.project.workflow_path)
+            if !workflow_error.is_empty() {
+                s.project.error = workflow_error
+                s.project.note = ""
+                return
+            }
+            s.project.error = ""
+            s.project.note = "Applied runtime and workflow selections."
+            s.project.open = false
+            s.editor_note = s.bouze_runtime.message.clone()
+            shell_ui_show_toast(mut s.ui, .Success, "Runtime and workflow applied", s.bouze_runtime.message.clone())
+            let _ = cmds
+        },
+    }
+}

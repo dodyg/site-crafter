@@ -1,0 +1,179 @@
+namespace sitecrafter.app
+
+// Machine-local runtime and per-project workflow selections (PRJ-02 / PRJ-04).
+// Stored under the app data directory; never written into project source.
+
+const LOCAL_RUNTIME_HEADER: str = "sitecrafter-local-runtime-v1\n"
+const LOCAL_PROJECT_HEADER: str = "sitecrafter-local-project-v1\n"
+
+@derive(Eq, Show)
+pub struct LocalRuntimeSettings {
+    pub local_bouze_path: str = ""
+}
+
+@derive(Eq, Show)
+pub struct LocalProjectSettings {
+    pub workflow_path: str = ""
+}
+
+pub fn local_runtime_settings_default() -> LocalRuntimeSettings {
+    LocalRuntimeSettings { local_bouze_path: "" }
+}
+
+pub fn local_project_settings_default() -> LocalProjectSettings {
+    LocalProjectSettings { workflow_path: "" }
+}
+
+pub fn local_settings_normalize_path(path: str) -> str {
+    preferences_normalize_path(path)
+}
+
+pub fn local_runtime_settings_file(data_dir: str) -> str {
+    let base = local_settings_normalize_path(data_dir)
+    if base.is_empty() { return "" }
+    preferences_join_path(base, "local-runtime-settings.txt")
+}
+
+pub fn local_project_settings_file(data_dir: str, project_root: str) -> str {
+    let base = local_settings_normalize_path(data_dir)
+    let key = local_settings_project_key(project_root)
+    if base.is_empty() || key.is_empty() { return "" }
+    preferences_join_path(base, "project-settings/p-${key}.txt")
+}
+
+pub fn local_settings_encode_runtime(settings: LocalRuntimeSettings) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str(LOCAL_RUNTIME_HEADER)
+    local_settings_push_str(mut out, settings.local_bouze_path)
+    out.to_str() ?? ""
+}
+
+pub fn local_settings_decode_runtime(text: str) -> Option<LocalRuntimeSettings> {
+    if !text.starts_with(LOCAL_RUNTIME_HEADER) { return .None }
+    let pos = LOCAL_RUNTIME_HEADER.len()
+    let field_opt = local_settings_read_str(text, pos)
+    if field_opt is .None { return .None }
+    let (path, end) = field_opt ?? ("", 0u64)
+    if end != text.len() { return .None }
+    .Some(LocalRuntimeSettings { local_bouze_path: path })
+}
+
+pub fn local_settings_encode_project(settings: LocalProjectSettings) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str(LOCAL_PROJECT_HEADER)
+    local_settings_push_str(mut out, settings.workflow_path)
+    out.to_str() ?? ""
+}
+
+pub fn local_settings_decode_project(text: str) -> Option<LocalProjectSettings> {
+    if !text.starts_with(LOCAL_PROJECT_HEADER) { return .None }
+    let pos = LOCAL_PROJECT_HEADER.len()
+    let field_opt = local_settings_read_str(text, pos)
+    if field_opt is .None { return .None }
+    let (path, end) = field_opt ?? ("", 0u64)
+    if end != text.len() { return .None }
+    .Some(LocalProjectSettings { workflow_path: path })
+}
+
+pub fn local_runtime_settings_load(data_dir: str) -> LocalRuntimeSettings needs { std.sys.Fs } {
+    let path = local_runtime_settings_file(data_dir)
+    if path.is_empty() { return local_runtime_settings_default() }
+    let text_opt = read_text_file(path)
+    if text_opt is .None { return local_runtime_settings_default() }
+    local_settings_decode_runtime(text_opt ?? "") ?? local_runtime_settings_default()
+}
+
+pub fn local_project_settings_load(data_dir: str, project_root: str) -> LocalProjectSettings needs { std.sys.Fs } {
+    let path = local_project_settings_file(data_dir, project_root)
+    if path.is_empty() { return local_project_settings_default() }
+    let text_opt = read_text_file(path)
+    if text_opt is .None { return local_project_settings_default() }
+    local_settings_decode_project(text_opt ?? "") ?? local_project_settings_default()
+}
+
+pub fn local_runtime_settings_save(data_dir: str, settings: LocalRuntimeSettings) -> bool needs { std.sys.Fs } {
+    let path = local_runtime_settings_file(data_dir)
+    if path.is_empty() { return false }
+    if !local_settings_ensure_parent(path) { return false }
+    write_text_atomic(path, local_settings_encode_runtime(settings))
+}
+
+pub fn local_project_settings_save(data_dir: str, project_root: str, settings: LocalProjectSettings) -> bool needs { std.sys.Fs } {
+    let path = local_project_settings_file(data_dir, project_root)
+    if path.is_empty() { return false }
+    if !local_settings_ensure_parent(path) { return false }
+    write_text_atomic(path, local_settings_encode_project(settings))
+}
+
+priv fn local_settings_push_str(mut out: std.bytes.Bytes, value: str) {
+    out.push_u64(value.len())
+    out.push_byte(10u8)
+    out.push_str(value)
+}
+
+priv fn local_settings_read_str(text: str, start: u64) -> Option<(str, u64)> {
+    let pos = start
+    let len = 0u64
+    let digits = 0u64
+    while pos < text.len() && text.byte(pos) >= 48u8 && text.byte(pos) <= 57u8 {
+        if digits >= 19u64 { return .None }
+        len = len * 10u64 + (text.byte(pos) - 48u8).to_u64()
+        digits += 1u64
+        pos += 1u64
+    }
+    if digits == 0u64 || pos >= text.len() || text.byte(pos) != 10u8 { return .None }
+    pos += 1u64
+    if pos > text.len() || len > text.len() - pos { return .None }
+    let end = pos + len
+    .Some((text[pos..end].clone(), end))
+}
+
+priv fn local_settings_ensure_parent(path: str) -> bool needs { std.sys.Fs } {
+    let parent = local_settings_parent_dir(path)
+    if parent.is_empty() { return true }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn local_settings_parent_dir(path: str) -> str {
+    let normalized = local_settings_normalize_path(path)
+    let i = normalized.len()
+    while i > 0u64 {
+        i -= 1u64
+        if normalized.byte(i) == 47u8 { return normalized[0u64..i].clone() }
+    }
+    ""
+}
+
+@overflow(wrap)
+priv fn local_settings_project_key(project_root: str) -> str {
+    let normalized = local_settings_normalize_path(project_root)
+    if normalized.is_empty() { return "" }
+    let text = local_settings_ascii_lower(normalized)
+    let hash = 14695981039346656037u64
+    for i in 0..text.len() {
+        hash = hash ^ text.byte(i).to_u64()
+        hash = hash * 1099511628211u64
+    }
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nibble = ((hash >> shift) & 15u64).to_u8()
+        let ch = if nibble < 10u8 { 48u8 + nibble } else { 87u8 + nibble }
+        out.push_byte(ch)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn local_settings_ascii_lower(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
