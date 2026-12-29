@@ -1,0 +1,436 @@
+namespace sitecrafter.desktop
+
+// AUT-06 media library page: the site's images and files, ready to insert into the open page.
+
+pub enum ShellLibraryMsg {
+    Open
+    Refresh
+    Select(str)
+    Filter(str)
+    ImagesOnly(bool)
+    Label(str)
+    ShowMore
+    Insert
+    OpenFile
+}
+
+/// How far a thumbnail got. Files without one keep a type tile.
+@derive(Copy, Eq, Show)
+enum ShellThumbState {
+    Waiting
+    None
+    /// Decoded, waiting for the window to take the pixels.
+    Decoded
+    Ready
+}
+
+pub struct ShellLibraryItem {
+    pub path: str
+    pub name: str
+    pub kind: sitecrafter.app.MediaKind
+    pub bytes: u64 = 0u64
+    pub modified: i64 = 0i64
+    /// Format and dimensions once the file has been read, such as "PNG 800x600".
+    pub info: str = ""
+    thumb: ShellThumbState = .Waiting
+    pixels: Vec<u8> = []
+    image: ui.ImageId = ui.ImageId.none()
+    thumb_w: u32 = 0u32
+    thumb_h: u32 = 0u32
+}
+
+pub struct ShellLibraryState {
+    pub items: Vec<ShellLibraryItem> = []
+    pub selected: str = ""
+    pub filter: str = ""
+    pub images_only: bool = false
+    pub label: str = ""
+    pub shown: u64 = LIBRARY_PAGE
+    pub error: str = ""
+    /// Uploaded images whose file is gone, to be freed by the window.
+    retired: Vec<ui.ImageId> = []
+}
+
+const LIBRARY_PAGE: u64 = 48u64
+const LIBRARY_TILE_W: f32 = 160.0
+const LIBRARY_THUMB_H: f32 = 108.0
+const LIBRARY_GAP: f32 = 12.0
+const LIBRARY_DETAIL_W: f32 = 268.0
+/// Thumbnails are stored at twice their drawn size to stay sharp on scaled displays.
+priv const LIBRARY_THUMB_PIXELS_W: u32 = 496u32
+priv const LIBRARY_THUMB_PIXELS_H: u32 = 360u32
+priv const LIBRARY_MAX_IMAGE_BYTES: u64 = 33554432u64
+
+/// Whether the library lists this file: media among the site's own content files.
+priv fn shell_library_shows(path: str, kind: sitecrafter.editor.ContentPathKind) -> bool {
+    kind is .Asset && sitecrafter.app.media_classify_path(path) is .Some(_)
+}
+
+/// Stylesheets, scripts and data open in the editor. Windows would run some of them.
+priv fn shell_library_is_text(path: str) -> bool {
+    sitecrafter.app.media_classify_path(path) is .Some(.Static)
+}
+
+/// The page that Insert would write to, or "" when the open file cannot take media.
+priv fn shell_insert_target(s: ShellState) -> str {
+    let path = sitecrafter.app.TabSession.tab_path(s.session, s.active_id) ?? ""
+    if path.is_empty() { return "" }
+    let rel = shell_project_relative(s.project_root, path)
+    if sitecrafter.app.media_flow_page_supported(rel) { rel } else { "" }
+}
+
+/// Rebuild the list from the content tree. Files that did not change keep their thumbnail.
+fn shell_library_reload(mut s: ShellState) needs { std.sys.Fs } {
+    let old = move s.library.items
+    s.library.items = []
+    let items: Vec<ShellLibraryItem> = []
+    for i in 0..s.content.entries.len() {
+        let entry = s.content.entries[i]
+        if entry.is_dir || !shell_library_shows(entry.path, entry.kind) { continue }
+        let kind = sitecrafter.app.media_classify_path(entry.path) ?? .Static
+        let disk = shell_project_disk_path(s.project_root, entry.path)
+        let stat_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.stat(disk)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let .Some(stat) = stat_opt else { continue }
+        let item = ShellLibraryItem {
+            path: entry.path.clone(), name: entry.name.clone(), kind, bytes: stat.len, modified: stat.modified.ns
+            thumb: if kind is .Image { .Waiting } else { .None }
+        }
+        for j in 0..old.len() {
+            if old[j].path == item.path && old[j].bytes == item.bytes && old[j].modified == item.modified {
+                item.info = old[j].info.clone()
+                item.thumb = old[j].thumb
+                item.pixels = old[j].pixels.clone()
+                item.image = old[j].image
+                item.thumb_w = old[j].thumb_w
+                item.thumb_h = old[j].thumb_h
+                old[j].image = ui.ImageId.none()
+                break
+            }
+        }
+        items.push(move item)
+    }
+    for item in old {
+        if !item.image.is_none() { s.library.retired.push(item.image) }
+    }
+    s.library.items = move items
+    if shell_library_index(s.library) is .None { s.library.selected = "" }
+}
+
+fn shell_library_open(mut s: ShellState) needs { std.sys.Fs } {
+    shell_show_page(mut s, .Media)
+    s.library.error = ""
+    shell_library_reload(mut s)
+}
+
+/// Select one file and make sure the filters do not hide it.
+fn shell_library_select_path(mut s: ShellLibraryState, path: str) {
+    s.selected = path.clone()
+    s.filter = ""
+    s.images_only = false
+    s.label = ""
+    s.error = ""
+    for i in 0..s.items.len() {
+        if s.items[i].path == path && i >= s.shown { s.shown = i + 1u64 }
+    }
+}
+
+priv fn shell_library_index(s: ShellLibraryState) -> Option<u64> {
+    for i in 0..s.items.len() {
+        if s.items[i].path == s.selected { return .Some(i) }
+    }
+    .None
+}
+
+/// Indexes of the files that match the filters, in list order.
+fn shell_library_matches(s: ShellLibraryState) -> Vec<u64> {
+    let query = s.filter.trim().lower()
+    let out: Vec<u64> = []
+    for i in 0..s.items.len() {
+        if s.images_only && !(s.items[i].kind is .Image) { continue }
+        if !query.is_empty() && !s.items[i].path.lower().contains(query) { continue }
+        out.push(i)
+    }
+    out
+}
+
+/// Size that fits `w` by `h` inside the box without enlarging it.
+fn shell_library_fit(w: u32, h: u32, box_w: u32, box_h: u32) -> (u32, u32) {
+    if w == 0u32 || h == 0u32 { return (0u32, 0u32) }
+    if w <= box_w && h <= box_h { return (w, h) }
+    let by_width = h.to_u64() * box_w.to_u64() / w.to_u64()
+    if by_width <= box_h.to_u64() { return (box_w, std.num.max(by_width, 1u64).to_u32()) }
+    let by_height = w.to_u64() * box_h.to_u64() / h.to_u64()
+    (std.num.max(by_height, 1u64).to_u32(), box_h)
+}
+
+/// Read one waiting image that is on screen. Called on every tick, so the page stays responsive.
+fn shell_library_load_next(mut s: ShellLibraryState, project_root: str) needs { std.sys.Fs } {
+    let matches = shell_library_matches(s)
+    for n in 0..matches.len() {
+        if n >= s.shown { return }
+        let i = matches[n]
+        if !(s.items[i].thumb is .Waiting) { continue }
+        s.items[i].thumb = .None
+        let disk = shell_project_disk_path(project_root, s.items[i].path)
+        let bytes_opt: Option<std.bytes.Bytes> = try {
+            Option.Some(std.sys.Fs.read_regular_bounded(disk, LIBRARY_MAX_IMAGE_BYTES)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let .Some(bytes) = bytes_opt else { return }
+        if sitecrafter.app.media_flow_image_info(bytes.view_of(), .Image) is .Some(info) {
+            s.items[i].info = "${info.format} ${info.dimensions_label}"
+        }
+        if move shell_library_thumbnail(bytes.view_of()) is .Some(thumb) {
+            s.items[i].thumb_w = thumb.w
+            s.items[i].thumb_h = thumb.h
+            s.items[i].pixels = move thumb.pixels
+            s.items[i].thumb = .Decoded
+        }
+        return
+    }
+}
+
+/// Decode and shrink an image. None for formats without a decoder, such as SVG.
+fn shell_library_thumbnail(bytes: [u8]) -> Option<image.Image> {
+    let full = match move (try image.decode(bytes, image.Caps.default())).ok() {
+        .Some(decoded) => move decoded,
+        .None => return .None,
+    }
+    let (w, h) = shell_library_fit(full.w, full.h, LIBRARY_THUMB_PIXELS_W, LIBRARY_THUMB_PIXELS_H)
+    if w == full.w && h == full.h { return .Some(move full) }
+    (try image.resample(full, w, h, .Box)).ok()
+}
+
+fn shell_library_has_uploads(s: ShellLibraryState) -> bool {
+    if !s.retired.is_empty() { return true }
+    for i in 0..s.items.len() {
+        if s.items[i].thumb is .Decoded { return true }
+    }
+    false
+}
+
+/// Hand decoded pixels to the window and free images whose file is gone.
+fn shell_library_upload(mut s: ShellLibraryState, mut sh: ui.Window) needs { ui.WindowHost } {
+    for id in s.retired { sh.release_image(id) }
+    s.retired = []
+    for i in 0..s.items.len() {
+        if !(s.items[i].thumb is .Decoded) { continue }
+        let id = sh.upload_image(s.items[i].pixels.view_of(), s.items[i].thumb_w.to_u64(), s.items[i].thumb_h.to_u64())
+        s.items[i].image = id
+        s.items[i].thumb = if id.is_none() { .None } else { .Ready }
+        s.items[i].pixels = []
+    }
+}
+
+priv fn shell_library_type_label(item: ShellLibraryItem) -> str {
+    let i = item.name.len()
+    while i > 0u64 {
+        if item.name.byte(i - 1u64) == 46u8 { return item.name[i..item.name.len()].upper() }
+        i -= 1u64
+    }
+    shell_media_kind_label(item.kind)
+}
+
+/// The picture itself, or the file type when there is no picture.
+priv fn shell_library_picture(mut v: ui.View<Msg>, item: ShellLibraryItem, w: f32, h: f32) {
+    let p = serum.palette(.Dark)
+    let frame = v.style(ui.Style { bg: .Some(p.sunken), radius: 6.0, clip_children: true })
+    let label = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(p.faint) })
+    v.row("picture", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: frame }) { mut v =>
+        v.decorative()
+        if item.thumb is .Ready {
+            let (pw, ph) = (item.thumb_w.to_f32(), item.thumb_h.to_f32())
+            let scale = std.num.min(std.num.min(w / pw, h / ph), 1.0)
+            v.image("image", ui.Size { w: pw * scale, h: ph * scale }, item.image)
+        } else {
+            v.text("type", shell_library_type_label(item), label)
+        }
+    }
+}
+
+priv fn shell_library_tile(mut v: ui.View<Msg>, item: ShellLibraryItem, selected: bool) {
+    let p = serum.palette(.Dark)
+    let id = v.scope_id().child(item.path)
+    let tile = v.style(ui.Style {
+        bg: .Some(if selected { p.selected } else { p.surface })
+        hover_bg: .Some(if selected { p.selected } else { p.raised })
+        border_w: 1.0
+        border: .Some(if selected { p.accent } else { p.border })
+        radius: 8.0
+        pad: ui.Insets.all(7.0)
+        focus_for: id
+    })
+    let name = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let detail = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    v.col(item.path, ui.Box { w: .Fixed { pt: LIBRARY_TILE_W }, h: .Hug, gap: 5.0, style: tile }) { mut v =>
+        v.on_click(Msg.Library(.Select(item.path.clone())))
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, item.path)
+        shell_library_picture(mut v, item, LIBRARY_TILE_W - 16.0, LIBRARY_THUMB_H)
+        v.text("name", serum.components.one_line(item.name, LIBRARY_TILE_W - 18.0, 6.6), name)
+        v.text("detail", sitecrafter.app.media_flow_size_label(item.bytes), detail)
+    }
+}
+
+priv fn shell_library_grid(mut v: ui.View<Msg>, s: ShellLibraryState, matches: Vec<u64>, width: f32) {
+    let columns = std.num.max(((width + LIBRARY_GAP) / (LIBRARY_TILE_W + LIBRARY_GAP)).to_u64(), 1u64)
+    let count = std.num.min(matches.len(), s.shown)
+    let row = 0u64
+    while row * columns < count {
+        v.row_at("tiles", row, ui.Box { w: .Fill, h: .Hug, gap: LIBRARY_GAP }) { mut v =>
+            for n in row * columns..std.num.min((row + 1u64) * columns, count) {
+                let item = s.items[matches[n]]
+                shell_library_tile(mut v, item, item.path == s.selected)
+            }
+        }
+        row += 1u64
+    }
+    if count < matches.len() {
+        serum.components.action(mut v, "library_more", "Show more", .Secondary, Msg.Library(.ShowMore))
+    }
+}
+
+/// What is selected, and the actions for it.
+priv fn shell_library_detail(mut v: ui.View<Msg>, s: ShellLibraryState, item: ShellLibraryItem, target: str) {
+    let p = serum.palette(.Dark)
+    let side = v.style(ui.Style { bg: .Some(p.surface), pad: ui.Insets.all(16.0) })
+    let is_image = item.kind is .Image
+    v.scroll("library_detail", ui.Box { w: .Fixed { pt: LIBRARY_DETAIL_W }, h: .Fill, gap: 12.0, style: side }) { mut v =>
+        shell_library_picture(mut v, item, LIBRARY_DETAIL_W - 32.0, 180.0)
+        shell_page_heading(mut v, "library_name", item.name)
+        let kind = if item.info.is_empty() { shell_media_kind_label(item.kind) } else { item.info.clone() }
+        serum.components.hint(mut v, "library_info", "${kind} · ${sitecrafter.app.media_flow_size_label(item.bytes)}")
+        serum.components.hint(mut v, "library_path", item.path)
+        serum.components.labeled_field(mut v, "library_label",
+            if is_image { "Alt text (describes the image)" } else { "Link text" }, s.label, .Fill,
+            |move value| Msg.Library(.Label(move value)))
+        if target.is_empty() {
+            serum.components.hint(mut v, "library_target", "Open a page first to insert this file into it.")
+        } else {
+            serum.components.action(mut v, "library_insert", "Insert into page", .Primary, Msg.Library(.Insert))
+            serum.components.hint(mut v, "library_target", "Goes into ${target}, where the cursor is. Without a cursor, at the end.")
+        }
+        serum.components.action(mut v, "library_open", if shell_library_is_text(item.path) { "Edit file" } else { "Open file" },
+            .Secondary, Msg.Library(.OpenFile))
+        shell_page_error(mut v, "library_error", "Not inserted", s.error)
+    }
+}
+
+/// `target` is the page that takes inserted media; `width` is the page's width.
+fn shell_library_draw(mut v: ui.View<Msg>, s: ShellLibraryState, target: str, width: f32) {
+    let matches = shell_library_matches(s)
+    let chosen = shell_library_index(s)
+    let side = if chosen is .Some(_) { LIBRARY_DETAIL_W + 1.0 } else { 0.0 }
+    let room = width - side - 2.0 * SHELL_PAGE_PAD
+    // The kind switch and the count beside the field take 230.
+    let filter_width = (room - 230.0).min(260.0).max(110.0)
+    shell_page_frame(mut v, "Media", "Images and files in this site.",
+        |mut v| {
+            serum.components.action(mut v, "library_refresh", "Refresh", .Ghost, Msg.Library(.Refresh))
+            serum.components.action(mut v, "library_import", "Import file…", .Primary, Msg.Media(ShellMediaMsg.Open))
+        },
+        |mut v| {
+            v.row("library_body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                shell_page_scroll(mut v, "library_scroll", LIBRARY_GAP) { mut v =>
+                    if s.items.is_empty() {
+                        shell_page_text(mut v, "library_empty", "No media yet. Import a file to copy it into the site.")
+                        return
+                    }
+                    v.row("library_filters", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                        serum.components.field(mut v, "library_filter", "Filter files", s.filter,
+                            ui.FieldSpec { w: .Fixed { pt: filter_width }, h: .Fixed { pt: serum.components.CONTROL_HEIGHT } },
+                            |move value| Msg.Library(.Filter(move value)))
+                        ui.kit.segments(mut v, "library_kind", ["All files", "Images"], if s.images_only { 1u64 } else { 0u64 },
+                            160.0, .Dark, |i| Msg.Library(.ImagesOnly(i == 1u64)))
+                        let noun = if matches.len() == 1u64 { "file" } else { "files" }
+                        serum.components.hint(mut v, "library_count", "${matches.len()} ${noun}")
+                    }
+                    if matches.is_empty() {
+                        shell_page_text(mut v, "library_no_match", "No files match this filter.")
+                    }
+                    shell_library_grid(mut v, s, matches, room)
+                }
+                if chosen is .Some(index) {
+                    let line = v.style(ui.Style { bg: .Some(serum.palette(.Dark).border) })
+                    v.rect("library_rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
+                    shell_library_detail(mut v, s, s.items[index], target)
+                }
+            }
+        })
+}
+
+priv fn shell_library_insert(mut s: ShellState, mut cmds: ui.Cmds<Msg>) {
+    let .Some(index) = shell_library_index(s.library) else { return }
+    let target = shell_insert_target(s)
+    if target.is_empty() {
+        s.library.error = "Open a Markdown or HTML page first."
+        return
+    }
+    let path = s.library.items[index].path.clone()
+    let reference = sitecrafter.app.media_relative_reference(target, path) ?? ""
+    let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+    let selection = sitecrafter.editor.Span.new(
+        std.num.min(s.selection_anchor, s.selection_caret), std.num.max(s.selection_anchor, s.selection_caret))
+    let plan_opt = sitecrafter.app.media_flow_reference_plan(target, text, selection,
+        s.library.items[index].kind, s.library.label, reference)
+    let .Some(plan) = plan_opt else {
+        s.library.error = "This file could not be linked from ${target}."
+        return
+    }
+    let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+    match sitecrafter.app.TabSession.apply_edits(mut s.session, s.active_id, revision, plan.edits) {
+        .Applied { .. } => {
+            s.selection_anchor = plan.selection.start
+            s.selection_caret = plan.selection.end
+            let _ = shell_reload_editor(mut s, s.editor_generation + 1u64)
+            s.library.label = ""
+            s.library.error = ""
+            shell_show_editor(mut s)
+            if s.mode == .Source { cmds.focus(shell_editor_field_key()) }
+            s.editor_note = "Inserted ${path}. Save to refresh the preview."
+            shell_ui_show_toast(mut s.ui, .Success, "Added to the page", path)
+        },
+        .Rejected(_) => s.library.error = "The page changed. Try again.",
+        .MissingTab => s.library.error = "The page is no longer open.",
+    }
+}
+
+fn shell_library_handle(
+    mut s: ShellState, move message: ShellLibraryMsg, mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match move message {
+        .Open => shell_library_open(mut s),
+        .Refresh => {
+            shell_refresh_content_tree(mut s)
+            shell_library_reload(mut s)
+        },
+        .Select(path) => {
+            if s.library.selected != path { s.library.label = "" }
+            s.library.selected = path
+            s.library.error = ""
+        },
+        .Filter(value) => {
+            s.library.filter = value
+            s.library.shown = LIBRARY_PAGE
+        },
+        .ImagesOnly(only) => {
+            s.library.images_only = only
+            s.library.shown = LIBRARY_PAGE
+        },
+        .Label(value) => s.library.label = value,
+        .ShowMore => s.library.shown += LIBRARY_PAGE,
+        .Insert => shell_library_insert(mut s, mut cmds),
+        .OpenFile => {
+            if shell_library_is_text(s.library.selected) {
+                let path = s.library.selected.clone()
+                shell_open_content_entry(mut s, path, .Asset, false, mut cmds)
+            } else if !shell_workspace_open_file(shell_project_disk_path(s.project_root, s.library.selected)) {
+                s.library.error = "Windows could not open this file."
+            }
+        },
+    }
+}

@@ -5,7 +5,6 @@ namespace sitecrafter.desktop
 pub enum ShellAuthoringDialog {
     None
     Metadata
-    PageMenu
     PageCreate
     PageRename
     PageMove
@@ -70,7 +69,6 @@ pub struct ShellMetadataDraft {
 @derive(Eq)
 pub enum ShellAuthoringMsg {
     OpenMetadata
-    OpenPages
     Close
     MetaText { field: ShellMetaField, value: str }
     MetaBool { field: ShellMetaField, value: bool }
@@ -271,12 +269,13 @@ pub fn shell_authoring_open_metadata(mut state: ShellAuthoringState, text: str, 
     state.dialog = .Metadata
 }
 
-pub fn shell_authoring_open_pages(mut state: ShellAuthoringState, page_path: str, text: str, tab_id: u64) {
+/// Name the page that the rename, move, duplicate and delete actions apply to.
+pub fn shell_authoring_set_page(mut state: ShellAuthoringState, page_path: str, text: str, tab_id: u64) {
     state.page_path = page_path.clone()
     state.tab_id = tab_id
     state.prefer_crlf = text.contains("\r\n")
     state.error = ""
-    state.dialog = .PageMenu
+    state.dialog = .None
 }
 
 pub fn shell_authoring_prepare_create(mut state: ShellAuthoringState, folder: str) {
@@ -659,53 +658,6 @@ priv fn shell_authoring_draw_metadata(
     })
 }
 
-priv fn shell_authoring_draw_page_menu(
-    mut v: ui.View<Msg>,
-    s: ShellAuthoringState,
-    theme: blood_ui.styles.theme.Theme,
-) {
-    blood_ui.components.dialog.dialog_header(
-        mut v,
-        "header",
-        "Pages",
-        "Add a page, or change the one you have open.",
-        theme,
-    )
-    shell_authoring_error_alert(mut v, s.error, theme)
-    if s.page_path.is_empty() {
-        v.text("page_context", "No page is open.", ui.StyleId.none())
-    } else {
-        v.text("page_context", "Current page: ${s.page_path}", ui.StyleId.none())
-    }
-    if !s.page_path.is_empty() {
-        v.row("page_edit_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
-            blood_ui.components.button.button(mut v, "rename_page", "Rename",
-                blood_ui.components.button.ButtonProps { variant: .Outline, size: .Sm }, theme,
-                Msg.Authoring(ShellAuthoringMsg.PageRenameOpen))
-            blood_ui.components.button.button(mut v, "move_page", "Move",
-                blood_ui.components.button.ButtonProps { variant: .Outline, size: .Sm }, theme,
-                Msg.Authoring(ShellAuthoringMsg.PageMoveOpen))
-            blood_ui.components.button.button(mut v, "duplicate_page", "Duplicate",
-                blood_ui.components.button.ButtonProps { variant: .Outline, size: .Sm }, theme,
-                Msg.Authoring(ShellAuthoringMsg.PageDuplicate))
-            blood_ui.components.button.button(mut v, "page_explain_missing", "Why is this page missing?",
-                blood_ui.components.button.ButtonProps { variant: .Outline, size: .Sm }, theme,
-                Msg.Authoring(ShellAuthoringMsg.PageExplain))
-        })
-    }
-    v.row("page_menu_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
-        if !s.page_path.is_empty() {
-            blood_ui.components.button.button(mut v, "delete_page", "Delete page",
-                blood_ui.components.button.ButtonProps { variant: .Destructive, size: .Sm }, theme,
-                Msg.Authoring(ShellAuthoringMsg.PageDeleteOpen))
-        }
-        shell_authoring_cancel_button(mut v, "Close", theme)
-        blood_ui.components.button.button(mut v, "new_page", "New page",
-            blood_ui.components.button.ButtonProps { variant: .Default, size: .Sm }, theme,
-            Msg.Authoring(ShellAuthoringMsg.PageCreateOpen))
-    })
-}
-
 priv fn shell_authoring_draw_page_create(
     mut v: ui.View<Msg>,
     s: ShellAuthoringState,
@@ -992,7 +944,6 @@ pub fn shell_authoring_draw(mut v: ui.View<Msg>, s: ShellAuthoringState) {
         |mut v| {
             match s.dialog {
                 ShellAuthoringDialog.Metadata => shell_authoring_draw_metadata(mut v, s, theme),
-                ShellAuthoringDialog.PageMenu => shell_authoring_draw_page_menu(mut v, s, theme),
                 ShellAuthoringDialog.PageCreate => shell_authoring_draw_page_create(mut v, s, theme),
                 ShellAuthoringDialog.PageRename => shell_authoring_draw_single_field(mut v, s, theme, true),
                 ShellAuthoringDialog.PageMove => shell_authoring_draw_single_field(mut v, s, theme, false),

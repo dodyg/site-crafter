@@ -13,6 +13,8 @@ pub enum ShellMediaMsg {
 
 pub struct ShellMediaState {
     pub open: bool = false
+    /// Also insert the file into the open page. The library only copies it into the site.
+    pub insert: bool = true
     pub source_path: str = ""
     pub asset_folder: str = ""
     pub alt: str = ""
@@ -21,8 +23,9 @@ pub struct ShellMediaState {
     pub error: str = ""
 }
 
-pub fn shell_media_open(mut s: ShellMediaState, default_folder: str) {
+pub fn shell_media_open(mut s: ShellMediaState, default_folder: str, insert: bool) {
     s.open = true
+    s.insert = insert
     s.source_path = ""
     s.asset_folder = default_folder.clone()
     s.alt = ""
@@ -47,7 +50,8 @@ pub fn shell_media_draw(mut v: ui.View<Msg>, s: ShellMediaState) {
         Msg.Media(ShellMediaMsg.Close),
         |mut v| {
             blood_ui.components.dialog.dialog_header(mut v, "header", "Import media",
-                "Copy an image or asset into the project and insert its relative reference into the active page.", theme)
+                if s.insert { "Copy an image or file into the site and insert it into the open page." }
+                    else { "Copy an image or file into the site. You can insert it into a page afterwards." }, theme)
             v.row("media_source_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                 serum.components.field(mut v, "media_source", "Source file path", s.source_path,
                     ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
@@ -62,12 +66,12 @@ pub fn shell_media_draw(mut v: ui.View<Msg>, s: ShellMediaState) {
                     ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
                     |move value| Msg.Media(ShellMediaMsg.AssetFolder(move value)))
             })
-            v.row("media_alt_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            if s.insert { v.row("media_alt_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                 v.text("media_alt_label", "Alt text", ui.StyleId.none())
                 serum.components.field(mut v, "media_alt", "Alt text for the image", s.alt,
                     ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
                     |move value| Msg.Media(ShellMediaMsg.Alt(move value)))
-            })
+            }) }
             if !s.info.is_empty() {
                 v.text("media_info", s.info, ui.StyleId.none())
             }
@@ -140,10 +144,38 @@ priv fn shell_media_source_info(path: str) -> str needs { std.sys.Fs } {
     }
 }
 
+/// Import for the library: copy the file, then show it selected there.
+priv fn shell_media_copy(mut s: ShellState, source: str) needs { std.sys.Fs, std.sys.Clock } {
+    let folder = s.media.asset_folder.trim().clone()
+    let outcome = sitecrafter.app.media_flow_import(sitecrafter.app.MediaFlowRequest {
+        project_root: s.project_root.clone()
+        // References are planned against a page; nothing is inserted here, so any page will do.
+        page_path: "page.md"
+        page_text: ""
+        selection: sitecrafter.editor.Span.new(0u64, 0u64)
+        source_path: source.clone()
+        asset_folder: folder
+        alt: ""
+    })
+    if !outcome.ok {
+        s.media.error = if outcome.diagnostics.is_empty() { "Could not import the file." } else { outcome.diagnostics[0u64].message.clone() }
+        return
+    }
+    s.media.open = false
+    shell_refresh_content_tree(mut s)
+    shell_library_reload(mut s)
+    shell_library_select_path(mut s.library, outcome.destination_path)
+    shell_ui_show_toast(mut s.ui, .Success, "File imported", outcome.destination_path)
+}
+
 priv fn shell_media_import(mut s: ShellState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
     let source = s.media.source_path.trim().clone()
     if source.is_empty() {
         s.media.error = "Choose a source file to import."
+        return
+    }
+    if !s.media.insert {
+        shell_media_copy(mut s, source)
         return
     }
     if s.active_id == 0u64 || sitecrafter.app.TabSession.count(s.session) == 0u64 {
@@ -226,7 +258,7 @@ pub fn shell_media_handle(
             } else {
                 "${s.content_roots.content.trim()}/assets"
             }
-            shell_media_open(mut s.media, folder)
+            shell_media_open(mut s.media, folder, !(s.page is .Media))
             s.authoring.dialog = ShellAuthoringDialog.None
             s.production.dialog = ShellProductionDialog.None
             s.workspace.projects_open = false

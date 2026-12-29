@@ -2,13 +2,24 @@ namespace sitecrafter.desktop
 
 // CFG-02 effective workflow inspection, CFG-03 guided edits, and BLD-06 recipes.
 
+/// What the right side of the workflow page shows.
+@derive(Copy, Eq, Show)
+pub enum ShellWorkflowPane {
+    Overview
+    /// The step selected in `panel`.
+    Step
+    AddStep
+    /// The recipe named by `recipe`.
+    Recipe
+    /// The change waiting to be applied.
+    Review
+}
+
 pub enum ShellWorkflowMsg {
     Open
-    Close
     Refresh
+    Show(ShellWorkflowPane)
     Select(u64)
-    ToggleDetails
-    ToggleDag
     EditSource
     Materialize
     StepName(str)
@@ -19,14 +30,16 @@ pub enum ShellWorkflowMsg {
     ToggleSelected
     RemoveSelected
     Recipe(str)
+    ReviewRecipe
     ApplyPending
     CancelPending
     Undo
 }
 
 pub struct ShellWorkflowState {
-    pub open: bool = false
-    pub panel: sitecrafter.app.WorkflowPanelState = sitecrafter.app.WorkflowPanelState.new()
+    pub pane: ShellWorkflowPane = .Overview
+    pub panel: sitecrafter.app.WorkflowPanelState = sitecrafter.app.WorkflowPanelState { details_expanded: true, dag_expanded: true }
+    pub recipe: str = ""
     pub result: Option<sitecrafter.app.WorkflowHostResult> = Option.None
     pub note: str = ""
     pub error: str = ""
@@ -43,6 +56,8 @@ pub struct ShellWorkflowState {
     pub pending_reason: str = ""
     pub pending_files: Vec<sitecrafter.app.FeatureRecipeFile> = []
     pub undo_text: str = ""
+    /// The file as the last change left it. Undo is only offered while it still reads like this.
+    pub undo_after: str = ""
     pub undo_files: Vec<sitecrafter.app.FeatureRecipeFile> = []
     pub undo_available: bool = false
 }
@@ -52,14 +67,36 @@ priv fn shell_workflow_config_path(s: ShellState) -> str {
     sitecrafter.app.project_workflow_path(s.project_root, "", .BouzeYml)
 }
 
-priv fn shell_workflow_reload_config(mut s: ShellState) needs { std.sys.Fs } {
-    s.workflow.config_path = shell_workflow_config_path(s)
-    s.workflow.config_text = sitecrafter.app.read_text_file(s.workflow.config_path) ?? ""
-    if sitecrafter.app.workflow_edit_has_steps_section(s.workflow.config_text) { s.workflow.undo_available = false }
+/// Read the workflow file. A change planned from other text is dropped, never written over it.
+priv fn shell_workflow_reload_config(mut s: ShellState) -> bool needs { std.sys.Fs } {
+    let path = shell_workflow_config_path(s)
+    let text = sitecrafter.app.read_text_file(path) ?? ""
+    let same = path == s.workflow.config_path && text == s.workflow.config_text
+    s.workflow.config_path = path
+    s.workflow.config_text = text
+    if s.workflow.config_text != s.workflow.undo_after { s.workflow.undo_available = false }
+    if same || !s.workflow.pending_ok { return false }
+    shell_workflow_clear_pending(mut s.workflow)
+    true
 }
 
+priv fn shell_workflow_clear_pending(mut s: ShellWorkflowState) {
+    s.pending_ok = false
+    s.pending_label = ""
+    s.pending_diff = ""
+    s.pending_files = []
+    s.pending_config_text = ""
+    s.pending_reason = ""
+    if s.pane is .Review { s.pane = .Overview }
+}
+
+/// Ask Bouze for the current steps. Keeps the selected step, typed text and planned change.
 pub fn shell_workflow_refresh(mut s: ShellState) needs { std.sys.Fs, std.sys.Process } {
-    shell_workflow_reload_config(mut s)
+    let dropped = shell_workflow_reload_config(mut s)
+    let selected = match shell_workflow_selected_step(s) {
+        .Some(step) => step.name,
+        .None => "",
+    }
     let config = sitecrafter.app.WorkflowHostConfig {
         project_root: s.project_root.clone()
         workflow_path: s.workflow_display.clone()
@@ -70,15 +107,15 @@ pub fn shell_workflow_refresh(mut s: ShellState) needs { std.sys.Fs, std.sys.Pro
     let result = sitecrafter.app.workflow_host_probe(config)
     s.workflow.result = Option.Some(result)
     s.workflow.panel.selected_row = Option.None
+    let found = if move shell_workflow_view(s.workflow) is .Some(view) {
+        sitecrafter.app.WorkflowPanelState.select_step(mut s.workflow.panel, view, selected)
+    } else { false }
+    if !found && s.workflow.pane is .Step { s.workflow.pane = .Overview }
     s.workflow.error = ""
-    s.workflow.pending_ok = false
-    s.workflow.pending_label = ""
-    s.workflow.pending_diff = ""
-    s.workflow.pending_files = []
-    s.workflow.pending_config_text = ""
-    s.workflow.pending_reason = ""
-    s.workflow.note = "Effective workflow refreshed. Inspection never modifies configuration."
+    s.workflow.note = if dropped { "The workflow file changed, so the change you were reviewing was dropped. Review it again." } else { "" }
 }
+
+priv fn shell_workflow_add_label(name: str) -> str { "Add step '${name}'" }
 
 priv fn shell_workflow_list(raw: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -119,7 +156,8 @@ priv fn shell_workflow_show_plan(mut s: ShellState, label: str, plan: sitecrafte
     s.workflow.pending_reason = shell_workflow_join_issues(plan.issues)
     s.workflow.pending_files = []
     s.workflow.error = ""
-    s.workflow.note = "Review the workflow diff, then choose Apply pending change."
+    s.workflow.note = ""
+    s.workflow.pane = .Review
 }
 
 priv fn shell_workflow_selected_step(s: ShellState) -> Option<sitecrafter.app.WorkflowModelStep> {
@@ -143,153 +181,183 @@ priv fn shell_workflow_selected_step(s: ShellState) -> Option<sitecrafter.app.Wo
     Option.Some(result.model.steps[index].clone())
 }
 
-pub fn shell_workflow_draw(mut v: ui.View<Msg>, s: ShellWorkflowState) {
-    if !s.open { return }
-    let theme = shell_ui_theme(true)
-    let props = blood_ui.components.dialog.DialogProps {
-        open: true
-        variant: .Default
-        size: .Lg
-        modal: true
-        show_close_button: true
-        dismiss_on_escape: true
-        dismiss_on_outside: true
+/// The step list, recipes and any change waiting for review.
+priv fn shell_workflow_list_draw(
+    mut v: ui.View<Msg>, s: ShellWorkflowState, rows: Vec<sitecrafter.app.WorkflowPanelStepRow>,
+) {
+    if s.pending_ok {
+        serum.components.nav_item(mut v, "workflow_review", "Review change", s.pane is .Review, Msg.Workflow(.Show(.Review)))
     }
-    blood_ui.components.dialog.dialog(mut v, "shell_workflow_dialog", props, theme,
-        Msg.Workflow(ShellWorkflowMsg.Close),
+    serum.components.nav_item(mut v, "workflow_overview", "Overview", s.pane is .Overview, Msg.Workflow(.Show(.Overview)))
+    shell_page_caption(mut v, "workflow_steps_caption", "Steps")
+    for i in 0..rows.len() {
+        let label = if rows[i].enabled { rows[i].title.clone() } else { "${rows[i].title} (off)" }
+        serum.components.nav_item(mut v, "workflow_step_${i}", label, s.pane is .Step && rows[i].selected, Msg.Workflow(.Select(i)))
+    }
+    serum.components.nav_item(mut v, "workflow_add", "+ Add step", s.pane is .AddStep, Msg.Workflow(.Show(.AddStep)))
+    shell_page_caption(mut v, "workflow_recipes_caption", "Recipes")
+    let recipes = sitecrafter.app.feature_recipes()
+    for recipe in recipes {
+        serum.components.nav_item(mut v, "workflow_recipe_${recipe.id}", recipe.label,
+            s.pane is .Recipe && s.recipe == recipe.id, Msg.Workflow(.Recipe(recipe.id.clone())))
+    }
+}
+
+priv fn shell_workflow_overview_draw(mut v: ui.View<Msg>, s: ShellWorkflowState, view: sitecrafter.app.WorkflowPanelView) {
+    shell_page_heading(mut v, "workflow_overview_title", "Overview")
+    let count = view.rows.len()
+    let found = if view.issues.is_empty() { "No problems found." }
+        else if view.issues.len() == 1u64 { "1 problem found." }
+        else { "${view.issues.len()} problems found." }
+    shell_page_text(mut v, "workflow_summary", "${count} ${if count == 1u64 { "step" } else { "steps" }}. ${found}")
+    if !view.empty_message.is_empty() { serum.components.hint(mut v, "workflow_empty", view.empty_message) }
+    if view.banner.visible {
+        blood_ui.components.alert.alert(mut v, "workflow_banner", view.banner.title, view.banner.message, .Default, shell_ui_theme(true))
+    }
+    shell_workflow_defaults_draw(mut v, s)
+    for i in 0..view.issues.len() {
+        let issue = view.issues[i]
+        let place = if issue.step.is_empty() { "" } else { " in ${issue.step}" }
+        blood_ui.components.alert.alert(mut v, "workflow_issue_${i}",
+            if issue.severity is .Error { "Error${place}" } else { "Warning${place}" }, issue.message,
+            if issue.severity is .Error { .Destructive } else { .Default }, shell_ui_theme(true))
+    }
+    if !view.dag.edge_labels.is_empty() {
+        shell_page_heading(mut v, "workflow_order_title", "Run order")
+        v.col("workflow_edges", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            for i in 0..view.dag.edge_labels.len() {
+                shell_page_text(mut v, "workflow_edge_${i}", view.dag.edge_labels[i].replace(" -> ", "  →  "))
+            }
+        }
+    }
+    serum.components.hint(mut v, "workflow_command", "Command: ${view.header.command}")
+}
+
+/// Sites without a step list run Bouze's own steps, which cannot be edited until they are written down.
+priv fn shell_workflow_defaults_draw(mut v: ui.View<Msg>, s: ShellWorkflowState) {
+    if sitecrafter.app.workflow_edit_has_steps_section(s.config_text) { return }
+    serum.components.hint(mut v, "workflow_defaults", "This site uses Bouze's default steps. Write them to the site's file to change them.")
+    serum.components.action(mut v, "workflow_materialize", "Write steps to file…", .Secondary, Msg.Workflow(.Materialize))
+}
+
+priv fn shell_workflow_step_draw(mut v: ui.View<Msg>, s: ShellWorkflowState, row: sitecrafter.app.WorkflowPanelStepRow) {
+    shell_page_heading(mut v, "workflow_step_title", row.title)
+    v.col("workflow_step_facts", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
+        shell_page_fact(mut v, "status", "Status", "${row.enabled_label} · ${row.status_label}")
+        shell_page_fact(mut v, "uses", "Uses", row.uses)
+        shell_page_fact(mut v, "run", "Runs", row.run_command)
+        shell_page_fact(mut v, "needs", "Runs after", row.dependency_label)
+        shell_page_fact(mut v, "inputs", "Inputs", row.inputs_label)
+        shell_page_fact(mut v, "match", "Matches", row.match_label)
+        shell_page_fact(mut v, "source", "Defined in", row.source_label)
+    }
+    if !sitecrafter.app.workflow_edit_has_steps_section(s.config_text) {
+        shell_workflow_defaults_draw(mut v, s)
+        return
+    }
+    v.row("workflow_step_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        serum.components.action(mut v, "workflow_toggle_selected", if row.enabled { "Turn off…" } else { "Turn on…" },
+            .Secondary, Msg.Workflow(.ToggleSelected))
+        blood_ui.components.button.button(mut v, "workflow_remove_selected", "Remove…",
+            blood_ui.components.button.ButtonProps { size: .Sm, variant: .Destructive }, shell_ui_theme(true),
+            Msg.Workflow(.RemoveSelected))
+    }
+    serum.components.hint(mut v, "workflow_step_help", "You see the exact change before anything is written.")
+}
+
+priv fn shell_workflow_add_draw(mut v: ui.View<Msg>, s: ShellWorkflowState) {
+    shell_page_heading(mut v, "workflow_add_title", "Add step")
+    v.col("workflow_new_step", ui.Box { w: .Fill, h: .Hug, gap: 12.0, max_w: 460.0 }) { mut v =>
+        serum.components.labeled_field(mut v, "workflow_step_name", "Name", s.new_step_name, .Fill,
+            |move value| Msg.Workflow(.StepName(move value)))
+        serum.components.labeled_field(mut v, "workflow_step_uses", "Uses (the Bouze step type, such as minify)", s.new_step_uses, .Fill,
+            |move value| Msg.Workflow(.StepUses(move value)))
+        serum.components.labeled_field(mut v, "workflow_step_needs", "Runs after (step names, comma separated)", s.new_step_needs, .Fill,
+            |move value| Msg.Workflow(.StepNeeds(move value)))
+        serum.components.labeled_field(mut v, "workflow_step_inputs", "Inputs (comma separated)", s.new_step_inputs, .Fill,
+            |move value| Msg.Workflow(.StepInputs(move value)))
+    }
+    serum.components.action(mut v, "workflow_review_add_step", "Review change…", .Primary, Msg.Workflow(.ReviewAddStep))
+}
+
+priv fn shell_workflow_recipe_draw(mut v: ui.View<Msg>, recipe: sitecrafter.app.FeatureRecipe) {
+    shell_page_heading(mut v, "workflow_recipe_title", recipe.label)
+    shell_page_text(mut v, "workflow_recipe_description", recipe.description)
+    serum.components.hint(mut v, "workflow_recipe_effect", recipe.effect)
+    shell_page_fact(mut v, "workflow_recipe_files", "Changes", std.text.join(recipe.files, ", "))
+    if recipe.requires_site_url {
+        serum.components.hint(mut v, "workflow_recipe_url", "Needs the site URL to be set in Site settings.")
+    }
+    serum.components.action(mut v, "workflow_review_recipe", "Review change…", .Primary, Msg.Workflow(.ReviewRecipe))
+}
+
+/// The diff is part of the page, so it is as tall as the change and scrolls with it.
+priv fn shell_workflow_review_draw(mut v: ui.View<Msg>, s: ShellWorkflowState) {
+    shell_page_heading(mut v, "workflow_pending_title", s.pending_label)
+    if !s.pending_reason.is_empty() { serum.components.hint(mut v, "workflow_pending_notes", s.pending_reason.trim()) }
+    v.row("workflow_pending_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        serum.components.action(mut v, "workflow_apply_pending", "Apply change", .Primary, Msg.Workflow(.ApplyPending))
+        serum.components.action(mut v, "workflow_cancel_pending", "Discard", .Secondary, Msg.Workflow(.CancelPending))
+    }
+    if !s.pending_diff.is_empty() {
+        shell_code_diff(mut v, "workflow_pending_diff", s.config_path,
+            shell_diff_preview(s.pending_diff, .Workflow), 0.0, shell_ui_theme(true))
+    }
+    for i in 0..s.pending_files.len() {
+        shell_page_fact(mut v, "workflow_pending_file_${i}", "Adds file", s.pending_files[i].path)
+    }
+}
+
+pub fn shell_workflow_draw(mut v: ui.View<Msg>, s: ShellWorkflowState) {
+    let view_opt = shell_workflow_view(s)
+    shell_page_frame(mut v, "Build workflow", "The steps Bouze runs to build this site.",
         |mut v| {
-            blood_ui.components.dialog.dialog_header(mut v, "header", "Build workflow",
-                "Inspect steps and review the diff before applying changes.", theme)
-            let body_height = (v.height() - 218.0).max(140.0).min(500.0)
-            v.scroll("workflow_body_scroll", ui.Box { w: .Fill, max_h: body_height, gap: 6.0 }, |mut v| {
-                if !s.note.is_empty() { v.text_box("workflow_note", s.note, .Fill, .Hug, ui.StyleId.none()) }
-                if !s.error.is_empty() { v.text_box("workflow_error", s.error, .Fill, .Hug, ui.StyleId.none()) }
-                match s.result.clone() {
-                    Option.Some(result) => {
-                        let view = sitecrafter.app.workflow_panel_build(result, s.panel)
-                        v.text_box("workflow_summary", view.header.summary_label, .Fill, .Hug, ui.StyleId.none())
-                        serum.components.hint(mut v, "workflow_command", "Command: ${view.header.command}")
-                        if view.banner.visible {
-                            v.text_box("workflow_banner", "${view.banner.title}: ${view.banner.message}", .Fill, .Hug, ui.StyleId.none())
-                        }
-                        if !view.empty_message.is_empty() {
-                            v.text_box("workflow_empty", view.empty_message, .Fill, .Hug, ui.StyleId.none())
-                        }
-                        if view.rows.len() > 0u64 {
-                            let rows: Vec<serum.components.TableRow> = []
-                            for row in view.rows {
-                                let detail = if row.detail_expanded {
-                                    "uses: ${row.uses}  run: ${row.run_command}  needs: ${row.dependency_label}  inputs: ${row.inputs_label}  match: ${row.match_label}  source: ${row.source_label}"
-                                } else { "" }
-                                rows.push(serum.components.TableRow {
-                                    cells: [row.title.clone(), row.command_label.clone(), row.status_label.clone(), row.enabled_label.clone()]
-                                    selected: row.selected, action: "Select", detail,
-                                })
-                            }
-                            v.scroll("workflow_rows_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 160.0 } }, |mut v| {
-                                serum.components.data_table(mut v, "steps", ["Step", "Command", "Status", "Enabled"], [],
-                                    rows, serum.palette(.Dark), |i| Msg.Workflow(ShellWorkflowMsg.Select(i)))
-                            })
-                        }
-                        v.row("workflow_toggles", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                            blood_ui.components.button.button(mut v, "workflow_toggle_details", sitecrafter.app.workflow_panel_details_toggle_label(view.details_expanded),
-                                blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
-                                Msg.Workflow(ShellWorkflowMsg.ToggleDetails))
-                            blood_ui.components.button.button(mut v, "workflow_toggle_dag", sitecrafter.app.workflow_panel_dag_toggle_label(view.dag.expanded),
-                                blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
-                                Msg.Workflow(ShellWorkflowMsg.ToggleDag))
-                        })
-                        if view.dag.expanded {
-                            v.text_box("workflow_dag", "DAG: ${view.dag.summary_label}", .Fill, .Hug, ui.StyleId.none())
-                            if view.dag.edge_labels.len() > 0u64 {
-                                let edges = std.text.join(view.dag.edge_labels, "; ")
-                                v.text_box("workflow_dag_edges", "Dependencies: ${edges}", .Fill, .Hug, ui.StyleId.none())
-                            }
-                        }
-                        if view.issues.len() > 0u64 {
-                            let issues_text = ""
-                            for i in 0..view.issues.len() {
-                                let issue = view.issues[i]
-                                let severity = if issue.severity is .Error { "error" } else { "warning" }
-                                let where = if issue.step.is_empty() { "" } else { " [${issue.step}]" }
-                                issues_text = "${issues_text}${severity}${where}: ${issue.message}\n"
-                            }
-                            v.text_box("workflow_issues", issues_text, .Fill, .Hug, ui.StyleId.none())
-                        }
-                    },
-                    Option.None => v.text_box("workflow_loading", "No workflow inspection yet. Choose Refresh.", .Fill, .Hug, ui.StyleId.none()),
+            if s.undo_available {
+                serum.components.action(mut v, "workflow_undo", "Undo last change", .Ghost, Msg.Workflow(.Undo))
+            }
+            serum.components.action(mut v, "workflow_refresh", "Refresh", .Ghost, Msg.Workflow(.Refresh))
+            serum.components.action(mut v, "workflow_edit_source", "Edit file", .Secondary, Msg.Workflow(.EditSource))
+        },
+        |mut v| {
+            let .Some(view) = view_opt else {
+                shell_page_scroll(mut v, "workflow_loading", 10.0) { mut v =>
+                    shell_page_text(mut v, "workflow_none", "The steps have not been read yet. Choose Refresh.")
                 }
-                v.text("workflow_edit_heading", "Edit workflow steps", ui.StyleId.none())
-                if !sitecrafter.app.workflow_edit_has_steps_section(s.config_text) {
-                    blood_ui.components.button.button(mut v, "workflow_materialize", "Materialize inferred workflow",
-                        blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
-                        Msg.Workflow(ShellWorkflowMsg.Materialize))
-                }
-                v.row("workflow_new_step_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-                    serum.components.field(mut v, "workflow_step_name", "New step name", s.new_step_name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 } }, |move value| Msg.Workflow(ShellWorkflowMsg.StepName(move value)))
-                    serum.components.field(mut v, "workflow_step_uses", "Step uses type", s.new_step_uses, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 } }, |move value| Msg.Workflow(ShellWorkflowMsg.StepUses(move value)))
-                })
-                v.row("workflow_new_step_needs", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-                    serum.components.field(mut v, "workflow_step_needs", "Step needs (comma separated)", s.new_step_needs, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 } }, |move value| Msg.Workflow(ShellWorkflowMsg.StepNeeds(move value)))
-                    serum.components.field(mut v, "workflow_step_inputs", "Step inputs (comma separated)", s.new_step_inputs, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 } }, |move value| Msg.Workflow(ShellWorkflowMsg.StepInputs(move value)))
-                })
-                v.row("workflow_step_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                    blood_ui.components.button.button(mut v, "workflow_review_add_step", "Review add step",
-                        blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
-                        Msg.Workflow(ShellWorkflowMsg.ReviewAddStep))
-                    let selected = shell_workflow_selected_step_from_state(s)
-                    if selected is .Some(step) {
-                        let label = if step.enabled { "Disable selected step" } else { "Enable selected step" }
-                        blood_ui.components.button.button(mut v, "workflow_toggle_selected", label,
-                            blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
-                            Msg.Workflow(ShellWorkflowMsg.ToggleSelected))
-                        blood_ui.components.button.button(mut v, "workflow_remove_selected", "Remove selected step",
-                            blood_ui.components.button.ButtonProps { size: .Sm, variant: .Destructive }, theme,
-                            Msg.Workflow(ShellWorkflowMsg.RemoveSelected))
+                return
+            }
+            shell_page_split(mut v,
+                |mut v| shell_workflow_list_draw(mut v, s, view.rows),
+                |mut v| {
+                    shell_page_scroll(mut v, "workflow_detail", 14.0) { mut v =>
+                        shell_page_error(mut v, "workflow_error", "Not changed", s.error)
+                        if !s.note.is_empty() {
+                            serum.components.hint(mut v, "workflow_note", s.note)
+                            v.describe_live_polite()
+                        }
+                        match s.pane {
+                            .Overview => shell_workflow_overview_draw(mut v, s, view),
+                            .Step => match view.selected_index {
+                                .Some(index) => shell_workflow_step_draw(mut v, s, view.rows[index]),
+                                .None => shell_workflow_overview_draw(mut v, s, view),
+                            },
+                            .AddStep => shell_workflow_add_draw(mut v, s),
+                            .Recipe => {
+                                for recipe in sitecrafter.app.feature_recipes() {
+                                    if recipe.id == s.recipe { shell_workflow_recipe_draw(mut v, recipe) }
+                                }
+                            },
+                            .Review => shell_workflow_review_draw(mut v, s),
+                        }
                     }
                 })
-                v.text("workflow_recipe_heading", "Guided recipes", ui.StyleId.none())
-                v.scroll("workflow_recipes_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 100.0 }, gap: 3.0 }, |mut v| {
-                    for i in 0..sitecrafter.app.feature_recipes().len() {
-                        let recipe = sitecrafter.app.feature_recipes()[i]
-                        blood_ui.components.button.button(mut v, "workflow_recipe_${recipe.id}", recipe.label,
-                            blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
-                            Msg.Workflow(ShellWorkflowMsg.Recipe(recipe.id.clone())))
-                    }
-                })
-                if s.pending_ok {
-                    v.text_box("workflow_pending_label", s.pending_label, .Fill, .Hug, ui.StyleId.none())
-                    if !s.pending_diff.is_empty() {
-                        shell_code_diff(mut v, "workflow_pending_diff", s.config_path,
-                            shell_diff_preview(s.pending_diff, .Workflow), 140.0, theme)
-                    }
-                    if !s.pending_reason.is_empty() { v.text_box("workflow_pending_notes", s.pending_reason, .Fill, .Hug, ui.StyleId.none()) }
-                    v.row("workflow_pending_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                        blood_ui.components.button.button(mut v, "workflow_apply_pending", "Apply pending change",
-                            blood_ui.components.button.ButtonProps { size: .Sm }, theme,
-                            Msg.Workflow(ShellWorkflowMsg.ApplyPending))
-                        blood_ui.components.button.button(mut v, "workflow_cancel_pending", "Cancel pending",
-                            blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
-                            Msg.Workflow(ShellWorkflowMsg.CancelPending))
-                    })
-                } else if s.undo_available {
-                    blood_ui.components.button.button(mut v, "workflow_undo", "Undo last workflow change",
-                        blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
-                        Msg.Workflow(ShellWorkflowMsg.Undo))
-                }
-            })
-            v.row("workflow_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
-                blood_ui.components.button.button(mut v, "workflow_edit_source", "Open workflow source",
-                    blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
-                    Msg.Workflow(ShellWorkflowMsg.EditSource))
-                blood_ui.components.button.button(mut v, "workflow_refresh", "Refresh",
-                    blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
-                    Msg.Workflow(ShellWorkflowMsg.Refresh))
-                blood_ui.components.button.button(mut v, "workflow_close", "Close",
-                    blood_ui.components.button.ButtonProps { size: .Sm }, theme,
-                    Msg.Workflow(ShellWorkflowMsg.Close))
-            })
         })
+}
+
+priv fn shell_workflow_view(s: ShellWorkflowState) -> Option<sitecrafter.app.WorkflowPanelView> {
+    match s.result {
+        .Some(result) => .Some(sitecrafter.app.workflow_panel_build(result, s.panel)),
+        .None => .None,
+    }
 }
 
 pub fn shell_workflow_handle(
@@ -299,43 +367,28 @@ pub fn shell_workflow_handle(
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match move message {
         ShellWorkflowMsg.Open => {
-            s.workflow.open = true
-            s.workflow.result = Option.None
-            s.workflow.panel = sitecrafter.app.WorkflowPanelState.new()
-            s.workflow.note = ""
-            s.workflow.error = ""
-            s.workflow.new_step_name = ""
-            s.workflow.new_step_uses = ""
-            s.workflow.new_step_needs = ""
-            s.workflow.new_step_inputs = ""
-            s.workflow.undo_available = false
-            s.authoring.dialog = ShellAuthoringDialog.None
-            s.production.dialog = ShellProductionDialog.None
-            s.workspace.projects_open = false
-            s.project.open = false
-            s.site_settings.open = false
-            s.history.open = false
-            s.runtime_update.open = false
-            s.github_pages.open = false
-            s.missing_page.open = false
-            s.search.open = false
+            shell_show_page(mut s, .Workflow)
             shell_workflow_refresh(mut s)
         },
-        ShellWorkflowMsg.Close => s.workflow.open = false,
+        ShellWorkflowMsg.Show(pane) => {
+            s.workflow.pane = pane
+            s.workflow.error = ""
+            s.workflow.note = ""
+        },
         ShellWorkflowMsg.Refresh => shell_workflow_refresh(mut s),
         ShellWorkflowMsg.Select(index) => {
             match s.workflow.result.clone() {
                 Option.Some(result) => {
                     let view = sitecrafter.app.workflow_panel_build(result, s.workflow.panel)
                     if sitecrafter.app.WorkflowPanelState.select_row(mut s.workflow.panel, index, view.rows.len()) {
-                        s.workflow.panel.details_expanded = true
+                        s.workflow.pane = .Step
+                        s.workflow.error = ""
+                        s.workflow.note = ""
                     }
                 },
                 Option.None => (),
             }
         },
-        ShellWorkflowMsg.ToggleDetails => { let _ = sitecrafter.app.WorkflowPanelState.toggle_details(mut s.workflow.panel) },
-        ShellWorkflowMsg.ToggleDag => { let _ = sitecrafter.app.WorkflowPanelState.toggle_dag(mut s.workflow.panel) },
         ShellWorkflowMsg.EditSource => {
             let path = shell_workflow_config_path(s)
             let exists = try {
@@ -349,8 +402,8 @@ pub fn shell_workflow_handle(
             }
             let outcome = sitecrafter.app.open_file_tab(mut s.session, path)
             match outcome {
-                .Opened { id } => { s.workflow.open = false; shell_activate_content_tab(mut s, id, path, Option.None, mut cmds) },
-                .Existing { id } => { s.workflow.open = false; shell_activate_content_tab(mut s, id, path, Option.None, mut cmds) },
+                .Opened { id } => shell_activate_content_tab(mut s, id, path, Option.None, mut cmds),
+                .Existing { id } => shell_activate_content_tab(mut s, id, path, Option.None, mut cmds),
                 .ReadFailed => s.workflow.error = "Could not open ${path} as text.",
             }
         },
@@ -376,13 +429,13 @@ pub fn shell_workflow_handle(
                 config_kind: .InferredDefault
             }
             let plan = sitecrafter.app.workflow_edit_materialize(s.workflow.config_text, result.model, s.workflow.config_path)
-            shell_workflow_show_plan(mut s, "Materialize inferred workflow", plan)
+            shell_workflow_show_plan(mut s, "Write Bouze's default steps to the file", plan)
         },
         ShellWorkflowMsg.ReviewAddStep => {
             let name = s.workflow.new_step_name.trim()
             let uses = s.workflow.new_step_uses.trim()
             if name.is_empty() || uses.is_empty() {
-                s.workflow.error = "Enter a step name and a documented uses type."
+                s.workflow.error = "Enter a name and what the step uses."
                 return
             }
             let step = sitecrafter.app.WorkflowModelStep {
@@ -399,7 +452,7 @@ pub fn shell_workflow_handle(
                 from_source: false
             }
             let plan = sitecrafter.app.workflow_edit_add_step(s.workflow.config_text, step, s.workflow.config_path)
-            shell_workflow_show_plan(mut s, "Add workflow step '${name}'", plan)
+            shell_workflow_show_plan(mut s, shell_workflow_add_label(name), plan)
         },
         ShellWorkflowMsg.ToggleSelected => {
             let selected_opt = shell_workflow_selected_step(s)
@@ -424,6 +477,17 @@ pub fn shell_workflow_handle(
             shell_workflow_show_plan(mut s, "Remove step '${step.name}'", plan)
         },
         ShellWorkflowMsg.Recipe(recipe_id) => {
+            s.workflow.recipe = recipe_id
+            s.workflow.pane = .Recipe
+            s.workflow.error = ""
+            s.workflow.note = ""
+        },
+        ShellWorkflowMsg.ReviewRecipe => {
+            let recipe_id = s.workflow.recipe.clone()
+            let label = recipe_id.clone()
+            for recipe in sitecrafter.app.feature_recipes() {
+                if recipe.id == recipe_id { label = recipe.label.clone() }
+            }
             let existing: Vec<str> = []
             for i in 0..s.content.entries.len() { existing.push(s.content.entries[i].path.clone()) }
             let workflow_rel = shell_project_relative(s.project_root, s.workflow.config_path)
@@ -438,11 +502,11 @@ pub fn shell_workflow_handle(
             if !plan.changed {
                 s.workflow.pending_ok = false
                 s.workflow.error = ""
-                s.workflow.note = if !plan.reason.is_empty() { plan.reason.clone() } else { "Recipe '${recipe_id}' is already applied." }
+                s.workflow.note = if !plan.reason.is_empty() { plan.reason.clone() } else { "This site already has it: ${label}." }
                 return
             }
             s.workflow.pending_ok = true
-            s.workflow.pending_label = "Apply recipe: ${recipe_id}"
+            s.workflow.pending_label = label
             s.workflow.pending_config_text = plan.config_text.clone()
             s.workflow.pending_diff = plan.diff_preview.clone()
             s.workflow.pending_files = plan.file_changes.clone()
@@ -450,21 +514,21 @@ pub fn shell_workflow_handle(
             for note in plan.notes { notes = "${notes}${note}\n" }
             s.workflow.pending_reason = notes
             s.workflow.error = ""
-            s.workflow.note = "Review the recipe plan, then choose Apply pending change."
+            s.workflow.note = ""
+            s.workflow.pane = .Review
         },
         ShellWorkflowMsg.CancelPending => {
-            s.workflow.pending_ok = false
-            s.workflow.pending_label = ""
-            s.workflow.pending_diff = ""
-            s.workflow.pending_files = []
-            s.workflow.pending_config_text = ""
-            s.workflow.pending_reason = ""
-            s.workflow.note = "Pending workflow change cancelled."
+            shell_workflow_clear_pending(mut s.workflow)
+            s.workflow.note = "Discarded. Nothing was written."
             s.workflow.error = ""
         },
         ShellWorkflowMsg.ApplyPending => {
             if !s.workflow.pending_ok {
                 s.workflow.error = "No pending workflow change to apply."
+                return
+            }
+            if shell_workflow_reload_config(mut s) {
+                s.workflow.error = "The workflow file changed since you reviewed this. Review the change again."
                 return
             }
             for i in 0..s.workflow.pending_files.len() {
@@ -498,22 +562,24 @@ pub fn shell_workflow_handle(
             s.workflow.undo_text = previous_text
             s.workflow.undo_files = s.workflow.pending_files.clone()
             s.workflow.undo_available = true
+            s.workflow.undo_after = s.workflow.pending_config_text.clone()
             let label = s.workflow.pending_label.clone()
-            s.workflow.pending_ok = false
-            s.workflow.pending_label = ""
-            s.workflow.pending_diff = ""
-            s.workflow.pending_files = []
-            s.workflow.pending_config_text = ""
-            s.workflow.pending_reason = ""
+            shell_workflow_clear_pending(mut s.workflow)
             shell_workflow_refresh(mut s)
-            s.workflow.undo_available = true
-            s.workflow.note = "Applied: ${label}. Review the refreshed workflow and source files."
+            if label == shell_workflow_add_label(s.workflow.new_step_name.trim()) {
+                s.workflow.new_step_name = ""
+                s.workflow.new_step_uses = ""
+                s.workflow.new_step_needs = ""
+                s.workflow.new_step_inputs = ""
+            }
+            s.workflow.note = "Applied: ${label}."
             s.rebuild_requested = true
             shell_refresh_content_tree(mut s)
         },
         ShellWorkflowMsg.Undo => {
+            let _ = shell_workflow_reload_config(mut s)
             if !s.workflow.undo_available {
-                s.workflow.error = "No workflow change to undo."
+                s.workflow.error = "The workflow file changed since then, so there is nothing to undo."
                 return
             }
             if !sitecrafter.app.write_text_atomic(s.workflow.config_path, s.workflow.undo_text) {
@@ -533,25 +599,4 @@ pub fn shell_workflow_handle(
             shell_refresh_content_tree(mut s)
         },
     }
-}
-
-priv fn shell_workflow_selected_step_from_state(s: ShellWorkflowState) -> Option<sitecrafter.app.WorkflowModelStep> {
-    let result_opt = s.result.clone()
-    if result_opt is .None { return Option.None }
-    let result = result_opt ?? sitecrafter.app.WorkflowHostResult {
-        model: sitecrafter.app.WorkflowModel { steps: [], explicit: false, parse_issues: [] }
-        source: .SourceFallback
-        status: .Unavailable
-        reason: ""
-        command: ""
-        exit_code: Option.None
-        stdout: ""
-        stderr: ""
-        config_kind: .InferredDefault
-    }
-    let selected_opt = s.panel.selected_row
-    if selected_opt is .None { return Option.None }
-    let index = selected_opt ?? 0u64
-    if index >= result.model.steps.len() { return Option.None }
-    Option.Some(result.model.steps[index].clone())
 }

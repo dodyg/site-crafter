@@ -111,19 +111,80 @@ pub fn media_flow_size_label(bytes: u64) -> str {
     media_flow_scaled_size(bytes, 1073741824u64, "GB")
 }
 
-/// Build an editor EditPlan that replaces the selection with a Markdown or safe HTML image.
-pub fn media_flow_edit_plan(
+/// Build an EditPlan that puts a media file into the page: an image, or a link for other kinds.
+/// A selection before the page's own text (inside front matter, or never placed) adds the
+/// reference as its own paragraph at the end instead.
+pub fn media_flow_reference_plan(
     page_relative: str,
     page_text: str,
     selection: sitecrafter.editor.Span,
-    alt: str,
+    kind: MediaKind,
+    label: str,
     reference_path: str,
 ) -> Option<sitecrafter.editor.EditPlan> {
-    match media_flow_page_kind(page_relative) {
-        .Markdown => media_insert_markdown_image(page_text, selection, alt, reference_path),
-        .Html => media_flow_insert_html_image(page_text, selection, alt, reference_path),
-        .Unsupported => .None,
+    let page_kind = media_flow_page_kind(page_relative)
+    if page_kind is .Unsupported || reference_path.trim().is_empty() { return Option.None }
+    if !media_flow_selection_valid(page_text, selection) { return Option.None }
+    let name = if label.trim().is_empty() && !(kind is .Image) { media_flow_file_name(reference_path) } else { label.clone() }
+    let markup = match page_kind {
+        .Markdown => if kind is .Image {
+            media_markdown_image(name, reference_path)
+        } else {
+            "[${media_escape_markdown_alt(name)}](${media_escape_markdown_reference(reference_path)})"
+        },
+        _ => if kind is .Image {
+            media_html_image(name, reference_path)
+        } else {
+            "<a href=\"${media_escape_html_attribute(media_escape_markdown_reference(reference_path))}\">${media_escape_html_attribute(name)}</a>"
+        },
     }
+    let body_start = if page_kind is .Markdown { sitecrafter.editor.markdown_body_start(page_text) } else { 0u64 }
+    let placed = selection.end > 0u64 && selection.start >= body_start
+    if placed {
+        let caret = selection.start + markup.len()
+        return Option.Some(sitecrafter.editor.EditPlan {
+            edits: [sitecrafter.editor.Edit.replace(selection, markup)],
+            selection: sitecrafter.editor.Span.new(caret, caret),
+        })
+    }
+    let newline = if page_text.contains("\r\n") { "\r\n" } else { "\n" }
+    let at = if page_kind is .Html { media_flow_html_body_end(page_text) } else { page_text.len() }
+    let before = page_text[0u64..at]
+    let lead = if before.is_empty() || before.ends_with("\n${newline}") { "" }
+        else if before.ends_with("\n") { newline } else { "${newline}${newline}" }
+    let insert = "${lead}${markup}${newline}"
+    let caret = at + lead.len() + markup.len()
+    Option.Some(sitecrafter.editor.EditPlan {
+        edits: [sitecrafter.editor.Edit.replace(sitecrafter.editor.Span.new(at, at), insert)],
+        selection: sitecrafter.editor.Span.new(caret, caret),
+    })
+}
+
+/// Whether media can be inserted into a page with this path.
+pub fn media_flow_page_supported(page_relative: str) -> bool {
+    !(media_flow_page_kind(page_relative) is .Unsupported)
+}
+
+priv fn media_flow_file_name(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        if path.byte(i - 1u64) == 47u8 { break }
+        i -= 1u64
+    }
+    path[i..path.len()].clone()
+}
+
+/// Offset of the last closing body tag, or the end of the text without one.
+priv fn media_flow_html_body_end(text: str) -> u64 {
+    let i = text.len()
+    while i > 0u64 {
+        i -= 1u64
+        if text.byte(i) == 60u8 && sitecrafter.editor.is_utf8_boundary(text, i) {
+            let rest = text[i..text.len()]
+            if rest.starts_with("</body>") || rest.starts_with("</BODY>") { return i }
+        }
+    }
+    text.len()
 }
 
 /// Detect bounded image metadata for PNG, JPEG, GIF, WebP, and SVG bytes.
@@ -509,10 +570,11 @@ priv fn media_flow_prepare(request: MediaFlowRequest) -> (MediaFlowPlan, Vec<u8>
         return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
     }
 
-    let edit_opt = media_flow_edit_plan(
+    let edit_opt = media_flow_reference_plan(
         page_relative,
         request.page_text,
         request.selection,
+        planned.kind,
         request.alt,
         planned.reference_path,
     )
@@ -550,28 +612,6 @@ priv fn media_flow_prepare(request: MediaFlowRequest) -> (MediaFlowPlan, Vec<u8>
         diagnostics,
     }
     (plan, data)
-}
-
-priv fn media_flow_insert_html_image(
-    text: str,
-    selection: sitecrafter.editor.Span,
-    alt: str,
-    reference_path: str,
-) -> Option<sitecrafter.editor.EditPlan> {
-    if reference_path.trim().is_empty() { return Option.None }
-    if selection.start > selection.end || selection.end > text.len() { return Option.None }
-    if !sitecrafter.editor.is_utf8_boundary(text, selection.start)
-        || !sitecrafter.editor.is_utf8_boundary(text, selection.end) {
-        return Option.None
-    }
-    let image = media_html_image(alt, reference_path)
-    let image_len = image.len()
-    let edit = sitecrafter.editor.Edit.replace(selection, image)
-    let caret = selection.start + image_len
-    Option.Some(sitecrafter.editor.EditPlan {
-        edits: [edit],
-        selection: sitecrafter.editor.Span.new(caret, caret),
-    })
 }
 
 priv fn media_flow_selection_valid(text: str, selection: sitecrafter.editor.Span) -> bool {

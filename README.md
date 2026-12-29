@@ -23,7 +23,15 @@ apps/spike/              sitecrafter.spike: M0 Windows ARM64 platform spike
 
 The start screen opens an existing site or creates one from a starter. Click the site name at the top left to switch sites later.
 
-The sidebar lists site tools above the files. **By type** groups the files by kind and **Folders** returns to the folder tree. The menu button at the top left hides and shows the sidebar.
+The sidebar lists the site pages above the files. They open beside the sidebar, and edits you have not saved are still there when you come back:
+
+- **Media** shows the images and files in the site. Select one to see its size and insert it into the open page, or import a new one.
+- **Build workflow** lists the steps Bouze runs, adds steps and recipes, and shows each change as a diff before writing it.
+- **Site settings** edits the site and Markdown settings. Its **Runtime** section chooses the Bouze program and workflow file for this computer only.
+
+**History** in the page toolbar compares earlier saves of the open file with the editor and restores them. **Page** beside it renames, moves, duplicates or deletes the file. In a narrow window History is in the **Page** menu.
+
+**New page** creates a page. **By type** groups the files by kind and **Folders** returns to the folder tree. The menu button at the top left hides and shows the sidebar.
 
 Press **Ctrl+P** to search files and commands. Use the arrow keys to select a result, **Enter** to open it, or **Esc** to dismiss the palette. **Ctrl+Q** quits the app. The [SerumUI package](packages/serum_ui/README.md) also supplies the diff viewer, status indicators, tables and progress steps.
 

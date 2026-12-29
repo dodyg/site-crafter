@@ -436,6 +436,25 @@ test "media flow copies binary static bytes without changing the source" {
         assert std.bytes.eq(original.view_of(), source_bytes.view_of())
         let edit = outcome.edit_plan.clone() ?? media_flow_test_bad_edit()
         let updated = media_flow_test_apply(edit, page_text)
-        assert updated == "![Blob](assets/blob.txt)A page"
+        // Not an image, and no cursor was placed: a link in its own paragraph at the end.
+        assert updated == "A page\n\n[Blob](assets/blob.txt)\n"
     }
+}
+
+test "media flow keeps a reference out of front matter" {
+    let page_text = "---\r\ntitle: A\r\n---\r\n# A\r\n"
+    let plan = media_flow_reference_plan("_content/a.md", page_text, sitecrafter.editor.Span.new(6u64, 6u64),
+        .Image, "Logo", "assets/logo.png") ?? media_flow_test_bad_edit()
+    let updated = media_flow_test_apply(plan, page_text)
+    assert updated == "${page_text}\r\n![Logo](assets/logo.png)\r\n"
+    assert updated[0u64..plan.selection.start].ends_with("logo.png)")
+}
+
+test "media flow links files inside the body of an html page" {
+    let page_text = "<html><body><p>Hi</p>\n</body></html>"
+    let plan = media_flow_reference_plan("_content/a.html", page_text, sitecrafter.editor.Span.new(0u64, 0u64),
+        .Document, "", "assets/guide.pdf") ?? media_flow_test_bad_edit()
+    assert media_flow_test_apply(plan, page_text)
+        == "<html><body><p>Hi</p>\n\n<a href=\"assets/guide.pdf\">guide.pdf</a>\n</body></html>"
+    assert media_flow_reference_plan("bouze.yml", "a", sitecrafter.editor.Span.new(1u64, 1u64), .Image, "", "a.png") is .None
 }
