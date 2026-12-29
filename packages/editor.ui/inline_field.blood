@@ -12,6 +12,8 @@ pub enum VisualInlineMsg {
     Begin { index: u64 }
     Input { index: u64, change: ui.FieldChange }
     Format { index: u64, command: sitecrafter.editor.EditorCommand }
+    /// Remove the word before the caret or after it.
+    Word { index: u64, back: bool }
     Finish
     History { redo: bool }
 }
@@ -23,6 +25,17 @@ pub fn visual_inline_begin(mut state: VisualInlineState, index: u64, value: str)
 
 pub fn visual_inline_selection(state: VisualInlineState) -> sitecrafter.editor.Span {
     sitecrafter.editor.Span.new(state.field.selection.start(), state.field.selection.end())
+}
+
+/// Cut the word beside the caret, or what is selected, out of the field.
+pub fn visual_inline_remove_word(mut state: VisualInlineState, back: bool) {
+    let selection = visual_inline_selection(state)
+    if selection.start == selection.end {
+        let value = state.field.value.clone()
+        if back { state.field.select(sitecrafter.editor.word_start_before(value, selection.start), selection.end) }
+        else { state.field.select(selection.start, sitecrafter.editor.word_end_after(value, selection.end)) }
+    }
+    let _ = state.field.cut()
 }
 
 priv fn visual_inline_field<Msg>(
@@ -45,6 +58,9 @@ priv fn visual_inline_field<Msg>(
     v.text_field("inline_field", "Edit block text", state.field,
         ui.FieldSpec { w: .Fill, h: .Fixed { pt: height }, font: .Some(font), style },
         |move change| send(move VisualInlineMsg.Input { index, change: move change }) ?? wrap(VisualMsg.ActivateBlock { index }))
+    // The field has no such keys of its own.
+    if send(move VisualInlineMsg.Word { index, back: true }) is .Some(word) { v.key(.Backspace, ui.Mods { ctrl: true }, move word) }
+    if send(move VisualInlineMsg.Word { index, back: false }) is .Some(word) { v.key(.Delete, ui.Mods { ctrl: true }, move word) }
     v.row("inline_tools", ui.Box { h: .Hug, w: .Fill, gap: 6.0, align: .Center }) { mut v =>
         let commands: Vec<sitecrafter.editor.EditorCommand> = [.ToggleStrong, .ToggleEmphasis, .ToggleStrike, .ToggleHighlight, .ToggleInlineCode]
         let names = ["Bold", "Italic", "Strike", "Mark", "Code"]

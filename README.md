@@ -35,6 +35,7 @@ The **Plugins** page installs things that other people made: themes, snippets, s
 | Ctrl+Space | Suggest names and values |
 | Ctrl+/ | Comment lines out, or back in |
 | Ctrl+D | Duplicate a line |
+| Ctrl+Delete, Ctrl+Backspace | Delete the next or previous word |
 | Alt+Up / Alt+Down | Move a line |
 | Tab / Shift+Tab | Indent / unindent |
 | Ctrl+L | Tick a task checkbox |

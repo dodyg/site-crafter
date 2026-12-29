@@ -1,0 +1,134 @@
+namespace sitecrafter.app
+
+/// Suggestions for `text`, with the caret at the `^`.
+priv fn cc_test_plan(text: str, replace: bool) -> Option<EditorCompletionPlan> {
+    let parts = text.split("^")
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        sitecrafter.editor.ContentFileInput.new("_data/moved.yml", ""), sitecrafter.editor.ContentFileInput.new("pages/index.md", ""),
+    ]
+    editor_completions(EditorCompletionInput { source_path: "bouze.yml", source_text: "${parts[0u64]}${parts[1u64]}", caret: parts[0u64].len(), files, replace })
+}
+
+priv fn cc_test_labels(text: str) -> Vec<str> {
+    match cc_test_plan(text, false) { .Some(plan) => [item.label.clone() for item in plan.items], .None => [] }
+}
+
+/// The text after taking the suggestion called `label`, with a `^` where the caret goes.
+priv fn cc_test_take(text: str, label: str) -> str {
+    let all = text.replace("^", "")
+    let .Some(plan) = cc_test_plan(text, true) else { return "nothing offered" }
+    for item in plan.items {
+        if item.label != label { continue }
+        let insert = if item.insert.is_empty() { item.label } else { item.insert }
+        let caret = insert.len() - item.back
+        return "${all[0u64..plan.start]}${insert[0u64..caret]}^${insert[caret..]}${all[plan.end..]}"
+    }
+    "not offered"
+}
+
+priv const CC_TEST_STEPS: str = "steps:\n  pages:\n    uses: frontmatter\n  render:\n    uses: liquid\n    needs: pages\n  html:\n    uses: markdown\n    needs: [render]\n"
+
+test "the end of the settings file offers new parts and more of the last one" {
+    let text = "site:\n  url: https://example.com\n\nmarkdown:\n  extensions: [pipetables]\n\n^\n"
+    assert cc_test_labels(text) == ["aside", "code", "tabs", "math", "mermaid", "graphviz", "charts", "steps"]
+    assert cc_test_take(text, "mermaid").ends_with("extensions: [pipetables]\n\n  mermaid: ^\n")
+    assert cc_test_take(text, "tabs").ends_with("\n  tabs:\n    output: assets/tabs^\n")
+    // Between a name and what belongs to it, a new part would break the file.
+    assert cc_test_labels("site:\n  url: x\n^\n  data: _data\n") == ["content", "includes", "output", "sitemap", "parallelism"]
+}
+
+test "the standard steps are written out whole and still load" {
+    let made = cc_test_take("site:\n  url: https://example.com\n^", "steps").replace("^", "")
+    let labels = cc_test_labels("${made}\n^")
+    assert !labels.contains("frontmatter") && !labels.contains("sitemap") && labels.contains("highlight")
+    assert made.contains("uses: sitemap") && made.contains("steps:\n  site-data:")
+    assert !cc_test_take("^", "steps").contains("uses: sitemap")
+}
+
+test "names fit the place and are offered once" {
+    assert cc_test_labels("^") == ["site", "markdown", "steps"]
+    assert cc_test_take("ma^", "markdown") == "markdown:\n  ^"
+    assert cc_test_take("site:\n  ur^", "url") == "site:\n  url: ^"
+    assert cc_test_take("site:\n  ur^: x", "url") == "site:\n  url^: x"
+    assert !cc_test_labels("site:\n  ^").contains("theme")
+    assert !cc_test_labels("markdown:\n  ^").contains("broken-links")
+    assert cc_test_labels("markdown:\n  aside:\n    kinds: [tip, recipe]\n    titles:\n      tip: Try\n      ^") == ["recipe"]
+    // Out of line with its neighbors, or in a comment, there is nothing to add.
+    assert cc_test_labels("site:\n  url: x\n   ^").is_empty()
+    assert cc_test_labels("site:\n  # ur^").is_empty()
+    assert cc_test_take("site:\r\n  url: x\r\nma^", "markdown") == "site:\r\n  url: x\r\nmarkdown:\r\n  ^"
+}
+
+test "a new step comes with what it needs" {
+    let text = "${CC_TEST_STEPS}  ^"
+    let labels = cc_test_labels(text)
+    let .Some(plan) = cc_test_plan("${text.replace("^", "")}highl^", false) else { assert false; return }
+    assert plan.items[0u64].about.contains("Put it after headings") && plan.items[0u64].about.ends_with("Make the next step need it.")
+    assert labels.contains("data") && labels.contains("highlight") && !labels.contains("liquid")
+    assert cc_test_take(text, "highlight").ends_with("  highlight:\n    uses: highlight\n    needs: [^]")
+    assert cc_test_take(text, "data").ends_with("    with:\n      scope: ^")
+    assert cc_test_take("steps:\n  data:\n    uses: data\n  ^", "data").contains("  data-2:\n")
+}
+
+test "needs offers the steps that can come first" {
+    let text = "${CC_TEST_STEPS}  layout:\n    uses: layout\n    needs: [^]"
+    assert cc_test_labels(text) == ["html", "render", "pages"]
+    assert cc_test_labels(text.replace("[^]", "[html, ^]")) == ["render", "pages"]
+    assert cc_test_labels(text.replace("[^]", "\n      - html\n      - ^")) == ["render", "pages"]
+    assert cc_test_labels(text.replace("steps:\n", "steps:\n  save:\n    uses: write\n")) == ["html", "render", "pages"]
+    // `render` waits for `pages`, so `pages` cannot wait for it.
+    assert cc_test_labels(CC_TEST_STEPS.replace("uses: frontmatter\n", "uses: frontmatter\n    needs: ^\n")).is_empty()
+}
+
+test "options follow the step they belong to" {
+    let step = "steps:\n  code:\n    uses: highlight\n    with:\n      "
+    assert cc_test_labels("${step}^")[0u64] == "themes"
+    assert cc_test_take("${step}th^", "themes") == "${step}themes: [^]"
+    assert cc_test_labels("${step}themes: [github-light, github-dark-d^]") == ["github-dark-default", "github-dark-dimmed"]
+    assert cc_test_labels("${step}themes:\n        - nor^") == ["nord"]
+    assert cc_test_labels("${step}line-numbers: ^") == ["true", "false"]
+    assert cc_test_labels("steps:\n  m:\n    uses: markdown\n    ^") == ["needs", "inputs", "match", "enabled"]
+    assert cc_test_labels("steps:\n  r:\n    uses: redirects\n    with:\n      data: ^") == ["_data/moved.yml", "_data/redirects.yml"]
+}
+
+test "values know their default and their quotes" {
+    let .Some(plan) = cc_test_plan("markdown:\n  mermaid: ^", false) else { assert false; return }
+    assert plan.items[1u64].label == "false" && plan.items[1u64].detail == "default"
+    assert cc_test_labels("site:\n  content: ^") == ["_content", "_data", "pages"]
+    assert cc_test_labels("site:\n  url: exa^").is_empty()
+    assert cc_test_labels("markdown:\n  mermaid: true ^").is_empty()
+    assert cc_test_take("steps:\n  c:\n    match: ^", "**/*.html") == "steps:\n  c:\n    match: \"**/*.html\"^"
+    assert cc_test_take("steps:\n  c:\n    match: \"^\"", "**/*.html") == "steps:\n  c:\n    match: \"**/*.html^\""
+    // A finished word lists its alternatives, but only when asked.
+    assert cc_test_take("markdown:\n  mermaid: tr^ue", "false") == "markdown:\n  mermaid: false^"
+    assert cc_test_labels("markdown:\n  mermaid: true^") == ["true"]
+    assert cc_test_take("steps:\n  c:\n    uses: lay^out\n", "links") == "steps:\n  c:\n    uses: links^\n"
+}
+
+priv fn cc_test_opens(text: str) -> bool { config_suggests_now("bouze.yml", text.replace("^", ""), text.split("^")[0u64].len()) }
+
+test "the list opens by itself only where it helps" {
+    assert cc_test_opens("s^") && cc_test_opens("site:\n  u^") && cc_test_opens("markdown:\n  mermaid: ^") && cc_test_opens("site:\n  ^")
+    assert !cc_test_opens("site:^") && !cc_test_opens("site:\n  url: x\n  ^") && !cc_test_opens("site:\n  url: x\n^") && !cc_test_opens("^")
+    assert !config_suggests_now("_data/site.yml", "s", 1u64)
+}
+
+test "a finished line asks for a new one" {
+    let full = "markdown:\n  mermaid: true\n  tabs: \n  extensions: [alerts, ]\n\n"
+    assert config_line_is_full(full, 3u64) && config_line_is_full(full, 25u64)
+    assert !config_line_is_full(full, 34u64) && !config_line_is_full(full, 58u64) && config_line_is_full(full, 59u64)
+    assert !config_line_is_full(full, 60u64) && !config_line_is_full("mark", 4u64)
+}
+
+test "everything offered says what it does" {
+    let places: Vec<str> = ["^", "site:\n  ^", "markdown:\n  ^", "markdown:\n  aside:\n    ^", "markdown:\n  code:\n    ^", "markdown:\n  tabs:\n    ^", "markdown:\n  math:\n    ^", "markdown:\n  extensions: [^]", "steps:\n  ^", "steps:\n  x:\n    ^", "steps:\n  x:\n    uses: ^"]
+    for uses in workflow_model_documented_uses() { places.push("steps:\n  x:\n    uses: ${uses}\n    with:\n      ^") }
+    for place in places {
+        let .Some(plan) = cc_test_plan(place, false) else {
+            // These steps have no options.
+            assert ["check-markdown", "markdown", "layout", "check-links", "write"].to_vec().contains(place.split("uses: ")[1u64].split("\n")[0u64])
+            continue
+        }
+        for item in plan.items { assert !item.about.is_empty() && !item.about.contains("`") }
+    }
+}

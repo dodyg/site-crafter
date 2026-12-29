@@ -6,11 +6,15 @@ const SOURCE_POPUP_WIDTH: f32 = 340.0
 const SOURCE_POPUP_ROW: f32 = 26.0
 const SOURCE_POPUP_ROWS: u64 = 8u64
 const SOURCE_POPUP_NOTE: f32 = 24.0
+/// Room for four lines about the selected suggestion.
+const SOURCE_POPUP_ABOUT: f32 = 74.0
 const SOURCE_POPUP_PAD: f32 = 4.0
 
 pub struct SourcePopupItem {
     pub label: str
     pub detail: str = ""
+    /// Shown below the list while it is the selected one.
+    pub about: str = ""
 }
 
 pub struct SourcePopup {
@@ -42,8 +46,10 @@ fn draw_source_popup<Msg>(
     let p = serum.palette()
     let count = popup.items.len()
     let shown = std.num.min(count, SOURCE_POPUP_ROWS)
-    let height = shown.to_f32() * SOURCE_POPUP_ROW + SOURCE_POPUP_NOTE + SOURCE_POPUP_PAD * 2.0
-    let box_w = SOURCE_POPUP_WIDTH.min((width - 8.0).max(80.0))
+    // The room stays while moving through the list, even past one without a description.
+    let explains = for item in popup.items { if !item.about.is_empty() { break true } } else { false }
+    let height = shown.to_f32() * SOURCE_POPUP_ROW + SOURCE_POPUP_NOTE + SOURCE_POPUP_PAD * 2.0 + if explains { SOURCE_POPUP_ABOUT } else { 0.0 }
+    let box_w = (if explains { SOURCE_POPUP_WIDTH + 60.0 } else { SOURCE_POPUP_WIDTH }).min((width - 8.0).max(80.0))
     let left = x.min((width - box_w - 4.0).max(0.0))
     let frame = v.style(ui.Style {
         overlay: true
@@ -66,6 +72,14 @@ fn draw_source_popup<Msg>(
             for i in first..first + shown {
                 let item = popup.items[i]
                 draw_source_popup_row(i, item.label, item.detail, i == popup.selected, box_w, wrap(SourceMsg.Pick { index: i }), mut v)
+            }
+            if explains {
+                let about = if popup.selected < count { popup.items[popup.selected].about.clone() } else { "" }
+                let words = v.style(ui.Style { font: serum.font(12.0, ui.FACE_REGULAR), color: .Some(p.text), pad: ui.Insets.xy(8.0, 6.0) })
+                let part = v.style(ui.Style { clip_children: true })
+                v.col("about_box", ui.Box { w: .Fill, h: .Fixed { pt: SOURCE_POPUP_ABOUT }, style: part }) { mut v =>
+                    v.text("about", about, words)
+                }
             }
             let hint = if count == 0u64 { popup.note.clone() } else { "${popup.selected + 1u64} of ${count}  ·  Enter to insert, Esc to close" }
             v.text("note", hint, note)
