@@ -28,7 +28,14 @@ struct ShellScriptTrouble {
     key: str
     plugin: str
     label: str
+    kind: sitecrafter.plugins.ScriptKind
+    /// Its id in `plugin.yml`.
+    id: str
+    /// The kind of file it was used on.
+    language: str
     problem: str
+    /// The last line of the script that ran, or 0 when it is not known.
+    line: u64
     /// Failures in a row. At `SCRIPT_FAILURES_MAX` it is off until it is turned on again.
     failures: u64
 }
@@ -120,20 +127,29 @@ fn shell_script_worked(mut s: ShellScriptsState, key: str) {
 }
 
 /// Count a failure. Returns how many there were in a row.
-fn shell_script_failed(mut s: ShellScriptsState, action: ShellScriptAction, problem: str) -> u64 {
+fn shell_script_failed(mut s: ShellScriptsState, action: ShellScriptAction, problem: str, language: str = "", line: u64 = 0u64) -> u64 {
     for i in 0..s.troubles.len() {
         if s.troubles[i].key != action.key { continue }
         s.troubles[i].failures += 1u64
         s.troubles[i].problem = problem.clone()
+        s.troubles[i].language = language.clone()
+        s.troubles[i].line = line
         return s.troubles[i].failures
     }
-    s.troubles.push(ShellScriptTrouble { key: action.key.clone(), plugin: action.plugin.clone(), label: action.item.label.clone(), problem: problem.clone(), failures: 1u64 })
+    s.troubles.push(ShellScriptTrouble {
+        key: action.key.clone(), plugin: action.plugin.clone(), label: action.item.label.clone(), kind: action.kind, id: action.item.id.clone()
+        language: language.clone(), problem: problem.clone(), line, failures: 1u64
+    })
     1u64
 }
 
 /// Say that something failed: the first time, and when it is switched off. A command says so each time.
-priv fn shell_script_report(mut s: ShellState, action: ShellScriptAction, problem: str) {
-    let failures = shell_script_failed(mut s.scripts, action, problem)
+/// The call is made once more to find the line, for the person who wrote it.
+priv fn shell_script_report(mut s: ShellState, action: ShellScriptAction, page: sitecrafter.plugins.ScriptPage, problem: str) {
+    let code = for entry in s.plugins.items { if entry.id == action.plugin { break entry.plugin.code.clone() } } else { "" }
+    let site: Vec<sitecrafter.plugins.ScriptSitePage> = if action.item.pages { sitecrafter.app.plugin_site_pages(s.content.entries) } else { [] }
+    let line = sitecrafter.plugins.script_failed_line(code, action.kind, action.item.id, page, action.item.pages, site, problem)
+    let failures = shell_script_failed(mut s.scripts, action, problem, page.language, line)
     if failures == sitecrafter.plugins.SCRIPT_FAILURES_MAX {
         shell_ui_show_toast(mut s.ui, .Danger, "${action.item.label} is off now", "It failed ${failures} times in a row. You can turn it on again on the Plugins page.")
     } else if failures == 1u64 || action.kind == .Command {
@@ -154,6 +170,7 @@ priv const SCRIPT_COMMAND: str = "plugin:"
 /// The app's commands, then those of plugins for the open file.
 fn shell_script_palette(s: ShellState) -> Vec<sitecrafter.app.ProjectPaletteCommand> {
     let out = sitecrafter.app.project_palette_catalog()
+    out.append_move(shell_plugin_reload_commands(s.plugins))
     if !shell_has_tabs(s) { return out }
     for action in shell_script_actions(s.plugins, s.scripts, s.project_root, s.path, .Command) {
         out.push(sitecrafter.app.ProjectPaletteCommand {
@@ -188,7 +205,7 @@ priv fn shell_script_run_command(mut s: ShellState, action: ShellScriptAction, m
     let done = match sitecrafter.plugins.ScriptRunner.command(mut s.scripts.runners[at].runner, action.item.id, page) {
         .Ok(found) => found,
         .Err(failure) => {
-            shell_script_report(mut s, action, failure.message)
+            shell_script_report(mut s, action, page, failure.message)
             return
         },
     }
@@ -255,7 +272,7 @@ fn shell_scripts_tick(mut s: ShellState) {
                 })
             }
         },
-        .Err(failure) => shell_script_report(mut s, action, failure.message),
+        .Err(failure) => shell_script_report(mut s, action, page, failure.message),
     }
     if s.scripts.waiting.is_empty() { s.scripts.notes = std.mem.take(mut s.scripts.found) }
 }
@@ -372,7 +389,7 @@ fn shell_script_suggest(mut s: ShellState, asked: bool, replace: bool) -> Option
         let found = match sitecrafter.plugins.ScriptRunner.suggest(mut s.scripts.runners[at].runner, action.item.id, page, action.item.pages, site) {
             .Ok(items) => items,
             .Err(failure) => {
-                shell_script_report(mut s, action, failure.message)
+                shell_script_report(mut s, action, page, failure.message)
                 continue
             },
         }
@@ -401,14 +418,30 @@ fn shell_script_join(move first: Option<sitecrafter.app.EditorCompletionPlan>, m
 }
 
 /// What failed in a plugin, on its card on the Plugins page.
-fn shell_script_troubles_draw(mut v: ui.View<Msg>, s: ShellScriptsState, plugin: str) needs { serum.Appearance } {
+fn shell_script_troubles_draw(mut v: ui.View<Msg>, s: ShellScriptsState, plugin: sitecrafter.app.Plugin) needs { serum.Appearance } {
     let off = false
+    let copied: Vec<str> = []
     for i in 0..s.troubles.len() {
         let trouble = s.troubles[i]
-        if trouble.plugin != plugin { continue }
+        if trouble.plugin != plugin.id { continue }
         let stopped = trouble.failures >= sitecrafter.plugins.SCRIPT_FAILURES_MAX
         off = off || stopped
-        serum.components.problem(mut v, "trouble_${i}", "${trouble.label} ${if stopped { "is off, as it failed ${trouble.failures} times in a row" } else { "did not work the last time" }}. ${shell_plugin_quotes(trouble.problem)}")
+        let place = if trouble.line == 0u64 { "" } else { " (last line that ran: ${plugin.code_file}, line ${trouble.line})" }
+        serum.components.problem(mut v, "trouble_${i}", "${trouble.label} ${if stopped { "is off, as it failed ${trouble.failures} times in a row" } else { "did not work the last time" }}. ${shell_plugin_quotes(trouble.problem)}${place}")
+        copied.push(shell_script_trouble_text(plugin, trouble))
     }
-    if off { serum.components.action(mut v, "retry", "Turn it on again", .Secondary, Msg.Plugins(.Retry(plugin.clone()))) }
+    if copied.is_empty() { return }
+    v.row("trouble_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        if off { serum.components.action(mut v, "retry", "Turn it on again", .Secondary, Msg.Plugins(.Retry(plugin.id.clone()))) }
+        serum.components.action(mut v, "copy_error", if copied.len() == 1u64 { "Copy error" } else { "Copy errors" }, .Ghost, Msg.Plugins(.Copy(std.text.join(copied, "\n\n"))))
+        v.describe(0u8, "Copy what went wrong in ${plugin.name}, to send to its author")
+    }
+}
+
+/// A failure in words for the plugin's author. Nothing from the person's site is in it.
+fn shell_script_trouble_text(plugin: sitecrafter.app.Plugin, trouble: ShellScriptTrouble) -> str {
+    let kind = match trouble.kind { .Command => "Command", .Check => "Check", .Suggestion => "Suggestion" }
+    let used = if trouble.language.is_empty() { "" } else { ", used on ${trouble.language}" }
+    let place = if trouble.line == 0u64 { "" } else { "\nLast line that ran: ${plugin.code_file}, line ${trouble.line}" }
+    "${shell_plugin_about(plugin)}\n${kind} `${trouble.id}`${used}\nProblem: ${trouble.problem}${place}"
 }

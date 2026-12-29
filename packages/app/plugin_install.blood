@@ -16,6 +16,14 @@ pub struct PluginSwitches {
     pub site_off: Vec<PluginSiteOff> = []
     /// What the scripts of each plugin were allowed to see.
     pub allowed: Vec<PluginAllowed> = []
+    /// The folders that plugins were installed from, to read them again.
+    pub sources: Vec<PluginSource> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginSource {
+    pub id: str = ""
+    pub folder: str = ""
 }
 
 @derive(Eq, Show, std.Json)
@@ -48,6 +56,20 @@ pub struct PluginReview {
     pub installed: str
     /// What installing would change, when it is installed already.
     pub changes: Vec<str>
+    /// The folder it was read from, or empty for a ZIP file.
+    pub folder: str = ""
+}
+
+/// What came of reading a plugin's own folder again.
+@derive(Eq, Show)
+pub enum PluginReload {
+    /// The folder has what is installed already.
+    Same
+    /// The new files are in place.
+    Done(PluginReview)
+    /// The person has to look first: there are mistakes, or it asks for more than before.
+    Ask(PluginReview)
+    Failed(str)
 }
 
 pub fn plugins_folder(data_dir: str) -> str { "${local_settings_normalize_path(data_dir)}/${PI_FOLDER}" }
@@ -108,8 +130,23 @@ pub fn plugin_is_allowed(s: PluginSwitches, plugin: Plugin) -> bool {
     true
 }
 
+/// Remember where a plugin came from. A ZIP file has no folder to read again.
+pub fn plugin_set_source(mut s: PluginSwitches, id: str, folder: str) {
+    let kept: Vec<PluginSource> = []
+    for entry in s.sources { if entry.id != id { kept.push(entry.clone()) } }
+    if !folder.is_empty() { kept.push(PluginSource { id: id.clone(), folder: folder.clone() }) }
+    s.sources = kept
+}
+
+/// The folder a plugin was installed from, or empty.
+pub fn plugin_source(s: PluginSwitches, id: str) -> str {
+    for entry in s.sources { if entry.id == id { return entry.folder.clone() } }
+    ""
+}
+
 /// Forget a plugin that was removed.
 pub fn plugin_switch_forget(mut s: PluginSwitches, id: str) {
+    plugin_set_source(mut s, id, "")
     s.on = pi_without(s.on, id)
     let allowed: Vec<PluginAllowed> = []
     for entry in s.allowed { if entry.id != id { allowed.push(entry.clone()) } }
@@ -193,12 +230,13 @@ pub fn plugin_review(data_dir: str, source: str) -> Result<PluginReview, str> ne
             }
         },
     }
+    let folder = if kind == .Some(.Dir) { path.clone() } else { "" }
     match read {
         .Err(problem) => .Err(problem),
         .Ok(files) => {
             let plugin = plugin_check(files)
             plugin_try_script(mut plugin)
-            let review = PluginReview { plugin, files, installed: "", changes: [] }
+            let review = PluginReview { plugin, files, installed: "", changes: [], folder }
             if review.plugin.issues.is_empty() {
                 for item in plugins_installed(data_dir) {
                     if item.id != review.plugin.id { continue }
@@ -292,6 +330,24 @@ pub fn plugin_install(data_dir: str, review: PluginReview) -> Option<str> needs 
     }
     if replaces { let _ = pi_remove_tree(old) }
     .None
+}
+
+/// Read the folder a plugin was installed from, and put it in place when there is nothing new to
+/// agree to. This is for authors, who change a file and want to see the result.
+pub fn plugin_reload(data_dir: str, switches: PluginSwitches, id: str) -> PluginReload needs { std.sys.Fs } {
+    let folder = plugin_source(switches, id)
+    if folder.is_empty() { return .Failed("It was not installed from a folder, so there is nothing to read again.") }
+    let review = match plugin_review(data_dir, folder) { .Ok(found) => found, .Err(problem) => return .Failed(problem) }
+    if !review.plugin.issues.is_empty() { return .Ask(review) }
+    if review.plugin.id != id { return .Failed("The folder now has the plugin `${review.plugin.id}`, not `${id}`. Install it as a new one.") }
+    let old = Plugin {}
+    for item in plugins_installed(data_dir) { if item.id == id && item.problem.is_empty() { old = item.plugin.clone() } }
+    if review.plugin == old { return .Same }
+    let more = !plugin_is_allowed(switches, review.plugin)
+    for path in review.plugin.scripts { more = more || !old.scripts.contains(path) }
+    if more { return .Ask(review) }
+    if plugin_install(data_dir, review) is .Some(problem) { return .Failed(problem) }
+    .Done(review)
 }
 
 /// Delete a plugin's folder.

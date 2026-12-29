@@ -87,3 +87,33 @@ test "what a site can switch off is named" {
         assert shell_plugin_offers(plugins_test_example("fjord")).is_empty()
     }
 }
+
+test "a copied error has what the author needs" {
+    provide { std.sys.SystemFs } {
+        let s = scripts_test_state(["better-writing"])
+        let plugin = s.items[0u64].plugin
+        sitecrafter.app.plugin_allow(mut s.switches, plugin)
+        let scripts = ShellScriptsState {}
+        let action = shell_script_actions(s, scripts, "", "a.md", .Check)[0u64].clone()
+        let _ = shell_script_failed(mut scripts, action, "attempt to call a nil value", "markdown", 12u64)
+        std.test.assert_eq("text", shell_script_trouble_text(plugin, scripts.troubles[0u64]),
+            "Better writing 1.0.0, in Site Crafter ${sitecrafter.app.SITE_CRAFTER_VERSION}\nCheck `repeated-words`, used on markdown\nProblem: attempt to call a nil value\nLast line that ran: main.lua, line 12")
+        let _ = shell_script_failed(mut scripts, action, "other")
+        assert !shell_script_trouble_text(plugin, scripts.troubles[0u64]).contains("Last line")
+        let broken = sitecrafter.app.Plugin { issues: [sitecrafter.app.PluginIssue { file: "plugin.yml", line: 2u64, message: "no" }] }
+        assert shell_plugin_issues_text(broken) == "A plugin, in Site Crafter ${sitecrafter.app.SITE_CRAFTER_VERSION}\nplugin.yml, line 2: no"
+    }
+}
+
+test "only a plugin from a folder can be reloaded" {
+    provide { serum.Appearance.Standard, std.sys.SystemFs } {
+        let s = scripts_test_state(["better-writing", "notice-box"])
+        assert shell_plugin_reload_commands(s).is_empty()
+        sitecrafter.app.plugin_set_source(mut s.switches, "better-writing", "C:/work/better-writing")
+        let commands = shell_plugin_reload_commands(s)
+        assert commands.len() == 1u64 && commands[0u64].label == "Reload Better writing"
+        let shown = PagesTestState { page: .Plugins, plugins: s }
+        assert pages_test_rect(shown, ["page", "plugins_scroll", "plugins_body", "plugin_better-writing", "head", "reload"]) is .Some(_)
+        assert pages_test_rect(shown, ["page", "plugins_scroll", "plugins_body", "plugin_notice-box", "head", "reload"]) is .None
+    }
+}

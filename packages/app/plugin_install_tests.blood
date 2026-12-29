@@ -54,6 +54,51 @@ test "a plugin with problems is not installed" {
     }
 }
 
+priv fn pit_reload(s: PluginSwitches) -> str needs { std.sys.Fs } {
+    match plugin_reload("/data", s, "kit") {
+        .Same => "same",
+        .Done(review) => std.text.join(review.changes, " "),
+        .Ask(review) => if review.plugin.issues.is_empty() { "ask" } else { plugin_issue_text(review.plugin.issues[0u64]) },
+        .Failed(problem) => "failed: ${problem}",
+    }
+}
+
+test "a plugin is read again from its own folder" {
+    provide { std.sys.MemFs } {
+        let script = "script: main.lua\ncommands:\n  - id: go\n    label: Go\n"
+        pit_write("/src/plugin.yml", pit_text("1.0.0", "First"))
+        let s = PluginSwitches {}
+        let first = pit_review("/src")
+        assert first.folder == "/src" && plugin_install("/data", first) is .None
+        assert pit_reload(s).starts_with("failed: It was not installed from a folder")
+        plugin_set_source(mut s, "kit", first.folder)
+        assert plugin_switches_save("/data", s) && plugin_source(plugin_switches_load("/data"), "kit") == "/src"
+        assert pit_reload(s) == "same"
+        pit_write("/src/plugin.yml", pit_text("1.0.0", "Second"))
+        assert pit_reload(s) == "Changes the snippet Second." && pit_reload(s) == "same"
+
+        // A script has to be agreed to once. After that, changes to it need no question.
+        pit_write("/src/plugin.yml", "${pit_text("1.0.0", "Second")}${script}")
+        pit_write("/src/main.lua", "return { commands = { go = function() end } }")
+        assert pit_reload(s) == "ask" && plugins_installed("/data")[0u64].plugin.code.is_empty()
+        let next = pit_review("/src")
+        assert plugin_install("/data", next) is .None
+        plugin_allow(mut s, next.plugin)
+        pit_write("/src/main.lua", "return { commands = { go = function() return {} end } }")
+        assert pit_reload(s) == "Changes its script."
+
+        // Mistakes leave the installed one as it was.
+        pit_write("/src/main.lua", "return {\n commands = 5 5 }")
+        assert pit_reload(s).starts_with("main.lua, line 2: ") && plugins_installed("/data")[0u64].plugin.code.contains("return {} end")
+        pit_write("/src/plugin.yml", pit_text("1.0.0", "First").replace("id: kit", "id: other"))
+        assert pit_reload(s).starts_with("failed: The folder now has the plugin `other`")
+        plugin_set_source(mut s, "kit", "/gone")
+        assert pit_reload(s) == "failed: There is nothing at /gone."
+        plugin_switch_forget(mut s, "kit")
+        assert s.sources.is_empty()
+    }
+}
+
 test "an install that stopped halfway is put right" {
     provide { std.sys.MemFs } {
         // Stopped between moving the old version away and the new one in.
