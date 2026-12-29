@@ -1,0 +1,112 @@
+namespace sitecrafter.app
+
+priv fn rn_test_find(
+    result: ReferenceNavResult,
+    kind: ReferenceNavKind,
+    raw: str,
+) -> ReferenceNavLink {
+    for item in result.references {
+        if item.kind == kind && item.raw == raw { return item.clone() }
+    }
+    assert false
+    ReferenceNavLink { kind, raw: "", target_path: "", line: 0u64, status: .Unresolved }
+}
+
+test "reference navigation resolves layout include link and image targets" {
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        sitecrafter.editor.ContentFileInput.new("_content/about.md", "# About\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/my page.md", "# My page\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/assets/site.css", "body {}\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/guide/img/photo.png", ""),
+        sitecrafter.editor.ContentFileInput.new("_includes/post.html", "<main>{{ content }}</main>\n"),
+        sitecrafter.editor.ContentFileInput.new("_includes/nav.html", "<nav>Menu</nav>\n"),
+        sitecrafter.editor.ContentFileInput.new("_includes/cards/card.html", "<article>Card</article>\n"),
+    ]
+    let text = "---\nlayout: post.html\n---\n{% include \"nav.html\" %}\n{% render 'cards/card.html', title: title %}\n[About](../about.md)\n[Space](../my%20page.md)\n[Missing](../missing.md)\n![Pic](img/photo.png)\n<a href=\"/about/\">About URL</a>\n<a href=\"/assets/site.css\">CSS</a>\n[Dynamic]({{ page.url }})\n[External](https://example.com/x)\n{% include \"missing.html\" %}\n{% include dynamic_name %}\n"
+    let result = reference_nav_build(ReferenceNavInput {
+        source_path: "_content/guide/page.md"
+        source_text: text
+        files
+        roots: sitecrafter.editor.ContentRoots.new()
+    })
+    assert result.source_path == "_content/guide/page.md"
+    assert result.references.len() == 12u64
+    assert result.references[0u64].line == 2u64
+    assert result.references[1u64].line == 4u64
+    assert result.references[2u64].line == 5u64
+    assert result.references[3u64].line == 6u64
+
+    let layout = rn_test_find(result, .Layout, "post.html")
+    assert layout.status is .Found && layout.target_path == "_includes/post.html"
+    assert layout.line == 2u64
+
+    let include = rn_test_find(result, .Include, "nav.html")
+    assert include.status is .Found && include.target_path == "_includes/nav.html"
+    assert include.line == 4u64
+    let card = rn_test_find(result, .Include, "cards/card.html")
+    assert card.status is .Found && card.target_path == "_includes/cards/card.html"
+    let missing_include = rn_test_find(result, .Include, "missing.html")
+    assert missing_include.status is .Missing && missing_include.target_path == "_includes/missing.html"
+    let dynamic_include = rn_test_find(result, .Include, "{% include dynamic_name %}")
+    assert dynamic_include.status is .Unresolved && dynamic_include.note.contains("Dynamic")
+
+    let about = rn_test_find(result, .MarkdownLink, "../about.md")
+    assert about.status is .Found && about.target_path == "_content/about.md"
+    assert about.line == 6u64
+    let spaced = rn_test_find(result, .MarkdownLink, "../my%20page.md")
+    assert spaced.status is .Found && spaced.target_path == "_content/my page.md"
+    let missing = rn_test_find(result, .MarkdownLink, "../missing.md")
+    assert missing.status is .Missing && missing.target_path == "_content/missing.md"
+    let dynamic = rn_test_find(result, .MarkdownLink, "{{ page.url }}")
+    assert dynamic.status is .Unresolved && dynamic.note.contains("Dynamic")
+
+    let image = rn_test_find(result, .MarkdownImage, "img/photo.png")
+    assert image.status is .Found && image.target_path == "_content/guide/img/photo.png"
+    let root_page = rn_test_find(result, .HtmlLink, "/about/")
+    assert root_page.status is .Found && root_page.target_path == "_content/about.md"
+    let root_asset = rn_test_find(result, .HtmlLink, "/assets/site.css")
+    assert root_asset.status is .Found && root_asset.target_path == "_content/assets/site.css"
+}
+
+test "reference navigation handles extensionless links duplicates html assets and CRLF" {
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        sitecrafter.editor.ContentFileInput.new("_content/guide/index.md", "# Guide\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/guide/photo.png", ""),
+    ]
+    let text = "---\r\nlayout: \"{{ layout_name }}\"\r\n---\r\n[Guide](guide/)\r\n[Guide again](guide/)\r\n<img src=\"guide/photo.png\" alt=\"Pic\">\r\n{% include \"../secret.html\" %}\r\n"
+    let result = reference_nav_build(ReferenceNavInput {
+        source_path: "_content/page.md"
+        source_text: text
+        files
+    })
+    assert result.references.len() == 5u64
+    let layout = rn_test_find(result, .Layout, "{{ layout_name }}")
+    assert layout.status is .Unresolved && layout.note.contains("Liquid")
+    assert layout.line == 2u64
+    let guide = rn_test_find(result, .MarkdownLink, "guide/")
+    assert guide.status is .Found && guide.target_path == "_content/guide/index.md"
+    assert guide.line == 4u64
+    let guide_count = 0u64
+    for item in result.references {
+        if item.kind == .MarkdownLink && item.raw == "guide/" { guide_count += 1u64 }
+    }
+    assert guide_count == 2u64
+    let image = rn_test_find(result, .HtmlAsset, "guide/photo.png")
+    assert image.status is .Found && image.target_path == "_content/guide/photo.png"
+    let escaped = rn_test_find(result, .Include, "../secret.html")
+    assert escaped.status is .Unresolved && escaped.note.contains("escapes")
+    assert escaped.line == 7u64
+}
+
+test "reference navigation reports missing root targets without guessing" {
+    let result = reference_nav_build(ReferenceNavInput {
+        source_path: "_content/page.md"
+        source_text: "[Missing root](/no-such-page/)\n"
+    })
+    assert result.references.len() == 1u64
+    let missing = result.references[0u64]
+    assert missing.kind is .MarkdownLink
+    assert missing.status is .Missing
+    assert missing.target_path.is_empty()
+    assert missing.note.contains("/no-such-page/")
+}

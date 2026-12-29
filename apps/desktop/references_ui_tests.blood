@@ -1,0 +1,39 @@
+namespace sitecrafter.desktop
+
+priv fn references_test_draw(s: ShellReferencesState, mut v: ui.View<Msg>) {
+    shell_references_draw(mut v, s)
+}
+
+test "references dialog lists found missing and unresolved targets with open actions" {
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        sitecrafter.editor.ContentFileInput.new("_includes/post.html", "<main>{{ content }}</main>\n"),
+        sitecrafter.editor.ContentFileInput.new("_includes/nav.html", "<nav>Menu</nav>\n"),
+    ]
+    let result = sitecrafter.app.reference_nav_build(sitecrafter.app.ReferenceNavInput {
+        source_path: "_content/guide/page.md"
+        source_text: "---\nlayout: post.html\n---\n{% include \"nav.html\" %}\n[Missing](../missing.md)\n[Dynamic]({{ page.url }})\n"
+        files
+    })
+    let state = ShellReferencesState {
+        open: true
+        source_path: "_content/guide/page.md"
+        result: Option.Some(result)
+    }
+    let w = ui.Scene.open<Msg>(512u64, 960.0, 700.0)
+    let sh = ui.Window.headless(.Dark)
+    w.prefer(.Instant)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, references_test_draw)
+    let body = ui.key("shell_references_dialog").child("center").child("middle").child("panel").child("panel_stack").child("body")
+    assert w.rect_of(body.child("references_source")) is .Some
+    let scroll = body.child("references_body")
+    assert w.rect_of(scroll) is .Some
+    assert w.rect_of(scroll.child("reference_item_0").child("reference_text_0")) is .Some
+    assert w.rect_of(scroll.child("reference_item_0").child("reference_open_0")) is .Some
+    assert w.rect_of(scroll.child("reference_item_1").child("reference_open_1")) is .Some
+    assert w.rect_of(scroll.child("reference_item_2").child("reference_text_2")) is .Some
+    assert w.rect_of(scroll.child("reference_item_2").child("reference_open_2")) is .None
+    assert w.rect_of(scroll.child("reference_item_3").child("reference_text_3")) is .Some
+    assert w.rect_of(scroll.child("reference_item_3").child("reference_open_3")) is .None
+    assert w.rect_of(body.child("references_actions").child("references_refresh")) is .Some
+    assert w.rect_of(body.child("references_actions").child("references_close")) is .Some
+}
