@@ -1,0 +1,384 @@
+namespace sitecrafter.editor
+
+// Editor ergonomics: pure, source-preserving key edits for the Source editor.
+// All operations return deterministic EditPlans with UTF-8 byte spans and
+// preserve the document's existing line endings.
+
+@derive(Copy)
+priv struct ErgoListInfo {
+    kind: u64
+    content_start: u64
+    checked_pos: u64
+}
+
+/// Resolve Enter at a collapsed caret. Markdown list items continue with the
+/// next marker; other lines keep their leading indentation.
+pub fn enter_edit(text: str, offset: u64) -> Option<EditPlan> {
+    if offset > text.len() || !is_utf8_boundary(text, offset) { return .None }
+    match continue_list(text, offset) {
+        .Some(plan) => return .Some(plan),
+        .None => (),
+    }
+    let line_start = ergo_line_start(text, offset)
+    let line_end = ergo_line_content_end(text, line_start)
+    let first_content = line_start
+    while first_content < line_end && ergo_hspace(text.byte(first_content)) {
+        first_content += 1u64
+    }
+    let indent = if first_content < line_end {
+        text[line_start..first_content].clone()
+    } else {
+        ""
+    }
+    let ending_at = ergo_line_ending_at(text, line_end)
+    let ending = if ending_at.is_empty() { ergo_default_line_ending(text) } else { ending_at }
+    let inserted = "${ending}${indent}"
+    let caret = offset + inserted.len()
+    .Some(EditPlan {
+        edits: [Edit.insert(offset, inserted)]
+        selection: Span.new(caret, caret)
+    })
+}
+
+/// Auto-pair brackets and quotes, or move past an existing closing character.
+/// Returns None when the typed character should follow the normal replace path.
+pub fn auto_pair(text: str, selection: Span, ch: str) -> Option<EditPlan> {
+    if !ergo_valid_selection(text, selection) { return .None }
+    if selection.start != selection.end { return .None }
+    if ch.len() != 1u64 { return .None }
+    let at = selection.start
+    let b = ch.byte(0u64)
+    if ergo_closing_byte(b) {
+        if at < text.len() && text.byte(at) == b {
+            let edits: Vec<Edit> = []
+            return .Some(EditPlan { edits, selection: Span.new(at + 1u64, at + 1u64) })
+        }
+    }
+    let closer = ergo_pair_closer(b)
+    if closer.is_empty() { return .None }
+    if b == 39u8 && !ergo_single_quote_context(text, at) { return .None }
+    let inserted = "${ch}${closer}"
+    let edits: Vec<Edit> = [Edit.insert(at, inserted)]
+    .Some(EditPlan { edits, selection: Span.new(at + 1u64, at + 1u64) })
+}
+
+/// Indent selected lines by two spaces, or insert two spaces at a collapsed
+/// caret. List lines indent at the line start when the caret is collapsed.
+/// Outdent removes one leading tab or up to two leading spaces from each line.
+pub fn indent_lines(text: str, selection: Span, outdent: bool) -> Option<EditPlan> {
+    if !ergo_valid_selection(text, selection) { return .None }
+    let collapsed = selection.start == selection.end
+    let index = LineIndex.new(text)
+    let first_line = LineIndex.line_of(index, selection.start)
+    let last_offset = ergo_selection_last_offset(text, selection)
+    let last_line = LineIndex.line_of(index, last_offset)
+    let edits: Vec<Edit> = []
+
+    if !outdent && collapsed && !ergo_line_is_list(text, selection.start) {
+        edits.push(Edit.insert(selection.start, "  "))
+        let caret = selection.start + 2u64
+        return .Some(EditPlan { edits, selection: Span.new(caret, caret) })
+    }
+
+    let line = first_line
+    while line <= last_line {
+        let start = LineIndex.line_start(index, line)
+        if outdent {
+            let remove = ergo_outdent_len(text, start)
+            if remove > 0u64 {
+                edits.push(Edit.delete(Span.new(start, start + remove)))
+            }
+        } else {
+            edits.push(Edit.insert(start, "  "))
+        }
+        line += 1u64
+    }
+
+    if edits.is_empty() {
+        return .Some(EditPlan { edits, selection })
+    }
+    let mapped_start = ergo_map_offset(selection.start, edits)
+    let mapped_end = ergo_map_offset(selection.end, edits)
+    .Some(EditPlan { edits, selection: Span.new(mapped_start, mapped_end) })
+}
+
+/// Duplicate the line containing a collapsed caret, or the selected line block.
+/// The duplicate keeps exact indentation and line-ending style.
+pub fn duplicate_lines(text: str, selection: Span) -> Option<EditPlan> {
+    if !ergo_valid_selection(text, selection) { return .None }
+    let index = LineIndex.new(text)
+    let first_line = LineIndex.line_of(index, selection.start)
+    let last_offset = ergo_selection_last_offset(text, selection)
+    let last_line = LineIndex.line_of(index, last_offset)
+    let block_start = LineIndex.line_start(index, first_line)
+    let last_start = LineIndex.line_start(index, last_line)
+    let block_end = ergo_line_content_end(text, last_start)
+    let block = text[block_start..block_end].clone()
+    let ending_at = ergo_line_ending_at(text, block_end)
+    let ending = if ending_at.is_empty() { ergo_default_line_ending(text) } else { ending_at }
+    let inserted = "${ending}${block}"
+    let inserted_len = inserted.len()
+    let edits: Vec<Edit> = [Edit.insert(block_end, inserted)]
+    let next_selection = if selection.start == selection.end {
+        let caret = selection.start + inserted_len
+        Span.new(caret, caret)
+    } else {
+        let dup_start = block_start + inserted_len
+        Span.new(dup_start, dup_start + block.len())
+    }
+    .Some(EditPlan { edits, selection: next_selection })
+}
+
+/// Move the current line or selected line block up (-1) or down (1), keeping
+/// the caret/selection attached to the moved lines.
+pub fn move_lines(text: str, selection: Span, delta: i64) -> Option<EditPlan> {
+    if !ergo_valid_selection(text, selection) { return .None }
+    if delta == 0i64 { return .Some(EditPlan { edits: [], selection }) }
+    let index = LineIndex.new(text)
+    let raw_lines = LineIndex.line_count(index)
+    let effective_lines = if raw_lines > 1u64 && text.ends_with("\n") { raw_lines - 1u64 } else { raw_lines }
+    let first_line = LineIndex.line_of(index, selection.start)
+    let last_offset = ergo_selection_last_offset(text, selection)
+    let last_line = LineIndex.line_of(index, last_offset)
+    if first_line >= effective_lines { return .Some(EditPlan { edits: [], selection }) }
+    let bounded_last = if last_line >= effective_lines { effective_lines - 1u64 } else { last_line }
+    let block_start = LineIndex.line_start(index, first_line)
+    let block_end = ergo_line_content_end(text, LineIndex.line_start(index, bounded_last))
+    let block = text[block_start..block_end].clone()
+
+    if delta < 0i64 {
+        if first_line == 0u64 { return .Some(EditPlan { edits: [], selection }) }
+        let prev_start = LineIndex.line_start(index, first_line - 1u64)
+        let prev_end = ergo_line_content_end(text, prev_start)
+        let prev_eol = ergo_line_ending_at(text, prev_end)
+        let prev_line = text[prev_start..prev_end].clone()
+        let replacement = "${block}${prev_eol}${prev_line}"
+        let shift = block_start - prev_start
+        let edits: Vec<Edit> = [Edit.replace(Span.new(prev_start, block_end), replacement)]
+        let next_end = if selection.end > block_end {
+            block_end - shift
+        } else {
+            ergo_shift_down(selection.end, shift)
+        }
+        let next_selection = Span.new(ergo_shift_down(selection.start, shift), next_end)
+        return .Some(EditPlan { edits, selection: next_selection })
+    }
+
+    if bounded_last + 1u64 >= effective_lines {
+        return .Some(EditPlan { edits: [], selection })
+    }
+    let next_start = LineIndex.line_start(index, bounded_last + 1u64)
+    let next_end = ergo_line_content_end(text, next_start)
+    let next_line = text[next_start..next_end].clone()
+    let block_eol = ergo_line_ending_at(text, block_end)
+    let replacement = "${next_line}${block_eol}${block}"
+    let shift = next_line.len() + block_eol.len()
+    let edits: Vec<Edit> = [Edit.replace(Span.new(block_start, next_end), replacement)]
+    let next_end = if selection.end > block_end {
+        block_end + shift
+    } else {
+        selection.end + shift
+    }
+    let next_selection = Span.new(selection.start + shift, next_end)
+    .Some(EditPlan { edits, selection: next_selection })
+}
+
+/// Toggle a Markdown task checkbox on the line containing offset. Bullet lines
+/// become unchecked tasks; non-list or already-ordered lines are unchanged.
+pub fn toggle_task(text: str, offset: u64) -> Option<EditPlan> {
+    if offset > text.len() || !is_utf8_boundary(text, offset) { return .None }
+    let line_start = ergo_line_start(text, offset)
+    let line_end = ergo_line_content_end(text, line_start)
+    let line = text[line_start..line_end].clone()
+    let info = ergo_list_info(line)
+    if info.kind == 3u64 {
+        let status_at = line_start + info.checked_pos
+        if status_at >= text.len() { return .None }
+        let replacement = if text.byte(status_at) == 32u8 { "x" } else { " " }
+        let edits: Vec<Edit> = [Edit.replace(Span.new(status_at, status_at + 1u64), replacement)]
+        let selection = Span.new(offset, offset)
+        return .Some(EditPlan { edits, selection })
+    }
+    if info.kind == 1u64 {
+        let at = line_start + info.content_start
+        let edits: Vec<Edit> = [Edit.insert(at, "[ ] ")]
+        let mapped = ergo_map_offset(offset, edits)
+        return .Some(EditPlan { edits, selection: Span.new(mapped, mapped) })
+    }
+    .None
+}
+
+priv fn ergo_list_info(line: str) -> ErgoListInfo {
+    let none = ErgoListInfo { kind: 0u64, content_start: 0u64, checked_pos: 0u64 }
+    let n = line.len()
+    let i = 0u64
+    while i < n && ergo_hspace(line.byte(i)) { i += 1u64 }
+    if i >= n { return none }
+    let b = line.byte(i)
+    if b == 45u8 || b == 42u8 || b == 43u8 {
+        if i + 1u64 >= n || line.byte(i + 1u64) != 32u8 { return none }
+        let content = i + 2u64
+        if content + 3u64 < n
+            && line.byte(content) == 91u8
+            && (line.byte(content + 1u64) == 32u8 || line.byte(content + 1u64) == 120u8 || line.byte(content + 1u64) == 88u8)
+            && line.byte(content + 2u64) == 93u8
+            && line.byte(content + 3u64) == 32u8
+        {
+            return ErgoListInfo {
+                kind: 3u64
+                content_start: content + 4u64
+                checked_pos: content + 1u64
+            }
+        }
+        return ErgoListInfo { kind: 1u64, content_start: content, checked_pos: 0u64 }
+    }
+    if b >= 48u8 && b <= 57u8 {
+        let d = i
+        while d < n && line.byte(d) >= 48u8 && line.byte(d) <= 57u8 { d += 1u64 }
+        if d + 1u64 >= n { return none }
+        let delim = line.byte(d)
+        if delim != 46u8 && delim != 41u8 { return none }
+        if line.byte(d + 1u64) != 32u8 { return none }
+        let content = d + 2u64
+        if content + 3u64 < n
+            && line.byte(content) == 91u8
+            && (line.byte(content + 1u64) == 32u8 || line.byte(content + 1u64) == 120u8 || line.byte(content + 1u64) == 88u8)
+            && line.byte(content + 2u64) == 93u8
+            && line.byte(content + 3u64) == 32u8
+        {
+            return ErgoListInfo {
+                kind: 3u64
+                content_start: content + 4u64
+                checked_pos: content + 1u64
+            }
+        }
+        return ErgoListInfo { kind: 2u64, content_start: content, checked_pos: 0u64 }
+    }
+    none
+}
+
+priv fn ergo_line_is_list(text: str, offset: u64) -> bool {
+    let line_start = ergo_line_start(text, offset)
+    let line_end = ergo_line_content_end(text, line_start)
+    let line = text[line_start..line_end].clone()
+    ergo_list_info(line).kind != 0u64
+}
+
+priv fn ergo_outdent_len(text: str, start: u64) -> u64 {
+    if start >= text.len() { return 0u64 }
+    let line_end = ergo_line_content_end(text, start)
+    if start >= line_end { return 0u64 }
+    if text.byte(start) == 9u8 { return 1u64 }
+    let mut_remove = 0u64
+    while mut_remove < 2u64 && start + mut_remove < line_end && text.byte(start + mut_remove) == 32u8 {
+        mut_remove += 1u64
+    }
+    mut_remove
+}
+
+priv fn ergo_pair_closer(b: u8) -> str {
+    if b == 40u8 { ")" } else if b == 91u8 { "]" } else if b == 123u8 { "}" }
+    else if b == 34u8 { "\"" } else if b == 39u8 { "'" } else if b == 96u8 { "`" }
+    else { "" }
+}
+
+priv fn ergo_closing_byte(b: u8) -> bool {
+    b == 41u8 || b == 93u8 || b == 125u8 || b == 34u8 || b == 39u8 || b == 96u8
+}
+
+priv fn ergo_single_quote_context(text: str, at: u64) -> bool {
+    if at > 0u64 {
+        let prev = text.byte(at - 1u64)
+        if ergo_word_byte(prev) { return false }
+    }
+    if at < text.len() {
+        let next = text.byte(at)
+        let allowed = next == 32u8 || next == 9u8 || next == 10u8 || next == 13u8
+            || next == 44u8 || next == 46u8 || next == 58u8 || next == 59u8
+            || next == 41u8 || next == 93u8 || next == 125u8
+        if !allowed { return false }
+    }
+    true
+}
+
+priv fn ergo_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b >= 128u8 || b == 95u8
+}
+
+priv fn ergo_map_offset(offset: u64, edits: Vec<Edit>) -> u64 {
+    let shift = 0i64
+    for i in 0..edits.len() {
+        let edit = edits[i]
+        if edit.span.start == edit.span.end {
+            if edit.span.start <= offset { shift += edit.text.len().to_i64() }
+        } else if offset >= edit.span.end {
+            shift += edit.text.len().to_i64() - edit.span.len().to_i64()
+        } else if offset > edit.span.start {
+            let inside = edit.span.start.to_i64() + shift + edit.text.len().to_i64()
+            return if inside < 0i64 { 0u64 } else { inside.to_u64() }
+        }
+    }
+    let mapped = offset.to_i64() + shift
+    if mapped < 0i64 { 0u64 } else { mapped.to_u64() }
+}
+
+priv fn ergo_shift_down(offset: u64, amount: u64) -> u64 {
+    if offset <= amount { 0u64 } else { offset - amount }
+}
+
+priv fn ergo_valid_selection(text: str, selection: Span) -> bool {
+    selection.start <= selection.end
+        && selection.end <= text.len()
+        && is_utf8_boundary(text, selection.start)
+        && is_utf8_boundary(text, selection.end)
+}
+
+priv fn ergo_selection_last_offset(text: str, selection: Span) -> u64 {
+    if selection.end > selection.start && selection.end > 0u64 && text.byte(selection.end - 1u64) == 10u8 {
+        selection.end - 1u64
+    } else {
+        selection.end
+    }
+}
+
+priv fn ergo_line_start(text: str, offset: u64) -> u64 {
+    let at = if offset > text.len() { text.len() } else { offset }
+    let i = at
+    while i > 0u64 && text.byte(i - 1u64) != 10u8 { i -= 1u64 }
+    i
+}
+
+priv fn ergo_line_content_end(text: str, line_start: u64) -> u64 {
+    let i = line_start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return i }
+        i += 1u64
+    }
+    i
+}
+
+priv fn ergo_line_ending_at(text: str, at: u64) -> str {
+    if at >= text.len() { return "" }
+    let b = text.byte(at)
+    if b == 13u8 {
+        if at + 1u64 < text.len() && text.byte(at + 1u64) == 10u8 { return "\r\n" }
+        return "\r"
+    }
+    if b == 10u8 { return "\n" }
+    ""
+}
+
+priv fn ergo_default_line_ending(text: str) -> str {
+    let i = 0u64
+    while i + 1u64 < text.len() {
+        if text.byte(i) == 13u8 && text.byte(i + 1u64) == 10u8 { return "\r\n" }
+        if text.byte(i) == 10u8 { return "\n" }
+        i += 1u64
+    }
+    "\n"
+}
+
+priv fn ergo_hspace(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}

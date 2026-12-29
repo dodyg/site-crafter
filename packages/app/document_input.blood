@@ -13,6 +13,11 @@ pub enum DocumentInputKey {
     Down
     Home
     End
+    Outdent
+    DuplicateLine
+    MoveLineUp
+    MoveLineDown
+    ToggleTask
 }
 
 @derive(Eq, Show)
@@ -55,6 +60,13 @@ pub fn document_input_apply(
 
     match input {
         .Text { text: inserted } => {
+            if collapsed {
+                let pair_opt = sitecrafter.editor.auto_pair(text, sitecrafter.editor.Span.new(start, end), inserted)
+                match pair_opt {
+                    Option.Some(plan) => return doc_input_apply_plan(mut session, id, revision, plan),
+                    Option.None => (),
+                }
+            }
             let normalized = doc_input_normalize_text(text, inserted)
             let edit = sitecrafter.editor.Edit.replace(sitecrafter.editor.Span.new(start, end), normalized)
             let next = start + normalized.len()
@@ -86,15 +98,47 @@ pub fn document_input_apply(
             }
         },
         .Key(.Enter) => {
+            if collapsed {
+                let plan_opt = sitecrafter.editor.enter_edit(text, start)
+                match plan_opt {
+                    Option.Some(plan) => return doc_input_apply_plan(mut session, id, revision, plan),
+                    Option.None => (),
+                }
+            }
             let ending = doc_input_line_ending(text)
             let edit = sitecrafter.editor.Edit.replace(sitecrafter.editor.Span.new(start, end), ending)
             let next = start + ending.len()
             doc_input_apply_edits(mut session, id, revision, [edit], DocumentSelection { anchor: next, caret: next })
         },
         .Key(.Tab) => {
-            let edit = sitecrafter.editor.Edit.replace(sitecrafter.editor.Span.new(start, end), "  ")
-            let next = start + 2u64
-            doc_input_apply_edits(mut session, id, revision, [edit], DocumentSelection { anchor: next, caret: next })
+            let plan_opt = sitecrafter.editor.indent_lines(text, sitecrafter.editor.Span.new(start, end), false)
+            doc_input_apply_optional_plan(mut session, id, revision, plan_opt)
+        },
+        .Key(.Outdent) => {
+            let plan_opt = sitecrafter.editor.indent_lines(text, sitecrafter.editor.Span.new(start, end), true)
+            doc_input_apply_optional_plan(mut session, id, revision, plan_opt)
+        },
+        .Key(.DuplicateLine) => {
+            let plan_opt = sitecrafter.editor.duplicate_lines(text, sitecrafter.editor.Span.new(start, end))
+            doc_input_apply_optional_plan(mut session, id, revision, plan_opt)
+        },
+        .Key(.MoveLineUp) => {
+            let plan_opt = sitecrafter.editor.move_lines(text, sitecrafter.editor.Span.new(start, end), -1i64)
+            doc_input_apply_optional_plan(mut session, id, revision, plan_opt)
+        },
+        .Key(.MoveLineDown) => {
+            let plan_opt = sitecrafter.editor.move_lines(text, sitecrafter.editor.Span.new(start, end), 1i64)
+            doc_input_apply_optional_plan(mut session, id, revision, plan_opt)
+        },
+        .Key(.ToggleTask) => {
+            let plan_opt = sitecrafter.editor.toggle_task(text, caret)
+            match plan_opt {
+                Option.Some(plan) => doc_input_apply_plan(mut session, id, revision, plan),
+                Option.None => Option.Some(DocumentInputOutcome {
+                    selection: DocumentSelection { anchor, caret }
+                    changed: false
+                }),
+            }
         },
         .Key(.Space) => {
             let edit = sitecrafter.editor.Edit.replace(sitecrafter.editor.Span.new(start, end), " ")
@@ -155,6 +199,31 @@ pub fn document_input_apply(
                 Option.None => Option.None,
             }
         },
+    }
+}
+
+priv fn doc_input_apply_plan(
+    mut session: TabSession,
+    id: u64,
+    revision: u64,
+    plan: sitecrafter.editor.EditPlan,
+) -> Option<DocumentInputOutcome> {
+    let selection = DocumentSelection { anchor: plan.selection.start, caret: plan.selection.end }
+    if plan.edits.is_empty() {
+        return Option.Some(DocumentInputOutcome { selection, changed: false })
+    }
+    doc_input_apply_edits(mut session, id, revision, plan.edits, selection)
+}
+
+priv fn doc_input_apply_optional_plan(
+    mut session: TabSession,
+    id: u64,
+    revision: u64,
+    plan_opt: Option<sitecrafter.editor.EditPlan>,
+) -> Option<DocumentInputOutcome> {
+    match plan_opt {
+        Option.Some(plan) => doc_input_apply_plan(mut session, id, revision, plan),
+        Option.None => Option.None,
     }
 }
 

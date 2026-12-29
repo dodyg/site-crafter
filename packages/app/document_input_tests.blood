@@ -98,3 +98,65 @@ test "document projection extends selection with shift movement keys" {
     assert TabSession.tab_text(session, id) == .Some("abX")
 }
 
+
+test "document projection applies list continuation auto-pair and indent ergonomics" {
+    let (list_session, list_id) = di_session("- item")
+    let list_enter = document_input_apply(mut list_session, list_id, DocumentSelection { anchor: 6u64, caret: 6u64 }, .Key(.Enter))
+    assert list_enter is .Some(DocumentInputOutcome { selection: DocumentSelection { anchor: 9u64, caret: 9u64 }, changed: true })
+    assert TabSession.tab_text(list_session, list_id) == .Some("- item\n- ")
+
+    let (indent_session, indent_id) = di_session("  code\r\nnext")
+    let indent_enter = document_input_apply(mut indent_session, indent_id, DocumentSelection { anchor: 6u64, caret: 6u64 }, .Key(.Enter))
+    assert indent_enter is .Some(DocumentInputOutcome { selection: DocumentSelection { anchor: 10u64, caret: 10u64 }, changed: true })
+    assert TabSession.tab_text(indent_session, indent_id) == .Some("  code\r\n  \r\nnext")
+
+    let (pair_session, pair_id) = di_session("")
+    let opened = document_input_apply(mut pair_session, pair_id, DocumentSelection { anchor: 0u64, caret: 0u64 }, .Text { text: "(" })
+    assert opened is .Some(DocumentInputOutcome { selection: DocumentSelection { anchor: 1u64, caret: 1u64 }, changed: true })
+    assert TabSession.tab_text(pair_session, pair_id) == .Some("()")
+    let skipped = document_input_apply(mut pair_session, pair_id, DocumentSelection { anchor: 1u64, caret: 1u64 }, .Text { text: ")" })
+    assert skipped is .Some(DocumentInputOutcome { selection: DocumentSelection { anchor: 2u64, caret: 2u64 }, changed: false })
+    assert TabSession.tab_text(pair_session, pair_id) == .Some("()")
+
+    let (apostrophe_session, apostrophe_id) = di_session("don")
+    let apostrophe = document_input_apply(mut apostrophe_session, apostrophe_id, DocumentSelection { anchor: 3u64, caret: 3u64 }, .Text { text: "'" })
+    assert apostrophe is .Some(DocumentInputOutcome { selection: DocumentSelection { anchor: 4u64, caret: 4u64 }, changed: true })
+    assert TabSession.tab_text(apostrophe_session, apostrophe_id) == .Some("don'")
+
+    let (tab_session, tab_id) = di_session("- item")
+    let list_tab = document_input_apply(mut tab_session, tab_id, DocumentSelection { anchor: 2u64, caret: 2u64 }, .Key(.Tab))
+    assert list_tab is .Some(DocumentInputOutcome { selection: DocumentSelection { anchor: 4u64, caret: 4u64 }, changed: true })
+    assert TabSession.tab_text(tab_session, tab_id) == .Some("  - item")
+
+    let (outdent_session, outdent_id) = di_session("  - item")
+    let outdent = document_input_apply(mut outdent_session, outdent_id, DocumentSelection { anchor: 5u64, caret: 5u64 }, .Key(.Outdent))
+    assert outdent is .Some(DocumentInputOutcome { selection: DocumentSelection { anchor: 3u64, caret: 3u64 }, changed: true })
+    assert TabSession.tab_text(outdent_session, outdent_id) == .Some("- item")
+
+    let (selection_session, selection_id) = di_session("a\nb\nc")
+    let selected_indent = document_input_apply(mut selection_session, selection_id, DocumentSelection { anchor: 0u64, caret: 4u64 }, .Key(.Tab))
+    assert selected_indent is .Some(DocumentInputOutcome { selection: DocumentSelection { anchor: 2u64, caret: 8u64 }, changed: true })
+    assert TabSession.tab_text(selection_session, selection_id) == .Some("  a\n  b\nc")
+}
+
+test "document projection applies duplicate move line and task ergonomics" {
+    let (duplicate_session, duplicate_id) = di_session("one\r\ntwo")
+    let duplicated = document_input_apply(mut duplicate_session, duplicate_id, DocumentSelection { anchor: 6u64, caret: 6u64 }, .Key(.DuplicateLine))
+    assert duplicated is .Some(DocumentInputOutcome { selection: DocumentSelection { anchor: 11u64, caret: 11u64 }, changed: true })
+    assert TabSession.tab_text(duplicate_session, duplicate_id) == .Some("one\r\ntwo\r\ntwo")
+
+    let (up_session, up_id) = di_session("a\nb\nc")
+    let moved_up = document_input_apply(mut up_session, up_id, DocumentSelection { anchor: 3u64, caret: 3u64 }, .Key(.MoveLineUp))
+    assert moved_up is .Some(DocumentInputOutcome { selection: DocumentSelection { anchor: 1u64, caret: 1u64 }, changed: true })
+    assert TabSession.tab_text(up_session, up_id) == .Some("b\na\nc")
+
+    let (down_session, down_id) = di_session("a\nb\nc")
+    let moved_down = document_input_apply(mut down_session, down_id, DocumentSelection { anchor: 0u64, caret: 0u64 }, .Key(.MoveLineDown))
+    assert moved_down is .Some(DocumentInputOutcome { selection: DocumentSelection { anchor: 2u64, caret: 2u64 }, changed: true })
+    assert TabSession.tab_text(down_session, down_id) == .Some("b\na\nc")
+
+    let (task_session, task_id) = di_session("- [ ] item")
+    let toggled = document_input_apply(mut task_session, task_id, DocumentSelection { anchor: 2u64, caret: 2u64 }, .Key(.ToggleTask))
+    assert toggled is .Some(DocumentInputOutcome { selection: DocumentSelection { anchor: 2u64, caret: 2u64 }, changed: true })
+    assert TabSession.tab_text(task_session, task_id) == .Some("- [x] item")
+}
