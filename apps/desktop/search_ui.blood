@@ -13,6 +13,7 @@ pub enum ShellSearchMsg {
     Refresh
     OpenResult(u64)
     RunCommand(str)
+    OpenHelp(str)
 }
 
 pub struct ShellSearchState {
@@ -21,7 +22,9 @@ pub struct ShellSearchState {
     pub selected: u64 = 0u64
     pub results: Vec<sitecrafter.app.ProjectSearchResult> = []
     pub palette: Vec<sitecrafter.app.ProjectPaletteCommand> = []
+    pub help: Vec<sitecrafter.app.HelpHit> = []
     pub notice: str = ""
+    help_topics: Vec<sitecrafter.app.HelpTopic> = []
     indexed: bool = false
     indexed_root: str = ""
     index: sitecrafter.app.ProjectSearchIndex = sitecrafter.app.ProjectSearchIndex.new()
@@ -99,6 +102,8 @@ priv fn shell_palette_item(s: ShellSearchState, index: u64) -> serum.components.
             label: command.label.clone(), hint: command.shortcut.clone(), shortcut: !command.shortcut.is_empty(),
         }
     }
+    let after = s.palette.len() + s.results.len()
+    if index >= after { return serum.components.PaletteItem { label: s.help[index - after].title.clone(), hint: "Help" } }
     let result = s.results[index - s.palette.len()]
     let kind = match result.kind {
         .Filename => "File",
@@ -111,11 +116,26 @@ priv fn shell_palette_item(s: ShellSearchState, index: u64) -> serum.components.
 
 priv fn shell_palette_pick(s: ShellSearchState, index: u64) -> ShellSearchMsg {
     if index < s.palette.len() { return .RunCommand(s.palette[index].id.clone()) }
+    let after = s.palette.len() + s.results.len()
+    if index >= after { return .OpenHelp(s.help[index - after].id.clone()) }
     .OpenResult(index - s.palette.len())
 }
 
+/// Help topics about what was typed. Words that are only somewhere in a topic's text do not
+/// count, as most words are.
+priv fn shell_search_help(topics: Vec<sitecrafter.app.HelpTopic>, query: str) -> Vec<sitecrafter.app.HelpHit> {
+    let out: Vec<sitecrafter.app.HelpHit> = []
+    for hit in sitecrafter.app.help_search(topics, query) {
+        if hit.score < 20u64 || out.len() == SEARCH_HELP_HITS { break }
+        out.push(hit.clone())
+    }
+    out
+}
+
+priv const SEARCH_HELP_HITS: u64 = 4u64
+
 priv fn shell_palette_navigate(mut s: ShellSearchState, forward: bool, distance: u64) {
-    let count = s.results.len() + s.palette.len()
+    let count = s.results.len() + s.palette.len() + s.help.len()
     if count == 0u64 { s.selected = 0u64; return }
     if forward {
         s.selected = std.num.min(s.selected + distance, count - 1u64)
@@ -132,6 +152,7 @@ priv fn shell_search_refresh(mut s: ShellState) {
     s.search.selected = 0u64
     let trimmed = s.search.query.trim()
     s.search.results = shell_search_query(s.search, trimmed)
+    s.search.help = shell_search_help(s.search.help_topics, trimmed)
     s.search.palette = sitecrafter.app.project_palette_filter(trimmed)
 }
 
@@ -142,6 +163,8 @@ pub fn shell_search_open(mut s: ShellState) needs { std.sys.Fs } {
     s.search.query = ""
     s.search.notice = ""
     s.search.results = []
+    s.search.help = []
+    if s.search.help_topics.is_empty() { s.search.help_topics = sitecrafter.app.help_topics() }
     s.search.palette = sitecrafter.app.project_palette_filter("")
     s.authoring.dialog = ShellAuthoringDialog.None
     s.production.dialog = ShellProductionDialog.None
@@ -170,11 +193,11 @@ pub fn shell_search_draw(mut v: ui.View<Msg>, s: ShellSearchState) needs { serum
             v.key(ui.KeyIn.Char { ch: 100u32 }, ui.Mods { ctrl: true, shift: true }, Msg.Search(ShellSearchMsg.RunCommand("open-diagnostics")))
             v.key(ui.KeyIn.Char { ch: 98u32 }, ui.Mods { ctrl: true, shift: true }, Msg.Search(ShellSearchMsg.RunCommand("build-for-production")))
             blood_ui.components.dialog.dialog_header(mut v, "header", "Search and commands",
-                "Find files by name, title or text, or run a command.", theme)
+                "Find files by name, title or text, run a command, or look something up in the help.", theme)
             serum.components.field(mut v, "search_query", "Search project or commands", s.query,
                 ui.FieldSpec { w: .Fill, h: .Fixed { pt: serum.scaled(32.0) } },
                 |move value| Msg.Search(ShellSearchMsg.Query(move value)))
-            let count = s.palette.len() + s.results.len()
+            let count = s.palette.len() + s.results.len() + s.help.len()
             if count > 0u64 {
                 v.key(.Up, ui.Mods {}, Msg.Search(.Previous))
                 v.key(.Down, ui.Mods {}, Msg.Search(.Next))
@@ -239,6 +262,10 @@ pub fn shell_search_handle(
                 .ReadFailed => s.editor_note = "Could not open ${path}.",
             }
         },
+        ShellSearchMsg.OpenHelp(id) => {
+            s.search.open = false
+            shell_help_handle(mut s, .Topic(id))
+        },
         ShellSearchMsg.RunCommand(id) => {
             if id == "open-page" {
                 let rel = match s.content.selected.clone() {
@@ -264,6 +291,9 @@ pub fn shell_search_handle(
             } else if id == "change-appearance" {
                 s.search.open = false
                 shell_appearance_open(mut s)
+            } else if id == "open-help" {
+                s.search.open = false
+                shell_help_handle(mut s, .Open)
             } else if id == "show-workflow" {
                 s.search.open = false
                 shell_workflow_handle(mut s, ShellWorkflowMsg.Open, mut cmds)

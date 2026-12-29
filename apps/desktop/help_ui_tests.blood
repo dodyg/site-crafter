@@ -1,0 +1,108 @@
+namespace sitecrafter.desktop
+
+priv fn help_ui_at(id: str) -> ShellHelpState {
+    let s = ShellHelpState {}
+    shell_help_go(mut s, id)
+    s
+}
+
+priv fn help_ui_topic(s: ShellHelpState) -> str { s.topics[s.index].id.clone() }
+
+test "help goes to a topic, back again, and opens its group" {
+    let s = help_ui_at("config")
+    assert s.group == .Some(sitecrafter.app.HelpGroup.Config)
+    assert !s.blocks.is_empty()
+    shell_help_update(mut s, .Topic("markdown"))
+    assert help_ui_topic(s) == "markdown"
+    assert s.group == .Some(sitecrafter.app.HelpGroup.Writing)
+    // The topic on screen again is not a step to go back over.
+    shell_help_update(mut s, .Topic("markdown"))
+    assert s.trail.len() == 1u64
+    shell_help_update(mut s, .Back)
+    assert help_ui_topic(s) == "config"
+    shell_help_update(mut s, .Back)
+    assert help_ui_topic(s) == "config"
+}
+
+test "a help link that leads nowhere shows the first topic" {
+    assert help_ui_topic(help_ui_at("no-such-topic")) == "start"
+}
+
+test "help groups open one at a time and close again" {
+    let s = help_ui_at("start")
+    shell_help_update(mut s, .ToggleGroup(.Steps))
+    assert s.group == .Some(sitecrafter.app.HelpGroup.Steps)
+    shell_help_update(mut s, .ToggleGroup(.Steps))
+    assert s.group is .None
+    assert help_ui_topic(s) == "start"
+}
+
+test "searching help keeps the topic on screen until one is picked" {
+    let s = help_ui_at("start")
+    shell_help_update(mut s, .Query("sitemap"))
+    assert s.hits.len() > 2u64
+    assert help_ui_topic(s) == "start"
+    shell_help_update(mut s, .Topic(s.hits[0u64].id.clone()))
+    assert s.query == "sitemap"
+    shell_help_update(mut s, .Query(""))
+    assert s.hits.is_empty()
+}
+
+test "help text fits beside the topic list" {
+    provide { serum.Appearance.Standard } {
+        for id in ["start", "config-markdown", "default-steps", "markdown"] {
+            let s = PagesTestState { page: .Help, help: help_ui_at(id) }
+            let .Some(body) = pages_test_rect(s, ["page", "page_split", "help_${id}", "help_text"]) else { assert false; return }
+            assert body.x >= SHELL_PAGE_LIST_WIDTH && body.x + body.w <= 700.0
+            assert body.h > 100.0
+            let .Some(search) = pages_test_rect(s, ["page", "page_split", "help_side", "help_find", "help_search"]) else { assert false; return }
+            assert search.x + search.w <= SHELL_PAGE_LIST_WIDTH
+        }
+    }
+}
+
+test "every help topic can be drawn" {
+    provide { serum.Appearance.Standard } {
+        for topic in sitecrafter.app.help_topics() {
+            let s = PagesTestState { page: .Help, help: help_ui_at(topic.id) }
+            assert pages_test_rect(s, ["page", "page_split", "help_${topic.id}", "help_text", "help_title"]) is .Some(_)
+        }
+    }
+}
+
+test "help shows results in place of the topics while searching" {
+    provide { serum.Appearance.Standard } {
+        let s = PagesTestState { page: .Help, help: help_ui_at("start") }
+        shell_help_update(mut s.help, .Query("sitemap"))
+        assert pages_test_rect(s, ["page", "page_split", "help_side", "help_hits", "hit_${s.help.hits[0u64].id}"]) is .Some(_)
+        shell_help_update(mut s.help, .Query("zzzz"))
+        assert pages_test_rect(s, ["page", "page_split", "help_side", "help_hits", "help_none"]) is .Some(_)
+    }
+}
+
+test "the command palette lists help after files, and only on the subject" {
+    let topics = sitecrafter.app.help_topics()
+    let hits = shell_search_help(topics, "sitemap")
+    assert !hits.is_empty() && hits.len() <= SEARCH_HELP_HITS
+    // A word that is only somewhere in the text.
+    assert shell_search_help(topics, "somebody").is_empty()
+    let file = sitecrafter.app.ProjectSearchResult { path: "sitemap.md", kind: .Filename, line: 0u64, column: 0u64, snippet: "", score: 1u64 }
+    let s = ShellSearchState { help: hits, results: [file] }
+    assert shell_palette_pick(s, 0u64) is .OpenResult(0u64)
+    assert shell_palette_pick(s, 1u64) is .OpenHelp(_)
+}
+
+test "in a narrow window the topics and the text take turns" {
+    provide { serum.Appearance.Standard } {
+        let s = help_ui_at("markdown")
+        assert !s.browse
+        shell_help_update(mut s, .Browse)
+        assert s.browse
+        // Picking the topic already on screen also goes back to the text.
+        shell_help_update(mut s, .Topic("markdown"))
+        assert !s.browse
+        shell_help_update(mut s, .Browse)
+        shell_help_update(mut s, .Topic("start"))
+        assert !s.browse
+    }
+}

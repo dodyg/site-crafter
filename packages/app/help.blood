@@ -1,0 +1,154 @@
+namespace sitecrafter.app
+
+// The help topics, how they are grouped, and search across them.
+
+@derive(Copy, Eq, Show)
+pub enum HelpGroup {
+    Start
+    App
+    Writing
+    Bouze
+    Config
+    Steps
+    Recipes
+    Problems
+}
+
+/// One page of help. `body` is Markdown; `related` holds the ids of topics to read next.
+@derive(Eq, Show)
+pub struct HelpTopic {
+    pub id: str
+    pub group: HelpGroup
+    pub title: str
+    pub keywords: str
+    pub related: Vec<str>
+    pub body: str
+}
+
+/// A topic that fits a search, with the line that matched.
+@derive(Eq, Show)
+pub struct HelpHit {
+    pub id: str
+    pub title: str
+    pub snippet: str
+    pub score: u64
+}
+
+priv fn help_topic(id: str, group: HelpGroup, title: str, keywords: str, related: [str], body: str) -> HelpTopic {
+    let links: Vec<str> = []
+    for link in related { links.push(link.clone()) }
+    HelpTopic { id: id.clone(), group, title: title.clone(), keywords: keywords.clone(), related: links, body: body.trim().clone() }
+}
+
+pub fn help_groups() -> Vec<HelpGroup> {
+    [.Start, .App, .Writing, .Bouze, .Config, .Steps, .Recipes, .Problems]
+}
+
+pub fn help_group_label(group: HelpGroup) -> str {
+    match group {
+        .Start => "Getting started",
+        .App => "Using Site Crafter",
+        .Writing => "Writing pages",
+        .Bouze => "How Bouze works",
+        .Config => "bouze.yml",
+        .Steps => "Build steps",
+        .Recipes => "How to",
+        .Problems => "Fix a problem",
+    }
+}
+
+/// Every topic, in reading order.
+pub fn help_topics() -> Vec<HelpTopic> {
+    let out = help_topics_start()
+    out.append_move(help_topics_app())
+    out.append_move(help_topics_writing())
+    out.append_move(help_topics_bouze())
+    out.append_move(help_topics_config())
+    out.append_move(help_topics_steps())
+    out.append_move(help_topics_recipes())
+    out.append_move(help_topics_problems())
+    out
+}
+
+pub fn help_topic_index(topics: Vec<HelpTopic>, id: str) -> Option<u64> {
+    for i in 0..topics.len() {
+        if topics[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The topic about a step type. "" for a step Bouze does not have.
+pub fn help_step_topic(uses: str) -> str {
+    for known in workflow_model_documented_uses() {
+        if known == uses { return "step-${uses}" }
+    }
+    ""
+}
+
+/// Topics that hold every word of `query`, best first. Titles count most, then keywords.
+pub fn help_search(topics: Vec<HelpTopic>, query: str) -> Vec<HelpHit> {
+    let words: Vec<str> = []
+    for word in query.lower().split(" ") {
+        if !word.is_empty() { words.push(word.clone()) }
+    }
+    let hits: Vec<HelpHit> = []
+    if words.is_empty() { return hits }
+    for topic in topics {
+        let title = topic.title.lower()
+        let keywords = topic.keywords.lower()
+        let body = topic.body.lower()
+        let score = 0u64
+        let missing = false
+        for word in words {
+            let found = if title == word { 100u64 }
+                else if title.starts_with(word) { 60u64 }
+                else if title.contains(word) { 40u64 }
+                else if keywords.contains(word) { 20u64 }
+                else if body.contains(word) { 5u64 }
+                else { 0u64 }
+            if found == 0u64 { missing = true }
+            score += found
+        }
+        if missing { continue }
+        hits.push(HelpHit { id: topic.id.clone(), title: if topic.group is .Steps { "${topic.title} step" } else { topic.title.clone() }, snippet: help_snippet(topic.body, words), score })
+    }
+    // Equal scores stay in reading order.
+    let order: Vec<u64> = []
+    for i in 0..hits.len() { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        if hits[a].score != hits[b].score { return if hits[a].score > hits[b].score { .Less } else { .Greater } }
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+    let sorted: Vec<HelpHit> = []
+    for i in order { sorted.push(hits[i].clone()) }
+    sorted
+}
+
+/// The first line with one of the words, or else the first line. Code samples are left out,
+/// as a line of one says little on its own.
+priv fn help_snippet(body: str, words: Vec<str>) -> str {
+    let first = ""
+    let in_code = false
+    for raw in body.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("```") { in_code = !in_code; continue }
+        if in_code || line.is_empty() || line.starts_with("#") || line.starts_with("| ---") { continue }
+        let plain = help_plain(line)
+        if first.is_empty() { first = plain.clone() }
+        let lower = plain.lower()
+        for word in words {
+            if lower.contains(word) { return plain }
+        }
+    }
+    first
+}
+
+priv fn help_plain(line: str) -> str {
+    let text = line.replace("**", "").replace("`", "")
+    if text.starts_with("| ") && text.ends_with(" |") && text.len() > 4u64 {
+        let cells = text[2u64..text.len() - 2u64].clone()
+        return cells.replace(" | ", ": ")
+    }
+    if text.starts_with("- ") || text.starts_with("> ") { return text[2u64..].clone() }
+    text
+}

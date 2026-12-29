@@ -1,0 +1,168 @@
+namespace sitecrafter.app
+
+/// Fail with the name of what is wrong, as there are too many topics to guess from.
+priv fn help_expect(ok: bool, about: str) needs { std.test.Asserts } {
+    if !ok { std.test.fail_msg(about) }
+}
+
+priv fn help_test_topic(id: str) -> HelpTopic {
+    let topics = help_topics()
+    topics[help_topic_index(topics, id) ?? 0u64].clone()
+}
+
+/// The code samples of `body` in one language.
+priv fn help_test_samples(body: str, language: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let current = ""
+    let fence = ""
+    let wanted = false
+    for line in body.split("\n") {
+        if fence.is_empty() {
+            let marks = 0u64
+            while marks < line.len() && line.byte(marks) == 96u8 { marks += 1u64 }
+            if marks >= 3u64 {
+                fence = line[..marks].clone()
+                wanted = line[marks..] == language
+                current = ""
+            }
+            continue
+        }
+        if line == fence {
+            if wanted { out.push(current.clone()) }
+            fence = ""
+            continue
+        }
+        current.push(line)
+        current.push("\n")
+    }
+    out
+}
+
+test "help topics have their own id, a group and working links" {
+    let topics = help_topics()
+    for i in 0..topics.len() {
+        let topic = topics[i]
+        help_expect(help_topic_index(topics, topic.id) == .Some(i), topic.id)
+        help_expect(!topic.title.is_empty() && topic.body.len() > 120u64, topic.id)
+        help_expect(!topic.related.is_empty(), topic.id)
+        for link in topic.related {
+            help_expect(help_topic_index(topics, link) is .Some(_), "${topic.id} links to ${link}")
+            help_expect(link != topic.id, topic.id)
+        }
+    }
+    for group in help_groups() {
+        let found = for topic in topics { if topic.group == group { break true } } else { false }
+        help_expect(found, help_group_label(group))
+    }
+}
+
+test "help mentions other topics by their real title" {
+    let topics = help_topics()
+    for topic in topics {
+        for part in topic.body.split("See **") {
+            // The first part is the text before any mention.
+            if topic.body.starts_with(part) { continue }
+            let title = part[..part.find("**") ?? 0u64]
+            let known = for other in topics { if other.title == title { break true } } else { false }
+            help_expect(known, "${topic.id} mentions ${title}")
+        }
+    }
+}
+
+test "help covers every setting that bouze.yml accepts" {
+    let site = help_test_topic("config-site")
+    let markdown = help_test_topic("config-markdown")
+    for key in site_config_key_catalog() {
+        let body = if key.section == "site" { site.body } else { markdown.body }
+        // `aside` and `code` are only names for the settings under them.
+        if key.path == "aside" || key.path == "code" { continue }
+        help_expect(body.contains("`${key.path}`"), "${key.section}.${key.path}")
+    }
+}
+
+test "help says which settings do nothing" {
+    for id in ["config-site", "config-markdown"] {
+        let body = help_test_topic(id).body
+        let quiet = body.find("they do nothing") ?? 0u64
+        assert quiet > 0u64
+        for key in site_config_key_catalog() {
+            if "config-${key.section}" != id || key.path == "aside" || key.path == "code" { continue }
+            let last = body[quiet..].contains("`${key.path}`")
+            help_expect(last == (key.status == .Inert), "${key.section}.${key.path}")
+        }
+    }
+}
+
+test "help has a topic with an example for every build step" {
+    let topics = help_topics()
+    for uses in workflow_model_documented_uses() {
+        let id = help_step_topic(uses)
+        let .Some(at) = help_topic_index(topics, id) else { help_expect(false, uses); return }
+        assert topics[at].title == uses && topics[at].group == .Steps
+        help_expect(topics[at].body.contains("uses: ${uses}"), uses)
+    }
+    assert help_step_topic("made-up").is_empty()
+}
+
+test "YAML in the help has no mistakes" {
+    for topic in help_topics() {
+        for sample in help_test_samples(topic.body, "yaml") {
+            // A page's settings without the page around them.
+            let text = sample.replace("---\n", "")
+            let problems = sitecrafter.editor.yaml_problems(text, 0u64, text.len())
+            for problem in problems { help_expect(false, "${topic.id}: ${problem.message}") }
+        }
+    }
+}
+
+test "the standard steps in the help are the ones the app writes" {
+    let samples = help_test_samples(help_test_topic("default-steps").body, "yaml")
+    assert samples.len() == 1u64
+    let shown = workflow_model_parse_source_steps(samples[0u64])
+    let real = workflow_model_inferred_default(BouzeSitePaths.default(), "", false)
+    assert shown.steps.len() == real.steps.len()
+    for i in 0..real.steps.len() {
+        assert shown.steps[i].name == real.steps[i].name
+        assert shown.steps[i].uses == real.steps[i].uses
+        help_expect(shown.steps[i].needs == real.steps[i].needs, real.steps[i].name)
+        help_expect(shown.steps[i].inputs == real.steps[i].inputs, real.steps[i].name)
+    }
+}
+
+test "every line of the help can be drawn, with plain punctuation" {
+    for topic in help_topics() {
+        for block in sitecrafter.editor.parse_visual(topic.body).blocks {
+            let text = sitecrafter.editor.visual_source_text(topic.body, block)
+            help_expect(!(block.kind is .Protected { .. }), "${topic.id}: ${text}")
+            help_expect(!(block.kind is .FrontMatter { .. }), topic.id)
+        }
+        for mark in ["\u{2014}", "\u{2013}", "\u{2019}", "\u{201c}"] {
+            help_expect(!topic.body.contains(mark), "${topic.id} has ${mark}")
+        }
+        // Nothing may keep writing a code sample after it should have ended.
+        let fences = 0u64
+        for line in topic.body.split("\n") { if line.starts_with("```") { fences += 1u64 } }
+        help_expect(fences % 2u64 == 0u64, topic.id)
+    }
+}
+
+test "help search finds a topic by title, keyword and text" {
+    let topics = help_topics()
+    assert help_search(topics, "").is_empty()
+    assert help_search(topics, "   ").is_empty()
+    assert help_search(topics, "zzzz").is_empty()
+    assert help_search(topics, "publish")[0u64].id == "publish"
+    assert help_search(topics, "Pagination")[0u64].score > 0u64
+    let theme = help_search(topics, "dark theme")
+    let found = for hit in theme { if hit.id == "appearance" { break true } } else { false }
+    assert found
+    let words = help_search(topics, "min-contrast")
+    assert words[0u64].id == "step-highlight"
+    help_expect(words[0u64].snippet.starts_with("min-contrast: 5.5"), words[0u64].snippet)
+}
+
+test "a help search needs all of its words" {
+    let topics = help_topics()
+    assert help_search(topics, "sitemap").len() > help_search(topics, "sitemap robots.txt").len()
+    assert help_search(topics, "sitemap zzzz").is_empty()
+}

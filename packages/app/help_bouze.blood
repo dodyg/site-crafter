@@ -1,0 +1,700 @@
+namespace sitecrafter.app
+
+// Help topics about how Bouze works and about bouze.yml, for Bouze 0.2.
+
+priv fn help_topics_bouze() -> Vec<HelpTopic> {
+    [
+        help_topic("bouze", .Bouze, "What Bouze does", "generator build how it works static site engine", ["folders", "default-steps", "liquid"], r##"
+Bouze reads your site folder and writes a finished website into another folder. It does this from scratch on every build, so the output always matches your files.
+
+For each page it does roughly this:
+
+1. Reads the front matter and works out the page's address.
+2. Puts the page in the lists it belongs to, such as all posts.
+3. Runs any Liquid code in the page.
+4. Turns Markdown into HTML.
+5. Wraps the HTML in a layout from `_includes`.
+6. Writes the result to `_site`.
+
+Images, stylesheets and other files are copied as they are.
+
+A small site needs no setup. `bouze.yml` is there for when you want a different folder, more kinds of Markdown, or an extra step such as search.
+
+These topics describe Bouze 0.2. If you use another version, some details may differ.
+"##),
+        help_topic("folders", .Bouze, "Folders and files", "structure _content _data _includes _site assets project layout", ["data", "layouts", "config-site"], r##"
+```text
+my-site/
+  bouze.yml          settings (optional)
+  _content/          pages, images and stylesheets
+    index.md         the home page
+    about.md         becomes /about/
+    assets/
+      styles.css     copied as it is
+    posts/
+      posts.yml      settings for every page in posts/
+      hello.md
+  _data/             values any page can use
+    site.yml
+    nav.yml
+  _includes/         layouts and reusable pieces
+    base.html
+    post.html
+  _site/             the finished site
+```
+
+| Folder | What goes in it |
+| --- | --- |
+| `_content` | Everything visitors can open, including images |
+| `_data` | Lists and values, such as the menu |
+| `_includes` | HTML that wraps pages or is reused in them |
+| `_site` | Made by the build. Do not edit it |
+
+You can choose other names in **Site settings**. Move the files too, because changing the setting does not move them.
+
+If you keep the site in Git, leave `_site` out of it.
+"##),
+        help_topic("data", .Bouze, "Data files", "_data yaml json csv toml site.yml folder data variables defaults precedence", ["front-matter", "liquid", "step-data"], r##"
+## Values for the whole site
+
+Each file in `_data` becomes a variable with the file's name. `_data/nav.yml` is `nav`, and `_data/i18n/en.yml` is `i18n.en`.
+
+```yaml
+# _data/team.yml
+- name: Ana
+  role: Editor
+- name: Ben
+  role: Photos
+```
+
+```liquid
+{% for person in team %}
+  <li>{{ person.name }}, {{ person.role }}</li>
+{% endfor %}
+```
+
+YAML, JSON, TOML, CSV, TSV and XML files all work.
+
+`_data/site.yml` holds values about the site, such as `site.title`. The feed reads `title`, `description`, `language` and `author` from it.
+
+## Settings for a folder of pages
+
+A data file inside `_content` gives settings to every page in its folder and the folders below. It is usually named after the folder:
+
+```yaml
+# _content/posts/posts.yml
+layout: post.html
+collection: post
+```
+
+Now each new post gets the layout without saying so. The file must hold names and values, not a list.
+
+## Which value wins
+
+If the same name is set in several places, the first of these is used:
+
+1. The page's front matter.
+2. Data files in the page's folder, then in the folders above it.
+3. Files in `_data`, and collections.
+4. The `site` settings in `bouze.yml`.
+5. Front matter in the layout.
+
+**Page details** shows where each value of the open page came from.
+"##),
+        help_topic("urls", .Bouze, "Page addresses", "permalink url slug path output clean 404 filename", ["recipe-dated-urls", "recipe-redirects", "step-permalink"], r##"
+The address of a page comes from where its file is.
+
+| File in `_content` | Address |
+| --- | --- |
+| `index.md` | `/` |
+| `about.md` | `/about/` |
+| `guide/index.md` | `/guide/` |
+| `guide/README.md` | `/guide/` |
+| `guide/install.md` | `/guide/install/` |
+| `feed.xml.liquid` | `/feed.xml` |
+| `assets/logo.svg` | `/assets/logo.svg` |
+
+## Choose the address yourself
+
+Set `permalink` in the front matter:
+
+```yaml
+---
+title: Page not found
+permalink: /404.html
+---
+```
+
+- With a file extension, the page is written to exactly that file.
+- Without one, `/about` becomes `/about/`.
+- `false` leaves the page out of the site.
+
+A permalink can contain Liquid. This one puts the year and the title in the address:
+
+```yaml
+permalink: "/blog/{{ date | date: '%Y' }}/{{ title | slug }}/"
+```
+
+Keep the quotes, or YAML will misread the braces.
+
+## In templates
+
+The variable `url` is the full path, such as `/about/index.html`. Remove the last part for links:
+
+```liquid
+<a href="{{ url | replace: 'index.html', '' }}">{{ title }}</a>
+```
+"##),
+        help_topic("layouts", .Bouze, "Layouts and includes", "template _includes base.html partial render include content raw chain", ["liquid", "data", "step-layout"], r##"
+A layout is an HTML file in `_includes` that wraps a page. The page appears where the layout prints `content`:
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{{ title }} | {{ site.title }}</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  {{ content | raw }}
+</body>
+</html>
+```
+
+Do not leave out `| raw`. Without it the HTML shows up as text.
+
+## Choosing a layout
+
+- For one page, write `layout: post.html` in its front matter.
+- For a folder, put the same line in the folder's data file.
+- For the whole site, make `_data/layout.yml` with just the file name in it.
+- For no layout, write `layout: ""`.
+
+## A layout inside a layout
+
+A layout can have front matter that names another one. `post.html` can add a heading and leave the rest of the page to `base.html`:
+
+```html
+---
+layout: base.html
+---
+<article>
+  <h1>{{ title }}</h1>
+  {{ content | raw }}
+</article>
+```
+
+## Reusable pieces
+
+```liquid
+{% include "footer.html" %}
+{% render "card.html", title: post.data.title %}
+```
+
+`include` can see every variable of the page around it. `render` sees only what you pass to it, which makes it easier to reuse.
+
+## Passing HTML from a page to its layout
+
+Capture it in the page under a name, then print that name in the layout with `| raw`:
+
+```liquid
+{% capture sidebar %}<p>Only on this page.</p>{% endcapture %}
+```
+"##),
+        help_topic("liquid", .Bouze, "Liquid templates", "variables loop if for assign capture tags template language", ["filters", "variables", "layouts"], r##"
+Liquid is the template language in pages, layouts and feeds. Double braces print a value. A brace with a percent sign does something.
+
+```liquid
+{{ title }}
+
+{% if description %}
+  <p>{{ description }}</p>
+{% endif %}
+
+{% for item in nav %}
+  <a href="{{ item.url }}">{{ item.label }}</a>
+{% else %}
+  <p>The menu is empty.</p>
+{% endfor %}
+```
+
+## The tags you will use most
+
+| Tag | Use |
+| --- | --- |
+| `if`, `elsif`, `else`, `unless` | Show something only sometimes |
+| `case`, `when` | Choose between several values |
+| `for` | Repeat for each item. Takes `limit`, `offset` and `reversed` |
+| `assign` | Give a value a name |
+| `capture` | Give a piece of HTML a name |
+| `include`, `render` | Insert a file from `_includes` |
+| `comment` | Text that is never printed |
+| `raw` | Print Liquid as text |
+
+Inside a `for`, `forloop.first`, `forloop.last` and `forloop.index` tell you where you are. A minus sign next to the percent sign or the braces removes the space around a tag.
+
+## Filters
+
+A filter changes a value on its way out. You can chain them:
+
+```liquid
+{{ title | upcase }}
+{{ date | date: "%B %-d, %Y" }}
+{{ description | default: site.description | truncate: 160 }}
+```
+
+## Text is made safe for you
+
+Printed values have characters such as `<` replaced, so a title cannot break the page. Add `| raw` to print HTML that you trust, such as `content`.
+
+## Showing Liquid as text
+
+Liquid in a code block is left alone. In a sentence, wrap it in `raw` and `endraw`, or set `liquid: false` in the front matter if the page has no Liquid of its own.
+"##),
+        help_topic("filters", .Bouze, "Liquid filters", "slug date absolute_url toc excerpt reading_time group_by feed json where sort", ["liquid", "collections", "recipe-sidebar"], r##"
+## Added by Bouze
+
+| Filter | Result |
+| --- | --- |
+| `slug` | Text made fit for an address: `Hello, World` becomes `hello-world` |
+| `absolute_url` | The full address, with `site.url` in front |
+| `relative_url` | An address that starts with `/` |
+| `date_to_xmlschema` | A date for a `datetime` attribute |
+| `date_to_rfc822` | A date in the form RSS uses |
+| `excerpt` | The start of a post, as HTML |
+| `reading_time` | Minutes to read, at 200 words a minute |
+| `previous_item`, `next_item` | The neighbors of this page in a collection |
+| `group_by` | A list split by tag, date or another value |
+| `term` | The label and slug of a tag |
+| `feed` | A whole RSS, Atom or JSON feed |
+| `toc` | The headings of the page as a list of links |
+| `json`, `jsonify` | A value written as JSON |
+| `xml_escape` | Text made safe for XML |
+| `uri_escape`, `cgi_escape` | Text made safe for part of an address |
+
+For sidebars there are also `nav_active`, `nav_prev_next`, `nav_breadcrumbs`, `nav_section`, `nav_flatten`, `nav_label` and `nav_link`.
+
+## Standard ones
+
+| For | Filters |
+| --- | --- |
+| Text | `upcase`, `downcase`, `capitalize`, `replace`, `remove`, `append`, `prepend`, `strip`, `strip_html`, `truncate`, `truncatewords`, `split`, `escape` |
+| Lists | `size`, `first`, `last`, `join`, `sort`, `reverse`, `where`, `map`, `uniq`, `concat` |
+| Numbers | `plus`, `minus`, `times`, `divided_by`, `modulo`, `round`, `floor`, `ceil` |
+| Anything | `default`, `date`, `raw` |
+
+## Dates
+
+`date` takes a pattern. These cover most needs:
+
+| Pattern | Prints |
+| --- | --- |
+| `%Y-%m-%d` | 2026-11-08 |
+| `%B %-d, %Y` | November 8, 2026 |
+| `%-d %b %Y` | 8 Nov 2026 |
+| `%A` | The day of the week |
+
+Use `"now"` for the date of the build, such as in a copyright line.
+"##),
+        help_topic("variables", .Bouze, "What a template can use", "page site url content collections pagination variables reference", ["liquid", "data", "collections"], r##"
+| Name | What it is |
+| --- | --- |
+| Anything in front matter | Use it by name, such as `title` |
+| `content` | The page's HTML, in a layout |
+| `url` | The page's path, including `index.html` |
+| `site` | Values from `_data/site.yml`, and `site.url` |
+| Other data files | The file's name, such as `nav` |
+| `collections` | Lists of pages |
+| `page.date` | The date the file was last changed, or its date in Git |
+| `pagination` | On a page that splits a list |
+
+## After the headings step
+
+| Name | What it is |
+| --- | --- |
+| `toc` | The headings as a tree, for the `toc` filter |
+| `headings` | Every heading, in order |
+| `page.heading` | The text of the first main heading |
+
+## After the git step
+
+| Name | What it is |
+| --- | --- |
+| `page.updated`, `page.created` | The dates of the last and first commit |
+| `page.authors` | Names, with the number of commits for each |
+| `page.commit` | The last commit |
+| `page.uncommitted` | `true` if the file has changes that are not in Git yet |
+
+## Items in a collection
+
+A post in a list is not the current page, so its values are one level down: `post.data.title`, not `post.title`. The others are `post.url`, `post.date` and `post.inputPath`.
+"##),
+        help_topic("collections", .Bouze, "Collections and tags", "list posts tag category taxonomy group archive previous next", ["pagination", "recipe-tags", "step-collect"], r##"
+A collection is a list of pages. `collections.all` has every page. A page joins others through its front matter or its folder's data file:
+
+```yaml
+collection: post
+tags: [travel, food]
+```
+
+That page is now in `collections.post`, `collections.travel` and `collections.food`.
+
+## List the pages
+
+```liquid
+<ul>
+  {% for post in collections.post reversed limit: 5 %}
+  <li>
+    <a href="{{ post.url | replace: 'index.html', '' }}">{{ post.data.title }}</a>
+    {{ post.date | date: "%-d %b %Y" }}
+  </li>
+  {% endfor %}
+</ul>
+```
+
+Lists run from oldest to newest. Add `reversed` to put the newest first.
+
+## Links to the next and previous post
+
+```liquid
+{% assign older = collections.post | previous_item %}
+{% assign newer = collections.post | next_item %}
+{% if older %}<a href="{{ older.url }}">{{ older.data.title }}</a>{% endif %}
+{% if newer %}<a href="{{ newer.url }}">{{ newer.data.title }}</a>{% endif %}
+```
+
+## Group a list
+
+```liquid
+{% assign years = collections.post | reverse | group_by: "date", format: "%Y" %}
+{% for year in years %}
+  <h2>{{ year.label }}</h2>
+  {% for post in year.items %}<p>{{ post.data.title }}</p>{% endfor %}
+{% endfor %}
+```
+
+Use `group_by: "tags"` to group by tag.
+
+## Nicer names for tags
+
+Put them in `_data/taxonomies.yml`. A tag such as C# needs its own slug, or it would clash with C++:
+
+```yaml
+tags:
+  food: Food and drink
+  "C#":
+    label: C#
+    slug: csharp
+```
+"##),
+        help_topic("pagination", .Bouze, "Split a list over pages", "paginate page size previous next numbered data one page per item", ["collections", "recipe-tags", "step-paginate"], r##"
+Add `pagination` to the front matter of the page that shows the list:
+
+```yaml
+---
+title: Blog
+layout: base.html
+pagination:
+  data: collections.post
+  size: 10
+  reverse: true
+---
+```
+
+Then print `pagination.items` in place of the collection:
+
+```liquid
+{% for post in pagination.items %}
+  <h2><a href="{{ post.url | replace: 'index.html', '' }}">{{ post.data.title }}</a></h2>
+  {{ post | excerpt }}
+{% endfor %}
+
+{% if pagination.page.previous %}
+  <a href="{{ pagination.page.previous.href | replace: 'index.html', '' }}">Newer</a>
+{% endif %}
+{% if pagination.page.next %}
+  <a href="{{ pagination.page.next.href | replace: 'index.html', '' }}">Older</a>
+{% endif %}
+```
+
+If the page is `/blog/`, the others become `/blog/1/`, `/blog/2/` and so on. `pagination.pageNumber` starts at 0, so add 1 before you print it.
+
+## The settings
+
+| Name | What it does |
+| --- | --- |
+| `data` | The list to split |
+| `size` | How many items go on each page |
+| `reverse` | `true` starts from the end |
+| `alias` | A name of your own for the items |
+| `by` | Makes a set of pages for each tag, date or other value |
+| `format` | How to group dates, such as `%Y/%m` |
+| `resolve` | `values` uses the values of a mapping. Otherwise you get its names |
+
+## One page for each item
+
+With `size: 1` and an `alias`, a data file can become a set of pages:
+
+```yaml
+---
+title: "{{ person.name }}"
+layout: base.html
+pagination:
+  data: team
+  size: 1
+  alias: person
+permalink: "/team/{{ person.name | slug }}/"
+---
+```
+"##),
+    ]
+}
+
+priv fn help_topics_config() -> Vec<HelpTopic> {
+    [
+        help_topic("config", .Config, "bouze.yml at a glance", "configuration file settings site markdown steps vars douze", ["config-site", "config-markdown", "steps", "yaml"], r##"
+`bouze.yml` sits at the top of the site folder. The file is optional, and so is everything in it. This is a common one:
+
+```yaml
+site:
+  url: https://example.com
+
+markdown:
+  extensions: [pipetables, footnotes, tasklists, autolinks, alerts, customcontainers]
+```
+
+| Part | What it is for |
+| --- | --- |
+| `site` | Folders, the site's address, the sitemap |
+| `markdown` | Which kinds of Markdown work, notes, tabs, diagrams |
+| `steps` | What the build does, and in what order |
+| `vars` | Accepted, but Site Crafter has no form for it |
+
+Any other name at the top level stops the build. Values of your own, such as a phone number, belong in `_data/site.yml`.
+
+If there is no `steps` part, Bouze uses its standard list. As soon as you write one, it replaces the **whole** list. You cannot add a single step and keep the rest. **Build workflow** can write the standard list to the file so you can start from there.
+
+## Three ways to edit it
+
+- **Site settings** has a form for `site` and `markdown`.
+- **Build workflow** edits `steps`.
+- Open the file itself. **Ctrl+Space** suggests names, and mistakes are marked as you type.
+
+All three keep your comments.
+
+The older name `douze.yml` also works. Do not keep both files.
+"##),
+        help_topic("config-site", .Config, "Site: folders and address", "site.content site.data site.includes site.output site.url sitemap parallelism theme shortcodes locales", ["folders", "publish", "recipe-sitemap", "recipe-subfolder"], r##"
+```yaml
+site:
+  url: https://example.com
+  content: _content
+  data: _data
+  includes: _includes
+  output: _site
+  sitemap: true
+  parallelism: 4
+```
+
+| Name | Normally | What it does |
+| --- | --- | --- |
+| `url` | Not set | The site's address. Feeds, the sitemap and `absolute_url` need it |
+| `content` | `_content` | Pages, images and other files |
+| `data` | `_data` | Data files |
+| `includes` | `_includes` | Layouts and reusable pieces |
+| `output` | `_site` | Where the finished site goes |
+| `sitemap` | `true` | `false` skips the sitemap even if `url` is set |
+| `parallelism` | One per processor | How many pages are worked on at once |
+
+Folders are relative to the site folder. `output` can also be a full path.
+
+> [!WARNING]
+> Give `output` a folder of its own. If it contains your source files, a build can mix with them. Site Crafter warns you when the folder looks unsafe.
+
+`sitemap` only matters while the site uses the standard steps. Once you have your own list, add or remove the `sitemap` step.
+
+## Accepted, but they do nothing
+
+Bouze 0.2 reads `theme`, `shortcodes`, `locales` and `liquid-tag` without complaint, and then ignores them. If an old file has them, you can remove them.
+"##),
+        help_topic("config-markdown", .Config, "Markdown settings", "extensions pipetables footnotes tasklists autolinks alerts customcontainers definitionlists attributes aside code tabs math mermaid graphviz charts links broken-links", ["notes-tabs", "diagrams-math", "code-blocks", "markdown"], r##"
+```yaml
+markdown:
+  extensions: [pipetables, footnotes, tasklists, autolinks, alerts, customcontainers]
+  aside:
+    kinds: [note, tip, caution, danger, recipe]
+    titles:
+      recipe: Try this at home
+  code:
+    class-prefix: language-
+  tabs:
+    output: assets/tabs
+  math:
+    output: assets/math
+  mermaid: true
+```
+
+## Extensions
+
+The names in `extensions` replace the standard list, so keep the first four unless you want them off.
+
+| Name | Turns on | Normally |
+| --- | --- | --- |
+| `pipetables` | Tables | On |
+| `footnotes` | Footnotes | On |
+| `tasklists` | Lists with checkboxes | On |
+| `autolinks` | Bare web addresses become links | On |
+| `alerts` | `> [!NOTE]` notes | Off |
+| `customcontainers` | `:::note` notes | Off |
+| `definitionlists` | A term with its meaning below | Off |
+| `attributes` | An id or class added to an element | Off |
+
+## Notes
+
+| Name | Normally | What it does |
+| --- | --- | --- |
+| `aside.tag` | `aside` | The HTML element around a note |
+| `aside.class` | `aside` | The class it gets. A tip also gets `aside--tip` |
+| `aside.kinds` | The six usual names | Names you can use after `:::`. Your list replaces the usual one |
+| `aside.titles` | The name itself | The title when a note has none |
+
+## Code, tabs and math
+
+| Name | Normally | What it does |
+| --- | --- | --- |
+| `code.class-prefix` | `language-` | What comes before the language in the class of a code block |
+| `tabs` | `false` | Turns tabs on |
+| `tabs.output` | Not set | Where to write the script and styles that tabs need |
+| `tabs.url` | From `output` | Their address, if it is not the same as the folder |
+| `math` | `false` | Turns formulas on |
+| `math.output` | Not set | Where to write the math font and styles |
+
+> [!TIP]
+> Set the `output` folder for tabs and math. With only `true`, pages ask for files that the build did not write.
+
+## Diagrams
+
+`mermaid`, `graphviz` and `charts` are each `true` or `false`, and off unless you turn them on.
+
+## Links
+
+| Name | Normally | What it does |
+| --- | --- | --- |
+| `links` | `auto` | Changes links to `.md` files into page addresses |
+| `broken-links` | `warn` | What happens when such a link points to nothing |
+
+## Accepted, but they do nothing
+
+`aside.icons`, `aside.titles-from`, `code.passthrough`, `images` and `math.macros` have no effect in Bouze 0.2.
+"##),
+        help_topic("steps", .Config, "How build steps work", "uses needs inputs match with enabled glob pattern order dependency workflow", ["default-steps", "workflow-page", "config-errors"], r##"
+Each entry under `steps` has a name you choose and says what to run:
+
+```yaml
+steps:
+  highlight:
+    uses: highlight
+    needs: headings
+    match: "docs/**/*.html"
+    with:
+      stylesheet: assets/code.css
+```
+
+| Name | What it does |
+| --- | --- |
+| `uses` | Which of Bouze's steps to run. Required |
+| `needs` | Names of the steps that must finish first. This step gets their files |
+| `inputs` | Files to read from the site folder |
+| `match` | Which of the files to change. The others pass through untouched |
+| `with` | Options. Each step has its own |
+| `enabled` | `false` skips the step but keeps it in the file |
+
+A name uses small letters, digits and dashes, starts with a letter and has at most 64 characters.
+
+## Order comes from needs
+
+Where a step sits in the file does not matter. Bouze runs a step once everything in its `needs` is done.
+
+- `needs` lists the names **you** gave, not the value of `uses`.
+- Files travel along `needs` too. If `write` does not need `search`, the search files are made and then lost.
+- `data` and `collect` pass on values but no files. A step that uses `collections` must need both the `collect` step and one that carries the pages.
+
+## Patterns
+
+`inputs` and `match` use patterns, and capital letters matter.
+
+| Pattern | Matches |
+| --- | --- |
+| `*` | Anything within one folder name or file name |
+| `**` | Any number of folders |
+| `?` | One character |
+| `{md,html}` | Either one |
+| `[a-z]`, `[!a-z]` | One character in the range, or outside it |
+| `!drafts/**` | Leaves out what matched before |
+
+`match` looks at the path the file has **at that moment**. `_content/guide/intro.md` is `guide/intro/index.md` after the `permalink` step, and `guide/intro/index.html` after `markdown`.
+"##),
+        help_topic("default-steps", .Config, "The standard list of steps", "default workflow steps start copy", ["steps", "workflow-page", "step-write"], r##"
+This is what Bouze runs when `bouze.yml` has no `steps`. Copy it when you want to write your own, or let **Write steps to file…** on the **Build workflow** page do it.
+
+```yaml
+steps:
+  site-data:
+    inputs: "_data/**/*.{yml,yaml,json,xml,toml,csv,tsv}"
+    uses: data
+    with:
+      scope: site
+  folder-data:
+    inputs: "_content/**/*.{yml,yaml,json,xml,toml}"
+    uses: data
+    with:
+      scope: folder
+      root: _content
+  pages:
+    inputs: ["_content/**", "!_content/**/*.{yml,yaml,json,xml,toml}"]
+    needs: [site-data, folder-data]
+    uses: frontmatter
+  permalink:
+    needs: pages
+    uses: permalink
+    with:
+      root: _content
+  collections:
+    needs: permalink
+    uses: collect
+  paginate:
+    needs: [permalink, collections]
+    uses: paginate
+  render:
+    needs: paginate
+    uses: liquid
+  markdown:
+    needs: render
+    uses: markdown
+  layout:
+    needs: markdown
+    uses: layout
+  write:
+    needs: layout
+    uses: write
+```
+
+When `site.url` is set, a `sitemap` step is added after `layout`, and `write` waits for it. In your own list you have to add it yourself.
+
+## Where the extra steps go
+
+| Step | Put it |
+| --- | --- |
+| `git` | After `pages`, before `permalink` |
+| `check-markdown` | Before `markdown` |
+| `headings` | After `markdown` |
+| `check-code`, `highlight` | After `headings`, before `layout` |
+| `links` | After `layout` |
+| `minisearch`, `redirects`, `sitemap` | After `layout` or `links`. `write` must need them |
+| `check-links` | After `links` and anything else that makes pages |
+
+When you add a step in the middle, change the `needs` of the step that comes after it.
+"##),
+    ]
+}

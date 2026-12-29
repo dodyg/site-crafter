@@ -129,3 +129,36 @@ test "a file with nothing to list gives the outline's room to the editor" {
     assert rect.w == 900.0 - 16.0
     }
 }
+
+priv fn polish_on(mut _s: PolishState, move _msg: SourceMsg, move cmds: ui.Cmds<SourceMsg>) -> ui.Cmds<SourceMsg> { cmds }
+
+test "names of Insert icons stay inside the panel" {
+    provide { serum.Appearance.Standard } {
+        for wide in [420.0f32, 800.0, 1300.0] {
+            let w = ui.Scene.open_in<SourceMsg>(1u64, 256u64, wide, 600.0)
+            w.prefer(.Instant)
+            let sh = ui.Window.headless(.Dark)
+            let text = "body\n"
+            let .Some(book) = ui.SharedDocument.new(ui.key("insert_book"), text.clone(), ui.doc.HistoryLimit {}, 1u64) else { assert false; return }
+            let .Some(pane) = book.mount(ui.key("insert_editor"), 1u64) else { assert false; return }
+            let structure = sitecrafter.editor.structure_for(text, .Markdown)
+            let state = PolishState { book: move book, pane, text, structure }
+            let _ = w.step_with(state, mut sh, ui.OutlineText {}, polish_draw)
+            let panel_id = ui.key("source_root").child("source_inserts")
+            let .Some(panel) = w.rect_of(panel_id) else { assert false; return }
+            let seen = 0u64
+            for row in 0..40u64 {
+                for i in 0..40u64 {
+                    let id = panel_id.child("insert_row_${row}").child("insert_${i}")
+                    let .Some(at) = w.rect_of(id) else { continue }
+                    w.input_with(mut state, .Move { x: at.x + at.w / 2.0, y: at.y + at.h / 2.0 }, polish_draw, polish_on)
+                    let _ = w.step_with(state, mut sh, ui.OutlineText {}, polish_draw)
+                    let .Some(bubble) = w.rect_of(id.child("tip").child("bubble")) else { assert false; return }
+                    assert bubble.x >= panel.x && bubble.x + bubble.w <= panel.x + panel.w
+                    seen += 1u64
+                }
+            }
+            assert seen >= 22u64
+        }
+    }
+}

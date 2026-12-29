@@ -1,0 +1,265 @@
+namespace sitecrafter.desktop
+
+// The Help page: topics on the left, the one being read on the right. The start screen shows
+// the same page, so everything here works with either window's messages.
+
+pub enum ShellHelpMsg {
+    /// The topic read last.
+    Open
+    /// The topic about what is on screen.
+    Here
+    Topic(str)
+    /// The topic read before this one.
+    Back
+    ToggleGroup(sitecrafter.app.HelpGroup)
+    /// The list of topics, where there is no room for it beside the text.
+    Browse
+    Query(str)
+    Close
+    /// Clicks inside the text do nothing.
+    Ignore
+}
+
+pub struct ShellHelpState {
+    pub topics: Vec<sitecrafter.app.HelpTopic> = []
+    pub index: u64 = 0u64
+    pub blocks: Vec<sitecrafter.editor.VisualBlock> = []
+    /// The group whose topics are listed. Only one, or the list would be too long to scan.
+    pub group: Option<sitecrafter.app.HelpGroup> = Option.None
+    pub query: str = ""
+    pub hits: Vec<sitecrafter.app.HelpHit> = []
+    pub trail: Vec<str> = []
+    /// In a narrow window the list and the text take turns.
+    pub browse: bool = false
+    /// The page to return to.
+    pub from: ShellPage = .Editor
+}
+
+/// Narrower than this, the text gets the whole page.
+const HELP_SPLIT_WIDTH: f32 = 600.0
+const HELP_READING_WIDTH: f32 = 720.0
+priv const HELP_HITS: u64 = 30u64
+
+/// Go to a topic. An unknown id goes to the first one.
+fn shell_help_go(mut s: ShellHelpState, id: str) {
+    if s.topics.is_empty() { s.topics = sitecrafter.app.help_topics() }
+    s.index = sitecrafter.app.help_topic_index(s.topics, id) ?? 0u64
+    s.browse = false
+    s.group = Option.Some(s.topics[s.index].group)
+    s.blocks = sitecrafter.editor.parse_visual(s.topics[s.index].body).blocks
+}
+
+/// Everything but opening and closing, which each window does its own way.
+fn shell_help_update(mut s: ShellHelpState, move message: ShellHelpMsg) {
+    match move message {
+        .Topic(id) => {
+            let last = s.topics[s.index].id.clone()
+            s.browse = false
+            if last == id { return }
+            s.trail.push(last)
+            shell_help_go(mut s, id)
+        },
+        .Back => {
+            if s.trail.is_empty() { return }
+            let id = s.trail[s.trail.len() - 1u64].clone()
+            s.trail.truncate(s.trail.len() - 1u64)
+            shell_help_go(mut s, id)
+        },
+        .ToggleGroup(group) => s.group = if s.group == .Some(group) { Option.None } else { Option.Some(group) },
+        .Browse => s.browse = true,
+        .Query(value) => {
+            s.hits = sitecrafter.app.help_search(s.topics, value)
+            s.query = value
+        },
+        .Open | .Here | .Close | .Ignore => (),
+    }
+}
+
+/// The topic about what is on screen.
+fn shell_help_here(s: ShellState) -> str {
+    match s.page {
+        .Media => "media",
+        .Workflow => {
+            if s.workflow.pane is .Step && shell_workflow_selected_step(s) is .Some(step) {
+                let topic = sitecrafter.app.help_step_topic(step.uses)
+                if !topic.is_empty() { return topic }
+            }
+            "workflow-page"
+        },
+        .SiteSettings => match s.site_settings.section {
+            .Site => "config-site",
+            .Markdown => "config-markdown",
+            .Look | .Navigation => "sections",
+            .Runtime => "site-settings",
+        },
+        .Sections => "sections",
+        .History => "history",
+        .Appearance => "appearance",
+        .Help => s.help.topics[s.help.index].id.clone(),
+        .Editor => {
+            if !shell_has_tabs(s) { return "window" }
+            match s.side.open {
+                .Details => return "page-details",
+                .References | .Checks => return "checks",
+                .None => (),
+            }
+            let language = sitecrafter.editor.language_for_path(s.path)
+            if language is .Yaml {
+                let name = shell_project_relative(s.project_root, s.path)
+                return if name == "bouze.yml" || name == "douze.yml" { "config" } else { "yaml" }
+            }
+            if !sitecrafter.editor.supports_visual_mode(language) { return "source-editor" }
+            "editing"
+        },
+    }
+}
+
+fn shell_help_open(mut s: ShellState, topic: str) {
+    if !(s.page is .Help) {
+        s.help.from = s.page
+        s.help.trail = []
+    }
+    shell_help_go(mut s.help, topic)
+    shell_show_page(mut s, .Help)
+}
+
+fn shell_help_handle(mut s: ShellState, move message: ShellHelpMsg) {
+    match move message {
+        .Open => {
+            let topic = if s.help.topics.is_empty() { "start" } else { s.help.topics[s.help.index].id.clone() }
+            shell_help_open(mut s, topic)
+        },
+        .Here => if !(s.page is .Help) { shell_help_open(mut s, shell_help_here(s)) },
+        .Close => if shell_page_shows_file(s.help.from) { shell_show_editor(mut s) } else { shell_show_page(mut s, s.help.from) },
+        // A link from another page.
+        .Topic(id) => if s.page is .Help { shell_help_update(mut s.help, .Topic(id)) } else { shell_help_open(mut s, id) },
+        other => shell_help_update(mut s.help, move other),
+    }
+}
+
+/// Where Close goes, for its label.
+fn shell_help_return(from: ShellPage) -> str {
+    match from {
+        .Media => "Back to Media",
+        .Workflow => "Back to Build workflow",
+        .SiteSettings => "Back to Site settings",
+        .Appearance => "Back to Appearance",
+        .Editor | .Sections | .History | .Help => "Close",
+    }
+}
+
+fn shell_help_draw<M>(mut v: ui.View<M>, s: ShellHelpState, close: str, width: f32, send: |move ShellHelpMsg| -> M from { send }) needs { serum.Appearance } {
+    if s.topics.is_empty() { return }
+    let p = serum.palette()
+    let topic = s.topics[s.index]
+    let split = width >= HELP_SPLIT_WIDTH
+    let taken = if split { SHELL_PAGE_LIST_WIDTH + 1.0 } else { 0.0 }
+    let head = v.style(ui.Style { pad: ui.Insets { left: SHELL_PAGE_PAD, top: 16.0, right: 16.0, bottom: 14.0 } })
+    let title = v.style(ui.Style { font: serum.font(18.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let line = v.style(ui.Style { bg: .Some(p.border) })
+    v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("page_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: head }) { mut v =>
+            v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                v.text("title", "Help", title)
+                v.describe_heading()
+                serum.components.hint(mut v, "detail", "How to use Site Crafter, and how to set up Bouze.")
+            }
+            serum.components.action(mut v, "page_close", close, .Ghost, send(.Close))
+        }
+        v.rect("page_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line })
+        v.row("page_split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if split || s.browse { v.col("help_side", ui.Box { w: if split { .Fixed { pt: SHELL_PAGE_LIST_WIDTH } } else { .Fill }, h: .Fill }) { mut v =>
+                v.col("help_find", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 16.0, top: 14.0, right: 12.0, bottom: 8.0 } }) { mut v =>
+                    serum.components.field(mut v, "help_search", "Search help", s.query,
+                        ui.FieldSpec { w: .Fill, h: .Fixed { pt: serum.scaled(30.0) } }, |move value| send(.Query(move value)))
+                }
+                let pad = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 2.0, right: 12.0, bottom: 16.0 } })
+                if s.query.trim().is_empty() {
+                    v.scroll("help_topics", ui.Box { w: .Fill, h: .Fill, gap: 2.0, style: pad }) { mut v => shell_help_list(mut v, s, send) }
+                } else {
+                    v.scroll("help_hits", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: pad }) { mut v => shell_help_hits(mut v, s, send) }
+                }
+            } }
+            if !split && s.browse { return }
+            if split { v.rect("page_list_rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line }) }
+            let body = v.style(ui.Style { pad: ui.Insets { left: SHELL_PAGE_PAD, top: 18.0, right: SHELL_PAGE_PAD, bottom: 36.0 } })
+            // Keyed by topic, so each one starts at its top.
+            v.scroll("help_${topic.id}", ui.Box { w: .Fill, h: .Fill, style: body }) { mut v =>
+                let room = (width - taken - SHELL_PAGE_PAD * 2.0 - 8.0).min(HELP_READING_WIDTH).max(240.0)
+                v.col("help_text", ui.Box { w: .Fixed { pt: room }, h: .Hug, gap: 6.0 }) { mut v =>
+                    shell_help_topic_draw(mut v, s, topic, room, split, send)
+                }
+            }
+        }
+    }
+}
+
+priv fn shell_help_list<M>(mut v: ui.View<M>, s: ShellHelpState, send: |move ShellHelpMsg| -> M from { send }) needs { serum.Appearance } {
+    let p = serum.palette()
+    let caption = v.style(ui.Style {
+        font: serum.font(12.5, ui.FACE_SEMIBOLD)
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.raised)
+        color: .Some(p.text)
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+    for group in sitecrafter.app.help_groups() {
+        let open = s.group == .Some(group)
+        let label = sitecrafter.app.help_group_label(group)
+        v.button_box("group_${label}", "${if open { "▾" } else { "▸" }}  ${label}", .Fill, .Hug, caption, send(.ToggleGroup(group)))
+        v.describe(if open { ui.EXPANDED } else { 0u8 }, if open { "Collapse" } else { "Expand" })
+        v.describe_label(label)
+        if !open { continue }
+        v.col("in_${label}", ui.Box { w: .Fill, h: .Hug, gap: 1.0, pad: ui.Insets { left: 14.0, bottom: 6.0 } }) { mut v =>
+            for i in 0..s.topics.len() {
+                if s.topics[i].group != group { continue }
+                serum.components.nav_item(mut v, "topic_${s.topics[i].id}", s.topics[i].title, i == s.index, send(.Topic(s.topics[i].id.clone())))
+            }
+        }
+    }
+}
+
+priv fn shell_help_hits<M>(mut v: ui.View<M>, s: ShellHelpState, send: |move ShellHelpMsg| -> M from { send }) needs { serum.Appearance } {
+    if s.hits.is_empty() {
+        serum.components.hint(mut v, "help_none", "Nothing in the help has all of these words. Try fewer, or another word.")
+        v.describe_live_polite()
+        return
+    }
+    v.key(.Enter, ui.Mods {}, send(.Topic(s.hits[0u64].id.clone())))
+    for i in 0..std.num.min(s.hits.len(), HELP_HITS) {
+        let hit = s.hits[i]
+        serum.components.choice_row(mut v, "hit_${hit.id}", hit.title, serum.components.one_line(hit.snippet, 420.0, 6.4),
+            hit.id == s.topics[s.index].id, send(.Topic(hit.id.clone())))
+    }
+}
+
+priv fn shell_help_topic_draw<M>(
+    mut v: ui.View<M>, s: ShellHelpState, topic: sitecrafter.app.HelpTopic, room: f32, split: bool, send: |move ShellHelpMsg| -> M from { send },
+) needs { serum.Appearance } {
+    let p = serum.palette()
+    let group = v.style(ui.Style { font: serum.font(12.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
+    let title = v.style(ui.Style { font: serum.page_font(24.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    v.row("help_place", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        if !split { serum.components.action(mut v, "help_browse", "All topics", .Secondary, send(.Browse)) }
+        if !s.trail.is_empty() {
+            let at = sitecrafter.app.help_topic_index(s.topics, s.trail[s.trail.len() - 1u64]) ?? 0u64
+            serum.components.action(mut v, "help_back", "← ${s.topics[at].title}", .Ghost, send(.Back))
+        } else {
+            v.text("help_group", sitecrafter.app.help_group_label(topic.group), group)
+        }
+    }
+    v.text_box("help_title", topic.title, .Fill, .Hug, title)
+    v.describe_heading()
+    v.col("help_body", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
+        sitecrafter.editor.ui.draw_reading(topic.body, s.blocks, room, |_msg: sitecrafter.editor.ui.SourceMsg| -> M { send(.Ignore) }, mut v)
+    }
+    v.spacer("next_gap", .Fill, .Fixed { pt: 16.0 })
+    v.rect("next_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.border) }) })
+    v.text("next_title", "Read next", group)
+    for id in topic.related {
+        let at = sitecrafter.app.help_topic_index(s.topics, id) ?? 0u64
+        serum.components.choice_row(mut v, "next_${id}", s.topics[at].title, sitecrafter.app.help_group_label(s.topics[at].group), false,
+            send(.Topic(id.clone())))
+    }
+}
