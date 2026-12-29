@@ -1,0 +1,406 @@
+namespace sitecrafter.app
+
+// The parts of a plugin that a site can take up: starters, recipes and help topics.
+// What they put in a site is ordinary Bouze files, and none of them may start a program.
+
+/// A complete site to start from. Its files are kept in the plugin's own folder.
+@derive(Eq, Show)
+pub struct PluginStarter {
+    pub id: str
+    pub label: str
+    pub description: str
+    /// Where the site is inside the plugin.
+    pub folder: str
+    /// Its files, from that folder.
+    pub files: Vec<str>
+    /// Changes when any of the files does.
+    pub sum: u32
+}
+
+/// Files and build steps to add to a site.
+@derive(Eq, Show)
+pub struct PluginRecipe {
+    pub id: str
+    pub label: str
+    pub description: str
+    /// What is left for the person to do afterwards.
+    pub note: str
+    pub files: Vec<PluginRecipeFile>
+    /// The kinds of step it adds, from `plugin_recipe_steps`.
+    pub steps: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct PluginRecipeFile {
+    /// Where it goes, starting with one of the site's folders, such as `{includes}/card.html`.
+    pub to: str
+    pub content: str
+    pub script: bool
+}
+
+@derive(Eq, Show)
+pub struct PluginHelp {
+    pub id: str
+    pub title: str
+    pub body: str
+}
+
+priv const PLUGIN_RECIPE_FILE_MAX: u64 = 1_048_576u64
+priv const PLUGIN_HELP_MAX: u64 = 60_000u64
+
+/// The kinds of step a recipe can add. The app knows where each belongs among the others.
+pub fn plugin_recipe_steps() -> Vec<str> {
+    ["check-markdown", "check-code", "check-links", "highlight", "minisearch", "redirects", "sitemap"]
+}
+
+/// The app's own recipe that adds a kind of step.
+priv fn ps_own_recipe(uses: str) -> str {
+    match uses {
+        "highlight" => "syntax-highlighting",
+        "minisearch" => "search",
+        "sitemap" => "sitemap-robots",
+        _ => uses.clone(),
+    }
+}
+
+/// Whether a file puts JavaScript in a page. It only finds the usual ways of doing so.
+pub fn plugin_has_script(file: PluginFile) -> bool {
+    let name = starter_lower_ascii(file.path)
+    if name.ends_with(".js") || name.ends_with(".mjs") || name.ends_with(".cjs") || name.ends_with(".wasm") { return true }
+    let text = starter_lower_ascii(pf_decode(file.data) ?? "")
+    if text.contains("<script") || text.contains("javascript:") { return true }
+    let markup = for end in [".html", ".htm", ".liquid", ".md", ".markdown", ".svg", ".xml"] { if name.ends_with(end) { break true } } else { false }
+    markup && ps_has_handler(text)
+}
+
+/// An attribute such as `onclick=`, inside a tag.
+priv fn ps_has_handler(text: str) -> bool {
+    let inside = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 60u8 { inside = true }
+        if b == 62u8 { inside = false }
+        if !inside || i < 1u64 || i + 3u64 > text.len() || b != 111u8 || text.byte(i + 1u64) != 110u8 { continue }
+        let before = text.byte(i - 1u64)
+        if before > 32u8 && before != 34u8 && before != 39u8 && before != 47u8 { continue }
+        let k = i + 2u64
+        while k < text.len() && text.byte(k) >= 97u8 && text.byte(k) <= 122u8 { k += 1u64 }
+        if k == i + 2u64 { continue }
+        while k < text.len() && text.byte(k) <= 32u8 { k += 1u64 }
+        if k < text.len() && text.byte(k) == 61u8 { return true }
+    }
+    false
+}
+
+/// Whether a path has a part that starts with a dot.
+priv fn ps_hidden(path: str) -> bool {
+    for part in path.split("/") { if part.starts_with(".") { return true } }
+    false
+}
+
+/// Add a file to those that are part of the plugin.
+priv fn ps_keep(mut plugin: Plugin, file: PluginFile) {
+    if plugin.files.contains(file.path) { return }
+    plugin.files.push(file.path.clone())
+    if plugin_has_script(file) { plugin.scripts.push(file.path.clone()) }
+}
+
+/// The file that `key` of an entry names. What is wrong with it is noted in the plugin.
+priv fn ps_file(entry: PluginNode, key: str, files: Vec<PluginFile>, mut plugin: Plugin) -> Option<PluginFile> {
+    let path = pm_text(entry, key, 180u64, true, mut plugin)
+    if path.is_empty() { return .None }
+    if pf_path_problem(path, PluginLimits {}) is .Some(problem) {
+        pm_issue(mut plugin, pm_line(entry, key), problem)
+        return .None
+    }
+    for file in files { if file.path == path { return .Some(file.clone()) } }
+    pm_issue(mut plugin, pm_line(entry, key), "`${path}` is not in the plugin. Capital letters count.")
+    .None
+}
+
+fn pm_starters(root: PluginNode, files: Vec<PluginFile>, mut plugin: Plugin) {
+    for entry in pm_entries(root, "starters", ["id", "label", "description", "folder"], mut plugin) {
+        let label = pm_text(entry, "label", 40u64, true, mut plugin)
+        let description = pm_text(entry, "description", 160u64, false, mut plugin)
+        let folder = pm_text(entry, "folder", 120u64, true, mut plugin)
+        if folder.is_empty() { continue }
+        let line = pm_line(entry, "folder")
+        if pf_path_problem(folder, PluginLimits {}) is .Some(problem) {
+            pm_issue(mut plugin, line, problem)
+            continue
+        }
+        let config = match plugin_file_text(files, "${folder}/bouze.yml") {
+            .Some(text) => text,
+            .None => {
+                pm_issue(mut plugin, line, "`${folder}` has no `bouze.yml`, so it is not a Bouze site.")
+                continue
+            },
+        }
+        let (site, issues) = plugin_starter_config("${folder}/bouze.yml", config)
+        let sound = issues.is_empty()
+        for issue in issues { plugin.issues.push(issue.clone()) }
+        if !sound { continue }
+        let made = PluginStarter { id: pm_id(entry), label, description, folder: folder.clone(), files: [], sum: 0u32 }
+        let print = ""
+        let pages = false
+        let built = false
+        for file in files {
+            if !file.path.starts_with("${folder}/") { continue }
+            let path = file.path[folder.len() + 1u64..].clone()
+            // Bouze reads this one in place of a missing bouze.yml, and it was not checked.
+            if starter_lower_ascii(path) == "douze.yml" {
+                pm_issue(mut plugin, line, "`${file.path}` is a second settings file. Keep only `bouze.yml`.")
+                continue
+            }
+            if path.starts_with("${site.output}/") {
+                built = true
+                continue
+            }
+            if path.starts_with("${site.content}/") { pages = true }
+            ps_keep(mut plugin, file)
+            print.push("${path} ${file.data.len()} ${export_zip_crc32(file.data)}\n")
+            made.files.push(path)
+        }
+        if !pages { pm_issue(mut plugin, line, "`${folder}` has no pages in `${site.content}`.") }
+        if built { plugin.warnings.push("The built pages in ${folder}/${site.output} are left out. A new site builds its own.") }
+        made.sum = export_zip_crc32(std.bytes.of_str(print))
+        plugin.starters.push(move made)
+    }
+}
+
+/// Read a starter's `bouze.yml`. Building a site must not start programs or reach outside its
+/// folder, so anything this does not know for certain is refused.
+fn plugin_starter_config(file: str, text: str) -> (BouzeSitePaths, Vec<PluginIssue>) {
+    let paths = BouzeSitePaths.default()
+    // Some YAML readers end a line at these, so a comment could hide settings.
+    for mark in ["\u{85}", "\u{2028}", "\u{2029}"] {
+        if text.contains(mark) { return (paths, [plugin_issue(file, 0u64, "This file has line breaks that cannot be seen. Type it again.")]) }
+    }
+    let (root, issues) = plugin_yaml_read(file, text)
+    if !issues.is_empty() { return (paths, issues) }
+    for part in root.items {
+        if part.key != "site" && part.key != "markdown" && part.key != "vars" && part.key != "steps" {
+            issues.push(plugin_issue(file, part.line, "`${part.key}` is not a Bouze setting."))
+        }
+    }
+    if plugin_node_get(root, "site") is .Some(site) {
+        for item in site.items {
+            if item.key != "content" && item.key != "data" && item.key != "includes" && item.key != "output" { continue }
+            if item.kind != .Text || pf_path_problem(item.text, PluginLimits {}) is .Some(_) || ps_hidden(item.text) {
+                issues.push(plugin_issue(file, item.line, "`${item.key}` must be a folder inside the site."))
+                continue
+            }
+            match item.key {
+                "content" => paths.content = item.text.clone(),
+                "data" => paths.data = item.text.clone(),
+                "includes" => paths.includes = item.text.clone(),
+                _ => paths.output = item.text.clone(),
+            }
+        }
+    }
+    let allowed: Vec<str> = ["uses", "needs", "inputs", "match", "with", "enabled"]
+    if plugin_node_get(root, "steps") is .Some(steps) {
+        if steps.kind != .Map && steps.kind != .Empty { issues.push(plugin_issue(file, steps.line, "`steps` must hold named steps.")) }
+        for step in steps.items {
+            if step.kind != .Map {
+                issues.push(plugin_issue(file, step.line, "The step `${step.key}` has no settings."))
+                continue
+            }
+            for item in step.items {
+                if item.key == "run" {
+                    issues.push(plugin_issue(file, item.line, "The step `${step.key}` starts a program. A starter can only use Bouze's own steps."))
+                } else if !allowed.contains(item.key) {
+                    issues.push(plugin_issue(file, item.line, "`${item.key}` is not a setting of a step."))
+                } else if item.key == "uses" && !workflow_model_is_documented_uses(item.text) {
+                    issues.push(plugin_issue(file, item.line, "`${item.text}` is not one of Bouze's own steps."))
+                } else if ps_leaves_site(item) {
+                    issues.push(plugin_issue(file, item.line, "The step `${step.key}` points outside the site."))
+                }
+            }
+        }
+    }
+    (paths, issues)
+}
+
+/// Whether any text under a step's setting is a path that starts at a drive or goes up a folder.
+priv fn ps_leaves_site(node: PluginNode) -> bool {
+    for item in node.items { if ps_leaves_site(item) { return true } }
+    let text = node.text.replace("\\", "/")
+    let bare = if text.starts_with("!") { text[1u64..].clone() } else { text.clone() }
+    if bare.len() >= 2u64 && bare.byte(1u64) == 58u8 || bare.starts_with("//") || bare.starts_with("~") { return true }
+    // Patterns can put a path together from parts.
+    let plain = bare.replace("{", "/").replace("}", "/").replace(",", "/").replace("[", "/").replace("]", "/")
+    for part in plain.split("/") { if part.trim() == ".." { return true } }
+    node.key == "inputs" && bare.starts_with("/")
+}
+
+fn pm_recipes(root: PluginNode, files: Vec<PluginFile>, mut plugin: Plugin) {
+    let known = plugin_recipe_steps()
+    for entry in pm_entries(root, "recipes", ["id", "label", "description", "note", "files", "steps"], mut plugin) {
+        let made = PluginRecipe {
+            id: pm_id(entry)
+            label: pm_text(entry, "label", 40u64, true, mut plugin)
+            description: pm_text(entry, "description", 300u64, false, mut plugin)
+            note: pm_text(entry, "note", 300u64, false, mut plugin)
+            files: []
+            steps: []
+        }
+        if plugin_node_get(entry, "files") is .Some(list) {
+            if list.kind != .List && list.kind != .Empty { pm_issue(mut plugin, list.line, "`files` must be a list. Start each entry with `- from:`.") }
+            if list.items.len() > PLUGIN_ITEMS_MAX { pm_issue(mut plugin, list.line, "A recipe can add up to ${PLUGIN_ITEMS_MAX} files.") }
+            if list.kind == .List && list.items.len() <= PLUGIN_ITEMS_MAX {
+                for item in list.items { ps_recipe_file(item, files, mut made, mut plugin) }
+            }
+        }
+        if plugin_node_get(entry, "steps") is .Some(list) {
+            if list.kind != .List && list.kind != .Empty { pm_issue(mut plugin, list.line, "Write `steps` as a list, such as `[highlight]`.") }
+            for item in list.items {
+                if item.kind == .Text && known.contains(item.text) {
+                    if !made.steps.contains(item.text) { made.steps.push(item.text.clone()) }
+                } else {
+                    pm_issue(mut plugin, item.line, "A recipe cannot add the step `${item.text}`. It can add ${std.text.join(known, ", ")}.")
+                }
+            }
+        }
+        if plugin.issues.is_empty() && made.files.is_empty() && made.steps.is_empty() { pm_issue(mut plugin, entry.line, "This recipe has no `files` and no `steps`.") }
+        plugin.recipes.push(move made)
+    }
+}
+
+priv fn ps_recipe_file(item: PluginNode, files: Vec<PluginFile>, mut recipe: PluginRecipe, mut plugin: Plugin) {
+    if item.kind != .Map {
+        pm_issue(mut plugin, item.line, "Start each entry of `files` with `- from:`.")
+        return
+    }
+    for part in item.items {
+        if part.key != "from" && part.key != "to" { pm_issue(mut plugin, part.line, "`${part.key}` does not belong in `files`. Check the spelling.") }
+    }
+    let to = pm_text(item, "to", 180u64, true, mut plugin)
+    let file = match ps_file(item, "from", files, mut plugin) { .Some(found) => found, .None => return }
+    if to.is_empty() { return }
+    if ps_target_problem(to) is .Some(problem) {
+        pm_issue(mut plugin, pm_line(item, "to"), problem)
+        return
+    }
+    for earlier in recipe.files {
+        if starter_lower_ascii(earlier.to) == starter_lower_ascii(to) {
+            pm_issue(mut plugin, pm_line(item, "to"), "Two files go to `${to}`.")
+            return
+        }
+    }
+    let content = match pf_decode(file.data) {
+        .Some(text) => text,
+        .None => {
+            pm_issue(mut plugin, pm_line(item, "from"), "`${file.path}` is not a text file. Recipes can only add text.")
+            return
+        },
+    }
+    if content.len() > PLUGIN_RECIPE_FILE_MAX { pm_issue(mut plugin, pm_line(item, "from"), "`${file.path}` is larger than 1 MB.") }
+    ps_keep(mut plugin, file)
+    // The name it gets in the site can make it a script too.
+    let script = plugin_has_script(file) || plugin_has_script(PluginFile { path: to.clone(), data: file.data.clone() })
+    recipe.files.push(PluginRecipeFile { to, content, script })
+}
+
+/// The part of a target after the site folder it starts with.
+priv fn ps_target_rest(to: str) -> str {
+    for start in ["{content}/", "{data}/", "{includes}/"] { if to.starts_with(start) { return to[start.len()..].clone() } }
+    ""
+}
+
+priv fn ps_target_problem(to: str) -> Option<str> {
+    let rest = ps_target_rest(to)
+    if rest.is_empty() { return .Some("Start `to` with `{content}/`, `{data}/` or `{includes}/`.") }
+    if pf_path_problem(rest, PluginLimits {}) is .Some(problem) { return .Some(problem) }
+    if ps_hidden(rest) || rest.contains("{") || rest.contains("}") { return .Some("`${to}` is not a place that recipes can write to.") }
+    // The site's folders can be the site itself, and this file decides what a build runs.
+    let name = starter_lower_ascii(rest)
+    if name == "bouze.yml" || name == "douze.yml" || name.ends_with("/bouze.yml") || name.ends_with("/douze.yml") {
+        return .Some("A recipe cannot write the site's settings file.")
+    }
+    .None
+}
+
+/// Where a recipe's file goes in this site, or nothing if the site keeps that folder elsewhere.
+pub fn plugin_recipe_target(to: str, site: BouzeSitePaths) -> Option<str> {
+    let rest = ps_target_rest(to)
+    if rest.is_empty() { return .None }
+    let folder = if to.starts_with("{content}/") { site.content } else if to.starts_with("{data}/") { site.data } else { site.includes }
+    let path = production_normalize_path(fr_path_under(folder, rest))
+    if export_host_is_safe_relative_path(path) { .Some(path) } else { .None }
+}
+
+/// What a plugin's recipe would change. Nothing is written. Files that the site has are left alone.
+pub fn plugin_recipe_plan(recipe: PluginRecipe, config_text: str, context: FeatureRecipeContext) -> FeatureRecipeApplyPlan {
+    let workflow_path = fr_workflow_path(context)
+    let known = context.clone()
+    let files: Vec<FeatureRecipeFile> = []
+    let notes: Vec<str> = []
+    let issues: Vec<WorkflowModelIssue> = []
+    for file in recipe.files {
+        let path = match plugin_recipe_target(file.to, context.site) {
+            .Some(found) => found,
+            .None => return fr_plan_fail(recipe.id, config_text, workflow_path, [], "This site keeps one of its folders outside the site, where a recipe cannot write."),
+        }
+        if fr_existing_file(known.existing_files, path) {
+            notes.push("${path} is already in this site and stays as it is.")
+            continue
+        }
+        known.existing_files.push(path.clone())
+        files.push(FeatureRecipeFile { path, content: file.content.clone() })
+    }
+    let text = config_text.clone()
+    for step in recipe.steps {
+        let plan = feature_recipe_plan(ps_own_recipe(step), text, known)
+        if !plan.ok { return fr_plan_fail(recipe.id, config_text, workflow_path, plan.issues, plan.reason) }
+        issues = plan.issues.clone()
+        if !plan.changed { continue }
+        text = plan.config_text.clone()
+        for file in plan.file_changes {
+            known.existing_files.push(file.path.clone())
+            files.push(file.clone())
+        }
+        for note in plan.notes { if !notes.contains(note) { notes.push(note.clone()) } }
+    }
+    if !recipe.note.is_empty() { notes.push(recipe.note.clone()) }
+    FeatureRecipeApplyPlan {
+        ok: true
+        recipe_id: recipe.id.clone()
+        changed: text != config_text || !files.is_empty()
+        diff_preview: if text == config_text { "" } else { workflow_edit_diff_preview(config_text, text) }
+        config_text: text
+        workflow_path
+        file_changes: files
+        issues
+        notes
+        reason: ""
+    }
+}
+
+fn pm_help(root: PluginNode, files: Vec<PluginFile>, mut plugin: Plugin) {
+    for entry in pm_entries(root, "help", ["id", "title", "file"], mut plugin) {
+        let title = pm_text(entry, "title", 80u64, true, mut plugin)
+        let file = match ps_file(entry, "file", files, mut plugin) { .Some(found) => found, .None => continue }
+        let body = (pf_decode(file.data) ?? "").trim().clone()
+        if body.is_empty() || body.len() > PLUGIN_HELP_MAX {
+            pm_issue(mut plugin, pm_line(entry, "file"), "`${file.path}` must be Markdown text of at most ${PLUGIN_HELP_MAX / 1000u64} KB.")
+            continue
+        }
+        if !plugin.files.contains(file.path) { plugin.files.push(file.path.clone()) }
+        plugin.help.push(PluginHelp { id: pm_id(entry), title, body })
+    }
+}
+
+/// A plugin's help as topics for the Help page. Each leads on to the others.
+pub fn plugin_help_topics(plugin: Plugin) -> Vec<HelpTopic> {
+    let out: Vec<HelpTopic> = []
+    for topic in plugin.help {
+        let related: Vec<str> = []
+        for other in plugin.help { if other.id != topic.id && related.len() < 4u64 { related.push("${plugin.id}/${other.id}") } }
+        out.push(HelpTopic {
+            id: "${plugin.id}/${topic.id}", group: .Plugins, title: topic.title.clone(), keywords: plugin.name.clone()
+            related, body: topic.body.clone(), source: plugin.name.clone()
+        })
+    }
+    out
+}

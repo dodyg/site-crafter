@@ -275,8 +275,8 @@ Conventions: **MUST** and **MUST NOT** are normative. Each requirement carries a
   *Acceptance:* Introduce an unknown config key, a missing literal layout, and an unmet `frontmatter.require` key; warnings appear with line references without blocking saves or builds.
 
 - **DEV-06 · V1 · Plugins.**
-  A person SHOULD be able to install themes and snippets from a local ZIP file or folder, after seeing what they contain, and turn off, update or remove them. Plugins MUST be kept outside the site, a site MUST NOT be able to install one, and a plugin that cannot be read MUST NOT stop the app from starting. The design, including later parts, is in [plugin-design.md](plugin-design.md).
-  *Acceptance:* Install a plugin with a theme and one with snippets, use both, then remove them; the app returns to its own theme and the site's files have only the text the person inserted. A ZIP file with a path outside its folder is refused before anything is written.
+  A person SHOULD be able to install themes, snippets, site starters, recipes and help topics from a local ZIP file or folder, after seeing what they contain, and turn off, update or remove them. Plugins MUST be kept outside the site, a site MUST NOT be able to install one, a plugin's starter MUST use only Bouze's own steps, a recipe MUST be reviewed before it changes a site and MUST NOT replace a file, and a plugin that cannot be read MUST NOT stop the app from starting. The design, including later parts, is in [plugin-design.md](plugin-design.md).
+  *Acceptance:* Install a plugin with a theme and one with snippets, use both, then remove them; the app returns to its own theme and the site's files have only the text the person inserted. A ZIP file with a path outside its folder is refused before anything is written, and so is a starter with a `run` step. A site made from a plugin's starter still builds after the plugin is removed.
 
 ## 8. Bouze integration contract
 

@@ -1,0 +1,178 @@
+namespace sitecrafter.app
+
+priv const PST_HEAD: str = "format: 1\nid: kit\nname: Kit\nversion: 1.0.0\n"
+priv const PST_STARTER: str = "starters:\n  - id: shop\n    label: Shop\n    folder: sites/shop\n"
+priv const PST_RECIPE: str = "recipes:\n  - id: card\n    label: Card\n    files:\n      - from: files/card.html\n        to: \"{includes}/card.html\"\n    steps: [highlight]\n"
+priv const PST_CONFIG: str = "site:\n  url: https://example.com\n"
+
+priv fn pst_starter(config: str, more: [(str, str)]) -> Plugin {
+    let files = [pt_file("plugin.yml", "${PST_HEAD}${PST_STARTER}"), pt_file("sites/shop/bouze.yml", config), pt_file("sites/shop/_content/index.md", "# Shop\n")]
+    let all: Vec<PluginFile> = []
+    for file in files { all.push(file.clone()) }
+    for (path, text) in more { all.push(pt_file(path, text)) }
+    plugin_check(all)
+}
+
+/// What is wrong with a starter that has these settings.
+priv fn pst_config(config: str) -> str {
+    let plugin = pst_starter(config, [])
+    if plugin.issues.is_empty() { "" } else { plugin_issue_text(plugin.issues[0u64]) }
+}
+
+priv fn pst_recipe(yaml: str) -> Plugin {
+    plugin_check([pt_file("plugin.yml", "${PST_HEAD}${yaml}"), pt_file("files/card.html", "<b onclick=\"go()\">{{ title }}</b>\n"), PluginFile { path: "files/photo.png", data: [137u8, 80u8, 255u8] }])
+}
+
+priv fn pst_script(path: str, text: str) -> bool { plugin_has_script(pt_file(path, text)) }
+
+/// What is wrong with the recipe after one change to it.
+priv fn pst_change(from: str, to: str) -> str { pst_recipe(PST_RECIPE.replace(from, to)).issues[0u64].message.clone() }
+
+test "a starter is a whole site, without what was built from it" {
+    let plugin = pst_starter(PST_CONFIG, [("sites/shop/_site/index.html", "built"), ("sites/shop/_includes/a.html", "<SCRIPT src=x>"), ("sites/shop-old/x.md", ""), ("notes.txt", "")])
+    assert plugin.issues == []
+    let starter = plugin.starters[0u64]
+    assert starter.files == ["bouze.yml", "_content/index.md", "_includes/a.html"]
+    assert plugin.files == ["plugin.yml", "sites/shop/bouze.yml", "sites/shop/_content/index.md", "sites/shop/_includes/a.html"]
+    assert plugin.scripts == ["sites/shop/_includes/a.html"] && plugin.warnings[0u64].contains("left out")
+    let other = pst_starter(PST_CONFIG, [("sites/shop/_includes/a.html", "changed")])
+    assert plugin_changes(plugin, other) == ["Changes the site starter Shop."] && plugin_changes(plugin, plugin) == []
+    assert pst_starter("site:\n  content: pages\n", []).issues[0u64].message.contains("no pages in `pages`")
+    assert pst_starter(PST_CONFIG, [("sites/shop/Douze.yml", "")]).issues[0u64].message.contains("second settings file")
+    let empty = plugin_check([pt_file("plugin.yml", "${PST_HEAD}${PST_STARTER}")])
+    assert empty.issues[0u64].message.contains("no `bouze.yml`")
+}
+
+test "a starter cannot start programs or leave its folder" {
+    let steps = "steps:\n  pages:\n    uses: frontmatter\n    inputs: \"_content/**\"\n"
+    assert pst_config(steps) == ""
+    assert pst_config("${steps}  sh:\n    run: calc.exe\n").contains("line 6: The step `sh` starts a program")
+    assert pst_config("${steps}  sh:\n    \"run\": calc.exe\n").contains("starts a program")
+    // Written so that a simple search would miss it.
+    for hidden in ["    \"r\\u0075n\": calc.exe\n", "    ? run\n    : calc.exe\n", "    <<: *a\n", "    !!str run: calc.exe\n", "    &a run: calc.exe\n"] {
+        std.test.assert_eq(hidden, "${pst_config("${steps}  sh:\n${hidden}").is_empty()}", "false")
+    }
+    assert !pst_config("${steps}  sh: {run: calc.exe}\n").is_empty() && !pst_config("steps: {sh: {run: calc.exe}}\n").is_empty()
+    assert pst_config("# note\u{2028}steps:\n").contains("line breaks that cannot be seen")
+    assert pst_config("# note\rsteps:\r  sh:\r    run: calc.exe\r").contains("starts a program")
+    assert !pst_config("${steps}---\nsteps:\n  sh:\n    run: calc.exe\n").is_empty()
+    assert pst_config("steps:\n  a:\n    uses: ./tool\n").contains("not one of Bouze's own steps")
+    for path in ["../**", "/etc/**", "C:/Users/**", "!../x", "{_content,..}/**", "a\\..\\..\\b", "~/x"] {
+        std.test.assert_eq(path, "${pst_config("steps:\n  a:\n    uses: data\n    inputs: '${path}'\n").contains("outside the site")}", "true")
+    }
+    assert pst_config("steps:\n  a:\n    uses: minisearch\n    with:\n      output: ../../x\n").contains("outside the site")
+    for path in ["../out", "C:/out", ".", ".git", "/out"] { assert pst_config("site:\n  output: '${path}'\n").contains("inside the site") }
+    assert pst_config("extends: other.yml\n").contains("not a Bouze setting")
+}
+
+test "the built-in starters follow the rules for plugin starters" {
+    provide { std.sys.SystemFs } {
+        for id in ["landing", "blog", "docs"] {
+            let (_paths, issues) = plugin_starter_config("bouze.yml", read_text_file("templates/${id}/bouze.yml") ?? "missing")
+            std.test.assert_eq(id, "${issues}", "[]")
+        }
+    }
+}
+
+test "files with JavaScript are found" {
+    assert pst_script("a.js", "") && pst_script("a.MJS", "") && pst_script("a.html", "<a href=\"JavaScript:x()\">") && pst_script("a.svg", "<svg\nonload = 'x'>")
+    assert pst_script("a.html", "<img src=x onerror=y>") && pst_script("a.html", "<img src=\"x\"onerror=y>") && pst_script("a.html", "<svg/onload=y>")
+    assert !pst_script("a.html", "<p class=\"on\">one = two, on = off</p>") && !pst_script("a.css", "a { color: red }") && !pst_script("a.md", "once=1")
+    assert !pst_script("a.html", "<") && !pst_script("a.html", "<a o") && !pst_script("a.html", "<a on")
+}
+
+test "a recipe names files and steps the app can add" {
+    let plugin = pst_recipe(PST_RECIPE)
+    assert plugin.issues == []
+    let recipe = plugin.recipes[0u64]
+    assert recipe.steps == ["highlight"] && recipe.files[0u64].to == "{includes}/card.html" && recipe.files[0u64].script
+    assert plugin.scripts == ["files/card.html"] && plugin.files.contains("files/card.html")
+    assert pst_change("[highlight]", "[write]").contains("cannot add the step `write`")
+    assert pst_change("files/card.html", "files/none.html").contains("not in the plugin")
+    assert pst_change("files/card.html", "files/photo.png").contains("not a text file")
+    assert pst_change("files/card.html", "../card.html").contains("not a safe file name")
+    assert pst_change("{includes}/card.html", "card.html").contains("Start `to` with")
+    assert pst_change("{includes}/card.html", "{includes}/../card.html").contains("not a safe file name")
+    assert pst_change("{includes}/card.html", "{includes}/{data}/card.html").contains("not a place")
+    assert pst_change("{includes}/card.html", "{content}/.github/a.yml").contains("not a place")
+    assert pst_change("{includes}/card.html", "{content}/Bouze.yml").contains("settings file")
+    assert pst_recipe("recipes:\n  - id: a\n    label: A\n").issues[0u64].message.contains("no `files` and no `steps`")
+}
+
+test "a recipe adds what is missing and leaves the rest alone" {
+    let recipe = pst_recipe("${PST_RECIPE}    note: Look at it.\n").recipes[0u64].clone()
+    let context = feature_recipe_context_from_config(PST_CONFIG, [], "bouze.yml")
+    let plan = plugin_recipe_plan(recipe, PST_CONFIG, context)
+    assert plan.ok && plan.changed && plan.config_text.contains("uses: highlight") && plan.diff_preview.contains("+")
+    assert plan.file_changes == [FeatureRecipeFile { path: "_includes/card.html", content: recipe.files[0u64].content.clone() }]
+    assert plan.notes[plan.notes.len() - 1u64] == "Look at it."
+    // Again, in the site it was applied to.
+    context.existing_files = ["_includes/card.html"]
+    let again = plugin_recipe_plan(recipe, plan.config_text, context)
+    assert again.ok && !again.changed && again.config_text == plan.config_text && again.notes[0u64].contains("stays as it is")
+    // The site's own folder names are used, and folders outside the site are not.
+    assert plugin_recipe_target("{includes}/a.html", BouzeSitePaths { includes: "parts" }) == .Some("parts/a.html")
+    assert plugin_recipe_target("{data}/a.yml", BouzeSitePaths { data: "../shared" }) is .None
+    context.site.includes = "../shared"
+    assert !plugin_recipe_plan(recipe, PST_CONFIG, context).ok
+    // A step that needs something the site lacks changes nothing.
+    recipe.steps = ["highlight", "sitemap"]
+    let failed = plugin_recipe_plan(recipe, "markdown:\n", FeatureRecipeContext.default())
+    assert !failed.ok && !failed.reason.is_empty() && failed.config_text == "markdown:\n" && failed.file_changes.is_empty()
+}
+
+test "every step a recipe can add has a recipe of the app behind it" {
+    for uses in plugin_recipe_steps() {
+        let recipe = PluginRecipe { id: "a", label: "A", description: "", note: "", files: [], steps: [uses.clone()] }
+        let plan = plugin_recipe_plan(recipe, PST_CONFIG, feature_recipe_context_from_config(PST_CONFIG, [], "bouze.yml"))
+        std.test.assert_eq(uses, "${plan.reason} ${plan.config_text.contains("uses: ${uses}")}", " true")
+    }
+}
+
+test "help topics from a plugin are searched and lead to each other" {
+    let text = "${PST_HEAD}help:\n  - id: one\n    title: First steps\n    file: help/one.md\n  - id: two\n    title: More\n    file: help/two.md\n"
+    let plugin = plugin_check([pt_file("plugin.yml", text), pt_file("help/one.md", "Start with zebras.\n"), pt_file("help/two.md", "Then go on.\n")])
+    assert plugin.issues == [] && plugin.files.contains("help/two.md")
+    let topics = help_topics()
+    topics.append_move(plugin_help_topics(plugin))
+    let hits = help_search(topics, "zebras")
+    assert hits.len() == 1u64 && hits[0u64].id == "kit/one"
+    assert topics[topics.len() - 1u64].related == ["kit/one"] && topics[topics.len() - 1u64].source == "Kit"
+    assert plugin_check([pt_file("plugin.yml", text), pt_file("help/one.md", " \n"), pt_file("help/two.md", "x")]).issues[0u64].message.contains("Markdown text")
+}
+
+test "a site made with a plugin's starter has everything but the plugin" {
+    provide { std.sys.SystemFs } {
+        let files = match plugin_read_folder("examples/plugins/landing-site", PluginLimits {}) { .Ok(found) => found, .Err(_) => [] }
+        let plugin = plugin_check(files)
+        std.test.assert_eq("issues", "${plugin.issues} ${plugin.warnings} ${plugin.scripts}", "[] [] []")
+        // The same files as the built-in starter, apart from the forms and a comment.
+        let own: Vec<str> = []
+        assert starter_collect_paths("templates/landing", "", mut own)
+        let count = 0u64
+        for path in own {
+            if path.starts_with(".bouze/") { continue }
+            count += 1u64
+            assert plugin.starters[0u64].files.contains(path)
+            let copy = read_text_file("examples/plugins/landing-site/starters/landing/${path}") ?? "missing"
+            if path != "bouze.yml" { std.test.assert_eq(path, copy.replace("\r\n", "\n"), (read_text_file("templates/landing/${path}") ?? "").replace("\r\n", "\n")) }
+        }
+        assert count == plugin.starters[0u64].files.len()
+        let notice = match plugin_read_folder("examples/plugins/notice-box", PluginLimits {}) { .Ok(found) => plugin_check(found), .Err(_) => Plugin {} }
+        std.test.assert_eq("notice", "${notice.issues} ${notice.recipes.len()} ${notice.help.len()}", "[] 1 1")
+    }
+}
+
+test "an installed starter keeps its hidden files and makes a site" {
+    provide { std.sys.MemFs } {
+        pit_write("/src/plugin.yml", "${PST_HEAD}${PST_STARTER}")
+        pit_write("/src/sites/shop/bouze.yml", PST_CONFIG)
+        pit_write("/src/sites/shop/.gitignore", "_site/\n")
+        pit_write("/src/sites/shop/.env", "secret")
+        pit_write("/src/sites/shop/_content/index.md", "# Shop\n")
+        assert plugin_install("/data", pit_review("/src")) is .None
+        assert plugins_installed("/data")[0u64].problem.is_empty()
+        let made = starter_create("/data/plugins/kit/sites/shop", "/sites/new")
+        assert made.ok && made.file_count == 3u64 && pi_exists("/sites/new/.gitignore") && !pi_exists("/sites/new/.env")
+    }
+}

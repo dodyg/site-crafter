@@ -305,6 +305,8 @@ pub struct ShellWorkspaceState {
     pub projects_recent: sitecrafter.app.PreferencesRecentState = sitecrafter.app.PreferencesRecentState.default()
     pub projects_path: str = ""
     pub projects_starter: str = "landing"
+    /// Starters of the plugins that are on.
+    pub projects_extra: Vec<sitecrafter.app.StarterDescriptor> = []
     pub projects_destination: str = ""
     pub projects_note: str = ""
     pub projects_error: str = ""
@@ -468,6 +470,14 @@ priv fn shell_workspace_draw_projects(mut v: ui.View<Msg>, s: ShellWorkspaceStat
                         id == s.projects_starter, Msg.Workspace(ShellWorkspaceMsg.ProjectsStarter(id)))
                 }
             })
+            if !s.projects_extra.is_empty() {
+                v.scroll("projects_extra", ui.Box { w: .Fill, max_h: 132.0, gap: 6.0 }, |mut v| {
+                    for starter in s.projects_extra {
+                        serum.components.choice_row(mut v, "projects_starter_${starter.id}", starter.label, starter.description,
+                            starter.id == s.projects_starter, Msg.Workspace(ShellWorkspaceMsg.ProjectsStarter(starter.id.clone())))
+                    }
+                })
+            }
             v.row("projects_create_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                 serum.components.field(mut v, "projects_destination", "New, empty folder", s.projects_destination,
                     ui.FieldSpec { w: .Fill, h: .Fixed { pt: serum.scaled(32.0) } },
@@ -649,17 +659,10 @@ pub fn shell_workspace_create_starter(
         s.workspace.projects_error = "Choose a folder for the new site first."
         return
     }
-    let templates_root = match shell_workspace_templates_root() {
-        Option.Some(found) => found,
-        Option.None => {
-            s.workspace.projects_error = "Starter templates were not found. Set SITECRAFTER_TEMPLATES to the templates folder."
-            return
-        },
-    }
-    let template_root = match sitecrafter.app.starter_resolve_template_root(templates_root, s.workspace.projects_starter) {
-        Option.Some(found) => found,
-        Option.None => {
-            s.workspace.projects_error = "Unknown starter template '${s.workspace.projects_starter}'."
+    let template_root = match shell_starter_folder(s.plugins, s.data_dir, s.workspace.projects_starter) {
+        .Ok(found) => found,
+        .Err(problem) => {
+            s.workspace.projects_error = problem
             return
         },
     }
@@ -691,6 +694,10 @@ pub fn shell_workspace_handle(
             s.production.dialog = ShellProductionDialog.None
             s.workspace.projects_open = true
             s.workspace.projects_recent = shell_workspace_recent_load(s.data_dir)
+            s.workspace.projects_extra = shell_plugin_starters(s.plugins)
+            let offered = !s.workspace.projects_starter.contains("/")
+                || for starter in s.workspace.projects_extra { if starter.id == s.workspace.projects_starter { break true } } else { false }
+            if !offered { s.workspace.projects_starter = "landing" }
             s.workspace.projects_note = ""
             s.workspace.projects_error = ""
         },

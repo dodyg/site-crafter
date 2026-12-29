@@ -1,7 +1,7 @@
 namespace sitecrafter.desktop
 
 // The Plugins page: installing, switching and removing plugins, and handing what they add to
-// the Appearance page and the source editor.
+// the other pages.
 
 pub enum ShellPluginsMsg {
     Open
@@ -19,6 +19,8 @@ pub enum ShellPluginsMsg {
     Remove(str)
     RemoveCancel
     RemoveConfirm
+    /// Show or hide the list of files under review.
+    Files
     /// Put a snippet into the page, by its place among those offered for it.
     Snippet(u64)
 }
@@ -28,6 +30,7 @@ pub struct ShellPluginsState {
     pub switches: sitecrafter.app.PluginSwitches = sitecrafter.app.PluginSwitches {}
     pub path: str = ""
     pub review: Option<sitecrafter.app.PluginReview> = .None
+    pub review_files: bool = false
     pub error: str = ""
     /// The plugin to remove, while the app asks.
     pub removing: str = ""
@@ -56,6 +59,68 @@ pub fn shell_plugin_themes(s: ShellPluginsState) -> Vec<ShellTheme> {
     out
 }
 
+/// Plugins that work and are on.
+priv fn shell_plugins_on(s: ShellPluginsState) -> Vec<sitecrafter.app.Plugin> {
+    let out: Vec<sitecrafter.app.Plugin> = []
+    for item in s.items { if item.problem.is_empty() && sitecrafter.app.plugin_is_on(s.switches, item.id) { out.push(item.plugin.clone()) } }
+    out
+}
+
+/// Site starters of the plugins that are on. Their ids are `plugin/starter`.
+fn shell_plugin_starters(s: ShellPluginsState) -> Vec<sitecrafter.app.StarterDescriptor> {
+    let out: Vec<sitecrafter.app.StarterDescriptor> = []
+    for plugin in shell_plugins_on(s) {
+        for starter in plugin.starters {
+            out.push(sitecrafter.app.StarterDescriptor {
+                id: "${plugin.id}/${starter.id}", label: starter.label.clone()
+                description: if starter.description.is_empty() { "From ${plugin.name}." } else { starter.description.clone() }
+            })
+        }
+    }
+    out
+}
+
+/// Where a plugin's starter is on this computer.
+fn shell_plugin_starter_folder(s: ShellPluginsState, data_dir: str, id: str) -> Option<str> {
+    for plugin in shell_plugins_on(s) {
+        for starter in plugin.starters {
+            if "${plugin.id}/${starter.id}" == id { return .Some("${sitecrafter.app.plugins_folder(data_dir)}/${plugin.id}/${starter.folder}") }
+        }
+    }
+    .None
+}
+
+/// A recipe and the plugin it is from.
+@derive(Eq, Show)
+pub struct ShellPluginRecipe {
+    pub id: str
+    pub source: str
+    pub recipe: sitecrafter.app.PluginRecipe
+}
+
+/// Recipes from plugins that are on for this site.
+fn shell_plugin_recipes(s: ShellPluginsState, site: str) -> Vec<ShellPluginRecipe> {
+    let out: Vec<ShellPluginRecipe> = []
+    for plugin in shell_plugins_on(s) {
+        if sitecrafter.app.plugin_is_off_for_site(s.switches, site, plugin.id) { continue }
+        for recipe in plugin.recipes { out.push(ShellPluginRecipe { id: "${plugin.id}/${recipe.id}", source: plugin.name.clone(), recipe: recipe.clone() }) }
+    }
+    out
+}
+
+fn shell_plugin_help(s: ShellPluginsState) -> Vec<sitecrafter.app.HelpTopic> {
+    let out: Vec<sitecrafter.app.HelpTopic> = []
+    for plugin in shell_plugins_on(s) { out.append_move(sitecrafter.app.plugin_help_topics(plugin)) }
+    out
+}
+
+/// Hand what is on to the parts of the app that keep it.
+priv fn shell_plugins_use(mut s: ShellState) {
+    s.appearance.themes = shell_plugin_themes(s.plugins)
+    shell_help_extra(mut s.help, shell_plugin_help(s.plugins))
+    s.search.help_topics = []
+}
+
 /// In the order of `plugin_theme_colors`.
 fn shell_plugin_tones(c: Vec<u32>) -> serum.Tones {
     serum.Tones {
@@ -69,7 +134,7 @@ fn shell_plugin_tones(c: Vec<u32>) -> serum.Tones {
 fn shell_plugins_refresh(mut s: ShellState) needs { std.sys.Fs } {
     s.plugins.items = sitecrafter.app.plugins_installed(s.data_dir)
     s.plugins.switches = sitecrafter.app.plugin_switches_load(s.data_dir)
-    s.appearance.themes = shell_plugin_themes(s.plugins)
+    shell_plugins_use(mut s)
 }
 
 /// Snippets for the open file, from plugins that are on for this site.
@@ -157,12 +222,14 @@ pub fn shell_plugins_handle(mut s: ShellState, move msg: ShellPluginsMsg, mut cm
         .Remove(id) => s.plugins.removing = id,
         .RemoveCancel => s.plugins.removing = "",
         .RemoveConfirm => shell_plugins_remove(mut s),
+        .Files => s.plugins.review_files = !s.plugins.review_files,
         .Snippet(index) => shell_plugins_insert(mut s, index, mut cmds),
     }
 }
 
 priv fn shell_plugins_check(mut s: ShellPluginsState, data_dir: str) needs { std.sys.Fs } {
     s.review = .None
+    s.review_files = false
     s.error = ""
     match sitecrafter.app.plugin_review(data_dir, s.path) {
         .Ok(review) => s.review = .Some(review),
@@ -174,7 +241,7 @@ priv fn shell_plugins_save(mut s: ShellState) needs { std.sys.Fs } {
     s.plugins.error = if sitecrafter.app.plugin_switches_save(s.data_dir, s.plugins.switches) { "" } else {
         "The change could not be saved, so it lasts until you close the app."
     }
-    s.appearance.themes = shell_plugin_themes(s.plugins)
+    shell_plugins_use(mut s)
 }
 
 priv fn shell_plugins_install(mut s: ShellState) needs { std.sys.Fs } {
@@ -193,7 +260,7 @@ priv fn shell_plugins_install(mut s: ShellState) needs { std.sys.Fs } {
     }
     let error = s.plugins.error.clone()
     s.plugins.items = sitecrafter.app.plugins_installed(s.data_dir)
-    s.appearance.themes = shell_plugin_themes(s.plugins)
+    shell_plugins_use(mut s)
     if !error.is_empty() { return }
     shell_ui_show_toast(mut s.ui, .Success, if review.installed.is_empty() { "${name} is installed" } else { "${name} is updated" },
         shell_plugin_where(review.plugin))
@@ -201,9 +268,19 @@ priv fn shell_plugins_install(mut s: ShellState) needs { std.sys.Fs } {
 
 /// Where to find what a plugin adds.
 fn shell_plugin_where(plugin: sitecrafter.app.Plugin) -> str {
-    if plugin.snippets.is_empty() { return "Its themes are on the Appearance page." }
-    if plugin.themes.is_empty() { return "Its snippets are under Insert in Source." }
-    "Its themes are on the Appearance page, and its snippets under Insert in Source."
+    let places: Vec<str> = []
+    if !plugin.themes.is_empty() { places.push("themes on the Appearance page") }
+    if !plugin.snippets.is_empty() { places.push("snippets under Insert in Source") }
+    if !plugin.recipes.is_empty() { places.push("recipes on the Build workflow page") }
+    if !plugin.starters.is_empty() { places.push("site starters where you make a new site") }
+    if !plugin.help.is_empty() { places.push("help under Plugins on the Help page") }
+    if places.is_empty() { return "" }
+    // The message has room for two lines.
+    let brief = places.len() > 2u64
+    if brief { for i in 0..places.len() { places[i] = places[i].split(if places[i].starts_with("site ") { " where" } else { " " })[0u64].clone() } }
+    let out = "${if brief { "It adds" } else { "Look for its" }} ${places[0u64]}"
+    for i in 1..places.len() { out = "${out}${if i + 1u64 == places.len() { " and " } else { ", " }}${places[i]}" }
+    "${out}."
 }
 
 priv fn shell_plugins_remove(mut s: ShellState) needs { std.sys.Fs } {
@@ -245,7 +322,7 @@ priv fn shell_plugins_insert(mut s: ShellState, index: u64, mut cmds: ui.Cmds<Ms
 }
 
 fn shell_plugins_draw(mut v: ui.View<Msg>, s: ShellPluginsState, site: str) needs { serum.Appearance } {
-    shell_page_frame(mut v, "Plugins", "Themes and snippets made by other people. They are kept on this computer, not in your site.",
+    shell_page_frame(mut v, "Plugins", "Themes, snippets, recipes and site starters made by other people. They are kept on this computer, not in your site.",
         |mut v| {
             if !s.switches.on.is_empty() {
                 serum.components.action(mut v, "plugins_all_off", "Turn all plugins off", .Secondary, Msg.Plugins(.AllOff))
@@ -257,7 +334,7 @@ fn shell_plugins_draw(mut v: ui.View<Msg>, s: ShellPluginsState, site: str) need
                 v.col("plugins_body", ui.Box { w: .Fill, max_w: room, h: .Hug, gap: 14.0 }) { mut v =>
                     if !s.error.is_empty() { serum.components.problem(mut v, "plugins_error", shell_plugin_quotes(s.error)) }
                     match s.review {
-                        .Some(review) => plugins_review_draw(mut v, review),
+                        .Some(review) => plugins_review_draw(mut v, review, s.review_files),
                         .None => plugins_install_draw(mut v, s.path),
                     }
                     shell_page_heading(mut v, "installed", "Installed")
@@ -294,7 +371,7 @@ priv fn plugins_install_draw(mut v: ui.View<Msg>, path: str) needs { serum.Appea
     }
 }
 
-priv fn plugins_review_draw(mut v: ui.View<Msg>, review: sitecrafter.app.PluginReview) needs { serum.Appearance } {
+priv fn plugins_review_draw(mut v: ui.View<Msg>, review: sitecrafter.app.PluginReview, files_open: bool) needs { serum.Appearance } {
     let plugin = review.plugin
     let card = v.style(plugins_card())
     let update = !review.installed.is_empty()
@@ -323,14 +400,39 @@ priv fn plugins_review_draw(mut v: ui.View<Msg>, review: sitecrafter.app.PluginR
             if sitecrafter.app.plugin_version_older(plugin.version, review.installed) {
                 serum.components.problem(mut v, "older", "This version is older than the one you have.")
             }
-            serum.components.hint(mut v, "changes", if review.changes.is_empty() { "It adds the same themes and snippets as now." } else { "What changes:" })
+            serum.components.hint(mut v, "changes", if review.changes.is_empty() { "It adds the same things as now." } else { "What changes:" })
             for i in 0..review.changes.len() { shell_page_text(mut v, "change_${i}", review.changes[i]) }
         }
         for i in 0..plugin.warnings.len() { serum.components.problem(mut v, "warning_${i}", plugin.warnings[i]) }
-        serum.components.hint(mut v, "safe", "It only adds what is listed here. It cannot run anything or change your sites by itself.")
+        plugins_files_draw(mut v, plugin, files_open)
+        serum.components.hint(mut v, "safe", if plugin.recipes.is_empty() {
+            "It only adds what is listed here. It cannot run anything or change your sites by itself."
+        } else {
+            "It only adds what is listed here. You see what a recipe changes before it touches your site."
+        })
         v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
             serum.components.action(mut v, "review_install", if update { "Update" } else { "Install" }, .Primary, Msg.Plugins(.Install))
             serum.components.action(mut v, "review_cancel", "Cancel", .Secondary, Msg.Plugins(.Cancel))
+        }
+    }
+}
+
+/// The files that can end up in a site, and which of them run in a visitor's browser.
+priv fn plugins_files_draw(mut v: ui.View<Msg>, plugin: sitecrafter.app.Plugin, open: bool) needs { serum.Appearance } {
+    if plugin.starters.is_empty() && plugin.recipes.is_empty() { return }
+    if !plugin.scripts.is_empty() {
+        let count = plugin.scripts.len()
+        serum.components.problem(mut v, "scripts", "${if count == 1u64 { "One file has" } else { "${count} files have" }} JavaScript, which runs for people who visit a site that uses ${if count == 1u64 { "it" } else { "them" }}. Install it only if you trust where it came from.")
+    }
+    v.row("files_row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        serum.components.action(mut v, "review_files", if open { "Hide files" } else { "Show ${plugin.files.len()} files" }, .Ghost, Msg.Plugins(.Files))
+        v.describe(if open { ui.EXPANDED } else { 0u8 }, "Files in ${plugin.name}")
+    }
+    if !open { return }
+    v.col("files", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+        for i in 0..plugin.files.len() {
+            let path = plugin.files[i]
+            shell_page_text(mut v, "file_${i}", if plugin.scripts.contains(path) { "${path}  (JavaScript)" } else { path.clone() })
         }
     }
 }
@@ -348,12 +450,21 @@ fn shell_plugin_quotes(message: str) -> str {
 
 /// The names of what a plugin adds, a line for each kind.
 priv fn plugins_contents(mut v: ui.View<Msg>, plugin: sitecrafter.app.Plugin) needs { serum.Appearance } {
-    let themes = ""
-    for theme in plugin.themes { themes = if themes.is_empty() { theme.label.clone() } else { "${themes}, ${theme.label}" } }
-    let snippets = ""
-    for snippet in plugin.snippets { snippets = if snippets.is_empty() { snippet.label.clone() } else { "${snippets}, ${snippet.label}" } }
-    shell_page_fact(mut v, "themes", "Themes", themes)
-    shell_page_fact(mut v, "snippets", "Snippets", snippets)
+    let themes: Vec<str> = []
+    for theme in plugin.themes { themes.push(theme.label.clone()) }
+    let snippets: Vec<str> = []
+    for snippet in plugin.snippets { snippets.push(snippet.label.clone()) }
+    let starters: Vec<str> = []
+    for starter in plugin.starters { starters.push("${starter.label} (${starter.files.len()} files)") }
+    let recipes: Vec<str> = []
+    for recipe in plugin.recipes { recipes.push(recipe.label.clone()) }
+    let help: Vec<str> = []
+    for topic in plugin.help { help.push(topic.title.clone()) }
+    shell_page_fact(mut v, "themes", "Themes", std.text.join(themes, ", "))
+    shell_page_fact(mut v, "snippets", "Snippets", std.text.join(snippets, ", "))
+    shell_page_fact(mut v, "starters", "Site starters", std.text.join(starters, ", "))
+    shell_page_fact(mut v, "recipes", "Recipes", std.text.join(recipes, ", "))
+    shell_page_fact(mut v, "help", "Help", std.text.join(help, ", "))
 }
 
 priv fn plugins_item_draw(mut v: ui.View<Msg>, item: sitecrafter.app.PluginInstalled, switches: sitecrafter.app.PluginSwitches, site: str) needs { serum.Appearance } {
@@ -371,6 +482,10 @@ priv fn plugins_item_draw(mut v: ui.View<Msg>, item: sitecrafter.app.PluginInsta
                     serum.components.hint(mut v, "by", if item.plugin.author.is_empty() { "Version ${item.plugin.version}" } else { "Version ${item.plugin.version}, by ${item.plugin.author}" })
                 }
             }
+            if on && item.problem.is_empty() && !item.plugin.help.is_empty() {
+                serum.components.action(mut v, "read_help", "Read its help", .Ghost, Msg.Help(.Topic("${item.id}/${item.plugin.help[0u64].id}")))
+                v.describe(0u8, "Read the help of ${title}")
+            }
             serum.components.action(mut v, "reveal", "Open folder", .Ghost, Msg.Plugins(.Reveal(item.id.clone())))
             v.describe(0u8, "Open the folder of ${title}")
             serum.components.action(mut v, "remove", "Remove", .Secondary, Msg.Plugins(.Remove(item.id.clone())))
@@ -384,9 +499,10 @@ priv fn plugins_item_draw(mut v: ui.View<Msg>, item: sitecrafter.app.PluginInsta
         plugins_contents(mut v, item.plugin)
         blood_ui.components.checkbox.checkbox_row(mut v, "on", "Use ${title}", "", blood_ui.components.checkbox.from_bool(on), false, theme,
             Msg.Plugins(.Switch { id: item.id.clone(), on: !on }))
-        if on && !item.plugin.snippets.is_empty() && !site.is_empty() {
+        let offers = if item.plugin.recipes.is_empty() { "snippets" } else if item.plugin.snippets.is_empty() { "recipes" } else { "snippets and recipes" }
+        if on && !(item.plugin.snippets.is_empty() && item.plugin.recipes.is_empty()) && !site.is_empty() {
             let here = !sitecrafter.app.plugin_is_off_for_site(switches, site, item.id)
-            blood_ui.components.checkbox.checkbox_row(mut v, "here", "Offer its snippets in this site", "", blood_ui.components.checkbox.from_bool(here), false, theme,
+            blood_ui.components.checkbox.checkbox_row(mut v, "here", "Offer its ${offers} in this site", "", blood_ui.components.checkbox.from_bool(here), false, theme,
                 Msg.Plugins(.SwitchSite { id: item.id.clone(), on: !here }))
         }
     }
@@ -398,7 +514,7 @@ fn shell_plugins_remove_draw(mut v: ui.View<Msg>, s: ShellPluginsState) needs { 
     let name = for item in s.items { if item.id == s.removing && !item.plugin.name.is_empty() { break item.plugin.name.clone() } } else { s.removing.clone() }
     blood_ui.components.dialog.dialog(mut v, "shell_plugin_remove", shell_workspace_dialog_props(.Sm), theme, Msg.Plugins(.RemoveCancel), |mut v| {
         blood_ui.components.dialog.dialog_header(mut v, "header", "Remove ${name}?",
-            "Its folder is deleted from this computer. Text you already put in your pages stays. If you use its theme, the app goes back to Crafter.", theme)
+            "Its folder is deleted from this computer. What you already added to your sites stays. If you use its theme, the app goes back to Crafter.", theme)
         v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
             blood_ui.components.button.button(mut v, "plugin_keep", "Keep it",
                 blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme, Msg.Plugins(.RemoveCancel))

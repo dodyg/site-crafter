@@ -22,6 +22,8 @@ pub enum ShellHelpMsg {
 
 pub struct ShellHelpState {
     pub topics: Vec<sitecrafter.app.HelpTopic> = []
+    /// Topics that plugins add after the app's own.
+    pub extra: Vec<sitecrafter.app.HelpTopic> = []
     pub index: u64 = 0u64
     pub blocks: Vec<sitecrafter.editor.VisualBlock> = []
     /// The group whose topics are listed. Only one, or the list would be too long to scan.
@@ -40,9 +42,29 @@ const HELP_SPLIT_WIDTH: f32 = 600.0
 const HELP_READING_WIDTH: f32 = 720.0
 priv const HELP_HITS: u64 = 30u64
 
+fn shell_help_topics(extra: Vec<sitecrafter.app.HelpTopic>) -> Vec<sitecrafter.app.HelpTopic> {
+    let out = sitecrafter.app.help_topics()
+    for topic in extra { out.push(topic.clone()) }
+    out
+}
+
+/// Change what plugins add, and stay on the topic being read if it is still there.
+fn shell_help_extra(mut s: ShellHelpState, move extra: Vec<sitecrafter.app.HelpTopic>) {
+    if s.extra == extra { return }
+    s.extra = extra
+    if s.topics.is_empty() { return }
+    let id = s.topics[s.index].id.clone()
+    s.topics = shell_help_topics(s.extra)
+    let trail: Vec<str> = []
+    for step in s.trail { if sitecrafter.app.help_topic_index(s.topics, step) is .Some(_) { trail.push(step.clone()) } }
+    s.trail = trail
+    s.hits = sitecrafter.app.help_search(s.topics, s.query)
+    shell_help_go(mut s, id)
+}
+
 /// Go to a topic. An unknown id goes to the first one.
 fn shell_help_go(mut s: ShellHelpState, id: str) {
-    if s.topics.is_empty() { s.topics = sitecrafter.app.help_topics() }
+    if s.topics.is_empty() { s.topics = shell_help_topics(s.extra) }
     s.index = sitecrafter.app.help_topic_index(s.topics, id) ?? 0u64
     s.browse = false
     s.group = Option.Some(s.topics[s.index].group)
@@ -207,6 +229,7 @@ priv fn shell_help_list<M>(mut v: ui.View<M>, s: ShellHelpState, send: |move She
         pad: ui.Insets.xy(8.0, 6.0)
     })
     for group in sitecrafter.app.help_groups() {
+        if group is .Plugins && s.extra.is_empty() { continue }
         let open = s.group == .Some(group)
         let label = sitecrafter.app.help_group_label(group)
         v.button_box("group_${label}", "${if open { "▾" } else { "▸" }}  ${label}", .Fill, .Hug, caption, send(.ToggleGroup(group)))
@@ -248,7 +271,7 @@ priv fn shell_help_topic_draw<M>(
             let at = sitecrafter.app.help_topic_index(s.topics, s.trail[s.trail.len() - 1u64]) ?? 0u64
             serum.components.action(mut v, "help_back", "← ${s.topics[at].title}", .Ghost, send(.Back))
         } else {
-            v.text("help_group", sitecrafter.app.help_group_label(topic.group), group)
+            v.text("help_group", if topic.source.is_empty() { sitecrafter.app.help_group_label(topic.group) } else { "From ${topic.source}" }, group)
         }
     }
     v.text_box("help_title", topic.title, .Fill, .Hug, title)
@@ -256,6 +279,7 @@ priv fn shell_help_topic_draw<M>(
     v.col("help_body", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
         sitecrafter.editor.ui.draw_reading(topic.body, s.blocks, room, |_msg: sitecrafter.editor.ui.SourceMsg| -> M { send(.Ignore) }, mut v)
     }
+    if topic.related.is_empty() { return }
     v.spacer("next_gap", .Fill, .Fixed { pt: 16.0 })
     v.rect("next_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.border) }) })
     v.text("next_title", "Read next", group)

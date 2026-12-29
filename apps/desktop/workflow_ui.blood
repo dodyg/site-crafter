@@ -183,7 +183,7 @@ priv fn shell_workflow_selected_step(s: ShellState) -> Option<sitecrafter.app.Wo
 
 /// The step list, recipes and any change waiting for review.
 priv fn shell_workflow_list_draw(
-    mut v: ui.View<Msg>, s: ShellWorkflowState, rows: Vec<sitecrafter.app.WorkflowPanelStepRow>,
+    mut v: ui.View<Msg>, s: ShellWorkflowState, rows: Vec<sitecrafter.app.WorkflowPanelStepRow>, extra: Vec<ShellPluginRecipe>,
 ) needs { serum.Appearance } {
     if s.pending_ok {
         serum.components.nav_item(mut v, "workflow_review", "Review change", s.pane is .Review, Msg.Workflow(.Show(.Review)))
@@ -200,6 +200,12 @@ priv fn shell_workflow_list_draw(
     for recipe in recipes {
         serum.components.nav_item(mut v, "workflow_recipe_${recipe.id}", recipe.label,
             s.pane is .Recipe && s.recipe == recipe.id, Msg.Workflow(.Recipe(recipe.id.clone())))
+    }
+    if extra.is_empty() { return }
+    shell_page_caption(mut v, "workflow_plugins_caption", "From plugins")
+    for item in extra {
+        serum.components.nav_item(mut v, "workflow_recipe_${item.id}", item.recipe.label,
+            s.pane is .Recipe && s.recipe == item.id, Msg.Workflow(.Recipe(item.id.clone())))
     }
 }
 
@@ -297,6 +303,37 @@ priv fn shell_workflow_recipe_draw(mut v: ui.View<Msg>, recipe: sitecrafter.app.
     serum.components.action(mut v, "workflow_review_recipe", "Review change…", .Primary, Msg.Workflow(.ReviewRecipe))
 }
 
+priv fn shell_workflow_plugin_recipe_draw(mut v: ui.View<Msg>, item: ShellPluginRecipe) needs { serum.Appearance } {
+    let recipe = item.recipe
+    shell_page_heading(mut v, "workflow_recipe_title", recipe.label)
+    if !recipe.description.is_empty() { shell_page_text(mut v, "workflow_recipe_description", recipe.description) }
+    let files: Vec<str> = []
+    for file in recipe.files { files.push(file.to.replace("{content}", "content folder").replace("{data}", "data folder").replace("{includes}", "includes folder")) }
+    shell_page_fact(mut v, "workflow_recipe_source", "Plugin", item.source)
+    shell_page_fact(mut v, "workflow_recipe_files", "Adds files", std.text.join(files, ", "))
+    shell_page_fact(mut v, "workflow_recipe_steps", "Adds steps", std.text.join(recipe.steps, ", "))
+    serum.components.hint(mut v, "workflow_recipe_kept", "Files you already have are never replaced.")
+    serum.components.action(mut v, "workflow_review_recipe", "Review change…", .Primary, Msg.Workflow(.ReviewRecipe))
+}
+
+/// Lines of a new file that are shown for review.
+priv const WORKFLOW_FILE_LINES: u64 = 120u64
+
+/// A file that will be added, with its text.
+priv fn shell_workflow_new_file(mut v: ui.View<Msg>, index: u64, file: sitecrafter.app.FeatureRecipeFile) needs { serum.Appearance } {
+    shell_page_fact(mut v, "workflow_pending_file_${index}", "Adds file", file.path)
+    if sitecrafter.app.plugin_has_script(sitecrafter.app.PluginFile { path: file.path.clone(), data: std.bytes.of_str(file.content) }) {
+        serum.components.problem(mut v, "workflow_pending_script_${index}", "This file has JavaScript, which runs for people who visit your site.")
+    }
+    let lines = file.content.lines()
+    let diff = serum.components.CodeDiff {}
+    for i in 0..std.num.min(lines.len(), WORKFLOW_FILE_LINES) { diff.push(.Added, "+${lines[i]}") }
+    shell_code_diff(mut v, "workflow_pending_text_${index}", file.path, diff, 0.0, shell_ui_theme())
+    if lines.len() > WORKFLOW_FILE_LINES {
+        serum.components.hint(mut v, "workflow_pending_more_${index}", "And ${lines.len() - WORKFLOW_FILE_LINES} more lines.")
+    }
+}
+
 /// The diff is part of the page, so it is as tall as the change and scrolls with it.
 priv fn shell_workflow_review_draw(mut v: ui.View<Msg>, s: ShellWorkflowState) needs { serum.Appearance } {
     shell_page_heading(mut v, "workflow_pending_title", s.pending_label)
@@ -305,16 +342,17 @@ priv fn shell_workflow_review_draw(mut v: ui.View<Msg>, s: ShellWorkflowState) n
         serum.components.action(mut v, "workflow_apply_pending", "Apply change", .Primary, Msg.Workflow(.ApplyPending))
         serum.components.action(mut v, "workflow_cancel_pending", "Discard", .Secondary, Msg.Workflow(.CancelPending))
     }
+    // Above the diff, which can be long enough to hide them.
+    for i in 0..s.pending_files.len() {
+        shell_workflow_new_file(mut v, i, s.pending_files[i])
+    }
     if !s.pending_diff.is_empty() {
         shell_code_diff(mut v, "workflow_pending_diff", s.config_path,
             shell_diff_preview(s.pending_diff, .Workflow), 0.0, shell_ui_theme())
     }
-    for i in 0..s.pending_files.len() {
-        shell_page_fact(mut v, "workflow_pending_file_${i}", "Adds file", s.pending_files[i].path)
-    }
 }
 
-pub fn shell_workflow_draw(mut v: ui.View<Msg>, s: ShellWorkflowState) needs { serum.Appearance } {
+pub fn shell_workflow_draw(mut v: ui.View<Msg>, s: ShellWorkflowState, extra: Vec<ShellPluginRecipe>) needs { serum.Appearance } {
     let view_opt = shell_workflow_view(s)
     shell_page_frame(mut v, "Build workflow", "The steps Bouze runs to build this site.",
         |mut v| {
@@ -333,7 +371,7 @@ pub fn shell_workflow_draw(mut v: ui.View<Msg>, s: ShellWorkflowState) needs { s
                 return
             }
             shell_page_split(mut v,
-                |mut v| shell_workflow_list_draw(mut v, s, view.rows),
+                |mut v| shell_workflow_list_draw(mut v, s, view.rows, extra),
                 |mut v| {
                     shell_page_scroll(mut v, "workflow_detail", 14.0) { mut v =>
                         shell_page_error(mut v, "workflow_error", "Not changed", s.error)
@@ -352,6 +390,7 @@ pub fn shell_workflow_draw(mut v: ui.View<Msg>, s: ShellWorkflowState) needs { s
                                 for recipe in sitecrafter.app.feature_recipes() {
                                     if recipe.id == s.recipe { shell_workflow_recipe_draw(mut v, recipe) }
                                 }
+                                for item in extra { if item.id == s.recipe { shell_workflow_plugin_recipe_draw(mut v, item) } }
                             },
                             .Review => shell_workflow_review_draw(mut v, s),
                         }
@@ -365,6 +404,14 @@ priv fn shell_workflow_view(s: ShellWorkflowState) -> Option<sitecrafter.app.Wor
         .Some(result) => .Some(sitecrafter.app.workflow_panel_build(result, s.panel)),
         .None => .None,
     }
+}
+
+priv fn shell_workflow_on_disk(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn shell_workflow_remove_file(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 pub fn shell_workflow_handle(
@@ -499,7 +546,22 @@ pub fn shell_workflow_handle(
             for i in 0..s.content.entries.len() { existing.push(s.content.entries[i].path.clone()) }
             let workflow_rel = shell_project_relative(s.project_root, s.workflow.config_path)
             let context = sitecrafter.app.feature_recipe_context_from_config(s.workflow.config_text, existing, if workflow_rel.is_empty() { "bouze.yml" } else { workflow_rel })
-            let plan = sitecrafter.app.feature_recipe_plan(recipe_id, s.workflow.config_text, context)
+            let plan = if recipe_id.contains("/") {
+                let item = for one in shell_plugin_recipes(s.plugins, s.project_root) { if one.id == recipe_id { break one.clone() } } else {
+                    s.workflow.error = "The plugin with this recipe is off or was removed."
+                    return
+                }
+                label = item.recipe.label.clone()
+                // The list of the site's files can be behind what is on disk.
+                for file in item.recipe.files {
+                    if sitecrafter.app.plugin_recipe_target(file.to, context.site) is .Some(path) {
+                        if shell_workflow_on_disk(shell_project_disk_path(s.project_root, path)) { context.existing_files.push(path) }
+                    }
+                }
+                sitecrafter.app.plugin_recipe_plan(item.recipe, s.workflow.config_text, context)
+            } else {
+                sitecrafter.app.feature_recipe_plan(recipe_id, s.workflow.config_text, context)
+            }
             if !plan.ok {
                 s.workflow.pending_ok = false
                 s.workflow.error = if !plan.reason.is_empty() { plan.reason.clone() } else { "The recipe could not be planned." }
@@ -541,31 +603,29 @@ pub fn shell_workflow_handle(
             for i in 0..s.workflow.pending_files.len() {
                 let file = s.workflow.pending_files[i]
                 let disk = shell_project_disk_path(s.project_root, file.path)
-                let exists = try {
-                    std.sys.Fs.exists(disk)?
-                } catch {
-                    std.sys.IoError { .. } => false,
-                }
-                if exists {
+                if shell_workflow_on_disk(disk) {
                     s.workflow.error = "Recipe file '${file.path}' already exists; recipe was not applied to preserve it."
                     return
                 }
             }
-            if s.workflow.pending_config_text != s.workflow.config_text {
-                if !shell_workspace_write_text(s.workflow.config_path, s.workflow.pending_config_text) {
-                    s.workflow.error = "Could not write ${s.workflow.config_path}."
-                    return
+            // The new files go first. If anything fails they are taken away, so the site is as it was.
+            let failed = ""
+            let written = 0u64
+            for file in s.workflow.pending_files {
+                if !shell_workspace_write_text(shell_project_disk_path(s.project_root, file.path), file.content) {
+                    failed = file.path.clone()
+                    break
                 }
+                written += 1u64
+            }
+            if failed.is_empty() && s.workflow.pending_config_text != s.workflow.config_text
+                && !shell_workspace_write_text(s.workflow.config_path, s.workflow.pending_config_text) { failed = s.workflow.config_path.clone() }
+            if !failed.is_empty() {
+                for i in 0..written { shell_workflow_remove_file(shell_project_disk_path(s.project_root, s.workflow.pending_files[i].path)) }
+                s.workflow.error = "Could not write ${failed}, so nothing was changed."
+                return
             }
             let previous_text = s.workflow.config_text.clone()
-            for i in 0..s.workflow.pending_files.len() {
-                let file = s.workflow.pending_files[i]
-                let disk = shell_project_disk_path(s.project_root, file.path)
-                if !shell_workspace_write_text(disk, file.content) {
-                    s.workflow.error = "Could not write recipe file '${file.path}'."
-                    return
-                }
-            }
             s.workflow.undo_text = previous_text
             s.workflow.undo_files = s.workflow.pending_files.clone()
             s.workflow.undo_available = true
@@ -593,15 +653,19 @@ pub fn shell_workflow_handle(
                 s.workflow.error = "Could not restore ${s.workflow.config_path}."
                 return
             }
-            for i in 0..s.workflow.undo_files.len() {
-                let disk = shell_project_disk_path(s.project_root, s.workflow.undo_files[i].path)
-                let _ = try { std.sys.Fs.remove(disk)?; true } catch { std.sys.IoError { .. } => false }
+            let kept = ""
+            for file in s.workflow.undo_files {
+                let disk = shell_project_disk_path(s.project_root, file.path)
+                let text = sitecrafter.app.read_text_file(disk)
+                if text is .None { continue }
+                // A file that was worked on since is not thrown away.
+                if text == .Some(file.content.clone()) { shell_workflow_remove_file(disk) } else { kept = "${kept} ${file.path} stays, as you changed it." }
             }
             s.workflow.undo_files = []
             s.workflow.undo_available = false
             shell_workflow_refresh(mut s)
             s.workflow.undo_available = false
-            s.workflow.note = "Restored the previous workflow configuration."
+            s.workflow.note = "Restored the previous workflow configuration.${kept}"
             s.rebuild_requested = true
             shell_refresh_content_tree(mut s)
         },

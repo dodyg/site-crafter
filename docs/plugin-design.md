@@ -2,7 +2,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Milestone 1 (themes and snippets) is built. The rest is still a plan. |
+| Status | Milestones 1 and 2 (themes, snippets, starters, recipes and help) are built. Scripts are still a plan. |
 | Date | 2026-12-29 |
 | Scope | Packs (files and settings), and Lua scripts for commands, checks and suggestions |
 
@@ -52,7 +52,7 @@ name: Better writing
 version: 1.2.0
 author: Sam Example
 description: Finds repeated words and tidies headings.
-app: ">=0.2.0"
+app: ">=0.1.0"
 
 themes:
   - id: harbor
@@ -78,10 +78,11 @@ recipes:
   - id: recipe-card
     label: Recipe cards
     description: Adds the include file that the snippet uses.
+    note: Now add a card with Insert in Source.
     files:
       - from: files/recipe-card.html
         to: "{includes}/recipe-card.html"
-    steps: []
+    steps: [highlight]
 
 help:
   - id: repeated-words
@@ -126,9 +127,18 @@ suggestions:
 
 **Starters** are copied as they are today, with the same checks on the destination folder. Plugin starters get no section forms in this version, because that requires a template manifest.
 
+Bouze can run any program through a `run` step, and the app builds a site as soon as it opens. So a starter's `bouze.yml` is read strictly when the plugin is installed:
+
+- Only Bouze's own steps are allowed, and only the settings a step can have.
+- Folders and patterns may not lead out of the site.
+- YAML that the plugin reader does not know, such as anchors and `{}` maps, is refused. That way nothing can hide in it.
+- A second settings file, `douze.yml`, is refused.
+
+Hidden files are left out, apart from `.gitignore`, `.nojekyll` and `.well-known`. Built pages are left out too.
+
 **Snippets** are plain text. `$1`, `$2` and so on are the places to fill in, and `$0` is where the cursor ends up. In the first version the cursor goes to `$1` and the other marks are left out. Selected text goes into `$1`. A snippet of several lines gets lines of its own, and one asked for inside the page details goes below them. Moving between them with Tab can come later. `$$` writes a dollar sign.
 
-**Recipes** can do two things: copy files that don't exist yet, and add documented built-in steps to the workflow. `{content}`, `{data}` and `{includes}` stand for the site's own folders. A recipe never overwrites a file. If the target exists, the review says so and that file is skipped. Built-in recipes that need real logic, such as the sitemap one, stay in the app's code.
+**Recipes** can do two things: copy text files that don't exist yet, and add built-in steps to the workflow. `steps` names the kinds of step: `check-markdown`, `check-code`, `check-links`, `highlight`, `minisearch`, `redirects` or `sitemap`. The app's own recipe for that step puts it in its place, so a plugin has no say in the wiring. `{content}`, `{data}` and `{includes}` stand for the site's own folders. A recipe never overwrites a file. If the target exists, the review says so and that file is skipped. It can't write a settings file or a hidden one. The review shows the text of each new file, and Undo leaves a file that was changed since. Built-in recipes that need real logic, such as the sitemap one, stay in the app's code.
 
 ## 4. Scripts
 
@@ -265,7 +275,7 @@ An update is the same steps with a newer version. The review lists what changed,
 <app data>/plugins.json                which are on, and what was allowed
 ```
 
-Both are on this computer only. A site can also switch off a plugin's snippets for itself, which `plugins.json` records by the site's folder. A theme belongs to the whole app, so a site can't switch it off. A site folder never lists or contains plugins.
+Both are on this computer only. A site can also switch off a plugin's snippets and recipes for itself, which `plugins.json` records by the site's folder. Themes, starters and help belong to the whole app, so a site can't switch them off. A site folder never lists or contains plugins.
 
 **Removing** a plugin deletes its folder after asking. Files it added to sites stay. If its theme was in use, the app goes back to Crafter.
 
@@ -280,7 +290,8 @@ Both are on this computer only. A site can also switch off a plugin's snippets f
 | A script damages a page | It only proposes edits. The app checks them, and Undo takes them back. |
 | A bug in the interpreter | It is written in Blood without unsafe code, but its authors call it early. Installing is only from files the person picks, and the version is pinned in `package.lock`. |
 | A harmful ZIP | Size and path checks before anything is written |
-| A starter or recipe adds unwanted JavaScript to a site | The review lists every file and marks those with scripts. The app can't judge whether the code is good. |
+| A starter or recipe adds unwanted JavaScript to a site | The review lists every file and marks those with scripts. It looks for the usual ways to add them, and can't judge whether the code is good. |
+| A starter runs a program when its site is built | Its `bouze.yml` may only use Bouze's own steps, and is refused if any of it can't be read for certain |
 | Private text leaks | Scripts have no network. A suggestion or command could still write text into a page that the person then publishes, so edits stay visible in the editor. |
 
 ## 7. Code layout
@@ -288,6 +299,7 @@ Both are on this computer only. A site can also switch off a plugin's snippets f
 | Part | Place |
 | --- | --- |
 | Reading and checking `plugin.yml`, contents, versions | `packages/app/plugin_manifest.blood` |
+| Starters, recipes and help topics | `packages/app/plugin_site.blood` |
 | Reading the YAML that plugins use | `packages/app/plugin_yaml.blood` |
 | Reading folders and ZIP files, with the limits | `packages/app/plugin_files.blood` |
 | Install, update and remove | `packages/app/plugin_install.blood` |
@@ -308,9 +320,9 @@ These need to change so they accept more than the built-in entries:
 Each one can be shipped by itself.
 
 1. **Themes and snippets.** Built. `plugin.yml`, installing from a folder or ZIP, the Plugins page, on, off and remove. One built-in theme is also written as a plugin, to prove the format (`examples/plugins/fjord`). A plugin with parts from a later milestone is refused with a message that says which.
-2. **Starters, recipes and help.** The review screen for site changes. The landing starter is also written as a plugin.
+2. **Starters, recipes and help.** Built. Starters are on the start screen and in Switch site, recipes on the Build workflow page, and help in a group of its own. The landing starter is also written as a plugin (`examples/plugins/landing-site`), and `examples/plugins/notice-box` has a recipe, a snippet and help.
 3. **Scripts.** `packages/plugins`, commands first, then checks, then suggestions. Settle the limits by measuring in the real app.
-4. **For authors.** Help and examples for scripts (themes and snippets have both), a Reload button for a plugin folder, and a "copy error" button.
+4. **For authors.** Help and examples for scripts (the other parts have both), a Reload button for a plugin folder, and a "copy error" button.
 
 ## 9. Testing
 

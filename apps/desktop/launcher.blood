@@ -141,7 +141,7 @@ priv fn launcher_create_panel(s: LauncherState, width: f32, mut v: ui.View<Launc
         v.describe_heading()
         v.col("launcher_starters", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
             v.text("launcher_starter_label", "Start from", label)
-            shell_starter_rows(mut v, "launcher_starter", s.starter, |id| LauncherMsg.StarterSelect(id.clone()))
+            shell_starter_rows(mut v, "launcher_starter", shell_plugin_starters(s.plugins), s.starter, |id| LauncherMsg.StarterSelect(id.clone()))
         }
         v.col("launcher_create_form", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
             v.text("launcher_destination_label", "Save it in", label)
@@ -169,17 +169,10 @@ priv fn launcher_create(mut s: LauncherState, mut cmds: ui.Cmds<LauncherMsg>) ne
         s.error = "Choose a folder for the new site first."
         return
     }
-    let templates_root = match shell_workspace_templates_root() {
-        Option.Some(found) => found,
-        Option.None => {
-            s.error = "Starter templates were not found. Set SITECRAFTER_TEMPLATES to the templates folder."
-            return
-        },
-    }
-    let template_root = match sitecrafter.app.starter_resolve_template_root(templates_root, s.starter) {
-        Option.Some(found) => found,
-        Option.None => {
-            s.error = "Unknown starter template '${s.starter}'."
+    let template_root = match shell_starter_folder(s.plugins, s.data_dir, s.starter) {
+        .Ok(found) => found,
+        .Err(problem) => {
+            s.error = problem
             return
         },
     }
@@ -222,6 +215,7 @@ pub fn shell_run_launcher(data_dir: str, current_root: str) -> LauncherOutcome n
         plugins: shell_plugins_load(data_dir),
     }
     state.appearance.themes = shell_plugin_themes(state.plugins)
+    state.help.extra = shell_plugin_help(state.plugins)
     let runner = ui.app.Runner.open<Win, LauncherMsg>()
     defer runner.close()
     runner.set_fonts(shell_appearance_fonts(mut state.appearance))
@@ -269,6 +263,8 @@ pub fn shell_run_launcher(data_dir: str, current_root: str) -> LauncherOutcome n
                 LauncherMsg.PluginsOff => {
                     s.plugins.switches.on = []
                     s.appearance.themes = []
+                    shell_help_extra(mut s.help, [])
+                    if s.starter.contains("/") { s.starter = "landing" }
                     s.error = if sitecrafter.app.plugin_switches_save(s.data_dir, s.plugins.switches) { "" } else { "The change could not be saved, so plugins will be on again next time." }
                 },
                 LauncherMsg.Help(.Open) => {
