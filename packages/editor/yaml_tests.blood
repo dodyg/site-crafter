@@ -1,0 +1,125 @@
+namespace sitecrafter.editor
+
+/// The styled pieces of a text, as `piece:style`.
+priv fn yt_parts(text: str) -> Vec<str> {
+    ["${slice_text(text, t.span) ?? "?"}${"${t.style}".replace("TokenStyle.", ":")}" for t in tokenize_yaml_range(text, 0u64, text.len())]
+}
+
+priv fn yt_messages(text: str) -> Vec<str> { [p.message.clone() for p in yaml_problems(text, 0u64, text.len())] }
+
+/// Press Enter at `|` and mark the caret in the result.
+priv fn yt_enter(path: str, marked: str) -> str {
+    let at = marked.find("|") ?? 0u64
+    let text = "${marked[0u64..at]}${marked[at + 1u64..]}"
+    let .Some(plan) = enter_edit_in(path, text, at) else { return "none" }
+    let next = apply_edits(text, plan.edits) ?? "rejected"
+    "${next[0u64..plan.selection.end]}|${next[plan.selection.end..]}"
+}
+
+test "yaml values are colored by what they are" {
+    assert yt_parts("title: Field notes # x\n") == ["title:Property", "::Punctuation", "Field notes:String", "# x:Comment"]
+    assert yt_parts("- url: https://a.b/c\n") == ["-:Punctuation", "url:Property", "::Punctuation", "https://a.b/c:String"]
+    assert yt_parts("a: true\nb: -3.5\nc: 2026-12-29\nd: v1") == [
+        "a:Property", "::Punctuation", "true:Keyword", "b:Property", "::Punctuation", "-3.5:Number",
+        "c:Property", "::Punctuation", "2026-12-29:Number", "d:Property", "::Punctuation", "v1:String",
+    ]
+    assert yt_parts("x: [a, {b: 1}]") == [
+        "x:Property", "::Punctuation", "[:Punctuation", "a:String", ",:Punctuation", "{:Punctuation",
+        "b:Property", "::Punctuation", "1:Number", "}:Punctuation", "]:Punctuation",
+    ]
+    assert yt_parts("a: &one !!str 'it''s'\nb: *one") == [
+        "a:Property", "::Punctuation", "&one:Variable", "!!str:Type", "'it''s':String", "b:Property", "::Punctuation", "*one:Variable",
+    ]
+}
+
+test "yaml text blocks and quotes run over lines" {
+    assert yt_parts("a: |\n  # not a comment\n\n  b: 1\nc: 2") == [
+        "a:Property", "::Punctuation", "|:Operator", "# not a comment:String", "b: 1:String", "c:Property", "::Punctuation", "2:Number",
+    ]
+    assert yt_parts("a: \"one\n  two\"\nb: 1") == [
+        "a:Property", "::Punctuation", "\"one:String", "two\":String", "b:Property", "::Punctuation", "1:Number",
+    ]
+    assert yt_parts("a: [\n  one,\n]\nb: x") == [
+        "a:Property", "::Punctuation", "[:Punctuation", "one:String", ",:Punctuation", "]:Punctuation", "b:Property", "::Punctuation", "x:String",
+    ]
+}
+
+test "line by line coloring matches the whole file" {
+    let text = "a: |\r\n  text: x\r\nb: [1,\r\n  2]\r\nc: 'q\r\n  r'\r\n"
+    let cache = HighlightCache.new(TextDocument.new(text), "x.yml")
+    assert HighlightCache.tokens_in_range(mut cache, 0u64, text.len()) == tokenize_path("x.yml", text)
+}
+
+test "yaml mistakes are found" {
+    assert yt_messages("a: 1\nb: 2\na: 3") == ["“a” is already set above."]
+    assert yt_messages("a:\n\tb: 1") == ["Indent with spaces. YAML does not accept tabs."]
+    assert yt_messages("a:\n    b: 1\n  c: 2") == ["This line does not line up with the lines above."]
+    assert yt_messages("a: 1\n  b: 2") == ["The line above already has a value, so nothing can go under it."]
+    assert yt_messages("a: 1\nb:2") == ["Put a space after the colon."]
+    assert yt_messages("a: 1\nb") == ["This name needs a colon after it."]
+    assert yt_messages("a:\n  b: 1\nc\nd: 1") == ["This name needs a colon after it."]
+    assert yt_messages("a: One: two") == ["Put quotes around this value."]
+    assert yt_messages("a: @me") == ["Put quotes around this value."]
+    assert yt_messages("a: \"x\" y") == ["Nothing can follow the closing quote."]
+    assert yt_messages("a: \"x\nb: 1") == ["This quote is never closed."]
+    assert yt_messages("a: [1,\nb: 1") == ["This bracket is never closed."]
+    let open = yaml_problems("k: [1,\n", 0u64, 7u64)
+    assert open[0].span == Span.new(3u64, 4u64) && open[0].unfinished
+}
+
+test "good yaml has no mistakes" {
+    for text in [
+        "", "just words", "# note\n\n", "---\na: 1\n---\na: 2\n",
+        "nav:\n- a: 1\n  b: 2\n- a: 3\n  b: 4\nend: x\n",
+        "- - 1\n  - 2\n- - 3\n",
+        "a:\n  b:\n    c: 1\n  d: 2\ne: 3\n",
+        "a: long words\n  that go on\nb: 1\n",
+        "a: \"x: y\" # why: this\nb: 'c'\n",
+        "a: >-\n  b: c\n  b: c\nd: 1\n",
+        "x: &base\n  k: 1\ny:\n  <<: *base\n  <<: *base\n  k: 2\n",
+        "url: https://a.b:80/c\ntime: 10:30\nglob: \"**/*.{yml,yaml}\"\n",
+        "match: [\"**/*.html\", \"!a.html\"]\ngo: {a: 'x', b: \"y\"}\n",
+        "m: {a: 1, b: {a: 2}}\nl: [\n  a: 1,\n  a: 2\n]\n",
+    ] {
+        assert yt_messages(text) == []
+    }
+}
+
+test "Enter keeps yaml lined up" {
+    assert yt_enter("a.yml", "site:|") == "site:\n  |"
+    assert yt_enter("a.yml", "site: # note|") == "site: # note\n  |"
+    assert yt_enter("a.yml", "site:|\n    url: x\n") == "site:\n    |\n    url: x\n"
+    assert yt_enter("a.yml", "nav:|\n- a\n") == "nav:\n|\n- a\n"
+    assert yt_enter("a.yml", "site:\n  url: x|\r\n") == "site:\n  url: x\r\n  |\r\n"
+    assert yt_enter("a.yml", "- one|") == "- one\n- |"
+    assert yt_enter("a.yml", "- label: Home|") == "- label: Home\n  |"
+    assert yt_enter("a.yml", "- children:|") == "- children:\n    |"
+    assert yt_enter("a.yml", "nav:\n  - a\n  - |\nb: 1") == "nav:\n  - a\n|\nb: 1"
+    assert yt_enter("a.yml", "text: >|") == "text: >\n  |"
+    assert yt_enter("a.yml", "text: |\n  - a|".replace("text: |", "text: >")) == "text: >\n  - a\n  |"
+    assert yt_enter("a.yml", "list: [|]") == "list: [\n  |]"
+    assert yt_enter("a.yml", "a: one| two") == "a: one\n|two"
+}
+
+test "front matter follows the yaml rules and the page does not" {
+    assert yt_enter("a.md", "---\ntags:|\n---\ntags:\n") == "---\ntags:\n  |\n---\ntags:\n"
+    assert yt_enter("a.md", "---\na: 1\n---\nWords:|") == "---\na: 1\n---\nWords:\n|"
+    let page = "---\na: 1\na: 2\n---\nb:1\nb:1\n"
+    let found = yaml_problems_for("a.md", page)
+    assert found.len() == 1u64 && slice_text(page, found[0].span) == .Some("a")
+    let .Some(fm) = detect_front_matter(page) else { assert false; return }
+    let tokens = tokenize_front_matter(page, fm)
+    assert tokens[0].style == .Delimiter && tokens[1].style == .Property && tokens[tokens.len() - 1u64].style == .Delimiter
+}
+
+priv fn yt_back(text: str, at: u64) -> Option<u64> {
+    if yaml_backspace("a.yml", text, at) is .Some(plan) { .Some(plan.selection.end) } else { .None }
+}
+
+test "Backspace takes back a step of indentation" {
+    assert yt_back("a:\n    ", 7u64) == .Some(5u64)
+    assert yt_back("a:\n   b", 6u64) == .Some(5u64)
+    assert yt_back("a:\n b", 4u64) is .None
+    assert yt_back("a: b", 4u64) is .None
+    assert yaml_backspace("a.txt", "    ", 4u64) is .None
+}

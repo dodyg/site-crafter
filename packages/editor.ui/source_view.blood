@@ -235,6 +235,8 @@ priv fn draw_source_core<Msg>(
                 SOURCE_PAD_Y,
             )
             let tokens: Vec<sitecrafter.editor.Token> = if highlighted { source_tokens(path, text) } else { [] }
+            let extent: Option<sitecrafter.editor.Span> = if highlighted { source_yaml_region(path, text) } else { .None }
+            let problems = if highlighted && focused { source_problems(path, text, selection.caret) } else if highlighted { source_problems(path, text, text.len() + 1u64) } else { [] }
             let window_height = v.height()
             let height = if view.height > 0.0 { view.height.min(window_height) } else { (window_height - 200.0).max(60.0) }
             let top = source_scroll_top(surface, text, selection.caret, view, height)
@@ -253,7 +255,7 @@ priv fn draw_source_core<Msg>(
                 })
                 v.stack("editor_stack", ui.Box { h: .Fill, w: .Fill }) { mut v =>
                     v.col("source_rich", ui.Box { h: .Fill, w: .Fill, style: rich_style }) { mut v =>
-                        draw_source_surface(text, surface, tokens, selection, focused, font, top, editor_width, height, mut v)
+                        draw_source_surface(text, surface, tokens, selection, focused, font, extent, problems, top, editor_width, height, mut v)
                     }
                     v.editor_in_styled("source_editor", path, .Fill, .Fill, editor_style, book, pane)
                     v.on_input(|move event: ui.InputEvent| -> ui.Reply<Msg> {
@@ -335,6 +337,12 @@ priv fn draw_source_core<Msg>(
             }
         }
     }
+}
+
+/// The YAML to draw guides in: a whole file, or a page's front matter.
+priv fn source_yaml_region(path: str, text: str) -> Option<sitecrafter.editor.Span> {
+    let inside = if sitecrafter.editor.detect_front_matter(text) is .Some(fm) { fm.content.start } else { 0u64 }
+    sitecrafter.editor.yaml_region(path, text, inside)
 }
 
 /// Visual rows a navigation key moves by; zero for every other key.
@@ -421,6 +429,7 @@ priv fn source_command_detail(command: sitecrafter.editor.EditorCommand) -> str 
     match command {
         .Undo => "Ctrl+Z",
         .Redo => "Ctrl+Y",
+        .ToggleComment => "Ctrl+/",
         .CycleHeading => "Heading 2, heading 3, then plain text",
         _ => "",
     }

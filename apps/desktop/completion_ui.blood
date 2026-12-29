@@ -141,7 +141,9 @@ priv fn shell_completion_accept(
         },
     }
     if index >= plan.items.len() { return }
-    let label = plan.items[index].label.clone()
+    let item = plan.items[index].clone()
+    let label = if item.insert.is_empty() { item.label.clone() } else { item.insert.clone() }
+    let files = s.completion.files.clone()
     let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
     s.completion = ShellCompletionState {}
     let edit = sitecrafter.editor.Edit.replace(
@@ -155,7 +157,12 @@ priv fn shell_completion_accept(
             s.inline_state.active = Option.None
             if shell_reload_editor(mut s, s.editor_generation + 1u64) {
                 cmds.focus(shell_editor_field_key())
-                s.editor_note = "Inserted '${label}'."
+                s.editor_note = "Inserted '${item.label}'."
+                // A new key goes straight on to its values, when there are any to offer.
+                if label.ends_with(": ") {
+                    s.completion = ShellCompletionState { open: true, files: move files }
+                    shell_completion_narrow(mut s)
+                }
             } else {
                 s.editor_note = "Completion applied, but the editor could not refresh."
             }

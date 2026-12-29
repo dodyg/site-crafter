@@ -7,6 +7,7 @@ pub enum LexState {
     Liquid(LiquidLineState)
     Css(CssLineState)
     Markup(MarkupLineState)
+    Yaml { yaml: YamlLineState, liquid: LiquidLineState }
     Syntax { lexer: syntax.Lexer, liquid: LiquidLineState }
 }
 
@@ -18,7 +19,7 @@ pub fn initial_lex_state(lang: Language, liquid_overlay: bool) -> LexState {
         .Xml => .Markup(initial_markup_line_state()),
         .Css => .Css(initial_css_line_state()),
         .JavaScript => .Syntax { lexer: syntax.start("js"), liquid: .Normal },
-        .Yaml => .Syntax { lexer: syntax.start("yaml"), liquid: .Normal },
+        .Yaml => .Yaml { yaml: YamlLineState {}, liquid: .Normal },
         .Toml => .Syntax { lexer: syntax.start("toml"), liquid: .Normal },
         .Json => .Syntax { lexer: syntax.start("json"), liquid: .Normal },
         _ => .Plain,
@@ -51,7 +52,14 @@ pub fn tokenize_line(spec: LanguageSpec, line: str, state: LexState) -> (Vec<Tok
             (scanned.0, .Css(scanned.1))
         }
         .JavaScript => hl_syntax_line(line, state, "js", spec.liquid_overlay),
-        .Yaml => hl_syntax_line(line, state, "yaml", spec.liquid_overlay),
+        .Yaml => {
+            let yaml = if state is .Yaml { yaml: current, .. } { current } else { YamlLineState {} }
+            let liquid = if state is .Yaml { liquid: current, .. } { current } else { LiquidLineState.Normal }
+            let scanned = tokenize_yaml_line(line, yaml)
+            if !spec.liquid_overlay { return (scanned.0, .Yaml { yaml: scanned.1, liquid }) }
+            let overlay = tokenize_liquid_line(line, liquid)
+            (merge_token_layers(scanned.0, overlay.0), .Yaml { yaml: scanned.1, liquid: overlay.1 })
+        }
         .Toml => hl_syntax_line(line, state, "toml", spec.liquid_overlay),
         .Json => hl_syntax_line(line, state, "json", spec.liquid_overlay),
         _ => ([], state),

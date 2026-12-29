@@ -52,6 +52,7 @@ pub fn document_input_apply(
     let text_opt = TabSession.tab_text(session, id)
     if text_opt is .None { return Option.None }
     let text = text_opt ?? ""
+    let path = TabSession.tab_path(session, id) ?? ""
     let anchor = doc_input_boundary(text, selection.anchor)
     let caret = doc_input_boundary(text, selection.caret)
     let start = if anchor < caret { anchor } else { caret }
@@ -78,6 +79,9 @@ pub fn document_input_apply(
                 let edit = sitecrafter.editor.Edit.delete(sitecrafter.editor.Span.new(start, end))
                 doc_input_apply_edits(mut session, id, revision, [edit], DocumentSelection { anchor: start, caret: start })
             } else if start > 0u64 {
+                if sitecrafter.editor.yaml_backspace(path, text, start) is .Some(plan) {
+                    return doc_input_apply_plan(mut session, id, revision, plan)
+                }
                 let previous = doc_input_prev_boundary(text, start)
                 let edit = sitecrafter.editor.Edit.delete(sitecrafter.editor.Span.new(previous, start))
                 doc_input_apply_edits(mut session, id, revision, [edit], DocumentSelection { anchor: previous, caret: previous })
@@ -99,7 +103,7 @@ pub fn document_input_apply(
         },
         .Key(.Enter) => {
             if collapsed {
-                let plan_opt = sitecrafter.editor.enter_edit(text, start)
+                let plan_opt = sitecrafter.editor.enter_edit_in(path, text, start)
                 match plan_opt {
                     Option.Some(plan) => return doc_input_apply_plan(mut session, id, revision, plan),
                     Option.None => (),

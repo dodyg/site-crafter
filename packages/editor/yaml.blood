@@ -1,0 +1,528 @@
+namespace sitecrafter.editor
+
+// YAML as people write it in site files: colors, indentation and common mistakes.
+// It reads line by line and never fails; Bouze stays the authority on what is valid.
+
+/// What a line inherits from the lines above it.
+@derive(Copy, Eq, Show)
+pub struct YamlLineState {
+    /// The quote of a string that is still open, or 0.
+    quote: u8 = 0u8
+    /// Inside a `|` or `>` text: one more than the column its lines must be indented past, or 0.
+    block: u64 = 0u64
+    /// Open `[` and `{`.
+    flow: u64 = 0u64
+}
+
+/// One line taken apart.
+priv struct YamlScan {
+    tokens: Vec<Token> = []
+    state: YamlLineState = YamlLineState {}
+    indent: u64 = 0u64
+    /// Column of the last `- ` on the line, and where its content starts.
+    dash: Option<u64> = .None
+    content: u64 = 0u64
+    /// The line's own key. Keys inside `{ }` do not count.
+    key: Option<Span> = .None
+    /// Something follows the key or the dash on the same line.
+    value: bool = false
+}
+
+/// A likely mistake. `unfinished` ones are normal while the line is being typed.
+@derive(Eq, Show)
+pub struct YamlProblem {
+    pub span: Span
+    pub message: str
+    pub unfinished: bool = false
+}
+
+priv struct YamlLevel {
+    indent: u64
+    list: bool
+    keys: Vec<str>
+}
+
+/// Color one line. Spans are relative to it.
+pub fn tokenize_yaml_line(line: str, state: YamlLineState) -> (Vec<Token>, YamlLineState) {
+    let scan = yaml_scan(line, state)
+    (scan.tokens.clone(), scan.state)
+}
+
+/// Color the YAML between two offsets, such as front matter.
+pub fn tokenize_yaml_range(text: str, from: u64, to: u64) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let end = std.num.min(to, text.len())
+    let state = YamlLineState {}
+    let at = from
+    while at < end {
+        let stop = std.num.min(ergo_line_content_end(text, at), end)
+        let scan = yaml_scan(text[at..stop], state)
+        for token in scan.tokens { out.push(Token.new(at + token.span.start, at + token.span.end, token.style)) }
+        state = scan.state
+        at = yaml_next_line(text, stop)
+    }
+    out
+}
+
+/// The YAML around `offset`: the whole of a YAML file, or a page's front matter.
+pub fn yaml_region(path: str, text: str, offset: u64) -> Option<Span> {
+    if language_for_path(path) is .Yaml { return .Some(Span.new(0u64, text.len())) }
+    let .Some(fm) = detect_front_matter(text) else { return .None }
+    if fm.kind != .Yaml || offset < fm.content.start || offset > fm.content.end { return .None }
+    // The start of the closing `---` line is outside.
+    if offset == fm.content.end && offset > fm.content.start && offset < fm.span.end { return .None }
+    .Some(fm.content)
+}
+
+/// Enter for a file: YAML gets its own rules, everything else continues lists and indentation.
+pub fn enter_edit_in(path: str, text: str, offset: u64) -> Option<EditPlan> {
+    if offset > text.len() || !is_utf8_boundary(text, offset) { return .None }
+    match yaml_region(path, text, offset) {
+        .Some(extent) => .Some(yaml_enter(text, extent, offset)),
+        .None => enter_edit(text, offset),
+    }
+}
+
+/// Backspace in a YAML line's indentation takes a whole step away.
+pub fn yaml_backspace(path: str, text: str, offset: u64) -> Option<EditPlan> {
+    if yaml_region(path, text, offset) is .None { return .None }
+    let start = ergo_line_start(text, offset)
+    let column = offset - start
+    if column < 2u64 { return .None }
+    for i in start..offset { if text.byte(i) != 32u8 { return .None } }
+    let back = if column % 2u64 == 0u64 { 2u64 } else { 1u64 }
+    let caret = offset - back
+    .Some(EditPlan { edits: [Edit.delete(Span.new(caret, offset))], selection: Span.new(caret, caret) })
+}
+
+priv fn yaml_enter(text: str, extent: Span, offset: u64) -> EditPlan {
+    let start = ergo_line_start(text, offset)
+    let stop = ergo_line_content_end(text, start)
+    let before = yaml_state_at(text, extent.start, start)
+    let head = text[start..offset]
+    let scan = yaml_scan(head, before)
+    let ending_at = ergo_line_ending_at(text, stop)
+    let ending = if ending_at.is_empty() { ergo_default_line_ending(text) } else { ending_at }
+    let plain = before.quote == 0u8 && before.block == 0u64 && before.flow == 0u64
+    let empty_item = plain && scan.dash is .Some(_) && scan.content >= head.len() && scan.key is .None
+    if empty_item && text[offset..stop].trim().is_empty() {
+        // Enter on an empty item ends the list.
+        let dash = scan.dash ?? 0u64
+        let caret = start + if dash >= 2u64 { dash - 2u64 } else { 0u64 }
+        return EditPlan { edits: [Edit.delete(Span.new(caret, stop))], selection: Span.new(caret, caret) }
+    }
+    let owner = if scan.key is .Some(key) { key.start } else { scan.dash ?? scan.indent }
+    let indent = std.num.min(scan.indent, head.len())
+    let marker = ""
+    if scan.state.block > 0u64 && !(plain && scan.state.quote > 0u8) {
+        if plain { indent = owner + 2u64 }
+    } else if plain && scan.state.flow > 0u64 {
+        indent = owner + 2u64
+    } else if plain && scan.state.quote == 0u8 {
+        if scan.key is .Some(key) {
+            indent = key.start
+            if !scan.value {
+                // What is already below the key shows how it is indented.
+                let (below, listed) = yaml_next_indent(text, stop, extent.end)
+                indent = if below > key.start || (listed && below == key.start) { below } else { key.start + 2u64 }
+            }
+        } else if scan.dash is .Some(dash) {
+            indent = dash
+            if scan.value { marker = "- " }
+        }
+    }
+    let after = offset
+    while after < stop && text.byte(after) == 32u8 { after += 1u64 }
+    let inserted = "${ending}${yaml_spaces(indent)}${marker}"
+    let caret = offset + inserted.len()
+    EditPlan { edits: [Edit.replace(Span.new(offset, after), inserted)], selection: Span.new(caret, caret) }
+}
+
+/// Column of the next line with content, and whether it is a list item.
+priv fn yaml_next_indent(text: str, stop: u64, end: u64) -> (u64, bool) {
+    let at = yaml_next_line(text, stop)
+    while at < end {
+        let line_end = std.num.min(ergo_line_content_end(text, at), end)
+        let i = at
+        while i < line_end && text.byte(i) == 32u8 { i += 1u64 }
+        if i < line_end { return (i - at, yaml_dash_at(text[at..line_end], i - at)) }
+        at = yaml_next_line(text, line_end)
+    }
+    (0u64, false)
+}
+
+priv fn yaml_spaces(count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count)
+    for _i in 0..count { out.push_byte(32u8) }
+    out.to_str() ?? ""
+}
+
+priv fn yaml_state_at(text: str, from: u64, to: u64) -> YamlLineState {
+    let state = YamlLineState {}
+    let at = from
+    while at < to {
+        let stop = ergo_line_content_end(text, at)
+        state = yaml_scan(text[at..stop], state).state
+        at = yaml_next_line(text, stop)
+    }
+    state
+}
+
+/// Start of the line after the one whose content ends at `stop`, or past the end of the text.
+priv fn yaml_next_line(text: str, stop: u64) -> u64 {
+    if stop >= text.len() { return text.len() + 1u64 }
+    if text.byte(stop) == 13u8 && stop + 1u64 < text.len() && text.byte(stop + 1u64) == 10u8 { stop + 2u64 } else { stop + 1u64 }
+}
+
+priv fn yaml_space_or_end(line: str, at: u64) -> bool { at >= line.len() || ergo_hspace(line.byte(at)) }
+
+priv fn yaml_dash_at(line: str, at: u64) -> bool {
+    at < line.len() && line.byte(at) == 45u8 && yaml_space_or_end(line, at + 1u64)
+}
+
+priv fn yaml_flow_byte(b: u8) -> bool { b == 44u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 }
+
+priv fn yaml_skip(line: str, from: u64) -> u64 {
+    let i = from
+    while i < line.len() && ergo_hspace(line.byte(i)) { i += 1u64 }
+    i
+}
+
+/// Offset past the closing quote, or None when the string goes on to the next line.
+priv fn yaml_quote_end(line: str, from: u64, quote: u8) -> Option<u64> {
+    let i = from
+    while i < line.len() {
+        let b = line.byte(i)
+        if quote == 34u8 && b == 92u8 { i += 2u64; continue }
+        if b == quote {
+            if quote == 39u8 && i + 1u64 < line.len() && line.byte(i + 1u64) == 39u8 { i += 2u64; continue }
+            return .Some(i + 1u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// `|` or `>` with its optional signs, and nothing but a comment after it.
+priv fn yaml_block_mark(line: str, at: u64) -> u64 {
+    let i = at + 1u64
+    while i < line.len() && (line.byte(i) == 43u8 || line.byte(i) == 45u8 || (line.byte(i) >= 49u8 && line.byte(i) <= 57u8)) { i += 1u64 }
+    let rest = yaml_skip(line, i)
+    if rest >= line.len() || (rest > i && line.byte(rest) == 35u8) { i } else { at }
+}
+
+priv fn yaml_scan(line: str, state: YamlLineState) -> YamlScan {
+    let n = line.len()
+    let out = YamlScan { state }
+    let i = 0u64
+    while i < n && line.byte(i) == 32u8 { i += 1u64 }
+    out.indent = i
+    out.content = i
+    if state.quote != 0u8 {
+        out.value = true
+        match yaml_quote_end(line, 0u64, state.quote) {
+            .Some(end) => {
+                if end > i { out.tokens.push(Token.new(i, end, .String)) }
+                out.state.quote = 0u8
+                i = end
+            },
+            .None => {
+                if n > i { out.tokens.push(Token.new(i, n, .String)) }
+                return out
+            },
+        }
+    } else if state.block > 0u64 {
+        if yaml_skip(line, 0u64) >= n { return out }
+        if i >= state.block {
+            out.value = true
+            out.tokens.push(Token.new(i, n, .String))
+            return out
+        }
+        out.state.block = 0u64
+    }
+    let flow = out.state.flow
+    if flow == 0u64 && state.quote == 0u8 {
+        if i < n && line.byte(i) == 9u8 {
+            let from = i
+            i = yaml_skip(line, i)
+            if i < n && line.byte(i) != 35u8 { out.tokens.push(Token.new(from, i, .Invalid)) }
+            out.content = i
+        } else if i == 0u64 && (line.starts_with("---") || line.starts_with("...")) && yaml_space_or_end(line, 3u64) {
+            out.tokens.push(Token.new(0u64, 3u64, .Delimiter))
+            out.content = 3u64
+            i = 3u64
+        } else if i == 0u64 && line.starts_with("%") {
+            out.tokens.push(Token.new(0u64, n, .Keyword))
+            return out
+        }
+        while yaml_dash_at(line, i) {
+            out.tokens.push(Token.new(i, i + 1u64, .Punctuation))
+            out.dash = .Some(i)
+            i = yaml_skip(line, i + 1u64)
+            out.content = i
+        }
+    }
+    while i < n {
+        let b = line.byte(i)
+        if ergo_hspace(b) { i += 1u64; continue }
+        if b == 35u8 && (i == 0u64 || ergo_hspace(line.byte(i - 1u64))) {
+            out.tokens.push(Token.new(i, n, .Comment))
+            break
+        }
+        // A colon that belongs to the key before it.
+        if b == 58u8 && (yaml_space_or_end(line, i + 1u64) || (flow > 0u64 && yaml_flow_byte(line.byte(i + 1u64)))) {
+            out.tokens.push(Token.new(i, i + 1u64, .Punctuation))
+            i += 1u64
+            continue
+        }
+        if flow > 0u64 && yaml_flow_byte(b) || b == 91u8 || b == 123u8 {
+            out.tokens.push(Token.new(i, i + 1u64, .Punctuation))
+            if b == 91u8 || b == 123u8 { flow += 1u64 } else if b != 44u8 { flow -= 1u64 }
+            out.value = true
+            i += 1u64
+            continue
+        }
+        if (b == 38u8 || b == 42u8 || b == 33u8) && !yaml_space_or_end(line, i + 1u64) {
+            let end = i + 1u64
+            while end < n && !ergo_hspace(line.byte(end)) && !(flow > 0u64 && yaml_flow_byte(line.byte(end))) { end += 1u64 }
+            out.tokens.push(Token.new(i, end, if b == 33u8 { .Type } else { .Variable }))
+            // `key: &name` still waits for what is below it.
+            if b == 42u8 { out.value = true }
+            i = end
+            continue
+        }
+        if flow == 0u64 && (b == 124u8 || b == 62u8) {
+            let end = yaml_block_mark(line, i)
+            if end > i {
+                out.tokens.push(Token.new(i, end, .Operator))
+                let owner = if out.key is .Some(key) { key.start } else { out.dash ?? out.indent }
+                out.state.block = owner + 1u64
+                out.value = true
+                i = end
+                continue
+            }
+        }
+        let end = i
+        let quoted = b == 34u8 || b == 39u8
+        if quoted {
+            match yaml_quote_end(line, i + 1u64, b) {
+                .Some(closed) => end = closed,
+                .None => {
+                    out.tokens.push(Token.new(i, n, .String))
+                    out.state.quote = b
+                    out.value = true
+                    break
+                },
+            }
+        } else {
+            // Once a line has its key, a further ": " is part of the value.
+            let keyed = flow == 0u64 && out.key is .Some(_)
+            while end < n {
+                let c = line.byte(end)
+                if c == 35u8 && ergo_hspace(line.byte(end - 1u64)) { break }
+                if flow > 0u64 && yaml_flow_byte(c) { break }
+                if !keyed && c == 58u8 && (yaml_space_or_end(line, end + 1u64) || (flow > 0u64 && yaml_flow_byte(line.byte(end + 1u64)))) { break }
+                end += 1u64
+            }
+            while end > i + 1u64 && ergo_hspace(line.byte(end - 1u64)) { end -= 1u64 }
+        }
+        let colon = yaml_skip(line, end)
+        let is_key = colon < n && line.byte(colon) == 58u8 && !(flow == 0u64 && out.key is .Some(_))
+            && (yaml_space_or_end(line, colon + 1u64) || flow > 0u64)
+        if is_key {
+            out.tokens.push(Token.new(i, end, if line[i..end] == "<<" { .Keyword } else { .Property }))
+            out.tokens.push(Token.new(colon, colon + 1u64, .Punctuation))
+            if flow == 0u64 { out.key = .Some(Span.new(i, end)) }
+            i = colon + 1u64
+        } else {
+            out.tokens.push(Token.new(i, end, if quoted { .String } else { yaml_scalar_style(line[i..end]) }))
+            out.value = true
+            i = end
+        }
+    }
+    out.state.flow = flow
+    out
+}
+
+priv fn yaml_scalar_style(value: str) -> TokenStyle {
+    for word in ["true", "false", "yes", "no", "on", "off", "null", "True", "False", "Yes", "No", "On", "Off", "Null", "TRUE", "FALSE", "NULL", "~"] {
+        if value == word { return .Keyword }
+    }
+    let digits = 0u64
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b >= 48u8 && b <= 57u8 { digits += 1u64; continue }
+        // Signs, decimals, dates and times.
+        let joins = b == 46u8 || b == 95u8 || b == 58u8 || b == 43u8 || b == 45u8
+        let word = digits > 0u64 && (b == 84u8 || b == 90u8 || b == 32u8 || b == 101u8)
+        if !joins && !word { return .String }
+    }
+    if digits > 0u64 { .Number } else { .String }
+}
+
+/// Likely mistakes in the YAML between two offsets, in order.
+pub fn yaml_problems(text: str, from: u64, to: u64) -> Vec<YamlProblem> {
+    let out: Vec<YamlProblem> = []
+    let levels: Vec<YamlLevel> = []
+    let end = std.num.min(to, text.len())
+    let state = YamlLineState {}
+    let opened = Span.new(from, from)
+    let above_has_value = false
+    let at = from
+    while at < end {
+        let stop = std.num.min(ergo_line_content_end(text, at), end)
+        let line = text[at..stop]
+        let scan = yaml_scan(line, state)
+        let fresh = state.quote == 0u8 && state.flow == 0u64 && (state.block == 0u64 || scan.state.block != state.block || scan.indent < state.block)
+        if (state.quote == 0u8 && scan.state.quote != 0u8) || (state.flow == 0u64 && scan.state.flow > 0u64) {
+            opened = yaml_opened(scan, at)
+        }
+        state = scan.state
+        let first = yaml_skip(line, 0u64)
+        let blank = first >= line.len() || line.byte(first) == 35u8
+        if fresh && !blank {
+            if scan.tokens[0].style == .Delimiter {
+                levels = []
+                above_has_value = false
+            } else if scan.tokens[0].style == .Invalid {
+                out.push(YamlProblem { span: yaml_at(scan.tokens[0].span, at), message: "Indent with spaces. YAML does not accept tabs." })
+            } else {
+                yaml_check_line(line, scan, at, above_has_value, mut levels, mut out)
+                above_has_value = scan.key is .Some(_) && scan.value
+            }
+        }
+        at = yaml_next_line(text, stop)
+    }
+    if state.quote != 0u8 {
+        out.push(YamlProblem { span: opened, message: "This quote is never closed.", unfinished: true })
+    } else if state.flow > 0u64 {
+        out.push(YamlProblem { span: opened, message: "This bracket is never closed.", unfinished: true })
+    }
+    out
+}
+
+priv fn yaml_at(span: Span, at: u64) -> Span { Span.new(at + span.start, at + span.end) }
+
+/// The quote or outermost bracket a line leaves open.
+priv fn yaml_opened(scan: YamlScan, at: u64) -> Span {
+    if scan.state.quote != 0u8 && scan.tokens.len() > 0u64 {
+        let start = at + scan.tokens[scan.tokens.len() - 1u64].span.start
+        return Span.new(start, start + 1u64)
+    }
+    let start = scan.content
+    for token in scan.tokens {
+        if token.style != .Punctuation || (scan.key is .Some(key) && token.span.start <= key.end) || token.span.start < scan.content { continue }
+        start = token.span.start
+        break
+    }
+    Span.new(at + start, at + start + 1u64)
+}
+
+priv fn yaml_check_line(line: str, scan: YamlScan, at: u64, above_has_value: bool, mut levels: Vec<YamlLevel>, mut out: Vec<YamlProblem>) {
+    // Every dash on the line opens or continues a list at its own column.
+    for token in scan.tokens {
+        if token.span.start >= scan.content || token.style != .Punctuation { break }
+        if !yaml_enter_level(mut levels, token.span.start, true) {
+            out.push(YamlProblem { span: yaml_at(token.span, at), message: "This item does not line up with the lines above." })
+            return
+        }
+    }
+    let first = scan.content
+    let .Some(key) = scan.key else {
+        // Text in the column of a group's names can only be a name.
+        let sibling = scan.dash is .None && (for level in levels { if !level.list && level.indent == first { break true } } else { false })
+        let word = scan.tokens.len() > 0u64 && scan.tokens[0].span.start == first && scan.tokens[0].style != .Punctuation
+        if sibling && word {
+            let span = scan.tokens[0].span
+            let colon = line[span.start..span.end].contains(":")
+            out.push(YamlProblem {
+                span: yaml_at(span, at)
+                message: if colon { "Put a space after the colon." } else { "This name needs a colon after it." }
+                unfinished: true
+            })
+        }
+        return
+    }
+    let deeper = !levels.is_empty() && !levels[levels.len() - 1u64].list && key.start > levels[levels.len() - 1u64].indent
+    if deeper && above_has_value && scan.dash is .None {
+        out.push(YamlProblem { span: yaml_at(key, at), message: "The line above already has a value, so nothing can go under it." })
+        return
+    }
+    if !yaml_enter_level(mut levels, key.start, false) {
+        out.push(YamlProblem { span: yaml_at(key, at), message: "This line does not line up with the lines above." })
+        return
+    }
+    let name = yaml_unquote(line[key.start..key.end].clone())
+    let top = levels.len() - 1u64
+    if name != "<<" && levels[top].keys.contains(name) {
+        out.push(YamlProblem { span: yaml_at(key, at), message: "“${name}” is already set above." })
+    }
+    levels[top].keys.push(name)
+    let quoted = false
+    for i in 0..scan.tokens.len() {
+        let token = scan.tokens[i]
+        if token.span.start < key.end || token.style == .Comment { continue }
+        let value = line[token.span.start..token.span.end]
+        let b = value.byte(0u64)
+        // Lists and groups in brackets hold any number of values.
+        if token.style == .Punctuation && b != 58u8 { return }
+        if token.style == .Punctuation { continue }
+        if quoted {
+            out.push(YamlProblem { span: yaml_at(token.span, at), message: "Nothing can follow the closing quote.", unfinished: true })
+            return
+        }
+        quoted = scan.state.quote == 0u8 && (b == 34u8 || b == 39u8)
+        if token.style != .String || b == 34u8 || b == 39u8 { continue }
+        if b == 64u8 || b == 96u8 || b == 37u8 || value.contains(": ") || value.ends_with(":") {
+            out.push(YamlProblem { span: yaml_at(token.span, at), message: "Put quotes around this value.", unfinished: true })
+            return
+        }
+    }
+}
+
+/// Make the group at `column` the current one. False when no open group fits that column.
+priv fn yaml_enter_level(mut levels: Vec<YamlLevel>, column: u64, list: bool) -> bool {
+    let left = false
+    while !levels.is_empty() {
+        let top = levels.len() - 1u64
+        let done = levels[top].indent > column || (levels[top].indent == column && levels[top].list && !list)
+        if !done { break }
+        left = left || levels[top].indent > column
+        let _ = levels.try_remove(top)
+    }
+    if !levels.is_empty() {
+        let top = levels.len() - 1u64
+        // A list may sit at the same column as the key it belongs to.
+        if levels[top].indent == column && levels[top].list == list { return true }
+    }
+    let fits = !left || (!levels.is_empty() && levels[levels.len() - 1u64].indent == column)
+    levels.push(YamlLevel { indent: column, list, keys: [] })
+    fits
+}
+
+priv fn yaml_unquote(raw: str) -> str {
+    let n = raw.len()
+    if n >= 2u64 && (raw.byte(0u64) == 34u8 || raw.byte(0u64) == 39u8) && raw.byte(n - 1u64) == raw.byte(0u64) { raw[1u64..n - 1u64].clone() } else { raw.clone() }
+}
+
+/// Mistakes in a file's YAML: all of a YAML file, or a page's front matter.
+pub fn yaml_problems_for(path: str, text: str) -> Vec<YamlProblem> {
+    if language_for_path(path) is .Yaml { return yaml_problems(text, 0u64, text.len()) }
+    let .Some(fm) = detect_front_matter(text) else { return [] }
+    if fm.kind == .Yaml { yaml_problems(text, fm.content.start, fm.content.end) } else { [] }
+}
+
+/// A page's front matter in the colors of its own language.
+pub fn tokenize_front_matter(text: str, fm: FrontMatter) -> Vec<Token> {
+    let inner = if fm.kind == .Yaml {
+        tokenize_yaml_range(text, fm.content.start, fm.content.end)
+    } else {
+        syntax_tokens_range(text, fm.content.start, fm.content.end, "toml")
+    }
+    let open = ergo_line_content_end(text, fm.span.start)
+    let out: Vec<Token> = [Token.new(fm.span.start, open, .Delimiter)]
+    for token in inner { out.push(token) }
+    let close = ergo_line_content_end(text, fm.content.end)
+    if close > fm.content.end { out.push(Token.new(fm.content.end, close, .Delimiter)) }
+    out
+}

@@ -9,6 +9,7 @@ pub enum AdvisoryKind {
     RequiredFrontMatter
     MissingLayout
     MissingInclude
+    Yaml
 }
 
 @derive(Eq, Show)
@@ -44,6 +45,7 @@ pub fn advisory_build(input: AdvisoryInput) -> Vec<AdvisoryWarning> {
     adv_config_warnings(input, mut warnings)
     adv_frontmatter_warnings(input, mut warnings)
     adv_reference_warnings(input, mut warnings)
+    adv_yaml_warnings(input, mut warnings)
     warnings.sort_by(|a: AdvisoryWarning, b: AdvisoryWarning| -> std.Ordering {
         adv_warning_order(a, b)
     })
@@ -90,6 +92,20 @@ priv fn adv_frontmatter_warnings(input: AdvisoryInput, mut warnings: Vec<Advisor
                 detail: "Required by ${config_path}:${req.line} (frontmatter.require)."
             })
         }
+    }
+}
+
+priv fn adv_yaml_warnings(input: AdvisoryInput, mut warnings: Vec<AdvisoryWarning>) {
+    let problems = sitecrafter.editor.yaml_problems_for(input.source_path, input.source_text)
+    if problems.is_empty() { return }
+    let lines = sitecrafter.editor.LineIndex.new(input.source_text)
+    for problem in problems {
+        warnings.push(AdvisoryWarning {
+            kind: .Yaml
+            path: input.source_path.trim().replace("\\", "/")
+            line: sitecrafter.editor.LineIndex.line_of(lines, problem.span.start) + 1u64
+            message: problem.message.clone()
+        })
     }
 }
 
