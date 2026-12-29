@@ -1,0 +1,728 @@
+namespace sitecrafter.app
+
+// Suggestions for bouze.yml: the names that fit where the caret is, and the values they take.
+// What each one does comes from the tables in the help, so the two always say the same.
+
+priv struct CcLine {
+    start: u64
+    stop: u64
+    indent: u64
+    /// Name before a colon, or empty.
+    key: str = ""
+    /// A name with nothing after its colon.
+    group: bool = false
+    dash: bool = false
+    /// Empty, or only a comment.
+    blank: bool = false
+}
+
+priv struct CcStep {
+    name: str
+    uses: str = ""
+    needs: Vec<str> = []
+}
+
+/// One row of a help table.
+priv struct CcRow {
+    name: str
+    usual: str
+    about: str
+}
+
+priv struct CcPlace {
+    /// Names from the top level down to the one that holds the caret's line.
+    path: Vec<str> = []
+    /// Line of the innermost of those.
+    parent: Option<u64> = Option.None
+}
+
+priv const CC_THEMES: str = "github-light github-dark andromeeda aurora-x ayu-dark ayu-light ayu-mirage catppuccin-frappe catppuccin-latte catppuccin-macchiato catppuccin-mocha dark-plus dracula dracula-soft everforest-dark everforest-light github-dark-default github-dark-dimmed github-dark-high-contrast github-light-default github-light-high-contrast gruvbox-dark-hard gruvbox-dark-medium gruvbox-dark-soft gruvbox-light-hard gruvbox-light-medium gruvbox-light-soft horizon houston kanagawa-dragon kanagawa-lotus kanagawa-wave laserwave light-plus material-theme material-theme-darker material-theme-lighter material-theme-ocean material-theme-palenight min-dark min-light monokai night-owl night-owl-light nord one-dark-pro one-light plastic poimandres red rose-pine rose-pine-dawn rose-pine-moon slack-dark slack-ochin snazzy-light solarized-dark solarized-light synthwave-84 tokyo-night vesper vitesse-black vitesse-dark vitesse-light"
+
+/// Whether typing the letter before the caret should open the list by itself.
+pub fn config_suggests_now(path: str, text: str, caret: u64) -> bool {
+    if !ec_is_config_path(path) || caret == 0u64 || caret > text.len() || !sitecrafter.editor.is_utf8_boundary(text, caret) { return false }
+    let start = ec_line_start(text, caret)
+    if text[start..caret].trim().is_empty() {
+        // An empty line opens it only straight below a name that still needs something.
+        if start == 0u64 || !text[caret..ec_line_content_end(text, caret)].trim().is_empty() { return false }
+        let lines = cc_lines(text)
+        let at = cc_line_at(lines, caret)
+        return at > 0u64 && lines[at - 1u64].group && lines[at - 1u64].indent < caret - start
+    }
+    // The space after the colon comes first.
+    let last = text.byte(caret - 1u64)
+    last != 58u8 && last != 93u8
+}
+
+/// Whether the caret's line is finished, so that another setting needs a line of its own.
+pub fn config_line_is_full(text: str, caret: u64) -> bool {
+    let start = ec_line_start(text, caret)
+    let raw = text[start..ec_line_content_end(text, start)]
+    let body = raw.trim()
+    if body.is_empty() || body.starts_with("- ") { return false }
+    if body.starts_with("#") { return true }
+    let .Some(colon) = cc_colon(raw) else { return false }
+    // Still inside the brackets of a list.
+    let head = text[start..caret]
+    if head.contains("[") && !head.contains("]") { return false }
+    // `name: ` waits for its value.
+    !raw[colon + 1u64..].trim().is_empty() || raw.ends_with(":")
+}
+
+priv fn config_completions(input: EditorCompletionInput) -> Option<EditorCompletionPlan> {
+    let text = input.source_text
+    let lines = cc_lines(text)
+    let at = cc_line_at(lines, input.caret)
+    let line = lines[at]
+    let head = text[line.start..input.caret]
+    let trimmed = ec_trim_start(head)
+    let indent = head.len() - trimmed.len()
+    if trimmed.starts_with("#") || head.contains("\t") { return .None }
+    if trimmed.starts_with("- ") {
+        let place = cc_place(lines, at, indent + 1u64)
+        if place.path.is_empty() { return .None }
+        let key = place.path.pop() ?? ""
+        return cc_value_plan(input, lines, at, place.path, key, line.start + indent + 1u64, true)
+    }
+    if cc_colon(trimmed) is .Some(colon) {
+        let place = cc_place(lines, at, indent)
+        return cc_value_plan(input, lines, at, place.path, ec_unquote(trimmed[0u64..colon]), line.start + indent + colon + 1u64, false)
+    }
+    for i in 0..trimmed.len() {
+        if !cc_name_byte(trimmed.byte(i)) { return .None }
+    }
+    cc_key_plan(input, lines, at, indent, trimmed)
+}
+
+// Where the caret is.
+
+priv fn cc_lines(text: str) -> Vec<CcLine> {
+    let out: Vec<CcLine> = []
+    let at = 0u64
+    loop {
+        let stop = ec_line_content_end(text, at)
+        let raw = text[at..stop]
+        let indent = ec_line_indent(raw)
+        let body = raw.trim()
+        let line = CcLine { start: at, stop, indent, blank: body.is_empty() || body.starts_with("#") }
+        if !line.blank {
+            line.dash = body == "-" || body.starts_with("- ")
+            if !line.dash && cc_colon(body) is .Some(colon) {
+                line.key = ec_unquote(body[0u64..colon])
+                let rest = body[colon + 1u64..].trim()
+                line.group = rest.is_empty() || rest.starts_with("#")
+            }
+        }
+        out.push(move line)
+        if stop >= text.len() { break }
+        at = if text.byte(stop) == 13u8 && stop + 1u64 < text.len() && text.byte(stop + 1u64) == 10u8 { stop + 2u64 } else { stop + 1u64 }
+    }
+    out
+}
+
+priv fn cc_line_at(lines: Vec<CcLine>, caret: u64) -> u64 {
+    let i = lines.len() - 1u64
+    while i > 0u64 && lines[i].start > caret { i -= 1u64 }
+    i
+}
+
+/// The colon that ends a name: at the end of the text, or with a space after it.
+priv fn cc_colon(text: str) -> Option<u64> {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 35u8 && i > 0u64 && ec_hspace(text.byte(i - 1u64)) { return .None }
+        if b == 58u8 && (i + 1u64 == text.len() || ec_hspace(text.byte(i + 1u64))) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cc_name_byte(b: u8) -> bool { ec_ident_byte(b) || b == 45u8 }
+
+/// What holds a line that starts at column `indent`.
+priv fn cc_place(lines: Vec<CcLine>, at: u64, indent: u64) -> CcPlace {
+    let place = CcPlace {}
+    let want = indent
+    let names: Vec<str> = []
+    let i = at
+    while i > 0u64 && want > 0u64 {
+        i -= 1u64
+        let line = lines[i]
+        if line.blank || line.dash || line.key.is_empty() || line.indent >= want { continue }
+        names.push(line.key.clone())
+        if place.parent is .None { place.parent = .Some(i) }
+        want = line.indent
+    }
+    for k in 0..names.len() { place.path.push(names[names.len() - 1u64 - k].clone()) }
+    place
+}
+
+/// Lines directly below `parent`, or the top level.
+priv fn cc_children(lines: Vec<CcLine>, parent: Option<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let (from, outer) = match parent {
+        .Some(p) => (p + 1u64, lines[p].indent.to_i64()),
+        .None => (0u64, -1i64),
+    }
+    let column: Option<u64> = .None
+    for i in from..lines.len() {
+        let line = lines[i]
+        if line.blank { continue }
+        if line.indent.to_i64() <= outer { break }
+        if line.dash || line.key.is_empty() { continue }
+        let own = column ?? line.indent
+        column = .Some(own)
+        if line.indent == own { out.push(i) }
+    }
+    out
+}
+
+priv fn cc_child(lines: Vec<CcLine>, parent: Option<u64>, key: str) -> Option<u64> {
+    for i in cc_children(lines, parent) { if lines[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// The values written for a line: one, a list in brackets, or items below it.
+priv fn cc_written(text: str, lines: Vec<CcLine>, at: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw = text[lines[at].start..lines[at].stop]
+    let from = match cc_colon(raw) { .Some(colon) => colon + 1u64, .None => return out }
+    let value = raw[from..].trim()
+    if value.is_empty() || value.starts_with("#") {
+        for i in at + 1u64..lines.len() {
+            if lines[i].blank { continue }
+            if !lines[i].dash || lines[i].indent < lines[at].indent { break }
+            out.push(ec_unquote(text[lines[i].start..lines[i].stop].trim()[1u64..]))
+        }
+        return out
+    }
+    let body = if value.starts_with("[") { value[1u64..].clone().replace("]", "") } else { value.clone() }
+    if !value.starts_with("[") { return [ec_unquote(body)] }
+    for part in body.split(",") { if !part.trim().is_empty() { out.push(ec_unquote(part)) } }
+    out
+}
+
+priv fn cc_steps(text: str, lines: Vec<CcLine>) -> Vec<CcStep> {
+    let out: Vec<CcStep> = []
+    let .Some(steps) = cc_child(lines, .None, "steps") else { return out }
+    for i in cc_children(lines, .Some(steps)) {
+        let step = CcStep { name: lines[i].key.clone(), uses: cc_step_uses(text, lines, i) }
+        if cc_child(lines, .Some(i), "needs") is .Some(needs) { step.needs = cc_written(text, lines, needs) }
+        out.push(move step)
+    }
+    out
+}
+
+priv fn cc_step_uses(text: str, lines: Vec<CcLine>, step: u64) -> str {
+    let .Some(at) = cc_child(lines, .Some(step), "uses") else { return "" }
+    let written = cc_written(text, lines, at)
+    if written.is_empty() { "" } else { written[0u64].clone() }
+}
+
+// What the help says.
+
+priv fn cc_plain(text: str) -> str { text.replace("`", "").replace("**", "").trim().clone() }
+
+/// Rows of the tables in a help topic whose first cell is a name.
+priv fn cc_rows(topics: Vec<HelpTopic>, id: str) -> Vec<CcRow> {
+    let out: Vec<CcRow> = []
+    let .Some(at) = help_topic_index(topics, id) else { return out }
+    for line in topics[at].body.split("\n") {
+        if !line.starts_with("| `") { continue }
+        let cells = line.split(" | ")
+        let name = cc_plain(cells[0u64].replace("| ", ""))
+        let last = cc_plain(cells[cells.len() - 1u64].replace(" |", ""))
+        if cells.len() < 3u64 { out.push(CcRow { name, usual: "", about: last }); continue }
+        // The table of extensions ends with On or Off.
+        if last == "On" || last == "Off" { out.push(CcRow { name, usual: last, about: cc_plain(cells[1u64]) }) }
+        else { out.push(CcRow { name, usual: cc_plain(cells[1u64]), about: last }) }
+    }
+    out
+}
+
+priv fn cc_row(rows: Vec<CcRow>, name: str) -> CcRow {
+    for row in rows { if row.name == name { return CcRow { name: row.name.clone(), usual: row.usual.clone(), about: row.about.clone() } } }
+    CcRow { name: name.clone(), usual: "", about: "" }
+}
+
+/// First paragraph of a step's help.
+priv fn cc_step_about(topics: Vec<HelpTopic>, uses: str) -> str {
+    let .Some(at) = help_topic_index(topics, "step-${uses}") else { return "" }
+    for line in topics[at].body.split("\n") { if !line.trim().is_empty() { return cc_plain(line) } }
+    ""
+}
+
+priv fn cc_sentence(text: str) -> str {
+    let first = text.split(". ")[0u64].clone()
+    if first.ends_with(".") { first } else { "${first}." }
+}
+
+/// The same in one sentence, and where the step goes.
+priv fn cc_new_step_about(topics: Vec<HelpTopic>, uses: str) -> str {
+    let about = cc_sentence(cc_step_about(topics, uses))
+    let .Some(at) = help_topic_index(topics, "step-${uses}") else { return about }
+    for line in topics[at].body.split("\n") {
+        if line.starts_with("Put it ") { return "${about} ${cc_sentence(cc_plain(line))} Make the next step need it." }
+        if line.starts_with("It passes on only ") { return "${about} The write step has to need it." }
+    }
+    about
+}
+
+/// What the tables leave to the text around them.
+priv fn cc_setting_about(rows: Vec<CcRow>, path: str) -> str {
+    match path {
+        "aside" => "How notes such as :::tip and > [!TIP] are written to the page.",
+        "code" => "How code blocks are written to the page.",
+        "extensions" => "Which kinds of Markdown work. Your list replaces the standard one.",
+        "mermaid" => "Draws mermaid code blocks as diagrams.",
+        "graphviz" => "Draws dot and graphviz code blocks as diagrams.",
+        "charts" => "Draws chart code blocks as charts.",
+        _ => cc_row(rows, path).about,
+    }
+}
+
+priv fn cc_usual(usual: str) -> str {
+    if usual.is_empty() { return "" }
+    match usual {
+        "Not set" | "Nothing" => "not set",
+        "Required" => "required",
+        "On" | "Off" | "From output" | "From the theme" | "One per processor" | "The content folder" | "The data or content folder" | "The name itself" | "The six usual names" => "normally ${ec_lower(usual)}",
+        _ => "normally ${usual}",
+    }
+}
+
+// Names.
+
+priv fn cc_key_plan(input: EditorCompletionInput, lines: Vec<CcLine>, at: u64, indent: u64, query: str) -> Option<EditorCompletionPlan> {
+    let text = input.source_text
+    let end = input.caret
+    while end < lines[at].stop && cc_name_byte(text.byte(end)) { end += 1u64 }
+    let place = cc_place(lines, at, indent)
+    if place.parent is .None && indent > 0u64 { return .None }
+    // A new name has to line up with the ones beside it.
+    for i in cc_children(lines, place.parent) {
+        if i == at { continue }
+        if lines[i].indent != indent { return .None }
+        break
+    }
+    let named = text[end..lines[at].stop].contains(":")
+    let items: Vec<EditorCompletionItem> = []
+    if indent == 0u64 {
+        let below = at + 1u64
+        while below < lines.len() && lines[below].blank { below += 1u64 }
+        let inside = below < lines.len() && lines[below].indent > 0u64
+        if !named {
+            // At the edge, what belongs to the part above is offered first, with its indentation.
+            let i = at
+            while i > 0u64 {
+                i -= 1u64
+                if lines[i].blank || lines[i].indent > 0u64 { continue }
+                if !lines[i].group { break }
+                let children = cc_children(lines, .Some(i))
+                let column = if children.is_empty() { 2u64 } else { lines[children[0u64]].indent }
+                let part = lines[i].key.clone()
+                for item in cc_names(input, lines, at, CcPlace { path: [part.clone()], parent: .Some(i) }, column, false) {
+                    let next = item.clone()
+                    next.insert = "${cc_spaces(column)}${item.insert}"
+                    next.detail = "in ${part}"
+                    items.push(next)
+                }
+                break
+            }
+        }
+        if named || !inside { items.append_move(cc_names(input, lines, at, place, 0u64, named)) }
+    } else {
+        items = cc_names(input, lines, at, place, indent, named)
+    }
+    cc_plan(input, input.caret - query.len(), end, query, items, false)
+}
+
+/// Names that fit below `place` and are not there yet.
+priv fn cc_names(input: EditorCompletionInput, lines: Vec<CcLine>, at: u64, place: CcPlace, indent: u64, named: bool) -> Vec<EditorCompletionItem> {
+    let text = input.source_text
+    let line = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let deeper = "${line}${cc_spaces(indent + 2u64)}"
+    let taken: Vec<str> = []
+    for i in cc_children(lines, place.parent) { if i != at { taken.push(lines[i].key.clone()) } }
+    let all: Vec<EditorCompletionItem> = []
+    let path = place.path
+    let depth = path.len()
+    if depth == 0u64 {
+        all.push(cc_name("site", "", "The site's address, its folders and the sitemap.", ":${deeper}"))
+        all.push(cc_name("markdown", "", "Which kinds of Markdown work, and notes, tabs, math and diagrams.", ":${deeper}"))
+        let block = cc_standard_steps(input, lines)
+        all.push(cc_name("steps", "standard list", "Writes out the steps Bouze runs now, so you can change them. A list of your own replaces all of them.",
+            if block.is_empty() { ":${deeper}" } else { block }))
+    } else if path[0u64] == "site" || path[0u64] == "markdown" {
+        let rows = cc_rows(help_topics_config(), "config-${path[0u64]}")
+        let above = if depth == 1u64 { "" } else { "${std.text.join(path[1u64..].to_vec(), ".")}." }
+        if above == "aside.titles." {
+            for kind in cc_note_kinds(text, lines) { all.push(cc_name(kind, "", "The title of a ${kind} note that has none of its own.", ": ")) }
+        }
+        for info in site_config_key_catalog() {
+            if info.status != .Working || info.section != path[0u64] || !info.path.starts_with(above) { continue }
+            let name = info.path[above.len()..].clone()
+            if name.contains(".") { continue }
+            let tail = match info.kind {
+                .Mapping | .StringMapping => ":${deeper}",
+                .StringList | .StringOrList => ": []",
+                // With only `true`, the files that pages ask for are not written.
+                .BoolOrMapping => ":${deeper}output: assets/${name}",
+                _ => ": ",
+            }
+            let usual = if info.path == "extensions" { "the first four" } else { cc_row(rows, info.path).usual }
+            all.push(cc_name(name, if usual.is_empty() && info.kind == .Bool { cc_usual(info.default_text) } else { cc_usual(usual) }, cc_setting_about(rows, info.path), tail))
+        }
+    } else if path[0u64] == "steps" && depth == 1u64 {
+        all = cc_new_steps(input, lines, taken, indent, line)
+    } else if path[0u64] == "steps" && depth == 2u64 {
+        let uses = match place.parent { .Some(step) => cc_step_uses(text, lines, step), .None => "" }
+        let rows = cc_rows(help_topics_config(), "steps")
+        for (name, tail) in [("uses", ": "), ("needs", ": []"), ("inputs", ": "), ("match", ": "), ("with", ":${deeper}"), ("enabled", ": ")] {
+            if name == "with" && !uses.is_empty() && cc_rows(help_topics_steps(), "step-${uses}").is_empty() { continue }
+            all.push(cc_name(name, "", cc_row(rows, name).about, tail))
+        }
+    } else if path[0u64] == "steps" && depth == 3u64 && path[2u64] == "with" {
+        let uses = cc_uses_beside(text, lines, place.parent)
+        for row in cc_rows(help_topics_steps(), "step-${uses}") {
+            let tail = if cc_option_is_list(uses, row.name) { ": []" } else if ["aliases", "grammars", "markers"].to_vec().contains(row.name) { ":${deeper}" } else { ": " }
+            all.push(cc_name(row.name, cc_usual(row.usual), row.about, tail))
+        }
+    }
+    let out: Vec<EditorCompletionItem> = []
+    for item in all {
+        if taken.contains(item.label) && !(depth == 1u64 && path[0u64] == "steps") { continue }
+        let next = item.clone()
+        // The rest of the line is already there when only the name changes.
+        if named { next.insert = ""; next.back = 0u64; next.more = false }
+        out.push(next)
+    }
+    out
+}
+
+priv fn cc_name(name: str, detail: str, about: str, tail: str) -> EditorCompletionItem {
+    // A whole block brings its own name.
+    let insert = if tail.starts_with(":") { "${name}${tail}" } else { tail.clone() }
+    EditorCompletionItem {
+        label: name.clone(), detail: detail.clone(), about: about.clone(), kind: .ConfigKey
+        back: if insert.ends_with("[]") { 1u64 } else { 0u64 }
+        more: insert.ends_with("[]") || insert.ends_with(" ")
+        insert
+    }
+}
+
+priv fn cc_spaces(count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out = "${out} " }
+    out
+}
+
+/// The list Bouze uses when the file has none. Empty if it cannot be written out.
+priv fn cc_standard_steps(input: EditorCompletionInput, lines: Vec<CcLine>) -> str {
+    let url = ""
+    let sitemap = true
+    if cc_child(lines, .None, "site") is .Some(site) {
+        if cc_child(lines, .Some(site), "url") is .Some(at) { let value = cc_written(input.source_text, lines, at); if !value.is_empty() { url = value[0u64].clone() } }
+        if cc_child(lines, .Some(site), "sitemap") is .Some(at) { sitemap = cc_written(input.source_text, lines, at) != ["false"] }
+    }
+    let paths = BouzeSitePaths { content: input.roots.content.clone(), data: input.roots.data.clone(), includes: input.roots.includes.clone() }
+    let ending = if input.source_text.contains("\r\n") { "\r\n" } else { "" }
+    workflow_model_materialization_plan(ending, workflow_model_inferred_default(paths, url, sitemap)).proposed_block.trim().clone()
+}
+
+/// Steps that can be added, each with the lines it cannot do without.
+priv fn cc_new_steps(input: EditorCompletionInput, lines: Vec<CcLine>, taken: Vec<str>, indent: u64, line: str) -> Vec<EditorCompletionItem> {
+    let out: Vec<EditorCompletionItem> = []
+    let topics = help_topics_steps()
+    let used: Vec<str> = []
+    for step in cc_steps(input.source_text, lines) { used.push(step.uses.clone()) }
+    let next = "${line}${cc_spaces(indent + 2u64)}"
+    for uses in workflow_model_documented_uses() {
+        // Data files are often read twice, everything else once.
+        if uses != "data" && used.contains(uses) { continue }
+        let name = uses.clone()
+        let n = 2u64
+        while taken.contains(name) { name = "${uses}-${n}"; n += 1u64 }
+        let rest = match uses {
+            "data" => "inputs: \"${input.roots.data}/**/*.{yml,yaml,json}\"${next}with:${next}  scope: ",
+            "frontmatter" => "inputs: [\"${input.roots.content}/**\", \"!${input.roots.content}/**/*.{yml,yaml,json}\"]",
+            _ => "needs: []",
+        }
+        out.push(EditorCompletionItem {
+            label: uses.clone(), detail: "new step", about: cc_new_step_about(topics, uses), kind: .ConfigKey
+            insert: "${name}:${next}uses: ${uses}${next}${rest}"
+            back: if rest == "needs: []" { 1u64 } else { 0u64 }
+            more: uses != "frontmatter"
+        })
+    }
+    out
+}
+
+/// The `uses` next to a step's `with`.
+priv fn cc_uses_beside(text: str, lines: Vec<CcLine>, with: Option<u64>) -> str {
+    let .Some(at) = with else { return "" }
+    match cc_place(lines, at, lines[at].indent).parent { .Some(step) => cc_step_uses(text, lines, step), .None => "" }
+}
+
+priv fn cc_note_kinds(text: str, lines: Vec<CcLine>) -> Vec<str> {
+    if cc_child(lines, .None, "markdown") is .Some(markdown) && cc_child(lines, .Some(markdown), "aside") is .Some(aside)
+        && cc_child(lines, .Some(aside), "kinds") is .Some(at) {
+        let written = cc_written(text, lines, at)
+        if !written.is_empty() { return written }
+    }
+    ["note", "tip", "caution", "danger", "warning", "important"]
+}
+
+// Values.
+
+priv fn cc_value_plan(
+    input: EditorCompletionInput, lines: Vec<CcLine>, at: u64, path: Vec<str>, key: str, from: u64, item_line: bool,
+) -> Option<EditorCompletionPlan> {
+    let text = input.source_text
+    if from >= input.caret { return .None }
+    // Read up to the caret, so that a comma or bracket inside quotes stays part of the value.
+    let start = from
+    let quote = 0u8
+    let listed = false
+    let closed = false
+    for i in from..input.caret {
+        let b = text.byte(i)
+        if quote != 0u8 { if b == quote { quote = 0u8; closed = true }; continue }
+        if b == 91u8 || (b == 44u8 && listed) { listed = true; closed = false; start = i + 1u64; continue }
+        if b == 93u8 { return .None }
+        if start == i && ec_hspace(b) { start = i + 1u64; continue }
+        if start == i && (b == 34u8 || b == 39u8) { quote = b; start = i + 1u64 }
+    }
+    if closed { return .None }
+    let query = text[start..input.caret].clone()
+    if quote == 0u8 && (query.contains(" ") || query.starts_with("#")) { return .None }
+    let end = input.caret
+    while end < lines[at].stop {
+        let b = text.byte(end)
+        if if quote != 0u8 { b == quote } else { ec_hspace(b) || b == 44u8 || b == 93u8 } { break }
+        end += 1u64
+    }
+
+    let full = "${std.text.join(path, ".")}.${key}"
+    let topics = help_topics_config()
+    let labels: Vec<str> = []
+    let usual = ""
+    let about = ""
+    // Anything may be written here, so only what starts the same is offered.
+    let free = false
+    let items: Vec<EditorCompletionItem> = []
+    if path.len() == 2u64 && path[0u64] == "steps" {
+        about = cc_row(cc_rows(topics, "steps"), key).about
+        if key == "uses" {
+            let steps = help_topics_steps()
+            for uses in workflow_model_documented_uses() { items.push(EditorCompletionItem { label: uses.clone(), detail: "build step", about: cc_step_about(steps, uses), kind: .ConfigKey }) }
+        } else if key == "needs" {
+            items = cc_needs(cc_steps(text, lines), path[1u64])
+        } else if key == "enabled" {
+            labels = ["true", "false"]
+            usual = "true"
+        } else if key == "inputs" || key == "match" {
+            free = true
+            items = cc_patterns(input.roots, key == "match")
+        }
+    } else if path.len() == 3u64 && path[0u64] == "steps" && path[2u64] == "with" {
+        let uses = cc_uses_beside(text, lines, cc_place(lines, at, lines[at].indent + if item_line { 1u64 } else { 0u64 }).parent)
+        if item_line { uses = cc_list_uses(text, lines, at) }
+        let row = cc_row(cc_rows(help_topics_steps(), "step-${uses}"), key)
+        about = row.about.clone()
+        usual = row.usual.clone()
+        let (known, open) = cc_option_values(input, uses, key, usual)
+        labels = known
+        free = open
+    } else if site_config_key_info(full) is .Some(info) && info.status == .Working {
+        let rows = cc_rows(topics, "config-${info.section}")
+        about = cc_setting_about(rows, info.path)
+        usual = info.default_text.clone()
+        if info.path == "extensions" {
+            for name in ["pipetables", "footnotes", "tasklists", "autolinks", "alerts", "customcontainers", "definitionlists", "attributes"] {
+                let row = cc_row(rows, name)
+                items.push(EditorCompletionItem { label: name.clone(), detail: cc_usual(row.usual), about: "Turns on: ${row.about}", kind: .ConfigKey })
+            }
+        } else if info.kind == .Bool || info.kind == .BoolOrMapping {
+            labels = ["true", "false"]
+        } else {
+            free = info.path != "aside.kinds"
+            labels = cc_setting_values(input, full)
+        }
+    }
+    for label in labels {
+        items.push(EditorCompletionItem { label: label.clone(), detail: if label == usual { "default" } else { "" }, about: about.clone(), kind: .ConfigKey })
+    }
+    if items.is_empty() { return .None }
+
+    // What the list already has is not offered again.
+    let written: Vec<str> = []
+    if item_line {
+        for i in 0..lines.len() {
+            if i != at && lines[i].dash && lines[i].indent == lines[at].indent && cc_list_owner(lines, i) == cc_list_owner(lines, at) {
+                written.push(ec_unquote(text[lines[i].start..lines[i].stop].trim()[1u64..]))
+            }
+        }
+    } else if listed { written = cc_written(text, lines, at) }
+    let own = text[start..end]
+    let out: Vec<EditorCompletionItem> = []
+    for item in items {
+        if item.label != own && written.contains(item.label) { continue }
+        let next = item.clone()
+        if quote == 0u8 && cc_needs_quotes(item.label) { next.insert = "\"${item.label}\"" }
+        out.push(next)
+    }
+    cc_plan(input, start, end, query, out, free)
+}
+
+/// Line of the name that a list item belongs to.
+priv fn cc_list_owner(lines: Vec<CcLine>, at: u64) -> Option<u64> { cc_place(lines, at, lines[at].indent + 1u64).parent }
+
+/// The step type for an item in a list below `with`.
+priv fn cc_list_uses(text: str, lines: Vec<CcLine>, at: u64) -> str {
+    let .Some(option) = cc_list_owner(lines, at) else { return "" }
+    cc_uses_beside(text, lines, cc_place(lines, option, lines[option].indent).parent)
+}
+
+/// Letters that mean something else to YAML at the start of a value.
+priv fn cc_needs_quotes(value: str) -> bool {
+    if value.is_empty() { return true }
+    let marks = "*!&#@%|>{}[]`"
+    for i in 0..marks.len() { if value.byte(0u64) == marks.byte(i) { return true } }
+    // Inside brackets a comma would end the value.
+    value.contains(",") || value.contains("[")
+}
+
+/// Steps this one can wait for, nearest above first. One that already waits for it would go in circles.
+priv fn cc_needs(steps: Vec<CcStep>, own: str) -> Vec<EditorCompletionItem> {
+    let later: Vec<str> = [own.clone()]
+    let changed = true
+    while changed {
+        changed = false
+        for step in steps {
+            if later.contains(step.name) { continue }
+            for need in step.needs { if later.contains(need) { later.push(step.name.clone()); changed = true; break } }
+        }
+    }
+    let topics = help_topics_steps()
+    let at = steps.len()
+    for i in 0..steps.len() { if steps[i].name == own { at = i } }
+    let order: Vec<u64> = []
+    let i = at
+    while i > 0u64 { i -= 1u64; order.push(i) }
+    for k in at..steps.len() { order.push(k) }
+    let out: Vec<EditorCompletionItem> = []
+    for k in order {
+        let step = steps[k]
+        // Nothing comes after the step that saves the files.
+        if later.contains(step.name) || step.uses == "write" { continue }
+        out.push(EditorCompletionItem { label: step.name.clone(), detail: if step.uses == step.name { "" } else { step.uses.clone() }, about: cc_step_about(topics, step.uses), kind: .ConfigKey })
+    }
+    out
+}
+
+priv fn cc_patterns(roots: sitecrafter.editor.ContentRoots, match_only: bool) -> Vec<EditorCompletionItem> {
+    let all: Vec<(str, str)> = if match_only {
+        [("**/*.html", "Every page, after the markdown step."), ("**/*.md", "Every Markdown page, before the markdown step."), ("blog/**", "Everything in one folder of the finished site. Change blog to yours."), ("!drafts/**", "Leaves out what matched before.")]
+    } else {
+        [
+            ("${roots.content}/**", "Every file in the content folder."),
+            ("${roots.data}/**/*.{yml,yaml,json}", "The site's data files."),
+            ("${roots.content}/**/*.{yml,yaml,json}", "Data files between the pages."),
+            ("!${roots.content}/**/*.{yml,yaml,json}", "Leaves out the data files between the pages."),
+        ]
+    }
+    let out: Vec<EditorCompletionItem> = []
+    for (label, about) in all { out.push(EditorCompletionItem { label: label.clone(), detail: "pattern", about: about.clone(), kind: .ConfigKey }) }
+    out
+}
+
+priv fn cc_setting_values(input: EditorCompletionInput, full: str) -> Vec<str> {
+    match full {
+        "site.content" => cc_folders(input, "_content"),
+        "site.data" => cc_folders(input, "_data"),
+        "site.includes" => cc_folders(input, "_includes"),
+        "site.output" => ["_site", "dist", "public"],
+        "site.url" => ["https://"],
+        "site.parallelism" => ["2", "4", "8"],
+        "markdown.aside.tag" => ["aside", "div", "section"],
+        "markdown.aside.class" => ["aside"],
+        "markdown.aside.kinds" => ["note", "tip", "caution", "danger", "warning", "important"],
+        "markdown.code.class-prefix" => ["language-"],
+        "markdown.tabs.output" => ["assets/tabs"],
+        "markdown.tabs.url" => ["/assets/tabs/"],
+        "markdown.math.output" => ["assets/math"],
+        _ => [],
+    }
+}
+
+/// The usual folder, then the others the site has.
+priv fn cc_folders(input: EditorCompletionInput, usual: str) -> Vec<str> {
+    let out: Vec<str> = [usual.clone()]
+    for file in input.files {
+        let path = ec_normalize(file.path)
+        if ec_find_char(path, 47u8) is .Some(slash) && slash > 0u64 && path.byte(0u64) != 46u8 { ec_push_unique(mut out, path[0u64..slash].clone()) }
+    }
+    out
+}
+
+priv fn cc_option_is_list(uses: str, option: str) -> bool {
+    match option {
+        "themes" | "levels" | "require" | "ignore" | "ignore-authors" => true,
+        "skip" => uses == "minisearch",
+        _ => false,
+    }
+}
+
+/// Values for an option of a step, and whether others are fine too.
+priv fn cc_option_values(input: EditorCompletionInput, uses: str, option: str, usual: str) -> (Vec<str>, bool) {
+    if usual == "true" || usual == "false" { return (["true", "false"], false) }
+    match "${uses}.${option}" {
+        "data.scope" => (["site", "folder"], false),
+        "data.root" => ([input.roots.data.clone(), input.roots.content.clone()], true),
+        "permalink.root" | "paginate.root" => ([input.roots.content.clone()], true),
+        "frontmatter.require" => (["title", "description", "date", "layout"], true),
+        "git.ignore-authors" => (["*[bot]"], true),
+        "git.date" => (["created", "updated"], false),
+        "liquid.encode" => (["auto", "html", "xml", "json", "none"], false),
+        "liquid.protect" => (["fences", "none"], false),
+        "headings.levels" => (["2", "3", "4", "5", "6", "1"], false),
+        "check-code.errors" => (["fail", "warn"], false),
+        "highlight.themes" => ([name.clone() for name in CC_THEMES.split(" ")], false),
+        "highlight.stylesheet" => (["assets/code.css"], true),
+        "highlight.min-contrast" => (["5.5", "4.5", "7", "0"], true),
+        "highlight.tab-width" => (["0", "2", "4"], true),
+        "redirects.data" => {
+            let out: Vec<str> = []
+            for file in input.files {
+                let path = ec_normalize(file.path)
+                if path.starts_with("${input.roots.data}/") { ec_push_unique(mut out, path) }
+            }
+            ec_push_unique(mut out, "${input.roots.data}/redirects.yml")
+            (out, true)
+        },
+        "redirects.manifest" => (["redirects.json"], true),
+        "minisearch.skip" => (["index.html", "404.html"], true),
+        _ => if usual.is_empty() || cc_usual(usual) == "not set" || usual.contains("[") || usual.starts_with("The ") || usual.starts_with("From ") { ([], true) } else { ([usual.clone()], true) },
+    }
+}
+
+/// Keep what fits the query: the exact name first, then names that start with it.
+priv fn cc_plan(input: EditorCompletionInput, start: u64, end: u64, query: str, items: Vec<EditorCompletionItem>, free: bool) -> Option<EditorCompletionPlan> {
+    if items.is_empty() { return .None }
+    let whole = input.source_text[start..end]
+    if input.replace && !whole.is_empty() {
+        // Asked for on a finished word: show what else could be there.
+        for item in items { if item.label == whole { return .Some(EditorCompletionPlan { kind: .ConfigKey, start, end, query: whole.clone(), items: items.clone() }) } }
+    }
+    let q = ec_lower(query)
+    let groups: Vec<Vec<EditorCompletionItem>> = [[], [], []]
+    for item in items {
+        let label = ec_lower(item.label)
+        if label == q { groups[0u64].push(item.clone()) }
+        else if label.starts_with(q) { groups[1u64].push(item.clone()) }
+        else if !free && label.contains(q) { groups[2u64].push(item.clone()) }
+    }
+    let kept = groups[0u64].clone()
+    for i in 1u64..3u64 { for item in groups[i] { kept.push(item.clone()) } }
+    .Some(EditorCompletionPlan { kind: .ConfigKey, start, end, query: query.clone(), items: kept })
+}
