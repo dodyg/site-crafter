@@ -69,6 +69,15 @@ pub struct ScriptSitePage {
 @derive(Eq, Show)
 pub struct ScriptFailure {
     pub message: str
+    /// Only known in the second run that `script_failed_line` makes.
+    pub line: u64 = 0u64
+}
+
+/// Something wrong with a script before it is used. The line is 0 when it is not known.
+@derive(Eq, Show)
+pub struct ScriptProblem {
+    pub line: u64
+    pub message: str
 }
 
 /// One plugin's interpreter. It starts when first needed, and again after a call that failed.
@@ -87,25 +96,47 @@ pub fn ScriptRunner.drop_site(mut r: ScriptRunner) { r.has_site = false }
 pub fn ScriptRunner.needs_site(r: ScriptRunner) -> bool { !r.has_site }
 
 /// Whether the text is a script at all. Nothing in it runs.
-pub fn script_syntax(source: str) -> Option<str> {
+pub fn script_syntax(source: str) -> Option<ScriptProblem> {
     try {
         let _ = lua.compile(std.bytes.of_str(source), sc_lua(script_limits(.Suggestion)))?
         .None
-    } catch { lua.Error { message, .. } => .Some(script_plain(message)) }
+    } catch { lua.Error { message, .. } => .Some(sc_syntax_problem(message)) }
 }
 
+/// The interpreter writes `[string]:3: what is wrong`.
+priv fn sc_syntax_problem(message: str) -> ScriptProblem {
+    if message.starts_with(SC_AT) {
+        let rest = message[SC_AT.len()..]
+        let end = rest.find(": ") ?? 0u64
+        let line = 0u64
+        for i in 0..end { line = line * 10u64 + (rest.byte(i) - 48u8).to_u64() }
+        if end > 0u64 { return ScriptProblem { line, message: script_plain(rest[end + 2u64..]) } }
+    }
+    ScriptProblem { line: 0u64, message: script_plain(message) }
+}
+
+priv const SC_AT: str = "[string]:"
+
 /// Start the script and see that it has each function. What is wrong is returned as messages.
-pub fn script_missing(source: str, wanted: Vec<(ScriptKind, str)>) -> Vec<str> {
-    let out: Vec<str> = []
+pub fn script_missing(source: str, wanted: Vec<(ScriptKind, str)>) -> Vec<ScriptProblem> {
+    let out: Vec<ScriptProblem> = []
+    let line = 0u64
     try {
-        let vm = sc_start(source)?
+        let vm = sc_start(source, mut line)?
         for (kind, id) in wanted {
             let args = [lua.Value.from_str(script_group(kind)), lua.Value.from_str(script_function(id))]
             let found = lua.Vm.call(mut vm, SC_HAS, args)?
             if lua.Value.as_bool(found) ?? false { continue }
-            out.push("The script has no function `${script_function(id)}` in `${script_group(kind)}`.")
+            out.push(ScriptProblem { line: 0u64, message: "The script has no function `${script_function(id)}` in `${script_group(kind)}`." })
         }
-    } catch { lua.Error { message, kind } => out.push(sc_message(kind, message)) }
+    } catch { lua.Error { message, kind } => {
+        // Started again only to find the line, so its answer does not matter.
+        let _ = try {
+            let _ = sc_start(script_traced(source), mut line)?
+            true
+        } catch { lua.Error { .. } => false }
+        out.push(ScriptProblem { line, message: sc_message(kind, message) })
+    } }
     out
 }
 
@@ -145,7 +176,8 @@ priv const SC_SITE: str = "__site_crafter_site"
 priv fn sc_lua(limits: ScriptLimits) -> lua.Limits { lua.Limits { max_steps: limits.steps, max_mem_bytes: limits.memory } }
 
 /// An interpreter with the script in it. Starting gets the limits of a check.
-priv fn sc_start(source: str) -> lua.Vm fails { lua.Error } {
+/// `line` is where a script that notes its lines failed.
+priv fn sc_start(source: str, mut line: u64) -> lua.Vm fails { lua.Error } {
     // Alone first, so that a script cannot close the function that is put around it.
     let _ = lua.compile(std.bytes.of_str(source), sc_lua(script_limits(.Check)))?
     let vm = lua.Vm.with_limits(sc_lua(script_limits(.Check)))?
@@ -155,22 +187,43 @@ priv fn sc_start(source: str) -> lua.Vm fails { lua.Error } {
     whole.push("local function find(kind, id) local group = plugin[kind] if type(group) ~= 'table' then return nil end return group[id] end\n")
     whole.push("${SC_HAS} = function(kind, id) return type(find(kind, id)) == 'function' end\n")
     whole.push("${SC_RUN} = function(kind, id, page, site) if site then page.site = ${SC_SITE} end return (find(kind, id)(page)) end\n")
-    let _ = lua.Vm.eval(mut vm, std.bytes.of_str(whole))?
+    let problem: Option<lua.Error> = try {
+        let _ = lua.Vm.eval(mut vm, std.bytes.of_str(whole))?
+        .None
+    } catch { lua.Error { message, kind } => .Some(lua.Error { message, kind }) }
+    if problem is .Some(found) {
+        line = sc_line(mut vm)
+        fail found
+    }
     vm
 }
 
+/// The line the script was on, when it notes its lines.
+priv fn sc_line(mut vm: lua.Vm) -> u64 {
+    lua.Vm.set_limits(mut vm, sc_lua(script_limits(.Command)))
+    let found = try { lua.Value.as_i64(lua.Vm.get_global(mut vm, SC_LINE)?) ?? 0 } catch { lua.Error { .. } => 0 }
+    if found > 0 { found.to_u64() } else { 0u64 }
+}
+
 priv fn sc_call(mut r: ScriptRunner, kind: ScriptKind, id: str, move fields: Vec<lua.Entry>, with_site: bool) -> Result<lua.Value, ScriptFailure> {
+    let line = 0u64
     let result: Result<lua.Value, ScriptFailure> = try {
-        let vm = match std.mem.take(mut r.vm) { .Some(running) => running, .None => sc_start(r.source)? }
+        let vm = match std.mem.take(mut r.vm) { .Some(running) => running, .None => sc_start(r.source, mut line)? }
         lua.Vm.set_limits(mut vm, sc_lua(script_limits(kind)))
         let args = [lua.Value.from_str(script_group(kind)), lua.Value.from_str(script_function(id)), lua.Value.Table(move fields), lua.Value.Bool(with_site)]
-        let value = lua.Vm.call(mut vm, SC_RUN, args)?
+        let answer: Result<lua.Value, ScriptFailure> = try { .Ok(lua.Vm.call(mut vm, SC_RUN, args)?) } catch {
+            lua.Error { message, kind: why } => .Err(ScriptFailure { message: sc_message(why, message) })
+        }
+        if answer is .Err(failure) {
+            sc_stop(mut r)
+            return .Err(ScriptFailure { message: failure.message.clone(), line: sc_line(mut vm) })
+        }
         // What the call left behind would count against the next one.
         let _ = lua.Vm.take_output(mut vm)
         lua.Vm.collect(mut vm)
         r.vm = .Some(move vm)
-        .Ok(value)
-    } catch { lua.Error { message, kind: why } => .Err(ScriptFailure { message: sc_message(why, message) }) }
+        answer
+    } catch { lua.Error { message, kind: why } => .Err(ScriptFailure { message: sc_message(why, message), line }) }
     if result is .Err(_) { sc_stop(mut r) }
     result
 }
@@ -185,8 +238,9 @@ priv fn sc_checked<T>(mut r: ScriptRunner, move result: Result<T, str>) -> Resul
     match move result {
         .Ok(value) => .Ok(value),
         .Err(message) => {
+            let line = match std.mem.take(mut r.vm) { .Some(vm) => sc_line(mut vm), .None => 0u64 }
             sc_stop(mut r)
-            .Err(ScriptFailure { message })
+            .Err(ScriptFailure { message, line })
         },
     }
 }
@@ -205,8 +259,9 @@ priv fn sc_give_site(mut r: ScriptRunner, site: Vec<ScriptSitePage>) -> Option<S
         sc_field(mut fields, "tags", .Table(move tags))
         rows.push(sc_row(i, .Table(move fields)))
     }
+    let line = 0u64
     let problem: Option<ScriptFailure> = try {
-        let vm = match std.mem.take(mut r.vm) { .Some(running) => running, .None => sc_start(r.source)? }
+        let vm = match std.mem.take(mut r.vm) { .Some(running) => running, .None => sc_start(r.source, mut line)? }
         // The app's own work, so it gets the roomiest limits.
         lua.Vm.set_limits(mut vm, sc_lua(script_limits(.Command)))
         lua.Vm.set_global(mut vm, SC_SITE, .Table(move rows))?
@@ -214,7 +269,7 @@ priv fn sc_give_site(mut r: ScriptRunner, site: Vec<ScriptSitePage>) -> Option<S
         r.vm = .Some(move vm)
         r.has_site = true
         .None
-    } catch { lua.Error { message, kind } => .Some(ScriptFailure { message: sc_message(kind, message) }) }
+    } catch { lua.Error { message, kind } => .Some(ScriptFailure { message: sc_message(kind, message), line }) }
     if problem is .Some(_) { sc_stop(mut r) }
     problem
 }

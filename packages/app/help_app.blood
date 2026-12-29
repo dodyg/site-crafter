@@ -442,7 +442,7 @@ Commands, checks and suggestions are small programs that run in the app. They ca
 
 A script can only change the page that is open, when you use its command, fix or suggestion. **Undo** takes it back. Read what it wrote before you publish, as with anything a plugin adds.
 
-A script that takes too long or uses too much memory is stopped, and your text stays as it was. After three failures in a row the app switches that command, check or suggestion off. The Plugins page says why and has a button to turn it on again. Checks skip files over 100 KB.
+A script that takes too long or uses too much memory is stopped, and your text stays as it was. After three failures in a row the app switches that command, check or suggestion off. The Plugins page says why and has a button to turn it on again. **Copy error** gives you the details to send to the author. Checks skip files over 100 KB.
 
 ## Turn one off, update it or remove it
 
@@ -454,7 +454,7 @@ To update a plugin, install the new version over the old one. You see what chang
 
 If the app looks wrong or you cannot read it, use **Turn all plugins off**. The button is on the Plugins page and on the start screen.
 "##),
-        help_topic("make-plugin", .App, "Make a plugin", "write create own theme snippet starter recipe plugin.yml colors format author", ["plugins", "yaml"], r##"
+        help_topic("make-plugin", .App, "Make a plugin", "write create own theme snippet starter recipe plugin.yml colors format author reload", ["plugin-scripts", "plugins", "yaml"], r##"
 Make a folder with a file named `plugin.yml`. This one adds a snippet:
 
 ```yaml
@@ -477,7 +477,9 @@ snippets:
       Thank you for your message. $0
 ```
 
-Then install the folder from the **Plugins** page. Mistakes are listed with their line, and nothing is installed until they are fixed. Install it again after each change.
+Then install the folder from the **Plugins** page. Mistakes are listed with their line, and nothing is installed until they are fixed. **Copy errors** puts the list on the clipboard.
+
+After you change something, press **Reload** beside the plugin. It reads the folder you installed from. A plugin from a ZIP file has no Reload, so install it again.
 
 `id` uses small letters, digits and hyphens. `version` is three numbers. `author`, `description`, `detail`, `icon` and `in` can be left out.
 
@@ -552,29 +554,7 @@ recipes:
 
 ## Scripts
 
-A plugin can add commands, checks and suggestions with a Lua script. List each one in `plugin.yml`, and name the file:
-
-```yaml
-script: main.lua
-commands:
-  - id: title-case
-    label: Title case the selection
-    in: [markdown, html]
-```
-
-The script returns a table with a function for each, with underscores for hyphens:
-
-```lua
-return {
-  commands = {
-    title_case = function(page)
-      return { replace = string.upper(page.selection) }
-    end,
-  },
-}
-```
-
-The **Better writing** plugin that comes with the app's source code, in `examples/plugins/better-writing`, has a check with a fix and suggestions too.
+A plugin can also add commands, checks and suggestions, with a small program in Lua. See **Write scripts for a plugin**.
 
 ## Help
 
@@ -590,6 +570,190 @@ help:
 ## Share it
 
 Make a ZIP file of the folder and send that. Only `plugin.yml`, the files it names, and a readme or license are installed.
+"##),
+        help_topic("plugin-scripts", .App, "Write scripts for a plugin", "lua script command check suggestion fix code author reload error debug limits example", ["make-plugin", "plugins"], r##"
+A script adds commands, checks and suggestions to a plugin. Scripts are written in Lua, a small language that is easy to pick up. A script gets some text and answers with what it would like to change or show. The app does the rest.
+
+See **Make a plugin** for `plugin.yml` and the other things a plugin can have.
+
+## A first command
+
+Make a folder with two files. This is `plugin.yml`:
+
+```yaml
+format: 1
+id: my-tools
+name: My tools
+version: 1.0.0
+
+script: main.lua
+commands:
+  - id: loud
+    label: Make it loud
+    in: [markdown, html]
+```
+
+And this is `main.lua`:
+
+```lua
+return {
+  commands = {
+    loud = function(page)
+      if page.selection == "" then
+        return { message = "Select some text first." }
+      end
+      return { replace = string.upper(page.selection) .. "!" }
+    end,
+  },
+}
+```
+
+Install the folder from the **Plugins** page. Then open a page in Source, select a word, press **Ctrl+P**, type `loud` and press **Enter**.
+
+The script returns a table with a function for each `id` in `plugin.yml`. An id with hyphens has underscores in the script, so `title-case` is `title_case`.
+
+## Try a change
+
+After you save a change, press **Reload** beside the plugin on the Plugins page. You can also press **Ctrl+P** and type `reload`, without leaving the page you test on.
+
+Reload reads the folder you installed from. If there is a mistake, you see it with its line, and the version you had stays in use. If the plugin now asks to read more, you are asked to agree first. A plugin installed from a ZIP file has no Reload.
+
+## What a script is given
+
+Every function gets one table, called `page` here.
+
+| Field | What it is | For |
+| --- | --- | --- |
+| `path` | The open file, such as `_content/about.md` | All |
+| `language` | `markdown`, `html`, `css` and so on | All |
+| `text` | The whole file as it is in the editor | All |
+| `selection` | The selected text, or `""` | Commands |
+| `first`, `last` | Where the selection is | Commands |
+| `query` | The letters typed so far, in lowercase | Suggestions |
+| `at` | Where the cursor is | Suggestions |
+| `site` | All pages, with `path`, `title`, `url` and `tags` | Suggestions that ask for it |
+
+Places in the text are counted from 1, as `string.find` in Lua does. `first` and `last` are both part of the range. To insert something before place 5, use `first = 5, last = 4`.
+
+## Commands
+
+A command returns a table with any of these:
+
+- `replace` is new text for the selection.
+- `edits` is a list of changes, each with `first`, `last` and `text`. Use it instead of `replace` to change several places.
+- `message` is shown to the person, up to 200 characters.
+
+This command removes spaces at the ends of lines, anywhere in the file:
+
+```lua
+commands = {
+  trim_lines = function(page)
+    local edits, at = {}, 1
+    while true do
+      local first, last = string.find(page.text, "[ \t]+\n", at)
+      if not first then break end
+      edits[#edits + 1] = { first = first, last = last - 1, text = "" }
+      at = last + 1
+    end
+    return { edits = edits, message = #edits .. " lines changed." }
+  end,
+}
+```
+
+Commands work in Source. One **Undo** takes back everything a command did.
+
+## Checks
+
+A check looks at the text shortly after you stop typing, and returns a list of notes for the **Checks** panel. Each note has `first`, `last` and `message`. With `fix`, it also gets a button that puts that text in place.
+
+```yaml
+checks:
+  - id: long-words
+    label: Long words
+    in: [markdown]
+```
+
+```lua
+checks = {
+  long_words = function(page)
+    local notes, at = {}, 1
+    while true do
+      local first, last = string.find(page.text, "utilize", at, true)
+      if not first then return notes end
+      notes[#notes + 1] = {
+        first = first, last = last,
+        message = "'Use' is shorter.",
+        fix = "use",
+      }
+      at = last + 1
+    end
+  end,
+}
+```
+
+A check can return up to 200 notes. An empty list means all is well.
+
+## Suggestions
+
+Suggestions appear beside the cursor while you type. `after` says what has to come right before the word. Without `after`, the list only opens with **Ctrl+Space**. `needs: [pages]` asks for the list of pages, and people see that before they install the plugin.
+
+```yaml
+suggestions:
+  - id: mentions
+    label: Page titles
+    in: [markdown]
+    after: "@"
+    needs: [pages]
+```
+
+```lua
+suggestions = {
+  mentions = function(page)
+    local items = {}
+    for _, other in ipairs(page.site) do
+      if string.find(string.lower(other.title), page.query, 1, true) then
+        items[#items + 1] = {
+          label = other.title,
+          insert = other.title,
+          detail = other.url,
+        }
+      end
+    end
+    return items
+  end,
+}
+```
+
+Each item needs a `label`. `insert` is what is written in place of the word, and is the label if you leave it out. `detail` is shown beside it. Up to 50 items are allowed.
+
+## When something goes wrong
+
+A script that fails changes nothing. You see a message, and the Plugins page shows what went wrong. **Copy error** there puts the details on the clipboard, with the last line of the script that ran. Nothing from your site is in it, but look it over before you send it, as a script can put text in its own errors.
+
+The last line that ran is usually the one with the mistake. If that line is in a function that had just finished, look at where it was called.
+
+- "attempt to index a nil value" means you used a field of something that is empty. Check the spelling of the name before the dot.
+- "attempt to call a nil value" means there is no function with that name. Scripts cannot use `io`, `os`, `require` or `load`.
+- "It returned ..., which the app does not know" means there is a wrong name in your answer, such as `txt` for `text`.
+- "It took too long and was stopped" often means a loop that never ends. In a loop with `string.find`, make sure the place to search from moves on each time.
+
+`print` shows nothing. To look at a value, return it as `message` from a command.
+
+After three failures in a row, the app switches that command, check or suggestion off. **Reload** turns it on again.
+
+## Limits
+
+| | Steps | Memory |
+| --- | --- | --- |
+| Suggestion | 250,000 | 16 MB |
+| Check | 5,000,000 | 16 MB |
+| Command | 10,000,000 | 64 MB |
+
+A step is a small piece of work, such as comparing one letter. Simple patterns on a long page fit easily. Checks skip files over 100 KB. On a site with more than 2,000 pages, suggestions that need the pages wait for **Ctrl+Space**.
+
+## Letters outside English
+
+Lua counts bytes, and a letter such as `é` is two of them. `%a` and `%w` only know the English letters, so write `[%a\128-\255]` for a letter in any language. `string.upper` and `string.lower` leave other letters as they are. An answer that cuts a letter in half is refused.
 "##),
         help_topic("shortcuts", .App, "Keyboard shortcuts", "keys keyboard ctrl hotkeys", ["source-editor", "window"], r##"
 ## Anywhere

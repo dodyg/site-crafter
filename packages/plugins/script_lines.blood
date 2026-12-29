@@ -1,0 +1,138 @@
+namespace sitecrafter.plugins
+
+// Finds the line a script was on when it failed. The interpreter does not tell, so the call is
+// run once more with a copy of the script that notes each line as it starts.
+
+/// The global in which the copy keeps the line.
+const SC_LINE: str = "__site_crafter_line"
+
+/// The last line a script started before it failed with `message`, or 0 when the second run ends
+/// in another way. `page`, `with_site` and `site` are those of the call that failed.
+pub fn script_failed_line(source: str, kind: ScriptKind, id: str, page: ScriptPage, with_site: bool, site: Vec<ScriptSitePage>, message: str) -> u64 {
+    let traced = script_traced(source)
+    if script_syntax(traced) is .Some(_) { return 0u64 }
+    let runner = ScriptRunner.new(traced)
+    let failure: Option<ScriptFailure> = match kind {
+        .Command => match ScriptRunner.command(mut runner, id, page) { .Ok(_) => .None, .Err(found) => .Some(found) },
+        .Check => match ScriptRunner.check(mut runner, id, page) { .Ok(_) => .None, .Err(found) => .Some(found) },
+        .Suggestion => match ScriptRunner.suggest(mut runner, id, page, with_site, site) { .Ok(_) => .None, .Err(found) => .Some(found) },
+    }
+    match failure { .Some(found) => if found.message == message { found.line } else { 0u64 }, .None => 0u64 }
+}
+
+/// The script with a note of the line before the first statement on each. Lines stay where they
+/// are. In Lua a statement starts where a name or a word such as `local` comes right after
+/// something that ends an expression or opens a block, so this needs no parser.
+fn script_traced(source: str) -> str {
+    let out = ""
+    let copied = 0u64
+    let line = 1u64
+    let noted = 0u64
+    let ends = true
+    // What is open around the current place: a table (true) or a block of code (false).
+    let open: Vec<bool> = []
+    let i = 0u64
+    while i < source.len() {
+        let b = source.byte(i)
+        if b == 10u8 {
+            line += 1u64
+            i += 1u64
+        } else if b <= 32u8 {
+            i += 1u64
+        } else if b == 45u8 && sl_byte(source, i + 1u64) == 45u8 {
+            let long = sl_long(source, i + 2u64)
+            let end = if long > 0u64 { long } else { sl_line_end(source, i) }
+            line += sl_lines(source, i, end)
+            i = end
+        } else if b == 91u8 && sl_long(source, i) > 0u64 {
+            let end = sl_long(source, i)
+            line += sl_lines(source, i, end)
+            i = end
+            ends = true
+        } else if b == 34u8 || b == 39u8 {
+            let end = sl_quoted(source, i)
+            line += sl_lines(source, i, end)
+            i = end
+            ends = true
+        } else if b >= 48u8 && b <= 57u8 {
+            while sl_name(sl_byte(source, i)) || sl_byte(source, i) == 46u8 { i += 1u64 }
+            ends = true
+        } else if sl_name(b) {
+            let start = i
+            while sl_name(sl_byte(source, i)) { i += 1u64 }
+            let word = source[start..i]
+            if ends && noted != line && !sl_among(word, ["do", "and", "or", "not", "in", "then", "else", "elseif", "end", "until", "nil", "true", "false"]) {
+                out.push(source[copied..start])
+                out.push("do ${SC_LINE}=${line} end ")
+                copied = start
+                noted = line
+            }
+            if sl_among(word, ["function", "if", "do", "repeat"]) { open.push(false) }
+            if word == "end" || word == "until" { let _ = open.pop() ?? false }
+            ends = !sl_among(word, ["and", "or", "not", "in", "local", "function", "return", "if", "elseif", "while", "for", "until"])
+        } else if b == 46u8 {
+            let start = i
+            while sl_byte(source, i) == 46u8 { i += 1u64 }
+            ends = i - start == 3u64
+        } else {
+            if b == 123u8 { open.push(true) }
+            if b == 125u8 { let _ = open.pop() ?? false }
+            // A semicolon ends a statement, but in a table it is only a comma.
+            ends = b == 41u8 || b == 93u8 || b == 125u8 || (b == 59u8 && (open.is_empty() || !open[open.len() - 1u64]))
+            i += 1u64
+        }
+    }
+    out.push(source[copied..])
+    out
+}
+
+priv fn sl_among(word: str, list: [str]) -> bool {
+    for item in list { if item == word { return true } }
+    false
+}
+
+/// The byte at `at`, or 0 after the end.
+priv fn sl_byte(text: str, at: u64) -> u8 { if at < text.len() { text.byte(at) } else { 0u8 } }
+
+priv fn sl_name(b: u8) -> bool { b == 95u8 || (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+
+priv fn sl_lines(text: str, start: u64, end: u64) -> u64 {
+    let count = 0u64
+    for i in start..end { if text.byte(i) == 10u8 { count += 1u64 } }
+    count
+}
+
+priv fn sl_line_end(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() && text.byte(at) != 10u8 { at += 1u64 }
+    at
+}
+
+/// The end of text in long brackets, such as `[[...]]` or `[=[...]=]`, or 0 when none starts here.
+priv fn sl_long(text: str, start: u64) -> u64 {
+    if sl_byte(text, start) != 91u8 { return 0u64 }
+    let at = start + 1u64
+    while sl_byte(text, at) == 61u8 { at += 1u64 }
+    if sl_byte(text, at) != 91u8 { return 0u64 }
+    let level = at - start - 1u64
+    at += 1u64
+    while at < text.len() {
+        if text.byte(at) == 93u8 {
+            let next = at + 1u64
+            while sl_byte(text, next) == 61u8 { next += 1u64 }
+            if next - at - 1u64 == level && sl_byte(text, next) == 93u8 { return next + 1u64 }
+            at = next
+        } else {
+            at += 1u64
+        }
+    }
+    text.len()
+}
+
+/// The end of a string in quotation marks.
+priv fn sl_quoted(text: str, start: u64) -> u64 {
+    let mark = text.byte(start)
+    let at = start + 1u64
+    while at < text.len() && text.byte(at) != mark { at += if text.byte(at) == 92u8 { 2u64 } else { 1u64 } }
+    std.num.min(at + 1u64, text.len())
+}

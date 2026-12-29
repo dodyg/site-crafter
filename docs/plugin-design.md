@@ -2,7 +2,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Milestones 1 to 3 are built: themes, snippets, starters, recipes, help and scripts. Milestone 4, for authors, is still a plan. |
+| Status | All four milestones are built: themes, snippets, starters, recipes, help, scripts, and the tools for authors. |
 | Date | 2026-12-29 |
 | Scope | Packs (files and settings), and Lua scripts for commands, checks and suggestions |
 
@@ -239,6 +239,12 @@ A script with a result that is refused, or with an error, is treated the same as
 
 `page.site` is built once and reused until the site's pages change. Pages without an address are left out. Handing over and searching 1,000 pages took between 1.2 and 2.2 ms in the trial. Above 2,000 pages, suggestions that need the list run only on Ctrl+Space.
 
+### The line of an error
+
+`pkg/lua` gives a line for text that isn't valid Lua, but not for an error while a script runs. When a call fails, the app makes the same call once more with a copy of the script that sets a variable at the start of each line with a statement. If the copy fails with the same message, that variable is the last line that ran. The plugin's own script is never changed, and a failure takes about twice as long.
+
+The line can be in a function that had just finished when the mistake happened further up, so the app calls it the last line that ran and not the line of the mistake.
+
 ### Trial results
 
 Measured on this Windows ARM64 computer with the interpreter from Blood 0.0.26, using the three functions above:
@@ -276,12 +282,16 @@ An update is the same steps with a newer version. The review lists what changed,
 
 ```text
 <app data>/plugins/better-writing/     the plugin's files
-<app data>/plugins.json                which are on, and what was allowed
+<app data>/plugins.json                which are on, what was allowed, and the folders to reload from
 ```
 
 Scripts run only while they ask for no more than was allowed. If someone adds `needs: [pages]` to an installed plugin by hand, its scripts stop until the person agrees on the Plugins page.
 
 Both are on this computer only. A site can also switch off a plugin's snippets, recipes and scripts for itself, which `plugins.json` records by the site's folder. Themes, starters and help belong to the whole app, so a site can't switch them off. A site folder never lists or contains plugins.
+
+**Reloading** is for authors. When a plugin is installed from a folder, `plugins.json` keeps the folder's path, and the plugin gets a Reload button and a command in Search. Reload does the same checks as installing. It puts the new files in place at once, unless there are mistakes, the scripts ask to read more than was agreed, or a file that puts JavaScript in a site is new. Then the review screen opens and the installed version stays in use. The app never reads the folder by itself.
+
+**Copy error** puts a plugin's mistakes, or what its script did wrong, on the clipboard. The text has the plugin's name and version, the app's version, which command, check or suggestion failed, the kind of file, and the script's line. The app adds nothing from the site: no text, no file names. A script's own error message can hold text from the page, so the help says to look before sending it.
 
 **Removing** a plugin deletes its folder after asking. Files it added to sites stay. If its theme was in use, the app goes back to Crafter.
 
@@ -311,6 +321,7 @@ Both are on this computer only. A site can also switch off a plugin's snippets, 
 | Install, update and remove | `packages/app/plugin_install.blood` |
 | What a plugin's script offers and may read | `packages/app/plugin_script.blood` |
 | Running scripts, limits, checking results | `packages/plugins` (`caps: []`, depends on `pkg/lua` and `sitecrafter.editor`) |
+| Finding the line where a script failed | `packages/plugins/script_lines.blood` |
 | Commands, notes and suggestions in the app | `apps/desktop/plugin_scripts_ui.blood` |
 | Plugins page and review screen | `apps/desktop/plugins_ui.blood` |
 
@@ -330,7 +341,7 @@ Each one can be shipped by itself.
 1. **Themes and snippets.** Built. `plugin.yml`, installing from a folder or ZIP, the Plugins page, on, off and remove. One built-in theme is also written as a plugin, to prove the format (`examples/plugins/fjord`). A plugin with parts from a later milestone is refused with a message that says which.
 2. **Starters, recipes and help.** Built. Starters are on the start screen and in Switch site, recipes on the Build workflow page, and help in a group of its own. The landing starter is also written as a plugin (`examples/plugins/landing-site`), and `examples/plugins/notice-box` has a recipe, a snippet and help.
 3. **Scripts.** Built. Commands are in Search, notes in the Checks panel and suggestions in the list beside the caret. The three functions in section 4 are the plugin `examples/plugins/better-writing`, with a command that counts words. The trial's limit of 2,500,000 steps for a check was too low for a pattern that also knows accented letters, so it is now 5,000,000. The other limits held.
-4. **For authors.** Help and examples for scripts (the other parts have both), a Reload button for a plugin folder, and a "copy error" button.
+4. **For authors.** Built. Help has a topic on writing scripts, and a test runs each of its examples. A plugin installed from a folder has Reload, and errors can be copied.
 
 ## 9. Testing
 

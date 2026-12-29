@@ -29,7 +29,8 @@ test "a plugin with a script is read" {
 
 test "problems with a script say where" {
     assert pc_problem(PC_YAML, PC_LUA) == ""
-    assert pc_problem(PC_YAML, "return {").starts_with("main.lua: The script cannot be read")
+    assert pc_problem(PC_YAML, "return {").starts_with("main.lua, line 1: The script cannot be read")
+    assert pc_problem(PC_YAML, "local a\n\na.b = 1\nreturn {}") == "main.lua, line 3: attempt to index a nil value"
     assert pc_problem(PC_YAML, "return {}").contains("no function `title_case` in `commands`")
     assert pc_problem(PC_YAML, "while true do end").contains("took too long")
     assert pc_problem(PC_YAML.replace("script: main.lua\n", ""), PC_LUA).contains("need a script")
@@ -105,5 +106,51 @@ test "the example plugin works, and Undo returns the same text after a plugin's 
         page.text = before
         let .Ok(count) = sitecrafter.plugins.ScriptRunner.command(mut runner, "count-words", page) else { assert false; return }
         assert count.edits.is_empty() && count.message == "5 words in this page."
+    }
+}
+
+/// A plugin made of parts of the help for authors, tried as it is before installing.
+priv fn pc_help_plugin(yaml: str, lua: str) -> sitecrafter.plugins.ScriptRunner needs { std.test.Asserts } {
+    let plugin = pc_check(yaml, lua)
+    plugin_try_script(mut plugin)
+    if !plugin.issues.is_empty() { std.test.fail_msg(plugin_issue_text(plugin.issues[0u64])) }
+    sitecrafter.plugins.ScriptRunner.new(plugin.code)
+}
+
+test "the examples in the help for authors work" {
+    let body = help_test_topic("plugin-scripts").body
+    let yaml = help_test_samples(body, "yaml")
+    let lua = help_test_samples(body, "lua")
+    assert yaml.len() == 3u64 && lua.len() == 4u64
+    let whole = yaml[0u64]
+    let head = whole[..whole.find("commands:") ?? 0u64]
+
+    let page = sitecrafter.plugins.ScriptPage { text: "one two", range: sitecrafter.editor.Span.new(4u64, 7u64) }
+    let first = pc_help_plugin(whole, lua[0u64])
+    let .Ok(loud) = sitecrafter.plugins.ScriptRunner.command(mut first, "loud", page) else { assert false; return }
+    assert loud.edits[0u64].text == "TWO!"
+
+    page.text = "a  \nb\nc \t\nd"
+    let trim = pc_help_plugin(whole.replace("id: loud", "id: trim-lines"), "return { ${lua[1u64]} }")
+    let .Ok(trimmed) = sitecrafter.plugins.ScriptRunner.command(mut trim, "trim-lines", page) else { assert false; return }
+    assert sitecrafter.editor.apply_edits(page.text, trimmed.edits) == .Some("a\nb\nc\nd") && trimmed.message == "2 lines changed."
+
+    page.text = "We utilize it."
+    let words = pc_help_plugin("${head}${yaml[1u64]}", "return { ${lua[2u64]} }")
+    let .Ok(notes) = sitecrafter.plugins.ScriptRunner.check(mut words, "long-words", page) else { assert false; return }
+    assert notes.len() == 1u64 && notes[0u64].fix == .Some("use") && notes[0u64].span == sitecrafter.editor.Span.new(3u64, 10u64)
+
+    page.text = "see @ab"
+    page.range = plugin_word_at(page.text, 7u64, "@") ?? sitecrafter.editor.Span.new(0u64, 0u64)
+    let site = [sitecrafter.plugins.ScriptSitePage { path: "about.md", title: "About", url: "/about/" }, sitecrafter.plugins.ScriptSitePage { path: "b.md", title: "Blog", url: "/b/" }].to_vec()
+    let mentions = pc_help_plugin("${head}${yaml[2u64]}", "return { ${lua[3u64]} }")
+    let .Ok(items) = sitecrafter.plugins.ScriptRunner.suggest(mut mentions, "mentions", page, true, site) else { assert false; return }
+    assert items.len() == 1u64 && items[0u64].insert == "About" && items[0u64].detail == "/about/"
+
+    // The limits in the help are the real ones.
+    let limits: Vec<(str, sitecrafter.plugins.ScriptKind, str)> = [("Suggestion", .Suggestion, "250,000"), ("Check", .Check, "5,000,000"), ("Command", .Command, "10,000,000")]
+    for (name, kind, steps) in limits {
+        let real = sitecrafter.plugins.script_limits(kind)
+        help_expect("${real.steps}" == steps.replace(",", "") && body.contains("| ${name} | ${steps} | ${real.memory / 1_048_576u64} MB |"), name)
     }
 }
