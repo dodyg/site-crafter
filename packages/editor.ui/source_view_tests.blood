@@ -21,16 +21,12 @@ test "source view renders toolbar and v.editor headlessly" {
 }
 
 test "source view maps caret rows and pointer positions" {
-    let lines: Vec<(u64, u64, f32)> = [(0u64, 2u64, 10.0f32), (3u64, 5u64, 10.0f32)]
-    assert source_caret_row(lines, 0u64, 5u64) == 0u64
-    assert source_caret_row(lines, 2u64, 5u64) == 0u64
-    assert source_caret_row(lines, 3u64, 5u64) == 1u64
-    assert source_caret_row(lines, 5u64, 5u64) == 1u64
-    assert source_caret_row(lines, 9u64, 5u64) == 1u64
-    let end_of_first = source_hit_caret("ab\ncd", lines, 16.0f32, 18.0f32, 9.0f32)
-    assert end_of_first == 2u64
-    let middle_of_second = source_hit_caret("ab\ncd", lines, 16.0f32, 13.0f32, 25.0f32)
-    assert middle_of_second == 4u64
+    let text = "ab\ncd"
+    let surface = source_surface_new(text, 320.0, 8.0, 20.0, 8.0, 6.0)
+    assert source_caret(surface, text, 1u64).row == 0u64
+    assert source_caret(surface, text, 3u64).row == 1u64
+    assert source_hit_offset(surface, text, 8.0 + 8.0, 6.0) == 1u64
+    assert source_hit_offset(surface, text, 8.0 + 8.0, 26.0) == 4u64
 }
 
 priv struct PreeditState {
@@ -51,6 +47,78 @@ priv fn preedit_draw(s: PreeditState, mut v: ui.View<SourceMsg>) {
         |move _input: SourceInput| -> ui.Reply<SourceMsg> { .Pass },
         mut v,
     )
+}
+
+@derive(Copy, Eq)
+priv enum SourceClickMsg {
+    Source(SourceMsg)
+    Caret(u64)
+    Focus
+}
+
+priv struct SourceClickState {
+    book: ui.SharedDocument
+    pane: ui.authority.Owner
+    outline: Vec<sitecrafter.editor.OutlineItem>
+    caret: u64 = 0u64
+    focused: bool = false
+}
+
+priv fn source_click_draw(s: SourceClickState, mut v: ui.View<SourceClickMsg>) {
+    draw_source_editable(
+        s.book,
+        s.pane,
+        "post.md",
+        s.outline,
+        "a界b\ncd",
+        "",
+        |msg: SourceMsg| -> SourceClickMsg { .Source(msg) },
+        |move input: SourceInput| -> ui.Reply<SourceClickMsg> {
+            match move input {
+                .Caret { offset, .. } => .Send(.Caret(offset)),
+                .Event(event) => if event.kind is .Focus { .Send(.Focus) } else { .Pass },
+                _ => .Pass,
+            }
+        },
+        mut v,
+    )
+}
+
+priv fn source_click_on(
+    mut s: SourceClickState,
+    move msg: SourceClickMsg,
+    move cmds: ui.Cmds<SourceClickMsg>,
+) -> ui.Cmds<SourceClickMsg> {
+    match move msg {
+        .Caret(offset) => s.caret = offset,
+        .Focus => s.focused = true,
+        .Source(_) => (),
+    }
+    cmds
+}
+
+test "source view pointer hit testing routes grapheme-aware source offsets" {
+    let w = ui.Scene.open_in<SourceClickMsg>(1u64, 64u64, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let .Some(book) = ui.SharedDocument.new(ui.key("click_book"), "a界b\ncd", ui.doc.HistoryLimit {}, 1u64) else {
+        assert false
+        return
+    }
+    let .Some(pane) = book.mount(ui.key("click_editor"), 1u64) else { assert false; return }
+    let app = SourceClickState { book: move book, pane, outline: [] }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, source_click_draw)
+    let field = ui.key("source_root").child("source_body").child("editor_panel").child("editor_stack").child("source_editor")
+    let rect = ui.Scene.rect_of(w, field)
+    assert rect is .Some
+    if rect is .Some(r) {
+        w.input_with(mut app, .Down { x: r.x + r.w - 4.0, y: r.y + 7.0 }, source_click_draw, source_click_on)
+        assert app.caret == 5u64
+        w.input_with(mut app, .Down { x: r.x + r.w - 4.0, y: r.y + 27.0 }, source_click_draw, source_click_on)
+        assert app.caret == 8u64
+    }
+    w.input_with(mut app, .Focus { id: field }, source_click_draw, source_click_on)
+    assert app.focused
 }
 
 test "source view renders inline IME composition headlessly" {

@@ -145,61 +145,58 @@ pub fn shell_github_pages_draw(mut v: ui.View<Msg>, s: ShellGitHubPagesState) {
     blood_ui.components.dialog.dialog(mut v, "shell_github_pages_dialog", props, theme,
         Msg.GitHubPages(ShellGitHubPagesMsg.Close),
         |mut v| {
-            blood_ui.components.dialog.dialog_header(mut v, "header", "GitHub Pages handoff",
-                "Generate a reviewable GitHub Actions workflow that builds with pinned Bouze and deploys to Pages. Preview or save never deploys; commit and push are explicit actions and use your Git credentials.", theme)
-            v.field("github_repo", "GitHub repository (owner/repo)", s.repo,
-                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 } },
-                |move value| Msg.GitHubPages(ShellGitHubPagesMsg.Repo(move value)))
-            v.row("github_row_branch_version", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                v.field("github_branch", "Deploy branch", s.branch,
-                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 } },
-                    |move value| Msg.GitHubPages(ShellGitHubPagesMsg.Branch(move value)))
-                v.field("github_version", "Bouze version", s.bouze_version,
-                    ui.FieldSpec { w: .Fixed { pt: 120.0 }, h: .Fixed { pt: 30.0 } },
-                    |move value| Msg.GitHubPages(ShellGitHubPagesMsg.BouzeVersion(move value)))
+            blood_ui.components.dialog.dialog_header(mut v, "header", "GitHub Pages",
+                "Save a workflow file that publishes the site from GitHub. Nothing is deployed until you push.", theme)
+            let has_diff = match s.plan {
+                Option.Some(plan) => !plan.diff_text.is_empty(),
+                Option.None => false,
+            }
+            let form_height = (v.height() - if has_diff { 490.0 } else { 380.0 }).max(110.0)
+            v.scroll("github_form", ui.Box { w: .Fill, max_h: form_height, gap: 8.0 }, |mut v| {
+                serum.components.labeled_field(mut v, "github_repo", "GitHub repository (owner/repo)", s.repo, .Fill,
+                    |move value| Msg.GitHubPages(ShellGitHubPagesMsg.Repo(move value)))
+                v.row("github_row_branch_version", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                    serum.components.labeled_field(mut v, "github_branch", "Deploy branch", s.branch, .Fill,
+                        |move value| Msg.GitHubPages(ShellGitHubPagesMsg.Branch(move value)))
+                    serum.components.labeled_field(mut v, "github_version", "Bouze version", s.bouze_version, .Fixed { pt: 120.0 },
+                        |move value| Msg.GitHubPages(ShellGitHubPagesMsg.BouzeVersion(move value)))
+                })
+                v.row("github_row_url_base", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                    serum.components.labeled_field(mut v, "github_site_url", "Site URL", s.site_url, .Fill,
+                        |move value| Msg.GitHubPages(ShellGitHubPagesMsg.SiteUrl(move value)))
+                    serum.components.labeled_field(mut v, "github_base_path", "Site base path", s.base_path, .Fill,
+                        |move value| Msg.GitHubPages(ShellGitHubPagesMsg.BasePath(move value)))
+                })
+                v.row("github_row_paths", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                    serum.components.labeled_field(mut v, "github_output_dir", "Output directory", s.output_dir, .Fill,
+                        |move value| Msg.GitHubPages(ShellGitHubPagesMsg.OutputDir(move value)))
+                    serum.components.labeled_field(mut v, "github_artifact_path", "Pages artifact folder", s.artifact_path, .Fill,
+                        |move value| Msg.GitHubPages(ShellGitHubPagesMsg.ArtifactPath(move value)))
+                })
+                blood_ui.components.checkbox.checkbox_row(mut v, "github_git_history", "Fetch the full Git history", "",
+                    blood_ui.components.checkbox.from_bool(s.needs_git_history), false, theme,
+                    Msg.GitHubPages(ShellGitHubPagesMsg.ToggleGitHistory))
             })
-            v.row("github_row_url_base", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                v.field("github_site_url", "Site URL", s.site_url,
-                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 } },
-                    |move value| Msg.GitHubPages(ShellGitHubPagesMsg.SiteUrl(move value)))
-                v.field("github_base_path", "Site base path", s.base_path,
-                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 } },
-                    |move value| Msg.GitHubPages(ShellGitHubPagesMsg.BasePath(move value)))
-            })
-            v.row("github_row_paths", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                v.field("github_output_dir", "Output directory", s.output_dir,
-                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 } },
-                    |move value| Msg.GitHubPages(ShellGitHubPagesMsg.OutputDir(move value)))
-                v.field("github_artifact_path", "Pages artifact folder", s.artifact_path,
-                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 } },
-                    |move value| Msg.GitHubPages(ShellGitHubPagesMsg.ArtifactPath(move value)))
-            })
-            v.toggle_on("github_git_history", "Use full Git history for the Bouze git step", s.needs_git_history,
-                |_checked: bool| -> Msg { Msg.GitHubPages(ShellGitHubPagesMsg.ToggleGitHistory) })
             if s.plan is .Some(plan) && !plan.diff_text.is_empty() {
                 shell_code_diff(mut v, "github_diff", plan.workflow_path,
                     shell_diff_preview(plan.diff_text, .GitHubPages), 160.0, theme)
             } else {
-                v.text_box("github_workflow_path", "Workflow file: ${s.workflow_path}", .Fill, .Hug, ui.StyleId.none())
+                serum.components.hint(mut v, "github_workflow_path", "Workflow file: ${s.workflow_path}")
             }
             if s.plan is .Some(plan) && !plan.diagnostics.is_empty() {
                 let diag = ""
                 for d in plan.diagnostics {
                     diag = "${diag}${d.message}\n"
                 }
-                v.text_box("github_diagnostics", diag, .Fill, .Hug, ui.StyleId.none())
+                // The review error repeats the diagnostics when there is only one.
+                if diag.trim() != s.error.trim() {
+                    v.text_box("github_diagnostics", diag.trim_end(), .Fill, .Hug, ui.StyleId.none())
+                }
             }
             if !s.notice.is_empty() { v.text_box("github_notice", s.notice, .Fill, .Hug, ui.StyleId.none()) }
             if !s.error.is_empty() { v.text_box("github_error", s.error, .Fill, .Hug, ui.StyleId.none()) }
-            v.row("github_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .End }, |mut v| {
+            v.row("github_git_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                 let outline = blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }
-                blood_ui.components.button.button(mut v, "github_close", "Close", outline, theme,
-                    Msg.GitHubPages(ShellGitHubPagesMsg.Close))
-                blood_ui.components.button.button(mut v, "github_review", "Review workflow", outline, theme,
-                    Msg.GitHubPages(ShellGitHubPagesMsg.Review))
-                blood_ui.components.button.button(mut v, "github_save", "Save workflow file",
-                    blood_ui.components.button.ButtonProps { size: .Sm }, theme,
-                    Msg.GitHubPages(ShellGitHubPagesMsg.Save))
                 blood_ui.components.button.button(mut v, "github_commit", "Commit workflow file", outline, theme,
                     Msg.GitHubPages(ShellGitHubPagesMsg.Commit))
                 if s.push_armed {
@@ -212,6 +209,16 @@ pub fn shell_github_pages_draw(mut v: ui.View<Msg>, s: ShellGitHubPagesState) {
                     blood_ui.components.button.button(mut v, "github_push", "Push branch…", outline, theme,
                         Msg.GitHubPages(ShellGitHubPagesMsg.Push))
                 }
+            })
+            v.row("github_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .End }, |mut v| {
+                let outline = blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }
+                blood_ui.components.button.button(mut v, "github_close", "Close", outline, theme,
+                    Msg.GitHubPages(ShellGitHubPagesMsg.Close))
+                blood_ui.components.button.button(mut v, "github_review", "Review workflow", outline, theme,
+                    Msg.GitHubPages(ShellGitHubPagesMsg.Review))
+                blood_ui.components.button.button(mut v, "github_save", "Save workflow file",
+                    blood_ui.components.button.ButtonProps { size: .Sm }, theme,
+                    Msg.GitHubPages(ShellGitHubPagesMsg.Save))
             })
         })
 }

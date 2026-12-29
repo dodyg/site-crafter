@@ -12,6 +12,6 @@ This local package targets Blood 0.0.26. It uses the shell's light and dark colo
 | Status dot | `badge.blood` | Accepts a semantic color alongside a textual status. |
 | Data table | `datatable.blood` | Fits columns to the panel, supports details and omits actions on read-only rows. |
 | Stepper | `stepper.blood` | Highlights the current stage of site creation or export. |
-| Collapsible sidebar | `collapsible_sidebar.blood` | Hosts the real file browser and keeps its toggle available when folded. |
+| Collapsible sidebar | `collapsible_sidebar.blood` | Hosts the real file browser and takes no space when folded. The host keeps the toggle in view. |
 
 Run `blood test` from the workspace root for component and host interaction tests.

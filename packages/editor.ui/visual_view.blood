@@ -26,6 +26,29 @@ pub enum VisctlEditMsg {
     CycleNestedContainer { index: u64, child: u64 }
 }
 
+/// Prose stays readable on wide windows.
+priv const VISUAL_PAGE_WIDTH: f32 = 860.0
+
+/// Prose blocks read as a page and only show their edges on hover. Blocks that hold
+/// structured source keep a visible card.
+priv fn visual_block_style(boxed: bool) -> ui.Style {
+    let p = serum.palette(.Dark)
+    ui.Style {
+        bg: .Some(if boxed { p.surface } else { ui.Color.clear() })
+        hover_bg: .Some(if boxed { p.raised } else { p.surface })
+        border_w: 1.0
+        border: .Some(if boxed { p.border } else { ui.Color.clear() })
+        hover_border: .Some(p.field_border)
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, if boxed { 10.0 } else { 5.0 })
+    }
+}
+
+/// Source shown inside a card keeps its columns.
+priv fn visual_code_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MONO) })
+}
+
 /// Draw Markdown blocks as non-destructive Visual cards; clicking a block opens its source span.
 pub fn draw_visual<Msg>(
     text: str,
@@ -33,37 +56,23 @@ pub fn draw_visual<Msg>(
     wrap: |VisualMsg| -> Msg from { wrap },
     mut v: ui.View<Msg>,
 ) {
-    let t = ui.Theme.dark()
+    let t = serum.theme(.Dark)
     let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(8.0) })
     let muted = v.style(ui.Style { color: .Some(t.muted) })
-    let title = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) })
-    let card = v.style(ui.Style {
-        bg: .Some(t.surface)
-        border_w: 1.0
-        border: .Some(t.border)
-        radius: 8.0
-        pad: ui.Insets.all(10.0)
-    })
-    let protected_card = v.style(ui.Style {
-        bg: .Some(t.surface)
-        border_w: 1.0
-        border: .Some(t.accent)
-        radius: 8.0
-        pad: ui.Insets.all(10.0)
-    })
-    v.col("visual_root", ui.Box { h: .Fill, w: .Fill, gap: 8.0, style: root }) { mut v =>
+    let card = v.style(visual_block_style(false))
+    let protected_card = v.style(visual_block_style(true))
+    v.col("visual_root", ui.Box { h: .Fill, w: .Fill, gap: 8.0, align: .Center, style: root }) { mut v =>
         v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { ctrl: true }, wrap(VisualMsg.Save))
-        v.row("visual_header", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            v.text("visual_title", "Visual", title)
+        v.row("visual_header", ui.Box { h: .Hug, max_w: VISUAL_PAGE_WIDTH, gap: 4.0, align: .Center }) { mut v =>
             v.text("visual_hint", "${blocks.len()} block(s) · click a block to edit source", muted)
         }
         if blocks.len() == 0u64 {
-            v.text("visual_empty", "This Markdown file has no blocks yet. Switch to Source to start writing.", muted)
+            v.text("visual_empty", "This page is empty. Switch to Source to start writing.", muted)
         } else {
-            v.scroll("visual_scroll", ui.Box { h: .Fill, w: .Fill, gap: 8.0 }) { mut v =>
+            v.scroll("visual_scroll", ui.Box { h: .Fill, w: .Fill, max_w: VISUAL_PAGE_WIDTH, gap: 4.0 }) { mut v =>
                 for i in 0..blocks.len() {
                     let block = blocks[i]
-                    let is_source_card = block.kind is .Protected { .. } || block.kind is .Callout { .. } || block.kind is .Container { .. }
+                    let is_source_card = block.kind is .FrontMatter { .. } || block.kind is .Code { .. } || block.kind is .Table || block.kind is .Protected { .. } || block.kind is .Callout { .. } || block.kind is .Container { .. }
                     let style = if is_source_card { protected_card } else { card }
                     v.col("visual_block_${i}", ui.Box { h: .Hug, w: .Fill, gap: 4.0, style }) { mut v =>
                         visual_render_block(text, block, i, wrap, mut v)
@@ -82,7 +91,7 @@ priv fn visual_render_block<Msg>(
     wrap: |VisualMsg| -> Msg from { wrap },
     mut v: ui.View<Msg>,
 ) {
-    let t = ui.Theme.dark()
+    let t = serum.theme(.Dark)
     let muted = v.style(ui.Style { color: .Some(t.muted) })
     let label = sitecrafter.editor.visual_block_label(block)
     let body = sitecrafter.editor.visual_content_text(text, block)
@@ -90,7 +99,7 @@ priv fn visual_render_block<Msg>(
     match block.kind {
         .FrontMatter { .. } => {
             v.text("block_label_${index}", label, muted)
-            v.text("block_body_${index}", body, ui.StyleId.none())
+            v.text("block_body_${index}", body.trim_end(), visual_code_style(mut v))
         },
         .Heading { level } => {
             let size = visual_heading_size(level)
@@ -143,10 +152,10 @@ priv fn visual_render_block<Msg>(
             if can_cycle || !detail.is_empty() {
                 v.row("container_controls_${index}", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                     if can_cycle {
-                        v.button("container_cycle_${index}", "Change kind", wrap(VisualMsg.CycleContainer { index }))
+                        serum.components.action(mut v, "container_cycle_${index}", "Change kind", .Secondary, wrap(VisualMsg.CycleContainer { index }))
                     }
                     if !detail.is_empty() {
-                        v.button("container_title_${index}", "Edit title", wrap(VisualMsg.EditContainerTitle { index }))
+                        serum.components.action(mut v, "container_title_${index}", "Edit title", .Secondary, wrap(VisualMsg.EditContainerTitle { index }))
                     }
                 }
             }
@@ -184,7 +193,7 @@ priv fn visual_render_block<Msg>(
         .Code { .. } => {
             let code_label = if detail.is_empty() { label } else { "${label} · ${detail}" }
             v.text("block_label_${index}", code_label, muted)
-            v.text("block_body_${index}", body, ui.StyleId.none())
+            v.text("block_body_${index}", body.trim_end(), visual_code_style(mut v))
         },
         .Table => {
             let table_opt = sitecrafter.editor.visual_table(text, block)
@@ -207,7 +216,7 @@ priv fn visual_render_block<Msg>(
                                         if row == 0u64 {
                                             v.button_box("table_cell_${index}_${row}_${column}", cell_label, .Hug, .Hug, header_style, msg)
                                         } else {
-                                            v.button("table_cell_${index}_${row}_${column}", cell_label, msg)
+                                            serum.components.action(mut v, "table_cell_${index}_${row}_${column}", cell_label, .Secondary, msg)
                                         }
                                     },
                                     .None => (),
@@ -216,13 +225,13 @@ priv fn visual_render_block<Msg>(
                         }
                     }
                     v.row("table_controls_${index}", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                        v.button("table_format_${index}", "Format table", wrap(VisualMsg.FormatTable { index }))
-                        v.button("table_add_row_${index}", "Add row", wrap(VisualMsg.AddTableRow { index }))
+                        serum.components.action(mut v, "table_format_${index}", "Format table", .Secondary, wrap(VisualMsg.FormatTable { index }))
+                        serum.components.action(mut v, "table_add_row_${index}", "Add row", .Secondary, wrap(VisualMsg.AddTableRow { index }))
                     }
                 },
                 .None => {
                     v.text("block_label_${index}", label, muted)
-                    v.text("block_body_${index}", body, ui.StyleId.none())
+                    v.text("block_body_${index}", body.trim_end(), visual_code_style(mut v))
                 },
             }
         },
@@ -231,7 +240,7 @@ priv fn visual_render_block<Msg>(
         },
         .Protected { .. } => {
             v.text("block_label_${index}", label, muted)
-            v.text("block_body_${index}", body, ui.StyleId.none())
+            v.text("block_body_${index}", body.trim_end(), visual_code_style(mut v))
         },
     }
 }
@@ -264,44 +273,30 @@ pub fn draw_visual_document<Msg>(
     inline_msg: |move VisualInlineMsg| -> Option<Msg> from { inline_msg },
     mut v: ui.View<Msg>,
 ) {
-    let t = ui.Theme.dark()
+    let t = serum.theme(.Dark)
     let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(8.0) })
     let muted = v.style(ui.Style { color: .Some(t.muted) })
-    let title = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) })
-    let card = v.style(ui.Style {
-        bg: .Some(t.surface)
-        border_w: 1.0
-        border: .Some(t.border)
-        radius: 8.0
-        pad: ui.Insets.all(10.0)
-    })
-    let protected_card = v.style(ui.Style {
-        bg: .Some(t.surface)
-        border_w: 1.0
-        border: .Some(t.accent)
-        radius: 8.0
-        pad: ui.Insets.all(10.0)
-    })
-    v.col("visual_root", ui.Box { h: .Fill, w: .Fill, gap: 8.0, style: root }) { mut v =>
+    let card = v.style(visual_block_style(false))
+    let protected_card = v.style(visual_block_style(true))
+    v.col("visual_root", ui.Box { h: .Fill, w: .Fill, gap: 8.0, align: .Center, style: root }) { mut v =>
         v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { ctrl: true }, wrap(VisualMsg.Save))
-        v.row("visual_header", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            v.text("visual_title", "Visual", title)
-            v.text("visual_hint", "${blocks.len()} blocks", muted)
+        v.row("visual_header", ui.Box { h: .Hug, max_w: VISUAL_PAGE_WIDTH, gap: 4.0, align: .Center }) { mut v =>
+            v.text("visual_hint", if blocks.len() == 1u64 { "1 block" } else { "${blocks.len()} blocks" }, muted)
             v.space()
             if inline_msg(move VisualInlineMsg.History { redo: false }) is .Some(undo) {
-                v.button("undo", "Undo", move undo)
+                serum.components.action(mut v, "undo", "Undo", .Ghost, move undo)
             }
             if inline_msg(move VisualInlineMsg.History { redo: true }) is .Some(redo) {
-                v.button("redo", "Redo", move redo)
+                serum.components.action(mut v, "redo", "Redo", .Ghost, move redo)
             }
         }
         if blocks.len() == 0u64 {
-            v.text("visual_empty", "This Markdown file has no blocks yet. Switch to Source to start writing.", muted)
+            v.text("visual_empty", "This page is empty. Switch to Source to start writing.", muted)
         } else {
-            v.scroll("visual_scroll", ui.Box { h: .Fill, w: .Fill, gap: 8.0 }) { mut v =>
+            v.scroll("visual_scroll", ui.Box { h: .Fill, w: .Fill, max_w: VISUAL_PAGE_WIDTH, gap: 4.0 }) { mut v =>
                 for i in 0..blocks.len() {
                     let block = blocks[i]
-                    let is_source_card = block.kind is .Protected { .. } || block.kind is .Callout { .. } || block.kind is .Container { .. }
+                    let is_source_card = block.kind is .FrontMatter { .. } || block.kind is .Code { .. } || block.kind is .Table || block.kind is .Protected { .. } || block.kind is .Callout { .. } || block.kind is .Container { .. }
                     let style = if is_source_card { protected_card } else { card }
                     v.col("visual_block_${i}", ui.Box { h: .Hug, w: .Fill, gap: 4.0, style }) { mut v =>
                         if inline_msg(move VisualInlineMsg.Begin { index: i }) is .Some(_) {
@@ -345,7 +340,7 @@ priv fn visctl_v_render_table_editable<Msg>(
     on_edit: |move VisctlEditMsg| -> Msg from { on_edit },
     mut v: ui.View<Msg>,
 ) {
-    let t = ui.Theme.dark()
+    let t = serum.theme(.Dark)
     let muted = v.style(ui.Style { color: .Some(t.muted) })
     let label = sitecrafter.editor.visual_block_label(block)
     let body = sitecrafter.editor.visual_content_text(text, block)
@@ -364,9 +359,9 @@ priv fn visctl_v_render_table_editable<Msg>(
                 for column in 0..table.columns {
                     let number = column + 1u64
                     v.row("column_${column}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                        v.button("insert", "+ before ${number}", on_edit(move VisctlEditMsg.ChangeTableColumn { index, column, remove: false }))
+                        serum.components.action(mut v, "insert", "+ before ${number}", .Secondary, on_edit(move VisctlEditMsg.ChangeTableColumn { index, column, remove: false }))
                         if sitecrafter.editor.visual_table_can_remove(text, table, column) {
-                            v.button("remove", "− ${number}", on_edit(move VisctlEditMsg.ChangeTableColumn { index, column, remove: true }))
+                            serum.components.action(mut v, "remove", "− ${number}", .Secondary, on_edit(move VisctlEditMsg.ChangeTableColumn { index, column, remove: true }))
                         }
                     }
                 }
@@ -381,7 +376,7 @@ priv fn visctl_v_render_table_editable<Msg>(
                                 let raw = sitecrafter.editor.slice_text(text, found.span) ?? ""
                                 let field = sitecrafter.editor.visual_table_field(raw)
                                 if field is .None {
-                                    v.button("table_source_${index}_${row}_${column}", raw, wrap(VisualMsg.ActivateTableCell { index, row, column }))
+                                    serum.components.action(mut v, "table_source_${index}_${row}_${column}", raw, .Secondary, wrap(VisualMsg.ActivateTableCell { index, row, column }))
                                     continue
                                 }
                                 let spec = ui.FieldSpec {
@@ -391,7 +386,7 @@ priv fn visctl_v_render_table_editable<Msg>(
                                     style: cell_style
                                 }
                                 v.field(
-                                    "table_cell_${index}_${row}_${column}",
+                                                                        "table_cell_${index}_${row}_${column}",
                                     "Table cell",
                                     field ?? "",
                                     spec,
@@ -404,9 +399,9 @@ priv fn visctl_v_render_table_editable<Msg>(
                 }
             }
             v.row("table_controls_${index}", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                v.button("table_format_${index}", "Format table", wrap(VisualMsg.FormatTable { index }))
-                v.button("table_append_${index}", "Add column", on_edit(move VisctlEditMsg.ChangeTableColumn { index, column: table.columns, remove: false }))
-                v.button("table_add_row_${index}", "Add row", wrap(VisualMsg.AddTableRow { index }))
+                serum.components.action(mut v, "table_format_${index}", "Format table", .Secondary, wrap(VisualMsg.FormatTable { index }))
+                serum.components.action(mut v, "table_append_${index}", "Add column", .Secondary, on_edit(move VisctlEditMsg.ChangeTableColumn { index, column: table.columns, remove: false }))
+                serum.components.action(mut v, "table_add_row_${index}", "Add row", .Secondary, wrap(VisualMsg.AddTableRow { index }))
             }
         },
         .None => {
@@ -430,7 +425,7 @@ priv fn visctl_v_render_container_editable<Msg>(
         v.text("block_body_${index}", sitecrafter.editor.visual_source_text(text, block), ui.StyleId.none())
         return
     }
-    let t = ui.Theme.dark()
+    let t = serum.theme(.Dark)
     let muted = v.style(ui.Style { color: .Some(t.muted) })
     let label = sitecrafter.editor.visual_block_label(block)
     let detail = sitecrafter.editor.visual_detail_text(text, block)
@@ -446,7 +441,7 @@ priv fn visctl_v_render_container_editable<Msg>(
         v.text("block_label_${index}", label, muted)
         if sitecrafter.editor.visctl_safe_title(text, block) {
             v.field(
-                "container_title_${index}",
+                                "container_title_${index}",
                 "Container title",
                 detail,
                 ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, font: .Some(title_font), style: title_field_style },
@@ -459,7 +454,7 @@ priv fn visctl_v_render_container_editable<Msg>(
     let can_cycle = kind is .Note || kind is .Tip || kind is .Caution || kind is .Danger
     if can_cycle {
         v.row("container_controls_${index}", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            v.button("container_cycle_${index}", "Change kind", wrap(VisualMsg.CycleContainer { index }))
+            serum.components.action(mut v, "container_cycle_${index}", "Change kind", .Secondary, wrap(VisualMsg.CycleContainer { index }))
         }
     }
     for si in 0..sections.len() {
@@ -481,7 +476,7 @@ priv fn visctl_v_render_container_editable<Msg>(
 }
 
 priv fn visctl_nested_style<Msg>(depth: u64, mut v: ui.View<Msg>) -> ui.StyleId {
-    let t = ui.Theme.dark()
+    let t = serum.theme(.Dark)
     let indent = 10.0 * depth.to_f32()
     v.style(ui.Style {
         bg: .Some(t.bg)
@@ -503,7 +498,8 @@ priv fn visctl_body_fields<Msg>(
         let body = sitecrafter.editor.slice_text(text, span) ?? ""
         let id = if li == 0u64 { key } else { "${key}_${li}" }
         if line.editable {
-            v.field(id, "Container body", body, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 } },
+            let style = serum.components.field_style(mut v)
+            v.field(id, "Container body", body, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style },
                 |move value| on_edit(move VisctlEditMsg.CommitContainerBody { index, span, value: move value }))
         } else {
             v.text(id, body, ui.StyleId.none())
@@ -519,7 +515,7 @@ priv fn visctl_v_render_nested_editable<Msg>(
     on_edit: |move VisctlEditMsg| -> Msg from { on_edit },
     mut v: ui.View<Msg>,
 ) {
-    let t = ui.Theme.dark()
+    let t = serum.theme(.Dark)
     let muted = v.style(ui.Style { color: .Some(t.muted) })
     let label = sitecrafter.editor.visual_block_label(child.block)
     let detail = sitecrafter.editor.visual_detail_text(text, child.block)
@@ -540,7 +536,7 @@ priv fn visctl_v_render_nested_editable<Msg>(
         v.text("nested_container_label_${index}_${ci}", label, muted)
         if sitecrafter.editor.visctl_safe_title(text, child.block) {
             v.field(
-                "nested_container_title_${index}_${ci}",
+                                "nested_container_title_${index}_${ci}",
                 "Container title",
                 detail,
                 ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, font: .Some(title_font), style: title_field_style },
@@ -552,11 +548,10 @@ priv fn visctl_v_render_nested_editable<Msg>(
     }
     if can_cycle {
         v.row("nested_container_controls_${index}_${ci}", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            v.button(
+            serum.components.action(mut v,
                 "nested_container_cycle_${index}_${ci}",
-                "Change kind",
-                on_edit(move VisctlEditMsg.CycleNestedContainer { index, child: ci }),
-            )
+                "Change kind", .Secondary,
+                on_edit(move VisctlEditMsg.CycleNestedContainer { index, child: ci }))
         }
     }
 }

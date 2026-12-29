@@ -27,13 +27,16 @@ pub fn tree_closed(closed: [str], path: str) -> bool {
     false
 }
 
+/// `width` is the room each row has; long names shorten in the middle instead of wrapping.
 pub fn file_tree<Msg>(
     mut v: ui.View<Msg>, key: str, move rows: Vec<TreeRow>, selected: Option<str>,
-    closed: [str], p: serum.Palette, pick: |u64| -> Msg,
+    closed: [str], width: f32, p: serum.Palette, pick: |u64| -> Msg,
 ) {
     rows.sort_by(tree_order)
     let meta = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(p.muted) })
-    let scroll = v.open_scroll(key, ui.Box { w: .Fill, h: .Fill, gap: 2.0 })
+    let folder_name = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let file_name = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.text) })
+    let scroll = v.open_scroll(key, ui.Box { w: .Fill, h: .Fill, gap: 1.0 })
     defer { v.end(move scroll) }
     let hidden = ""
     for row in rows {
@@ -42,19 +45,23 @@ pub fn file_tree<Msg>(
         let folded = row.folder && tree_closed(closed, row.path)
         if folded { hidden = "${row.path}/" }
         let depth = row.path.split("/").len() - 1u64
-        let indent = std.num.min(depth, 8u64).to_f32() * 10.0
-        let marker = if folded { "▸" } else if row.folder { "▾" } else { "·" }
+        let indent = std.num.min(depth, 8u64).to_f32() * 14.0
+        let marker = if folded { "▸" } else if row.folder { "▾" } else { "" }
         let style = v.style(ui.Style {
-            bg: .Some(if active { p.selected } else { p.surface })
-            hover_bg: .Some(p.selected)
-            radius: 4.0
-            pad: ui.Insets { left: 6.0 + indent, top: 5.0, right: 6.0, bottom: 5.0 }
+            bg: .Some(if active { p.selected } else { ui.Color.clear() })
+            hover_bg: .Some(if active { p.selected } else { p.raised })
+            radius: 5.0
+            pad: ui.Insets { left: 4.0 + indent, top: 5.0, right: 6.0, bottom: 5.0 }
         })
-        let group = v.open_col("entry_${row.path}", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style })
+        let group = v.open_row("entry_${row.path}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, style })
         v.on_click(pick(row.index))
         v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, row.label)
-        v.text_box("name", "${marker}  ${row.label}", .Fill, .Hug, ui.StyleId.none())
-        if !row.detail.is_empty() { v.text_box("detail", row.detail, .Fill, .Hug, meta) }
+        v.text_box("marker", marker, .Fixed { pt: 12.0 }, .Hug, meta)
+        v.decorative()
+        let badge = if row.detail.is_empty() { 0.0f32 } else { row.detail.len().to_f32() * 6.5 + 4.0 }
+        let label = one_line(row.label, width - indent - 40.0 - badge, 6.6)
+        v.text_box("name", label, .Fill, .Hug, if row.folder { folder_name } else { file_name })
+        if !row.detail.is_empty() { v.text("detail", row.detail, meta) }
         v.end(move group)
     }
 }

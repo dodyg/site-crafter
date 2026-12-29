@@ -13,6 +13,9 @@ pub enum ContentBrowserGroup {
     Other
 }
 
+/// Width the host gives the browser's rows inside the sidebar.
+priv const CONTENT_ROW_WIDTH: f32 = 244.0
+
 /// State supplied by the host to the content browser panel.
 pub struct ContentBrowserState {
     pub entries: Vec<sitecrafter.editor.ContentEntry>
@@ -176,16 +179,10 @@ priv fn content_tree_rows(s: ContentBrowserState) -> Vec<serum.components.TreeRo
     let rows: Vec<serum.components.TreeRow> = []
     for i in 0..s.entries.len() {
         let entry = s.entries[i]
-        let detail = if !entry.title.is_empty() && entry.title != entry.name { entry.title.clone() } else { "" }
         let (draft, future) = content_browser_markers(entry.status)
-        if draft { detail.push("  Draft") }
-        if future { detail.push("  Future") }
-        let (collections, tags) = content_browser_meta_badge_names(entry)
-        for name in collections { detail.push("  ${name}") }
-        for name in tags { detail.push("  #${name}") }
-        if entry.url is .Some(url) { detail.push("  ${url}") }
+        let detail = if draft && future { "Draft, future" } else if draft { "Draft" } else if future { "Future" } else { "" }
         rows.push(serum.components.TreeRow {
-            path: entry.path.clone(), label: entry.name.clone(), detail: detail.trim().clone(),
+            path: entry.path.clone(), label: entry.name.clone(), detail,
             folder: entry.is_dir, index: i,
         })
     }
@@ -204,9 +201,15 @@ pub fn draw_content_browser_mapped<Msg>(
     mut v: ui.View<Msg>,
 ) {
     let t = content_browser_theme(s.theme)
-    let root_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(8.0) })
+    let p = serum.palette(s.theme)
+    let root_st = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 8.0 } })
+    let heading_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
+        color: .Some(t.muted)
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
     let title_st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
         color: .Some(t.text)
     })
     let muted_st = v.style(ui.Style {
@@ -215,26 +218,23 @@ pub fn draw_content_browser_mapped<Msg>(
     })
     let row_normal_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
-        hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.06))
-        pressed_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.12))
+        hover_bg: .Some(p.raised)
+        pressed_bg: .Some(p.raised)
         radius: 5.0
         pad: ui.Insets.xy(8.0, 5.0)
     })
-    let selected_bg = ui.Color.over_srgb(t.surface, t.accent, 0.18)
     let row_selected_st = v.style(ui.Style {
-        bg: .Some(selected_bg)
-        hover_bg: .Some(ui.Color.over_srgb(selected_bg, t.text, 0.08))
-        pressed_bg: .Some(ui.Color.over_srgb(selected_bg, t.text, 0.14))
-        border_w: 1.0
-        border: .Some(t.accent.with_alpha(0.65))
+        bg: .Some(p.selected)
+        hover_bg: .Some(p.selected)
+        pressed_bg: .Some(p.selected)
         radius: 5.0
         pad: ui.Insets.xy(8.0, 5.0)
     })
     v.col("content_browser", ui.Box { h: .Fill, w: .Fill, gap: 8.0, style: root_st }, |mut v| {
-        v.row("header", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-            v.text("title", "Content", title_st)
+        v.row("header", ui.Box { h: .Hug, gap: 2.0, align: .Center }, |mut v| {
+            v.text("title", "Files", heading_st)
             v.spacer("push", .Fill, .Fixed { pt: 1.0 })
-            ui.kit.button(mut v, "toggle_tree", if s.tree { "Groups" } else { "Tree" },
+            ui.kit.button(mut v, "toggle_tree", if s.tree { "By type" } else { "Folders" },
                 ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, wrap(ContentBrowserMsg.ToggleTree))
             ui.kit.button(
                 mut v,
@@ -251,18 +251,18 @@ pub fn draw_content_browser_mapped<Msg>(
                 v.text("hint", "Add files under _content or refresh.", muted_st)
             })
         } else if s.tree {
-            serum.components.file_tree(mut v, "tree", content_tree_rows(s), s.selected, s.folded, serum.palette(s.theme),
+            serum.components.file_tree(mut v, "tree", content_tree_rows(s), s.selected, s.folded, CONTENT_ROW_WIDTH, p,
                 |i| wrap(ContentBrowserMsg.Select {
                     path: s.entries[i].path.clone(), kind: s.entries[i].kind, is_dir: s.entries[i].is_dir,
                 }))
         } else {
-            v.scroll("groups", ui.Box { h: .Fill, w: .Fill, gap: 6.0 }, |mut v| {
+            v.scroll("groups", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }, |mut v| {
                 for gi in 0..8u64 {
                     let group = CONTENT_BROWSER_GROUP_ORDER[gi]
                     let indices = content_browser_indices_for_group(s.entries, group)
                     if indices.len() == 0u64 { continue }
-                    ui.kit.card(mut v, content_browser_group_key(group), 10.0, 6.0, 6.0, s.theme, |mut v| {
-                        ui.kit.section_heading(mut v, "heading", content_browser_group_label(group), s.theme)
+                    v.col(content_browser_group_key(group), ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+                        v.text("heading", content_browser_group_label(group), heading_st)
                         for i in 0..indices.len() {
                             let index = indices[i]
                             let path = s.entries[index].path.clone()
@@ -274,14 +274,15 @@ pub fn draw_content_browser_mapped<Msg>(
                             let subtitle = content_browser_entry_subtitle(s.entries[index])
                             let (has_draft, has_future) = content_browser_markers(status)
                             let (collection_badges, tag_badges) = content_browser_meta_badge_names(s.entries[index])
+                            let badge_room = if has_draft && has_future { 110.0f32 } else if has_draft || has_future { 55.0f32 } else { 0.0f32 }
                             let row_st = if is_selected { row_selected_st } else { row_normal_st }
                             let flags: u8 = if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
                             let select_msg = ContentBrowserMsg.Select { path: path.clone(), kind, is_dir }
                             v.col(content_browser_row_key(path), ui.Box { h: .Hug, gap: 2.0, style: row_st }, |mut v| {
                                 v.on_click(wrap(select_msg))
-                                v.describe(flags, "")
+                                v.describe(flags, subtitle)
                                 v.row("headline", ui.Box { h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                                    v.text("title", title, title_st)
+                                    v.text("title", serum.components.one_line(title, CONTENT_ROW_WIDTH - 16.0 - badge_room, 6.8), title_st)
                                     if has_draft || has_future {
                                         v.spacer("push", .Fill, .Fixed { pt: 1.0 })
                                         if has_draft { ui.kit.badge(mut v, "draft", "Draft", .Warn, s.theme) }
@@ -301,7 +302,7 @@ pub fn draw_content_browser_mapped<Msg>(
                                     })
                                 }
                                 if !subtitle.is_empty() {
-                                    v.text("meta", subtitle, muted_st)
+                                    v.text("meta", serum.components.one_line(path, CONTENT_ROW_WIDTH - 16.0, 6.0), muted_st)
                                 }
                             })
                         }
@@ -314,8 +315,8 @@ pub fn draw_content_browser_mapped<Msg>(
 
 priv fn content_browser_theme(theme: ui.tokens.Theme) -> ui.Theme {
     match theme {
-        ui.tokens.Theme.Dark => ui.Theme.dark(),
-        ui.tokens.Theme.Light => ui.Theme.light(),
+        ui.tokens.Theme.Dark => serum.theme(.Dark),
+        ui.tokens.Theme.Light => serum.theme(.Light),
     }
 }
 

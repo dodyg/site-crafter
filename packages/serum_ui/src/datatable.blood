@@ -7,9 +7,10 @@ pub struct TableRow {
     pub detail: str = ""
 }
 
+/// `widths` fixes columns in points; `0.0` or a missing entry shares the space that is left.
 /// The host owns paging and scrolling. Read-only rows never emit a pick.
 pub fn data_table<Msg>(
-    mut v: ui.View<Msg>, key: str, headers: [str], rows: [TableRow],
+    mut v: ui.View<Msg>, key: str, headers: [str], widths: [f32], rows: [TableRow],
     p: serum.Palette, pick: |u64| -> Msg,
 ) {
     if rows.len() == 0u64 { return }
@@ -25,7 +26,7 @@ pub fn data_table<Msg>(
     let table = v.open_col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 })
     defer { v.end(move table) }
     v.row("header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: head }) { mut v =>
-        for c in 0..headers.len() { v.text_box("h${c}", headers[c], .Fill, .Hug, caption) }
+        for c in 0..headers.len() { v.text_box("h${c}", headers[c], column_width(widths, c), .Hug, caption) }
         v.spacer("action", .Fixed { pt: 68.0 }, .Hug)
     }
     for i in 0..rows.len() {
@@ -37,7 +38,7 @@ pub fn data_table<Msg>(
         })
         let group = v.open_row("row_${i}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, style })
         for c in 0..row.cells.len() {
-            v.text_box("c${c}", row.cells[c], .Fill, .Hug, ui.StyleId.none())
+            v.text_box("c${c}", row.cells[c], column_width(widths, c), .Hug, ui.StyleId.none())
         }
         if row.action.is_empty() {
             v.spacer("action", .Fixed { pt: 68.0 }, .Hug)
@@ -48,4 +49,8 @@ pub fn data_table<Msg>(
         v.end(move group)
         if !row.detail.is_empty() { v.text_box("detail_${i}", row.detail, .Fill, .Hug, caption) }
     }
+}
+
+priv fn column_width(widths: [f32], column: u64) -> ui.Sizing {
+    if column < widths.len() && widths[column] > 0.0 { .Fixed { pt: widths[column] } } else { .Fill }
 }

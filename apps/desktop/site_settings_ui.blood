@@ -99,6 +99,10 @@ priv fn shell_site_field_label(key: str) -> str {
     }
 }
 
+priv fn shell_site_field_section(key: str) -> str {
+    if key.starts_with("site.") { "Site" } else { "Markdown" }
+}
+
 priv fn shell_site_join(items: Vec<str>) -> str {
     std.text.join(items, ", ")
 }
@@ -192,36 +196,57 @@ pub fn shell_site_settings_draw(mut v: ui.View<Msg>, s: ShellSiteSettingsState) 
     blood_ui.components.dialog.dialog(mut v, "shell_site_settings_dialog", props, theme,
         Msg.SiteSettings(ShellSiteSettingsMsg.Close),
         |mut v| {
-            blood_ui.components.dialog.dialog_header(mut v, "header", "Site and Markdown settings",
-                "Edit documented site and markdown keys in the active config file. Comments, ordering, unknown keys and unrelated sections are preserved.", theme)
-            v.text_box("site_settings_path", "Config file: ${s.config_path}", .Fill, .Hug, ui.StyleId.none())
+            blood_ui.components.dialog.dialog_header(mut v, "header", "Site settings",
+                "Comments and other keys in the config file are kept.", theme)
+            serum.components.hint(mut v, "site_settings_path",
+                "Saved in ${serum.components.one_line(s.config_path, 440.0, 6.4)}")
             match s.baseline {
                 Option.Some(doc) => {
-                    v.text_box("site_settings_paths", "Content: ${doc.paths.content_root} | Data: ${doc.paths.data_root} | Includes: ${doc.paths.includes_root} | Output: ${doc.paths.output_root}", .Fill, .Hug, ui.StyleId.none())
-                    if !doc.publication.message.is_empty() {
-                        v.text_box("site_settings_publication", doc.publication.message, .Fill, .Hug, ui.StyleId.none())
-                    }
                     if !doc.output_check.safe {
-                        v.text_box("site_settings_output_warning", doc.output_check.guidance, .Fill, .Hug, ui.StyleId.none())
-                    }
-                    if doc.inert_keys.len() > 0u64 {
-                        v.text_box("site_settings_inert", "Inert keys in this Bouze version are preserved but not offered as working settings.", .Fill, .Hug, ui.StyleId.none())
+                        blood_ui.components.alert.alert(mut v, "site_settings_output_warning", "Check the output folder",
+                            doc.output_check.guidance, .Destructive, theme)
                     }
                 },
                 Option.None => (),
             }
-            v.scroll("site_settings_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 430.0 }, gap: 4.0 }, |mut v| {
+            let body_height = (v.height() - 270.0).max(140.0).min(560.0)
+            v.scroll("site_settings_scroll", ui.Box { w: .Fill, max_h: body_height, gap: 10.0 }, |mut v| {
                 for i in 0..s.fields.len() {
                     let field = s.fields[i]
                     let idx = i
-                    if field.kind is .Bool {
-                        v.toggle_on("site_setting_toggle_${i}", field.label, field.flag,
-                            |_checked: bool| -> Msg { Msg.SiteSettings(ShellSiteSettingsMsg.Toggle(idx)) })
-                    } else {
-                        v.field("site_setting_field_${i}", field.label, field.text,
-                            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 } },
-                            |move value| Msg.SiteSettings(ShellSiteSettingsMsg.Field { index: idx, value: move value }))
+                    let section = shell_site_field_section(field.key)
+                    if i == 0u64 || section != shell_site_field_section(s.fields[i - 1u64].key) {
+                        let heading = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+                        v.text("site_setting_section_${i}", section, heading)
+                        v.describe_heading()
                     }
+                    if field.kind is .Bool {
+                        blood_ui.components.checkbox.checkbox_row(mut v, "site_setting_toggle_${i}", field.label, "",
+                            blood_ui.components.checkbox.from_bool(field.flag), false, theme,
+                            Msg.SiteSettings(ShellSiteSettingsMsg.Toggle(idx)))
+                    } else {
+                        serum.components.labeled_field(mut v, "site_setting_${i}", field.label, field.text, .Fill,
+                            |move value| Msg.SiteSettings(ShellSiteSettingsMsg.Field { index: idx, value: move value }))
+                        if field.key == "site.url" {
+                            match s.baseline {
+                                Option.Some(doc) => {
+                                    if !doc.publication.message.is_empty() {
+                                        serum.components.hint(mut v, "site_settings_publication", doc.publication.message)
+                                    }
+                                },
+                                Option.None => (),
+                            }
+                        }
+                    }
+                }
+                match s.baseline {
+                    Option.Some(doc) => {
+                        if doc.inert_keys.len() > 0u64 {
+                            serum.components.hint(mut v, "site_settings_inert",
+                                "Some keys in this file have no effect in this Bouze version. They are kept as they are.")
+                        }
+                    },
+                    Option.None => (),
                 }
             })
             if !s.notice.is_empty() {

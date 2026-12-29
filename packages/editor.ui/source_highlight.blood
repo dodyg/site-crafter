@@ -73,7 +73,7 @@ priv fn source_color(style: sitecrafter.editor.TokenStyle) -> ui.Color {
 // Walk ordered spans once. Leave a multiline token in place for the next row.
 priv fn source_run(text: str, tokens: Vec<sitecrafter.editor.Token>, index: u64, start: u64, end: u64) -> (u64, u64, ui.Color) {
     let i = index
-    let plain = ui.Theme.dark().text
+    let plain = serum.theme(.Dark).text
     while i < tokens.len() {
         let token = tokens[i]
         let span = token.span
@@ -90,31 +90,55 @@ priv fn source_run(text: str, tokens: Vec<sitecrafter.editor.Token>, index: u64,
     (i, end, plain)
 }
 
-priv fn draw_source_projection<Msg>(path: str, text: str, lines: Vec<(u64, u64, f32)>, mut v: ui.View<Msg>) {
-    let tokens = source_tokens(path, text)
-    let font = ui.Font.sized(13.0, ui.FACE_MONO)
-    let background = v.style(ui.Style { bg: .Some(ui.Theme.dark().surface) })
-    v.scroll("highlight_scroll", ui.Box { h: .Fill, style: background }) { mut v =>
-        v.col("highlight_text", ui.Box { h: .Fixed { pt: lines.len().to_f32() * 20.0 + 12.0 } }) { mut v =>
-            let index = 0u64
-            for row in 0..lines.len() {
-                let start = lines[row].0
-                let end = lines[row].1
-                let x = 8.0f32
-                while start < end {
-                    let run = source_run(text, tokens, index, start, end)
-                    let part = text[start..run.1]
-                    let width = v.measure_text(part, font)
-                    let _ = v.paint_text(part, ui.PaintText {
-                        at: ui.Rect { x, y: 6.0 + row.to_f32() * 20.0, w: width + 2.0, h: 20.0 }
-                        font
-                        color: run.2
-                    })
-                    x += width
-                    index = run.0
-                    start = run.1
-                }
-            }
+/// Paint syntax-colored source runs, the active selection, and the caret into
+/// the enclosing source surface group. The native editable field stays mounted
+/// separately so focus, input, IME, and accessibility keep their native path.
+pub fn draw_source_surface<Msg>(
+    text: str,
+    surface: SourceSurface,
+    tokens: Vec<sitecrafter.editor.Token>,
+    selection: ui.doc.Selection,
+    focused: bool,
+    font: ui.Font,
+    mut v: ui.View<Msg>,
+) {
+    let t = serum.theme(.Dark)
+    let rects = source_selection_rects(surface, text, selection)
+    for i in 0..rects.len() {
+        let r = rects[i]
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect { x: r.x, y: r.y, w: r.w, h: r.h }
+            fill: ui.Color.srgb(88u8, 132u8, 255u8, 0.32)
+        })
+    }
+    if focused {
+        let caret = source_caret(surface, text, selection.caret)
+        let ch = if caret.height > 2.0 { caret.height - 2.0 } else { caret.height }
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect { x: caret.x, y: caret.y + 1.0, w: 1.5, h: ch }
+            fill: t.text
+        })
+    }
+    let index = 0u64
+    for row in 0..surface.lines.len() {
+        let line = surface.lines[row]
+        let start = line.start
+        let y = surface.pad_y + row.to_f32() * surface.line_height
+        let x = surface.pad_x
+        while start < line.end {
+            let run = source_run(text, tokens, index, start, line.end)
+            let next = run.1
+            if next <= start { break }
+            let part = text[start..next]
+            let width = source_cells_between(text, start, next).to_f32() * surface.cell_width
+            let _ = v.paint_text(part, ui.PaintText {
+                at: ui.Rect { x: x, y: y, w: width + 2.0, h: surface.line_height }
+                font
+                color: run.2
+            })
+            x += width
+            index = run.0
+            start = next
         }
     }
 }

@@ -26,6 +26,8 @@ priv fn ws_test_on(mut s: WsTestState, move msg: Msg, move cmds: ui.Cmds<Msg>) -
             ShellWorkspaceMsg.CloseTabCancel => s.events.push("close_cancel"),
             ShellWorkspaceMsg.OpenProjects => s.events.push("projects"),
             ShellWorkspaceMsg.ProjectsPath(_) => s.events.push("path"),
+            ShellWorkspaceMsg.BrowseProject => s.events.push("browse"),
+            ShellWorkspaceMsg.BrowseDestination => s.events.push("browse_dest"),
         },
         _ => (),
     }
@@ -59,7 +61,6 @@ test "projects dialog lists recents and routes open, starter and close actions" 
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, ws_test_draw)
     let base = ui.key("shell_projects_dialog").child("center").child("middle").child("panel").child("panel_stack").child("body")
     assert ui.Scene.rect_of(w, base.child("recents").child("projects_recent_0")) is .Some
-    assert w.rect_of(base.child("starter_steps").index(2u64).child("label")) is .Some
     assert ui.Scene.rect_of(w, base.child("projects_open_row").child("projects_path")) is .Some
     assert ui.Scene.rect_of(w, base.child("projects_create_row").child("projects_destination")) is .Some
     ws_click(mut w, mut app, base.child("recents").child("projects_recent_0"), mut sh)
@@ -139,4 +140,14 @@ test "recovery, conflict and close-tab dialogs route their choices" {
     assert close_app.events.len() == 2u64
     assert close_app.events[0u64] == "close_cancel"
     assert close_app.events[1u64] == "close_confirm"
+}
+
+test "recent projects hide entries that do not name a folder" {
+    let recent = sitecrafter.app.preferences_recent_record(
+        sitecrafter.app.PreferencesRecentState.default(), "C:/work/site", "", 10u64, 8u64)
+    recent.entries.push(sitecrafter.app.PreferencesRecentProject { path: ".", name: ".", last_opened_ms: 5u64 })
+    assert shell_recent_count(recent) == 1u64
+    assert shell_project_name("C:/work/site") == "site"
+    assert shell_project_name(".") == "Current folder"
+    assert shell_new_site_destination("C:/work") == "C:/work/my-site"
 }

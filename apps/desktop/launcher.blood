@@ -6,11 +6,12 @@ enum LauncherMsg {
     OpenRecent(u64)
     PathInput(str)
     SubmitOpen
+    BrowseOpen
     StarterSelect(str)
     DestInput(str)
+    BrowseDest
     SubmitCreate
     UseCurrent
-    Quit
 }
 
 pub enum LauncherOutcome {
@@ -21,6 +22,7 @@ pub enum LauncherOutcome {
 struct LauncherState {
     data_dir: str
     current_root: str
+    current_is_site: bool = false
     recent: sitecrafter.app.PreferencesRecentState
     path_input: str = ""
     starter: str = "landing"
@@ -30,52 +32,109 @@ struct LauncherState {
 }
 
 priv fn launcher_draw(s: LauncherState, mut v: ui.View<LauncherMsg>) {
-    let t = ui.Theme.dark()
-    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
-    let title = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
-    v.scroll("launcher_root", ui.Box { h: .Fill, w: .Fill, gap: 12.0, style: root }) { mut v =>
-        v.text("launcher_title", "Site Crafter", title)
-        v.text("launcher_subtitle", "Open a recent project, open a folder, or start with the current folder.", muted)
-        v.text("launcher_recent_title", "Recent projects", muted)
-        if s.recent.entries.len() == 0u64 {
-            v.text("launcher_recent_empty", "No recent projects yet.", muted)
-        }
-        for i in 0..s.recent.entries.len() {
-            let entry = s.recent.entries[i]
-            v.button("launcher_recent_${i}", "${entry.name} - ${entry.path}", LauncherMsg.OpenRecent(i))
-        }
-        v.row("launcher_open_row", ui.Box { h: .Hug, w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            v.field("launcher_path", "Project folder path", s.path_input,
-                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
-                |move value| LauncherMsg.PathInput(move value))
-            v.button("launcher_open", "Open folder", LauncherMsg.SubmitOpen)
-        }
-        v.text("launcher_create_title", "Create a site from a starter", muted)
-        shell_starter_steps(mut v, s.starter, s.destination)
-        v.row("launcher_starters", ui.Box { h: .Hug, w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            let catalog = sitecrafter.app.starter_catalog()
-            for i in 0..catalog.len() {
-                let descriptor = catalog[i]
-                v.button("launcher_starter_${descriptor.id}", descriptor.label, LauncherMsg.StarterSelect(descriptor.id.clone()))
+    let p = serum.palette(.Dark)
+    let view_width = v.width()
+    let wide = view_width >= 780.0
+    let title = v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let page_width = std.num.min(view_width - 64.0, 960.0)
+    let panel_width = if wide { (page_width - 20.0) / 2.0 } else { page_width }
+    // A scroll pane starts its content at the left edge, so the margin centers the page.
+    let side = std.num.max((view_width - page_width) / 2.0, 32.0)
+    let root = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.xy(side, 32.0) })
+    v.scroll("launcher_root", ui.Box { h: .Fill, w: .Fill, style: root }) { mut v =>
+        v.col("launcher_page", ui.Box { w: .Fixed { pt: page_width }, h: .Hug, gap: 24.0 }) { mut v =>
+            v.col("launcher_heading", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.text("launcher_title", "Site Crafter", title)
+                v.describe_heading()
+                v.text("launcher_subtitle", "Open a site you are working on, or start a new one.", muted)
+            }
+            if !s.error.is_empty() {
+                ui.kit.callout(mut v, "launcher_error", .Danger, "", s.error, .Dark)
+            }
+            if wide {
+                v.row("launcher_panels", ui.Box { w: .Fill, h: .Hug, gap: 20.0 }) { mut v =>
+                    launcher_open_panel(s, panel_width, mut v)
+                    launcher_create_panel(s, panel_width, mut v)
+                }
+            } else {
+                v.col("launcher_panels", ui.Box { w: .Fill, h: .Hug, gap: 20.0 }) { mut v =>
+                    launcher_open_panel(s, panel_width, mut v)
+                    launcher_create_panel(s, panel_width, mut v)
+                }
             }
         }
-        v.row("launcher_create_row", ui.Box { h: .Hug, w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            v.field("launcher_destination", "New site destination folder", s.destination,
-                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
-                |move value| LauncherMsg.DestInput(move value))
-            v.button("launcher_create", "Create site", LauncherMsg.SubmitCreate)
+    }
+}
+
+priv fn launcher_panel_style() -> ui.Style {
+    let p = serum.palette(.Dark)
+    ui.Style { bg: .Some(p.surface), border_w: 1.0, border: .Some(p.border), radius: 12.0, pad: ui.Insets.all(20.0) }
+}
+
+priv fn launcher_open_panel(s: LauncherState, width: f32, mut v: ui.View<LauncherMsg>) {
+    let p = serum.palette(.Dark)
+    let panel = v.style(launcher_panel_style())
+    let heading = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+    let label = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
+    v.col("launcher_open_panel", ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 14.0, style: panel }) { mut v =>
+        v.text("heading", "Open a site", heading)
+        v.describe_heading()
+        v.col("launcher_open_form", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.text("launcher_path_label", "Site folder", label)
+            v.row("launcher_open_row", ui.Box { h: .Hug, w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                serum.components.field(mut v, "launcher_path", "Paste a folder path", s.path_input,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
+                    |move value| LauncherMsg.PathInput(move value))
+                if s.path_input.trim().is_empty() {
+                    serum.components.action(mut v, "launcher_browse", "Browse...", .Primary, LauncherMsg.BrowseOpen)
+                } else {
+                    serum.components.action(mut v, "launcher_open", "Open", .Primary, LauncherMsg.SubmitOpen)
+                }
+            }
         }
-        if !s.starter.is_empty() {
-            v.text("launcher_starter_note", "Starter: ${shell_workspace_starter_label(s.starter)}", muted)
+        if s.current_is_site {
+            serum.components.choice_row(mut v, "launcher_current", "Open the current folder",
+                serum.components.one_line(s.current_root, width - 70.0, 6.4), false, LauncherMsg.UseCurrent)
         }
-        v.row("launcher_actions", ui.Box { h: .Hug, w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            v.button("launcher_current", "Use current folder (${s.current_root})", LauncherMsg.UseCurrent)
-            v.space()
-            v.button("launcher_quit", "Quit", LauncherMsg.Quit)
+        v.col("launcher_recents", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.text("launcher_recent_title", "Recent", label)
+            if shell_recent_count(s.recent) == 0u64 {
+                serum.components.hint(mut v, "launcher_recent_empty", "Sites you open will be listed here.")
+            }
+            shell_recent_rows(mut v, "launcher_recent", s.recent, width - 70.0, |i| LauncherMsg.OpenRecent(i))
         }
-        if !s.error.is_empty() {
-            v.text("launcher_error", s.error, muted)
+    }
+}
+
+priv fn launcher_create_panel(s: LauncherState, width: f32, mut v: ui.View<LauncherMsg>) {
+    let p = serum.palette(.Dark)
+    let panel = v.style(launcher_panel_style())
+    let heading = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+    let label = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
+    v.col("launcher_create_panel", ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 14.0, style: panel }) { mut v =>
+        v.text("heading", "Create a new site", heading)
+        v.describe_heading()
+        v.col("launcher_starters", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.text("launcher_starter_label", "Start from", label)
+            shell_starter_rows(mut v, "launcher_starter", s.starter, |id| LauncherMsg.StarterSelect(id.clone()))
+        }
+        v.col("launcher_create_form", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.text("launcher_destination_label", "Save it in", label)
+            v.row("launcher_destination_row", ui.Box { h: .Hug, w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                serum.components.field(mut v, "launcher_destination", "New, empty folder", s.destination,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
+                    |move value| LauncherMsg.DestInput(move value))
+                serum.components.action(mut v, "launcher_browse_destination", "Browse...", .Secondary, LauncherMsg.BrowseDest)
+            }
+        }
+        v.row("launcher_create_row", ui.Box { h: .Hug, w: .Fill, justify: .End }) { mut v =>
+            let kind = if s.destination.trim().is_empty() {
+                serum.components.ActionKind.Secondary
+            } else {
+                serum.components.ActionKind.Primary
+            }
+            serum.components.action(mut v, "launcher_create", "Create site", kind, LauncherMsg.SubmitCreate)
         }
     }
 }
@@ -83,7 +142,7 @@ priv fn launcher_draw(s: LauncherState, mut v: ui.View<LauncherMsg>) {
 priv fn launcher_create(mut s: LauncherState, mut cmds: ui.Cmds<LauncherMsg>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let destination = s.destination.trim().clone()
     if destination.is_empty() {
-        s.error = "Enter an absolute destination folder for the new site."
+        s.error = "Choose a folder for the new site first."
         return
     }
     let templates_root = match shell_workspace_templates_root() {
@@ -129,9 +188,11 @@ priv fn launcher_choose(mut s: LauncherState, root: str, mut cmds: ui.Cmds<Launc
 /// Present the startup project launcher and return the selected project root.
 pub fn shell_run_launcher(data_dir: str, current_root: str) -> LauncherOutcome needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let recent = shell_workspace_recent_load(data_dir)
+    let current = shell_workspace_valid_dir(current_root) ?? current_root
     let state = LauncherState {
         data_dir: data_dir.clone(),
-        current_root: current_root.clone(),
+        current_is_site: shell_workspace_is_site(current),
+        current_root: current,
         recent,
     }
     let runner = ui.app.Runner.open<Win, LauncherMsg>()
@@ -139,7 +200,7 @@ pub fn shell_run_launcher(data_dir: str, current_root: str) -> LauncherOutcome n
     while runner.next(
         mut state,
         |_s: LauncherState, mut sh: ui.app.Shell<Win, LauncherMsg>| {
-            sh.window(.Main, "Site Crafter", 760.0, 560.0)
+            sh.window(.Main, "Site Crafter", 1000.0, 700.0)
         },
         |_wid: Win, s: LauncherState, mut v: ui.View<LauncherMsg>| {
             launcher_draw(s, mut v)
@@ -157,6 +218,17 @@ pub fn shell_run_launcher(data_dir: str, current_root: str) -> LauncherOutcome n
                     s.error = ""
                 },
                 LauncherMsg.SubmitOpen => launcher_choose(mut s, s.path_input.clone(), mut cmds),
+                LauncherMsg.BrowseOpen => {
+                    if shell_workspace_pick_folder("Open a site folder") is .Some(path) {
+                        launcher_choose(mut s, path, mut cmds)
+                    }
+                },
+                LauncherMsg.BrowseDest => {
+                    if shell_workspace_pick_folder("Choose where to create the site") is .Some(path) {
+                        s.destination = shell_new_site_destination(path)
+                        s.error = ""
+                    }
+                },
                 LauncherMsg.StarterSelect(id) => {
                     s.starter = id.clone()
                     s.error = ""
@@ -167,10 +239,6 @@ pub fn shell_run_launcher(data_dir: str, current_root: str) -> LauncherOutcome n
                 },
                 LauncherMsg.SubmitCreate => launcher_create(mut s, mut cmds),
                 LauncherMsg.UseCurrent => launcher_choose(mut s, s.current_root.clone(), mut cmds),
-                LauncherMsg.Quit => {
-                    s.outcome = Option.Some(LauncherOutcome.Quit)
-                    cmds.quit()
-                },
             }
         },
     ) {}

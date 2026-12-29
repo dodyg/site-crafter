@@ -97,26 +97,26 @@ pub fn shell_project_draw(mut v: ui.View<Msg>, s: ShellProjectState) {
     blood_ui.components.dialog.dialog(mut v, "shell_project_dialog", props, theme,
         Msg.Project(ShellProjectMsg.Close),
         |mut v| {
-            blood_ui.components.dialog.dialog_header(mut v, "header", "Runtime and workflow",
-                "Choose a compatible local Bouze executable and an explicit workflow file. Choices stay in app data and never modify project source.", theme)
+            blood_ui.components.dialog.dialog_header(mut v, "header", "Bouze runtime",
+                "Choose which Bouze program and workflow file build this site. Your site files are not changed.", theme)
             v.row("project_bouze_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                v.field("project_bouze_path", "Bouze executable path", s.bouze_path,
+                serum.components.field(mut v, "project_bouze_path", "Bouze executable path", s.bouze_path,
                     ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
                     |move value| Msg.Project(ShellProjectMsg.BouzePath(move value)))
                 blood_ui.components.button.button(mut v, "project_bouze_browse", "Browse…",
                     blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
                     Msg.Project(ShellProjectMsg.BrowseBouze))
             })
-            v.text_box("project_bouze_help", "Leave empty to use the bundled Bouze runtime. The executable must report a compatible bouze --version.", .Fill, .Hug, ui.StyleId.none())
+            serum.components.hint(mut v, "project_bouze_help", "Leave empty to use the Bouze program that comes with Site Crafter.")
             v.row("project_workflow_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                v.field("project_workflow_path", "Workflow file path", s.workflow_path,
+                serum.components.field(mut v, "project_workflow_path", "Workflow file path", s.workflow_path,
                     ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
                     |move value| Msg.Project(ShellProjectMsg.WorkflowPath(move value)))
                 blood_ui.components.button.button(mut v, "project_workflow_browse", "Browse…",
                     blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
                     Msg.Project(ShellProjectMsg.BrowseWorkflow))
             })
-            v.text_box("project_workflow_help", "Leave empty for automatic detection (douze.yml, then bouze.yml, then the inferred default workflow).", .Fill, .Hug, ui.StyleId.none())
+            serum.components.hint(mut v, "project_workflow_help", "Leave empty to find it automatically: douze.yml, then bouze.yml, then the default workflow.")
             if !s.note.is_empty() {
                 v.text_box("project_note", s.note, .Fill, .Hug, ui.StyleId.none())
             }
@@ -213,4 +213,19 @@ pub fn shell_project_handle(
             let _ = cmds
         },
     }
+}
+
+/// The Bouze program shipped beside Site Crafter, or the one on PATH.
+pub fn shell_bundled_bouze() -> str needs { std.sys.Fs, std.sys.Process } {
+    let beside = try {
+        "${shell_workspace_dirname(std.sys.Process.self_path()?)}/bouze.exe"
+    } catch {
+        std.sys.IoError { .. } => return "bouze",
+    }
+    let found = try {
+        std.sys.Fs.exists(beside)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if found { beside } else { "bouze" }
 }

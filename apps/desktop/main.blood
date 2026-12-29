@@ -20,15 +20,17 @@ enum Msg {
     Tick
     Quit
     Save
-    ToggleMode
+    ShowVisual(bool)
     ToggleSidebar
+    ToggleInsert
+    TogglePreviewPanel
+    OpenPreview
     SetHighlighted(bool)
-    PreviewMode
+    PreviewMode { production: bool }
     PreviewDate { value: str }
     PreviewParallelism { value: str }
     PreviewClearOverrides
-    PreviewViewportNext
-    PreviewViewportPrevious
+    PreviewViewport { index: u64 }
     Inline { tab: u64, input: sitecrafter.editor.ui.VisualInlineMsg }
     ActivateBlock { index: u64 }
     ToggleTask { index: u64 }
@@ -46,6 +48,7 @@ enum Msg {
     ToggleFold { start: u64 }
     Drag { offset: u64 }
     Release
+    SourceFocus
     Blur
     Composing { text: str, caret: u64 }
     Diagnostics(ShellDiagnosticMsg)
@@ -83,6 +86,8 @@ struct ShellState {
     url: str
     status: sitecrafter.app.PreviewStatus
     sidebar_open: bool = true
+    preview_panel_open: bool = false
+    inserting: bool = false
     generation: u64
     project_root: str
     workflow_arg: str
@@ -99,7 +104,8 @@ struct ShellState {
     folded: Vec<u64> = []
     dirty: bool
     mode: EditorMode
-    highlighted: bool = false
+    highlighted: bool = true
+    source_focused: bool = false
     preview: sitecrafter.app.PreviewControlState = sitecrafter.app.PreviewControlState.new()
     preview_parallelism_text: str = ""
     viewport: sitecrafter.app.PreviewViewportState = sitecrafter.app.PreviewViewportState.new()
@@ -149,131 +155,57 @@ struct ShellState {
 }
 
 priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
-    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(20.0) })
-    let title = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
-    let palette = serum.palette(.Dark)
-    let ready = s.bouze_runtime.status is .Ready
+    let p = serum.palette(.Dark)
+    let root = v.style(ui.Style { bg: .Some(p.bg) })
+    let muted = v.style(ui.Style { color: .Some(p.muted) })
     let card = v.style(ui.Style {
-        radius: 10.0
-        corners: .Squircle
-        bg: .Some(t.surface)
+        radius: 8.0
+        bg: .Some(p.surface)
         border_w: 1.0
-        border: .Some(t.border)
-        pad: ui.Insets.all(14.0)
+        border: .Some(p.border)
+        pad: ui.Insets.all(12.0)
     })
+    let inset = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
 
     v.stack("shell_root_stack", ui.Box { h: .Fill, w: .Fill }) { mut v =>
-        v.col("shell_root", ui.Box { h: .Fill, w: .Fill, gap: 10.0, style: root }) { mut v =>
-        let modal_open = !(s.authoring.dialog is ShellAuthoringDialog.None)
-            || !(s.production.dialog is ShellProductionDialog.None)
-            || s.workspace.projects_open
-            || s.workspace.recovery_open
-            || s.workspace.conflict_open
-            || s.workspace.close_tab is .Some(_)
-            || s.media.open
-            || s.template.open
-            || s.project.open
-            || s.site_settings.open
-            || s.workflow.open
-            || s.history.open
-            || s.runtime_update.open
-            || s.github_pages.open
-            || s.missing_page.open
-            || s.inspector.open
-            || s.references.open
-            || s.advisory.open
-            || s.completion.open
-            || s.search.open
-        if !modal_open {
-            v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+        v.col("shell_root", ui.Box { h: .Fill, w: .Fill, style: root }) { mut v =>
+        if !shell_modal_open(s) {
+            v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { ctrl: true }, Msg.Quit)
             v.key(ui.KeyIn.Char { ch: 112u32 }, ui.Mods { ctrl: true }, Msg.Search(ShellSearchMsg.Open))
         }
-        let active_lang = sitecrafter.editor.language_for_path(s.path)
-        let visual_supported = sitecrafter.editor.supports_visual_mode(active_lang)
-        v.row("shell_header", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-            v.text("shell_title", "Site Crafter", title)
-            if visual_supported {
-                let mode_label = if s.mode == .Visual { "Source view" } else { "Visual view" }
-                v.button("shell_mode_toggle", mode_label, Msg.ToggleMode)
-                v.button("shell_metadata", "Metadata", Msg.Authoring(ShellAuthoringMsg.OpenMetadata))
-                v.button("shell_template", "Template", Msg.Template(ShellTemplateMsg.Open { project_root: s.project_root.clone() }))
-            }
-            if shell_inspector_available(s) {
-                v.button("shell_inspector", "Inspector", Msg.Inspector(ShellInspectorMsg.Open))
-            }
-            v.button("shell_pages", "Pages", Msg.Authoring(ShellAuthoringMsg.OpenPages))
-            v.button("shell_media", "Media", Msg.Media(ShellMediaMsg.Open))
-            v.button("shell_projects", "Projects", Msg.Workspace(ShellWorkspaceMsg.OpenProjects))
-            v.button("shell_production", "Production", Msg.Production(ShellProductionMsg.Open))
-            v.space()
-            if s.dirty {
-                v.button("shell_save", "Save *", Msg.Save)
-            } else {
-                v.text("shell_saved_state", "Saved", muted)
-            }
-            v.button("shell_quit", "Quit", Msg.Quit)
-        }
-        v.col("preview_card", ui.Box { h: .Hug, gap: 4.0, style: card }) { mut v =>
-            v.row("preview_line", ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v =>
-                v.text("preview_url", s.url, ui.StyleId.none())
-                let label = if ready { shell_status_label(s.status) } else { "Bouze runtime not ready" }
-                let dot = if ready { shell_preview_color(s.status, palette) } else { palette.danger }
-                serum.components.status_dot(mut v, "preview_status", label, dot, palette)
-            }
-            v.text("preview_generation", "Generation ${s.generation} | Project: ${s.project_root} | Config: ${shell_config_label(s.config_kind)}", muted)
-            if !s.workflow_display.is_empty() {
-                v.text("preview_workflow", "Workflow: ${s.workflow_display}", muted)
-            }
-            serum.components.status_dot(mut v, "preview_runtime",
-                "Runtime (${shell_runtime_source_label(s.bouze_runtime.source)}): ${s.bouze_runtime.message}",
-                if ready { palette.ok } else { palette.warn }, palette)
-            v.row("preview_controls", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                v.button("preview_mode_toggle", sitecrafter.app.preview_control_toggle_label(s.preview), Msg.PreviewMode)
-                if sitecrafter.app.PreviewControlState.has_overrides(s.preview) {
-                    v.button("preview_clear_overrides", "Clear overrides", Msg.PreviewClearOverrides)
-                }
-                v.button("shell_site_settings", "Settings", Msg.SiteSettings(ShellSiteSettingsMsg.Open))
-                v.button("shell_workflow_view", "Workflow", Msg.Workflow(ShellWorkflowMsg.Open))
-                v.button("shell_runtime", "Runtime", Msg.Project(ShellProjectMsg.Open))
-                v.button("shell_history", "History", Msg.History(ShellHistoryMsg.Open))
-                v.button("shell_search", "Search", Msg.Search(ShellSearchMsg.Open))
-                v.space()
-                v.button("preview_viewport_prev", "<", Msg.PreviewViewportPrevious)
-                v.text("preview_viewport_label", sitecrafter.app.preview_viewport_option_label(s.viewport.preset), muted)
-                v.button("preview_viewport_next", ">", Msg.PreviewViewportNext)
-            }
-            v.row("preview_overrides", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                v.field("preview_date", "Build date (YYYY-MM-DD)", s.preview.build_date,
-                    ui.FieldSpec { w: .Fixed { pt: 190.0 }, h: .Fixed { pt: 30.0 } },
-                    |move value| Msg.PreviewDate { value: move value })
-                v.field("preview_parallelism", "Parallelism 1-64", s.preview_parallelism_text,
-                    ui.FieldSpec { w: .Fixed { pt: 150.0 }, h: .Fixed { pt: 30.0 } },
-                    |move value| Msg.PreviewParallelism { value: move value })
-                v.text("preview_mode_status", sitecrafter.app.preview_control_status_summary(s.preview), muted)
-            }
-        }
+        let visual_supported = sitecrafter.editor.supports_visual_mode(sitecrafter.editor.language_for_path(s.path))
+        shell_topbar(s, mut v)
+        shell_rule("header_rule", mut v)
+        shell_preview_panel(s, mut v)
+        shell_runtime_banner(s, mut v)
         let editor_text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
-        shell_diagnostics_draw(mut v, s.diagnostics, card, muted)
-        v.row("workspace", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
-            serum.components.collapsible_sidebar(mut v, "content_pane", s.sidebar_open, palette, Msg.ToggleSidebar) { mut v =>
+        v.row("workspace", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+            serum.components.collapsible_sidebar(mut v, "content_pane", s.sidebar_open, SHELL_SIDEBAR_WIDTH, p) { mut v =>
+                shell_sidebar_nav(mut v)
                 sitecrafter.editor.ui.draw_content_browser_mapped(
                     s.content,
                     |msg: sitecrafter.editor.ui.ContentBrowserMsg| -> Msg { .ContentBrowser(msg.clone()) },
                     mut v,
                 )
             }
-            v.col("editor_column", ui.Box { h: .Fill, w: .Fill, gap: 8.0 }) { mut v =>
-                sitecrafter.editor.ui.draw_tab_strip(shell_tab_strip_items(s),
-                    |msg: sitecrafter.editor.ui.TabStripMsg| -> Msg { .Tab(msg) }, mut v)
-                sitecrafter.editor.ui.draw_find_bar(s.find,
-                    |msg: sitecrafter.editor.ui.FindBarMsg| -> Msg { .Find(msg.clone()) }, mut v)
+            if s.sidebar_open {
+                let line = v.style(ui.Style { bg: .Some(p.border) })
+                v.rect("side_rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
+            }
+            v.col("editor_column", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+                if shell_has_tabs(s) {
+                    sitecrafter.editor.ui.draw_tab_strip(shell_tab_strip_items(s),
+                        |msg: sitecrafter.editor.ui.TabStripMsg| -> Msg { .Tab(msg) }, mut v)
+                    shell_page_toolbar(s, visual_supported, mut v)
+                }
+                v.col("editor_panels", ui.Box { h: .Hug, w: .Fill, gap: 8.0, style: inset }) { mut v =>
+                    shell_diagnostics_draw(mut v, s.diagnostics, card, muted)
+                    sitecrafter.editor.ui.draw_find_bar(s.find,
+                        |msg: sitecrafter.editor.ui.FindBarMsg| -> Msg { .Find(msg.clone()) }, mut v)
+                }
                 v.col("editor_host", ui.Box { h: .Fill, w: .Fill }) { mut v =>
-                    if sitecrafter.app.TabSession.count(s.session) == 0u64 {
-                        v.col("editor_empty", ui.Box { h: .Fill, w: .Fill, align: .Center, justify: .Center }) { mut v =>
-                            v.text("editor_empty_text", "Open a page from the content browser or create one with Pages.", muted)
-                        }
+                    if !shell_has_tabs(s) {
+                        shell_editor_empty(s, mut v)
                     } else if s.mode == .Visual && visual_supported {
                         sitecrafter.editor.ui.draw_visual_document(
                             editor_text,
@@ -308,12 +240,15 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
                             editor_text,
                             s.composition_text,
                             s.highlighted,
+                            s.source_focused,
+                            s.inserting,
                             |show: bool| -> Msg { .SetHighlighted(show) },
                             |msg: sitecrafter.editor.ui.SourceMsg| -> Msg {
                                 match msg {
                                     .Command(command) => .Command(command),
                                     .Navigate { offset } => .SourceNavigate { offset },
                                     .ToggleFold { start } => .ToggleFold { start },
+                                    .ToggleInsert => .ToggleInsert,
                                 }
                             },
                             |move input: sitecrafter.editor.ui.SourceInput| -> ui.Reply<Msg> {
@@ -323,26 +258,9 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
                         )
                     }
                 }
-                v.col("editor_footer", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
-                    v.row("editor_footer_line", ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v =>
-                        v.text("editor_path", "Editing ${s.path}", muted)
-                        v.text("editor_dirty", if s.dirty { "Modified" } else { "Saved" }, muted)
-                        v.text("editor_mode", if s.mode == .Visual { "Visual mode" } else { "Source mode" }, muted)
-                        if sitecrafter.app.TabSession.count(s.session) > 0u64 {
-                            v.button("editor_references", "References", Msg.References(ShellReferencesMsg.Open))
-                            if s.mode == .Source {
-                                v.button("editor_complete", "Complete", Msg.Completion(ShellCompletionMsg.Open))
-                            }
-                            v.button("editor_checks", "Checks", Msg.Advisory(ShellAdvisoryMsg.Open))
-                        }
-                    }
-                    v.text("editor_note", s.editor_note, muted)
-                    if !s.composition_text.is_empty() {
-                        v.text("editor_composition", "IME: ${s.composition_text}", muted)
-                    }
-                }
             }
         }
+        shell_status_bar(s, mut v)
     }
         shell_production_draw(mut v, s.production, s.export_flow)
         shell_authoring_draw(mut v, s.authoring)
@@ -463,6 +381,9 @@ priv fn shell_collect_content_files(
     for i in 0..entries.len() {
         let entry = entries[i]
         let name = entry.name.clone()
+        // Tool folders at the project root (.git, .bouze) are not site content.
+        // Deeper dotfiles such as _content/.nojekyll are.
+        if rel_dir.is_empty() && name.starts_with(".") { continue }
         let disk_child = if disk_dir.is_empty() || disk_dir == "." { name.clone() } else { "${disk_dir}/${name}" }
         let rel_child = if rel_dir.is_empty() { name.clone() } else { "${rel_dir}/${name}" }
         if !sitecrafter.app.preview_should_watch(rules, disk_child) { continue }
@@ -1083,6 +1004,7 @@ priv fn shell_source_input_reply(move input: sitecrafter.editor.ui.SourceInput) 
         .Event(event) => match event.kind {
             .Text { text } => .Send(.Text { text: text.clone() }),
             .Composing { text, caret } => .Send(.Composing { text: text.clone(), caret }),
+            .Focus => .Send(.SourceFocus),
             .Blur => .Send(.Blur),
             .Key { key, .. } => {
                 if event.mods.ctrl || event.mods.cmd {
@@ -1138,6 +1060,7 @@ priv fn shell_place_caret(mut s: ShellState, offset: u64, extend: bool, mut cmds
     }
     s.selection_caret = bounded
     s.dragging = true
+    s.source_focused = true
     s.composition_text = ""
     s.composition_caret = 0u64
     let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: s.selection_anchor, caret: s.selection_caret }, 0.0)
@@ -1151,6 +1074,7 @@ priv fn shell_drag_selection(mut s: ShellState, offset: u64, mut cmds: ui.Cmds<M
     let text = text_opt ?? ""
     let bounded = if offset > text.len() { text.len() } else { offset }
     s.selection_caret = bounded
+    s.source_focused = true
     let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: s.selection_anchor, caret: s.selection_caret }, 0.0)
     cmds.focus(shell_editor_field_key())
     s.editor_note = "Selecting text."
@@ -1219,9 +1143,11 @@ priv fn shell_toggle_mode(mut s: ShellState, mut cmds: ui.Cmds<Msg>) {
     s.composition_caret = 0u64
     if s.mode == .Visual {
         s.mode = .Source
+        s.source_focused = true
         cmds.focus(shell_editor_field_key())
         s.editor_note = "Source mode."
     } else {
+        s.source_focused = false
         let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
         s.visual_doc = sitecrafter.editor.parse_visual(text_opt ?? "")
         s.mode = .Visual
@@ -1236,6 +1162,7 @@ priv fn shell_open_source_at(mut s: ShellState, offset: u64, note: str, mut cmds
     s.selection_anchor = bounded
     s.selection_caret = bounded
     s.mode = .Source
+    s.source_focused = true
     s.dragging = false
     s.composition_text = ""
     s.composition_caret = 0u64
@@ -1244,6 +1171,7 @@ priv fn shell_open_source_at(mut s: ShellState, offset: u64, note: str, mut cmds
         s.editor_note = note.clone()
     } else {
         s.mode = .Visual
+        s.source_focused = false
         s.editor_note = "Could not open source location."
     }
 }
@@ -1559,6 +1487,7 @@ priv fn shell_apply_document_input(mut s: ShellState, input: sitecrafter.app.Doc
         Option.Some(outcome) => {
             s.selection_anchor = outcome.selection.anchor
             s.selection_caret = outcome.selection.caret
+            s.source_focused = true
             if outcome.changed {
                 let next_generation = s.editor_generation + 1u64
                 if shell_reload_editor(mut s, next_generation) {
@@ -1809,7 +1738,7 @@ priv fn shell_bouze_version_probe(program: str) -> Option<str> needs { std.sys.P
 }
 
 priv fn shell_draw_title(_s: ShellState, mut sh: ui.app.Shell<Win, Msg>) {
-    sh.window(.Main, "Site Crafter", 960.0, 640.0)
+    sh.window(.Main, "Site Crafter", 1200.0, 780.0)
     sh.every("preview-tick", std.time.millis(TICK_MS), .Tick)
 }
 
@@ -1824,6 +1753,7 @@ priv fn shell_close_tab(mut s: ShellState, id: u64, mut cmds: ui.Cmds<Msg>) need
                 let path = sitecrafter.app.TabSession.tab_path(s.session, next) ?? ""
                 let lang = sitecrafter.editor.language_for_path(path)
                 s.mode = if sitecrafter.editor.supports_visual_mode(lang) { EditorMode.Visual } else { EditorMode.Source }
+                s.source_focused = s.mode == .Source
                 s.selection_anchor = 0u64
                 s.selection_caret = 0u64
                 s.inline_state.active = Option.None
@@ -1839,6 +1769,7 @@ priv fn shell_close_tab(mut s: ShellState, id: u64, mut cmds: ui.Cmds<Msg>) need
                 s.folds = []
                 s.folded = []
                 s.mode = EditorMode.Source
+                s.source_focused = false
                 s.selection_anchor = 0u64
                 s.selection_caret = 0u64
                 s.inline_state.active = Option.None
@@ -1903,6 +1834,15 @@ priv fn shell_host_poll(mut s: ShellState, now_ms: u64) needs { std.sys.Fs, std.
 }
 
 
+/// File name, with its folder when the name alone (index.md) does not identify the page.
+priv fn shell_tab_label(path: str) -> str {
+    let parts = path.split("/")
+    let count = parts.len()
+    if count == 0u64 { return path.clone() }
+    let name = parts[count - 1u64].clone()
+    if count > 2u64 && name.starts_with("index.") { "${parts[count - 2u64]}/${name}" } else { name }
+}
+
 priv fn shell_tab_strip_items(s: ShellState) -> Vec<sitecrafter.editor.ui.TabStripItem> {
     let out: Vec<sitecrafter.editor.ui.TabStripItem> = []
     let ids = sitecrafter.app.TabSession.tab_ids(s.session)
@@ -1910,7 +1850,7 @@ priv fn shell_tab_strip_items(s: ShellState) -> Vec<sitecrafter.editor.ui.TabStr
         let id = ids[i]
         let path = sitecrafter.app.TabSession.tab_path(s.session, id) ?? ""
         let rel = shell_project_relative(s.project_root, path)
-        let label = if rel.is_empty() { path.clone() } else { rel.clone() }
+        let label = shell_tab_label(if rel.is_empty() { path } else { rel })
         let dirty = sitecrafter.app.TabSession.tab_is_dirty(s.session, id) ?? false
         out.push(sitecrafter.editor.ui.TabStripItem { id, label, dirty, active: id == s.active_id })
     }
@@ -2252,7 +2192,7 @@ pub fn main() -> u8 {
             Option.Some(root) => root,
             Option.None => {
                 if std.sys.Env.var_non_empty("SITECRAFTER_NO_LAUNCHER") is .Some(_) {
-                    "."
+                    shell_workspace_absolute(".")
                 } else {
                     match shell_run_launcher(data_dir, ".") {
                         LauncherOutcome.Open { project_root } => {
@@ -2306,7 +2246,7 @@ pub fn main() -> u8 {
         let output_root = std.sys.Env.var_non_empty("SITECRAFTER_OUTPUT") ?? sitecrafter.app.ProjectDetection.output_root(project)
         let production_staging_root = shell_production_staging_root(project_root)
         let production_record_path = shell_production_record_path(project_root)
-        let bundled_program = std.sys.Env.var_non_empty("SITECRAFTER_BOUZE") ?? "bouze"
+        let bundled_program = std.sys.Env.var_non_empty("SITECRAFTER_BOUZE") ?? shell_bundled_bouze()
         let env_local = std.sys.Env.var_non_empty("SITECRAFTER_BOUZE_LOCAL") ?? ""
         let stored_local = sitecrafter.app.local_runtime_settings_load(data_dir).local_bouze_path
         let local_override = if !env_local.trim().is_empty() { env_local.trim().clone() } else { stored_local.trim().clone() }
@@ -2333,6 +2273,7 @@ pub fn main() -> u8 {
             content_entries,
             std.sys.Env.var_non_empty("SITECRAFTER_FILE"),
         )
+        let explicit_file = std.sys.Env.var_non_empty("SITECRAFTER_FILE") is .Some(_)
         let session = sitecrafter.app.TabSession.new()
         let open_outcome = sitecrafter.app.open_file_tab(mut session, initial_file)
         let active_id = match open_outcome {
@@ -2343,9 +2284,14 @@ pub fn main() -> u8 {
                 .Existing { id } => id,
             },
         }
+        // The fallback path is a guess: do not open a tab for a page that does not exist.
+        if open_outcome is .ReadFailed && !explicit_file {
+            let _ = sitecrafter.app.TabSession.close(mut session, active_id)
+            active_id = 0u64
+        }
         let initial_text = sitecrafter.app.TabSession.tab_text(session, active_id) ?? ""
         let initial_visual = sitecrafter.editor.parse_visual(initial_text)
-        let file_path = sitecrafter.app.TabSession.tab_path(session, active_id) ?? initial_file
+        let file_path = sitecrafter.app.TabSession.tab_path(session, active_id) ?? (if explicit_file { initial_file } else { "" })
         let selected_content = shell_project_relative(project_root, file_path)
         let content_selected: Option<str> = if selected_content.is_empty() { Option.None } else { Option.Some(selected_content) }
         let initial_structure = sitecrafter.editor.structure_for(initial_text, sitecrafter.editor.language_for_path(file_path))
@@ -2415,8 +2361,9 @@ pub fn main() -> u8 {
             folds: initial_folds,
             dirty: initial_dirty,
             mode: initial_mode,
+            source_focused: initial_mode == .Source && !file_path.is_empty(),
             visual_doc: initial_visual,
-            editor_note: if initial_mode == .Visual { "Choose Edit to change text or click a block to open Source." } else { "Source mode. Save to refresh preview." },
+            editor_note: if initial_mode == .Visual { "Choose Edit to change text or click a block to open Source." } else { "Save to refresh the preview." },
             editor_generation: 0u64,
             selection_anchor: 0u64,
             selection_caret: 0u64,
@@ -2428,6 +2375,7 @@ pub fn main() -> u8 {
                 entries: content_entries
                 selected: content_selected
                 theme: .Dark
+                tree: true
             },
             content_roots,
             content_rules,
@@ -2488,14 +2436,31 @@ pub fn main() -> u8 {
                         shell_session_persist(mut s)
                         cmds.quit()
                     },
-                    .ToggleMode => shell_toggle_mode(mut s, mut cmds),
+                    .ShowVisual(visual) => {
+                        if visual != (s.mode == .Visual) { shell_toggle_mode(mut s, mut cmds) }
+                    },
+                    .ToggleInsert => s.inserting = !s.inserting,
+                    .TogglePreviewPanel => s.preview_panel_open = !s.preview_panel_open,
+                    .OpenPreview => {
+                        s.editor_note = if shell_workspace_open_url(s.url) {
+                            "Opened the preview in your browser."
+                        } else {
+                            "Could not open a browser. The preview is at ${s.url}"
+                        }
+                    },
                     .SetHighlighted(show) => {
                         s.highlighted = show
                         cmds.focus(shell_editor_field_key())
                     },
                     .ToggleSidebar => s.sidebar_open = !s.sidebar_open,
-                    .PreviewMode => {
-                        sitecrafter.app.PreviewControlState.toggle_mode(mut s.preview)
+                    .PreviewMode { production } => {
+                        let mode = if production {
+                            sitecrafter.app.PreviewControlMode.ProductionEquivalent
+                        } else {
+                            sitecrafter.app.PreviewControlMode.DraftPreview
+                        }
+                        if s.preview.mode == mode { return }
+                        sitecrafter.app.PreviewControlState.set_mode(mut s.preview, mode)
                         s.rebuild_requested = true
                         s.editor_note = sitecrafter.app.preview_control_status_summary(s.preview)
                     },
@@ -2520,15 +2485,12 @@ pub fn main() -> u8 {
                         s.rebuild_requested = true
                         s.editor_note = sitecrafter.app.preview_control_status_summary(s.preview)
                     },
-                    .PreviewViewportNext => {
-                        sitecrafter.app.PreviewViewportState.select_next(mut s.viewport)
-                        runtime.viewport = s.viewport.preset
-                        s.editor_note = "Preview viewport: ${sitecrafter.app.PreviewViewportState.label(s.viewport)}"
-                    },
-                    .PreviewViewportPrevious => {
-                        sitecrafter.app.PreviewViewportState.select_previous(mut s.viewport)
-                        runtime.viewport = s.viewport.preset
-                        s.editor_note = "Preview viewport: ${sitecrafter.app.PreviewViewportState.label(s.viewport)}"
+                    .PreviewViewport { index } => {
+                        if sitecrafter.app.preview_viewport_at(index) is .Some(preset) {
+                            sitecrafter.app.PreviewViewportState.select(mut s.viewport, preset)
+                            runtime.viewport = preset
+                            s.editor_note = "Preview size: ${sitecrafter.app.preview_viewport_option_label(preset)}"
+                        }
                     },
                     .Inline { tab, input } => {
                         if tab == s.active_id && s.mode == .Visual {
@@ -2566,6 +2528,7 @@ pub fn main() -> u8 {
                         let bounded = if offset > text.len() { text.len() } else { offset }
                         s.selection_anchor = bounded
                         s.selection_caret = bounded
+                        s.source_focused = true
                         s.dragging = false
                         let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: bounded, caret: bounded }, 0.0)
                         cmds.focus(shell_editor_field_key())
@@ -2585,16 +2548,20 @@ pub fn main() -> u8 {
                     .Caret { offset, extend } => shell_place_caret(mut s, offset, extend, mut cmds),
                     .Drag { offset } => shell_drag_selection(mut s, offset, mut cmds),
                     .Release => shell_pointer_release(mut s),
+                    .SourceFocus => {
+                        s.source_focused = true
+                        s.editor_note = ""
+                    },
                     .Blur => {
+                        s.source_focused = false
                         s.dragging = false
                         s.composition_text = ""
                         s.composition_caret = 0u64
-                        s.editor_note = "Composition cleared."
                     },
                     .Composing { text, caret } => {
                         s.composition_text = text
                         s.composition_caret = caret
-                        s.editor_note = if s.composition_text.is_empty() { "Composition cleared." } else { "IME composition active." }
+                        s.editor_note = if s.composition_text.is_empty() { "" } else { "Composing text…" }
                     },
                     .Diagnostics(message) => shell_diagnostics_handle(mut s, message, mut cmds),
                     .ContentBrowser(message) => shell_content_browser_message(mut s, move message, mut cmds),

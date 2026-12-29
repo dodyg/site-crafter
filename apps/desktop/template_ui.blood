@@ -1490,9 +1490,9 @@ priv fn shell_template_draw_setting_input(
     let col = v.open_col(input_key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 })
     defer { v.end(move col) }
     v.text("label", label, ui.StyleId.none())
-    v.field("input", label, value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_style },
+    serum.components.field(mut v, "input", label, value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_style },
         |move value| Msg.Template(ShellTemplateMsg.Setting { id: setting_id.clone(), value: move value }))
-    if !help.is_empty() { v.text("help", help, ui.StyleId.none()) }
+    if !help.is_empty() { serum.components.hint(mut v, "help", help) }
 }
 
 priv fn shell_template_draw_nav_inputs(
@@ -1509,12 +1509,12 @@ priv fn shell_template_draw_nav_inputs(
     defer { v.end(move row) }
     let label_col = v.open_col(label_key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 })
     v.text("label", "Label", ui.StyleId.none())
-    v.field("input", "Label", label, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_style },
+    serum.components.field(mut v, "input", "Label", label, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_style },
         |move value| Msg.Template(ShellTemplateMsg.NavLabel { index: index, value: move value }))
     v.end(move label_col)
     let url_col = v.open_col(url_key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 })
     v.text("label", "URL", ui.StyleId.none())
-    v.field("input", "URL", url, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_style },
+    serum.components.field(mut v, "input", "URL", url, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_style },
         |move value| Msg.Template(ShellTemplateMsg.NavUrl { index: index, value: move value }))
     v.end(move url_col)
 }
@@ -1555,7 +1555,7 @@ priv fn shell_template_draw_settings(
         }
         shell_template_button(mut v, "template_nav_add", "Add link", .Outline, theme, Msg.Template(ShellTemplateMsg.NavAdd))
         let plan = shell_template_settings_plan(state)
-        v.text_box("template_settings_targets", shell_template_plan_summary(plan), .Fill, .Hug, ui.StyleId.none())
+        serum.components.hint(mut v, "template_settings_targets", shell_template_plan_summary(plan))
     })
 }
 
@@ -1573,9 +1573,9 @@ priv fn shell_template_draw_section_field_input(
     let col = v.open_col(input_key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 })
     defer { v.end(move col) }
     v.text("label", label, ui.StyleId.none())
-    v.field("input", label, value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_style },
+    serum.components.field(mut v, "input", label, value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_style },
         |move value| Msg.Template(ShellTemplateMsg.SectionField { section: section, field_id: field_id.clone(), value: move value }))
-    if !help.is_empty() { v.text("help", help, ui.StyleId.none()) }
+    if !help.is_empty() { serum.components.hint(mut v, "help", help) }
 }
 
 priv fn shell_template_draw_list_item_field_input(
@@ -1593,7 +1593,7 @@ priv fn shell_template_draw_list_item_field_input(
     let col = v.open_col(input_key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 })
     defer { v.end(move col) }
     v.text("label", label, ui.StyleId.none())
-    v.field("input", label, value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_style },
+    serum.components.field(mut v, "input", label, value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_style },
         |move value| Msg.Template(ShellTemplateMsg.ListItemField {
             section: section,
             list_id: list_id.clone(),
@@ -1732,7 +1732,7 @@ priv fn shell_template_draw_sections(
             .None => (),
         }
         let plan = shell_template_sections_plan(state)
-        v.text_box("template_sections_targets", shell_template_plan_summary(plan), .Fill, .Hug, ui.StyleId.none())
+        serum.components.hint(mut v, "template_sections_targets", shell_template_plan_summary(plan))
     })
 }
 
@@ -1761,14 +1761,15 @@ priv fn shell_template_draw_tab_bar(
         Msg.Template(ShellTemplateMsg.Tab(sitecrafter.app.TemplateFormTab.Sections)),
     )
     v.end(move list_row)
+    let body_height = (v.height() - 370.0).max(140.0)
     if state.active_tab is sitecrafter.app.TemplateFormTab.Settings {
-        let content = v.open_col("template_tab_content_settings", ui.Box { w: .Fill, h: .Hug, gap: 8.0 })
-        defer { v.end(move content) }
-        shell_template_draw_settings(mut v, state, theme)
+        v.scroll("template_tab_content_settings", ui.Box { w: .Fill, max_h: body_height, gap: 8.0 }) { mut v =>
+            shell_template_draw_settings(mut v, state, theme)
+        }
     } else {
-        let content = v.open_col("template_tab_content_sections", ui.Box { w: .Fill, h: .Hug, gap: 8.0 })
-        defer { v.end(move content) }
-        shell_template_draw_sections(mut v, state, theme)
+        v.scroll("template_tab_content_sections", ui.Box { w: .Fill, max_h: body_height, gap: 8.0 }) { mut v =>
+            shell_template_draw_sections(mut v, state, theme)
+        }
     }
 }
 
@@ -1785,7 +1786,7 @@ priv fn shell_template_draw_body(
         theme,
     )
     if !state.status.is_empty() {
-        v.text_box("template_status", state.status, .Fill, .Hug, ui.StyleId.none())
+        serum.components.hint(mut v, "template_status", state.status)
     }
     if !state.error.is_empty() {
         blood_ui.components.alert.alert(
@@ -1819,13 +1820,8 @@ priv fn shell_template_draw_body(
         return
     }
     shell_template_draw_tab_bar(mut v, state, theme)
-    v.text_box(
-        "template_edit_source_note",
-        "Edit source fallback: edit ${shell_template_edit_source_path(state)} directly in the source editor at any time.",
-        .Fill,
-        .Hug,
-        ui.StyleId.none(),
-    )
+    serum.components.hint(mut v, "template_edit_source_note",
+        "You can also edit ${shell_template_edit_source_path(state)} directly.")
     let actions = v.open_row("template_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End })
     defer { v.end(move actions) }
     shell_template_button(

@@ -147,13 +147,23 @@ pub fn shell_workspace_open_url(url: str) -> bool needs { std.sys.Process } {
     shell_workspace_spawn_detached(cmd)
 }
 
+/// Show the native Windows folder picker. Empty when cancelled.
+pub fn shell_workspace_pick_folder(title: str) -> Option<str> needs { std.sys.Process } {
+    let safe_title = title.replace("'", "''")
+    shell_workspace_run_picker("Add-Type -AssemblyName System.Windows.Forms; $$f = New-Object System.Windows.Forms.FolderBrowserDialog; $$f.Description = '${safe_title}'; if ($$f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Out.Write($$f.SelectedPath) }")
+}
+
 /// Show the native Windows file picker with a title and filter. Empty when cancelled.
 pub fn shell_workspace_pick_file(title: str, filter: str) -> Option<str> needs { std.sys.Process } {
     let safe_title = title.replace("'", "''")
     let safe_filter = filter.replace("'", "''")
     let script = "Add-Type -AssemblyName System.Windows.Forms; $$f = New-Object System.Windows.Forms.OpenFileDialog; $$f.Title = '${safe_title}'; $$f.Filter = '${safe_filter}'; if ($$f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Out.Write($$f.FileName) }"
+    shell_workspace_run_picker(script)
+}
+
+priv fn shell_workspace_run_picker(script: str) -> Option<str> needs { std.sys.Process } {
     let cmd = std.sys.command("powershell.exe")
-    cmd.args = ["-NoProfile", "-STA", "-Command", script]
+    cmd.args = ["-NoProfile", "-STA", "-Command", script.clone()]
     let output_opt: Option<std.sys.Output> = try {
         Option.Some(std.sys.Process.run(cmd)?)
     } catch {
@@ -276,9 +286,11 @@ pub enum ShellWorkspaceMsg {
     CloseProjects
     ProjectsPath(str)
     OpenProjectPath
+    BrowseProject
     OpenRecent(u64)
     ProjectsStarter(str)
     ProjectsDestination(str)
+    BrowseDestination
     CreateStarter
     RestoreRecovery
     DiscardRecovery
@@ -306,11 +318,6 @@ pub struct ShellWorkspaceState {
     pub conflict_note: str = ""
     pub close_tab: Option<u64> = .None
     pub close_path: str = ""
-}
-
-priv fn shell_starter_steps<Msg>(mut v: ui.View<Msg>, starter: str, destination: str) {
-    let stage = if starter.is_empty() { 0u64 } else if destination.trim().is_empty() { 1u64 } else { 2u64 }
-    serum.components.stepper(mut v, "starter_steps", ["Starter", "Destination", "Create site"], stage, serum.palette(.Dark))
 }
 
 pub fn shell_workspace_starter_label(id: str) -> str {
@@ -431,51 +438,43 @@ priv fn shell_workspace_draw_projects(mut v: ui.View<Msg>, s: ShellWorkspaceStat
     blood_ui.components.dialog.dialog(mut v, "shell_projects_dialog", props, theme,
         Msg.Workspace(ShellWorkspaceMsg.CloseProjects),
         |mut v| {
-            blood_ui.components.dialog.dialog_header(mut v, "header", "Projects",
-                "Open a recent project, open a folder, or create a site from a starter template.", theme)
-            v.text("projects_recent_title", "Recent projects", ui.StyleId.none())
-            if s.projects_recent.entries.len() == 0u64 {
-                v.text("projects_recent_empty", "No recent projects yet.", ui.StyleId.none())
+            let label = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(theme.muted_foreground) })
+            blood_ui.components.dialog.dialog_header(mut v, "header", "Switch site",
+                "The site opens in a new window and this one closes.", theme)
+            v.text("projects_recent_title", "Recent", label)
+            if shell_recent_count(s.projects_recent) == 0u64 {
+                serum.components.hint(mut v, "projects_recent_empty", "Sites you open will be listed here.")
             } else {
-                v.scroll("recents", ui.Box { w: .Fill, max_h: 104.0, gap: 4.0 }, |mut v| {
-                    for i in 0..s.projects_recent.entries.len() {
-                        let entry = s.projects_recent.entries[i]
-                        blood_ui.components.button.button(mut v, "projects_recent_${i}", "${entry.name} - ${entry.path}",
-                            blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
-                            Msg.Workspace(ShellWorkspaceMsg.OpenRecent(i)))
-                    }
+                v.scroll("recents", ui.Box { w: .Fill, max_h: 168.0, gap: 6.0 }, |mut v| {
+                    shell_recent_rows(mut v, "projects_recent", s.projects_recent, 480.0,
+                        |i| Msg.Workspace(ShellWorkspaceMsg.OpenRecent(i)))
                 })
             }
             v.row("projects_open_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                v.field("projects_path", "Project folder path", s.projects_path,
+                serum.components.field(mut v, "projects_path", "Site folder path", s.projects_path,
                     ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
                     |move value| Msg.Workspace(ShellWorkspaceMsg.ProjectsPath(move value)))
-                blood_ui.components.button.button(mut v, "projects_open", "Open folder",
-                    blood_ui.components.button.ButtonProps { size: .Sm }, theme,
+                serum.components.action(mut v, "projects_browse", "Browse...", .Secondary,
+                    Msg.Workspace(ShellWorkspaceMsg.BrowseProject))
+                serum.components.action(mut v, "projects_open", "Open", .Secondary,
                     Msg.Workspace(ShellWorkspaceMsg.OpenProjectPath))
             })
-            v.text("projects_create_title", "Create a site from a starter", ui.StyleId.none())
-            shell_starter_steps(mut v, s.projects_starter, s.projects_destination)
-            v.row("projects_starters", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            v.text("projects_create_title", "Create a new site", label)
+            v.row("projects_starters", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                 let ids = shell_workspace_starter_ids()
                 for i in 0..ids.len() {
                     let id = ids[i].clone()
-                    let variant = if id == s.projects_starter {
-                        blood_ui.components.button.ButtonVariant.Default
-                    } else {
-                        blood_ui.components.button.ButtonVariant.Outline
-                    }
-                    blood_ui.components.button.button(mut v, "projects_starter_${id}", shell_workspace_starter_label(id),
-                        blood_ui.components.button.ButtonProps { size: .Sm, variant }, theme,
-                        Msg.Workspace(ShellWorkspaceMsg.ProjectsStarter(id)))
+                    serum.components.choice_row(mut v, "projects_starter_${id}", shell_workspace_starter_label(id), "",
+                        id == s.projects_starter, Msg.Workspace(ShellWorkspaceMsg.ProjectsStarter(id)))
                 }
             })
             v.row("projects_create_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                v.field("projects_destination", "New site destination folder", s.projects_destination,
+                serum.components.field(mut v, "projects_destination", "New, empty folder", s.projects_destination,
                     ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
                     |move value| Msg.Workspace(ShellWorkspaceMsg.ProjectsDestination(move value)))
-                blood_ui.components.button.button(mut v, "projects_create", "Create site",
-                    blood_ui.components.button.ButtonProps { size: .Sm }, theme,
+                serum.components.action(mut v, "projects_browse_destination", "Browse...", .Secondary,
+                    Msg.Workspace(ShellWorkspaceMsg.BrowseDestination))
+                serum.components.action(mut v, "projects_create", "Create", .Secondary,
                     Msg.Workspace(ShellWorkspaceMsg.CreateStarter))
             })
             if !s.projects_note.is_empty() {
@@ -501,9 +500,32 @@ priv fn shell_workspace_valid_dir(path: str) -> Option<str> needs { std.sys.Fs }
         std.sys.IoError { .. } => Option.None,
     }
     match stat_opt {
-        Option.Some(stat) => if stat.kind is .Dir { Option.Some(normalized) } else { Option.None },
+        Option.Some(stat) => if stat.kind is .Dir { Option.Some(shell_workspace_absolute(normalized)) } else { Option.None },
         Option.None => Option.None,
     }
+}
+
+/// Name relative folders in full, so titles and recent projects never read ".".
+priv fn shell_workspace_absolute(path: str) -> str needs { std.sys.Fs } {
+    if shell_recent_is_absolute(path) { return path.clone() }
+    try {
+        sitecrafter.app.preferences_normalize_path(std.path.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => path.clone(),
+    }
+}
+
+/// Whether a folder already holds a Bouze workflow or a content folder.
+priv fn shell_workspace_is_site(root: str) -> bool needs { std.sys.Fs } {
+    for name in ["bouze.yml", "douze.yml", "_content"] {
+        let found = try {
+            std.sys.Fs.exists("${root}/${name}")?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if found { return true }
+    }
+    false
 }
 
 priv fn shell_workspace_clear_recovery_file(data_dir: str, project_root: str) -> bool needs { std.sys.Fs } {
@@ -629,7 +651,7 @@ pub fn shell_workspace_create_starter(
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let destination = s.workspace.projects_destination.trim().clone()
     if destination.is_empty() {
-        s.workspace.projects_error = "Enter an absolute destination folder for the new site."
+        s.workspace.projects_error = "Choose a folder for the new site first."
         return
     }
     let templates_root = match shell_workspace_templates_root() {
@@ -688,6 +710,18 @@ pub fn shell_workspace_handle(
             s.workspace.projects_error = ""
         },
         ShellWorkspaceMsg.OpenProjectPath => shell_workspace_open_target(mut s, s.workspace.projects_path.clone(), mut cmds),
+        ShellWorkspaceMsg.BrowseProject => {
+            if shell_workspace_pick_folder("Open a site folder") is .Some(path) {
+                s.workspace.projects_path = path
+                s.workspace.projects_error = ""
+            }
+        },
+        ShellWorkspaceMsg.BrowseDestination => {
+            if shell_workspace_pick_folder("Choose where to create the site") is .Some(path) {
+                s.workspace.projects_destination = shell_new_site_destination(path)
+                s.workspace.projects_error = ""
+            }
+        },
         ShellWorkspaceMsg.OpenRecent(index) => {
             if index < s.workspace.projects_recent.entries.len() {
                 let path = s.workspace.projects_recent.entries[index].path.clone()
