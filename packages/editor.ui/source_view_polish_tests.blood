@@ -1,0 +1,59 @@
+namespace sitecrafter.editor.ui
+
+test "source outline exposes clickable entries and fold toggles" {
+    let text = "# One\nbody\n## Two\nmore\n"
+    let structure = sitecrafter.editor.structure_for(text, .Markdown)
+    assert structure.outline.len() >= 2u64
+    assert structure.folds.len() >= 1u64
+    let fold = structure.folds[0u64]
+    assert source_fold_at_start(fold.span.start, structure.folds) is .Some(_)
+    assert source_outline_hidden(fold.span.start + 1u64, structure.folds, [fold.span.start])
+    assert !source_outline_hidden(fold.span.start, structure.folds, [fold.span.start])
+    let long = source_outline_title("A very long heading that should be shortened")
+    assert long.ends_with("...")
+    assert long.len() <= 31u64
+    assert source_outline_title("Short") == "Short"
+}
+
+priv struct PolishState {
+    book: ui.SharedDocument
+    pane: ui.authority.Owner
+    text: str
+    structure: sitecrafter.editor.DocumentStructure
+}
+
+priv fn polish_draw(s: PolishState, mut v: ui.View<SourceMsg>) {
+    draw_source_polished(
+        s.book,
+        s.pane,
+        "post.md",
+        s.structure.outline,
+        s.structure.folds,
+        [],
+        s.text,
+        "",
+        false,
+        |_show: bool| -> SourceMsg { .Command(.Save) },
+        |msg: SourceMsg| -> SourceMsg { msg },
+        |move _input: SourceInput| -> ui.Reply<SourceMsg> { .Pass },
+        mut v,
+    )
+}
+
+test "source view renders clickable outline and fold controls" {
+    let w = ui.Scene.open_in<SourceMsg>(1u64, 128u64, 800.0, 600.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = "# One\nbody\n## Two\nmore\n"
+    let .Some(book) = ui.SharedDocument.new(ui.key("polish_book"), text.clone(), ui.doc.HistoryLimit {}, 1u64) else {
+        assert false
+        return
+    }
+    let .Some(pane) = book.mount(ui.key("polish_editor"), 1u64) else { assert false; return }
+    let structure = sitecrafter.editor.structure_for(text, .Markdown)
+    let state = PolishState { book: move book, pane, text, structure }
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, polish_draw)
+    let scroll = ui.key("source_root").child("source_body").child("outline_panel").child("outline_scroll")
+    assert w.rect_of(scroll.child("outline_row_0").child("outline_0")) is .Some
+    assert w.rect_of(scroll.child("outline_row_0").child("outline_fold_0")) is .Some
+    assert w.rect_of(ui.key("source_root").child("source_toolbar_scroll")) is .Some
+}

@@ -1,0 +1,46 @@
+namespace sitecrafter.desktop
+
+priv fn completion_test_draw(s: ShellCompletionState, mut v: ui.View<Msg>) {
+    shell_completion_draw(mut v, s)
+}
+
+test "completion dialog lists deterministic source candidates" {
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        sitecrafter.editor.ContentFileInput.new("_includes/post.html", "<main>{{ content }}</main>\n"),
+    ]
+    let plan = sitecrafter.app.editor_completions(sitecrafter.app.EditorCompletionInput {
+        source_path: "_content/page.md"
+        source_text: "---\nlayout: po\n---\n"
+        caret: 14u64
+        files
+    })
+    assert plan is .Some(_)
+    let state = ShellCompletionState {
+        open: true
+        plan: plan
+        selected: 0u64
+    }
+    let w = ui.Scene.open<Msg>(512u64, 960.0, 700.0)
+    let sh = ui.Window.headless(.Dark)
+    w.prefer(.Instant)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, completion_test_draw)
+    let body = ui.key("shell_completion_dialog").child("center").child("middle").child("panel").child("panel_stack").child("body")
+    assert w.rect_of(body.child("completion_summary")) is .Some
+    let scroll = body.child("completion_body")
+    assert w.rect_of(scroll.child("completion_item_0")) is .Some
+    assert w.rect_of(body.child("completion_actions").child("completion_accept")) is .Some
+    assert w.rect_of(body.child("completion_actions").child("completion_close")) is .Some
+}
+
+test "completion dialog shows context note when no context exists" {
+    let state = ShellCompletionState {
+        open: true
+        note: "No completion context at the caret."
+    }
+    let w = ui.Scene.open<Msg>(513u64, 960.0, 700.0)
+    let sh = ui.Window.headless(.Dark)
+    w.prefer(.Instant)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, completion_test_draw)
+    let body = ui.key("shell_completion_dialog").child("center").child("middle").child("panel").child("panel_stack").child("body")
+    assert w.rect_of(body.child("completion_note")) is .Some
+}

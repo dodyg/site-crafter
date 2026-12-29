@@ -1,0 +1,178 @@
+namespace sitecrafter.desktop
+
+// DEV-05 advisory validation dialog. Warnings are non-blocking and never
+// replace the Bouze build as the output authority.
+
+@derive(Copy, Eq, Show)
+pub enum ShellAdvisoryMsg {
+    Open
+    Close
+    Refresh
+    OpenWarning { index: u64 }
+}
+
+pub struct ShellAdvisoryState {
+    pub open: bool = false
+    pub warnings: Vec<sitecrafter.app.AdvisoryWarning> = []
+    pub note: str = ""
+}
+
+pub fn shell_advisory_open(mut s: ShellState) needs { std.sys.Fs } {
+    s.advisory.open = true
+    s.advisory.warnings = []
+    s.advisory.note = ""
+    s.authoring.dialog = ShellAuthoringDialog.None
+    s.production.dialog = ShellProductionDialog.None
+    s.workspace.projects_open = false
+    s.media.open = false
+    s.template.open = false
+    s.project.open = false
+    s.site_settings.open = false
+    s.workflow.open = false
+    s.history.open = false
+    s.runtime_update.open = false
+    s.github_pages.open = false
+    s.missing_page.open = false
+    s.inspector.open = false
+    s.references.open = false
+    s.completion.open = false
+    s.search.open = false
+
+    let rel = shell_project_relative(s.project_root, s.path)
+    if rel.is_empty() {
+        s.advisory.note = "Open a project source file to run advisory checks."
+        return
+    }
+    let source_text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+        ?? sitecrafter.app.read_text_file(s.path) ?? ""
+    let files: Vec<sitecrafter.editor.ContentFileInput> = []
+    shell_collect_content_files(s.project_root, "", s.content_roots, s.content_rules, mut files)
+    let config_path = shell_workflow_config_path(s)
+    let config_text = if config_path.is_empty() { "" } else { sitecrafter.app.read_text_file(config_path) ?? "" }
+    let config_rel = shell_project_relative(s.project_root, config_path)
+    let display_config = if !config_rel.is_empty() { config_rel } else { config_path }
+    let input = sitecrafter.app.AdvisoryInput {
+        project_root: s.project_root.clone()
+        source_path: rel
+        source_text
+        config_path: display_config
+        config_text
+        files
+        roots: sitecrafter.editor.ContentRoots.duplicate(s.content_roots)
+    }
+    s.advisory.warnings = sitecrafter.app.advisory_build(input)
+    if s.advisory.warnings.len() == 0u64 {
+        s.advisory.note = "No advisory checks found for the active file."
+    }
+}
+
+pub fn shell_advisory_draw(mut v: ui.View<Msg>, s: ShellAdvisoryState) {
+    if !s.open { return }
+    let theme = shell_ui_theme(true)
+    let props = blood_ui.components.dialog.DialogProps {
+        open: true
+        variant: .Default
+        size: .Lg
+        modal: true
+        show_close_button: true
+        dismiss_on_escape: true
+        dismiss_on_outside: true
+    }
+    blood_ui.components.dialog.dialog(mut v, "shell_advisory_dialog", props, theme,
+        Msg.Advisory(ShellAdvisoryMsg.Close),
+        |mut v| {
+            blood_ui.components.dialog.dialog_header(mut v, "header", "Advisory checks",
+                "Static warnings for the active file and configuration. They do not block saving or builds; the real Bouze build remains authoritative.", theme)
+            if !s.note.is_empty() {
+                v.text_box("advisory_note", s.note, .Fill, .Hug, ui.StyleId.none())
+            }
+            let body_height = (v.height() - 245.0).max(180.0).min(500.0)
+            v.scroll("advisory_body", ui.Box { w: .Fill, h: .Fixed { pt: body_height }, gap: 5.0 }, |mut v| {
+                if s.warnings.len() == 0u64 {
+                    v.text_box("advisory_empty", "No advisory findings.", .Fill, .Hug, ui.StyleId.none())
+                } else {
+                    for i in 0..s.warnings.len() {
+                        let item = s.warnings[i].clone()
+                        let location = "${item.path}:${item.line}"
+                        let text = if item.detail.is_empty() {
+                            "${location} · ${item.message}"
+                        } else {
+                            "${location} · ${item.message}\n${item.detail}"
+                        }
+                        v.row("advisory_item_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            v.text_box("advisory_text_${i}", text, .Fill, .Hug, ui.StyleId.none())
+                            if !item.path.is_empty() {
+                                blood_ui.components.button.button(mut v, "advisory_open_${i}", "Open",
+                                    blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
+                                    Msg.Advisory(ShellAdvisoryMsg.OpenWarning { index: i }))
+                            }
+                        })
+                    }
+                }
+            })
+            v.row("advisory_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+                blood_ui.components.button.button(mut v, "advisory_refresh", "Refresh",
+                    blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
+                    Msg.Advisory(ShellAdvisoryMsg.Refresh))
+                blood_ui.components.button.button(mut v, "advisory_close", "Close",
+                    blood_ui.components.button.ButtonProps { size: .Sm }, theme,
+                    Msg.Advisory(ShellAdvisoryMsg.Close))
+            })
+        })
+}
+
+pub fn shell_advisory_handle(
+    mut s: ShellState,
+    move message: ShellAdvisoryMsg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs } {
+    match move message {
+        ShellAdvisoryMsg.Open => shell_advisory_open(mut s),
+        ShellAdvisoryMsg.Close => s.advisory.open = false,
+        ShellAdvisoryMsg.Refresh => shell_advisory_open(mut s),
+        ShellAdvisoryMsg.OpenWarning { index } => shell_advisory_open_warning(mut s, index, mut cmds),
+    }
+}
+
+priv fn shell_advisory_open_warning(
+    mut s: ShellState,
+    index: u64,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs } {
+    if index >= s.advisory.warnings.len() { return }
+    let warning = s.advisory.warnings[index].clone()
+    if warning.path.is_empty() {
+        s.advisory.note = "This warning has no source location to open."
+        return
+    }
+    let rel = shell_project_relative(s.project_root, warning.path)
+    let label = if rel.is_empty() { warning.path.clone() } else { rel.clone() }
+    let disk = if rel.is_empty() {
+        if warning.path.contains(":") || warning.path.starts_with("/") {
+            warning.path.clone()
+        } else {
+            shell_project_disk_path(s.project_root, warning.path)
+        }
+    } else {
+        shell_project_disk_path(s.project_root, rel)
+    }
+    let outcome = sitecrafter.app.open_file_tab(mut s.session, disk)
+    match outcome {
+        .Opened { id } => shell_advisory_activate(mut s, id, label, warning.line, mut cmds),
+        .Existing { id } => shell_advisory_activate(mut s, id, label, warning.line, mut cmds),
+        .ReadFailed => s.advisory.note = "Could not open ${label}.",
+    }
+}
+
+priv fn shell_advisory_activate(
+    mut s: ShellState,
+    id: u64,
+    label: str,
+    line: u64,
+    mut cmds: ui.Cmds<Msg>,
+) {
+    let text = sitecrafter.app.TabSession.tab_text(s.session, id) ?? ""
+    let location = sitecrafter.app.diagnostic_nav_locate(text, line, 1u64)
+    s.advisory.open = false
+    shell_activate_content_tab(mut s, id, label, Option.Some(location), mut cmds)
+}

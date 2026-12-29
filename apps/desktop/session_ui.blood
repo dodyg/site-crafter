@@ -1,0 +1,88 @@
+namespace sitecrafter.desktop
+
+// DEV-03 per-project workspace session persistence.
+
+pub fn shell_session_capture(s: ShellState) -> sitecrafter.app.WorkspaceSession {
+    let tabs: Vec<sitecrafter.app.WorkspaceSessionTab> = []
+    let ids = sitecrafter.app.TabSession.tab_ids(s.session)
+    let active_index = 0u64
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let path = sitecrafter.app.TabSession.tab_path(s.session, id) ?? ""
+        let rel = shell_project_relative(s.project_root, path)
+        if rel.is_empty() { continue }
+        let active = id == s.active_id
+        if active { active_index = tabs.len() }
+        tabs.push(sitecrafter.app.WorkspaceSessionTab {
+            path: rel
+            anchor: if active { s.selection_anchor } else { 0u64 }
+            caret: if active { s.selection_caret } else { 0u64 }
+        })
+    }
+    sitecrafter.app.WorkspaceSession {
+        tabs
+        active_index
+        sidebar_open: s.sidebar_open
+        mode: if s.mode == .Visual { 1u8 } else { 0u8 }
+    }
+}
+
+pub fn shell_session_persist(mut s: ShellState) needs { std.sys.Fs } {
+    if s.data_dir.is_empty() || s.project_root.is_empty() { return }
+    let session = shell_session_capture(s)
+    let payload = sitecrafter.app.encode_workspace_session(session)
+    if payload == s.workspace_session_payload { return }
+    if sitecrafter.app.workspace_session_save(s.data_dir, s.project_root, session) {
+        s.workspace_session_payload = payload
+    }
+}
+
+pub fn shell_session_restore(mut s: ShellState) needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("SITECRAFTER_FILE").is_some() { return }
+    let saved_opt = sitecrafter.app.workspace_session_load(s.data_dir, s.project_root)
+    let saved = match saved_opt {
+        Option.Some(value) => value,
+        Option.None => return,
+    }
+    if saved.tabs.len() == 0u64 { return }
+    let opened_ids: Vec<u64> = []
+    for i in 0..saved.tabs.len() {
+        let rel = saved.tabs[i].path.clone()
+        let disk = shell_project_disk_path(s.project_root, rel)
+        if sitecrafter.app.read_text_file(disk) is Option.None { continue }
+        match sitecrafter.app.open_file_tab(mut s.session, disk) {
+            .Opened { id } => opened_ids.push(id),
+            .Existing { id } => opened_ids.push(id),
+            .ReadFailed => (),
+        }
+    }
+    if opened_ids.len() == 0u64 { return }
+    let active_pos = if saved.active_index < opened_ids.len() { saved.active_index } else { opened_ids.len() - 1u64 }
+    let active = opened_ids[active_pos]
+    let _ = sitecrafter.app.TabSession.activate(mut s.session, active)
+    s.active_id = active
+    let path = sitecrafter.app.TabSession.tab_path(s.session, active) ?? ""
+    let lang = sitecrafter.editor.language_for_path(path)
+    s.mode = if saved.mode == 1u8 && sitecrafter.editor.supports_visual_mode(lang) { .Visual } else { .Source }
+    let text = sitecrafter.app.TabSession.tab_text(s.session, active) ?? ""
+    let saved_tab = saved.tabs[active_pos]
+    s.selection_anchor = shell_session_clamp(text, saved_tab.anchor)
+    s.selection_caret = shell_session_clamp(text, saved_tab.caret)
+    s.sidebar_open = saved.sidebar_open
+    s.folded = []
+    s.dragging = false
+    s.composition_text = ""
+    s.composition_caret = 0u64
+    if shell_reload_editor(mut s, s.editor_generation + 1u64) {
+        let rel = shell_project_relative(s.project_root, path)
+        if !rel.is_empty() { s.content.selected = Option.Some(rel) }
+        s.editor_note = "Restored the project session (${opened_ids.len()} tab(s))."
+    }
+}
+
+priv fn shell_session_clamp(text: str, value: u64) -> u64 {
+    let bounded = if value > text.len() { text.len() } else { value }
+    let mut_at = bounded
+    while mut_at > 0u64 && !sitecrafter.editor.is_utf8_boundary(text, mut_at) { mut_at -= 1u64 }
+    mut_at
+}

@@ -42,6 +42,8 @@ enum Msg {
     Key(sitecrafter.app.DocumentInputKey)
     ExtendKey(sitecrafter.app.DocumentInputKey)
     Caret { offset: u64, extend: bool }
+    SourceNavigate { offset: u64 }
+    ToggleFold { start: u64 }
     Drag { offset: u64 }
     Release
     Blur
@@ -66,6 +68,8 @@ enum Msg {
     MissingPage(ShellMissingPageMsg)
     Inspector(ShellInspectorMsg)
     References(ShellReferencesMsg)
+    Advisory(ShellAdvisoryMsg)
+    Completion(ShellCompletionMsg)
     Search(ShellSearchMsg)
     Clipboard(ShellClipboardOp)
 }
@@ -91,6 +95,8 @@ struct ShellState {
     pane: ui.authority.Owner
     path: str
     outline: Vec<sitecrafter.editor.OutlineItem>
+    folds: Vec<sitecrafter.editor.FoldRange> = []
+    folded: Vec<u64> = []
     dirty: bool
     mode: EditorMode
     highlighted: bool = false
@@ -129,12 +135,15 @@ struct ShellState {
     missing_page: ShellMissingPageState = ShellMissingPageState {}
     inspector: ShellInspectorState = ShellInspectorState {}
     references: ShellReferencesState = ShellReferencesState {}
+    advisory: ShellAdvisoryState = ShellAdvisoryState {}
+    completion: ShellCompletionState = ShellCompletionState {}
     search: ShellSearchState = ShellSearchState {}
     bundled_program: str = ""
     local_bouze_override: str = ""
     local_workflow_override: str = ""
     watched_workflow: str = ""
     recovery_payload: str = ""
+    workspace_session_payload: str = ""
     last_host_poll_ms: u64 = 0u64
     host_handle: u64 = 0u64
 }
@@ -174,6 +183,8 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
             || s.missing_page.open
             || s.inspector.open
             || s.references.open
+            || s.advisory.open
+            || s.completion.open
             || s.search.open
         if !modal_open {
             v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
@@ -287,11 +298,13 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
                             mut v,
                         )
                     } else {
-                        sitecrafter.editor.ui.draw_source_with_highlights(
+                        sitecrafter.editor.ui.draw_source_polished(
                             s.book,
                             s.pane,
                             s.path,
                             s.outline,
+                            s.folds,
+                            s.folded,
                             editor_text,
                             s.composition_text,
                             s.highlighted,
@@ -299,6 +312,8 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
                             |msg: sitecrafter.editor.ui.SourceMsg| -> Msg {
                                 match msg {
                                     .Command(command) => .Command(command),
+                                    .Navigate { offset } => .SourceNavigate { offset },
+                                    .ToggleFold { start } => .ToggleFold { start },
                                 }
                             },
                             |move input: sitecrafter.editor.ui.SourceInput| -> ui.Reply<Msg> {
@@ -315,6 +330,10 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
                         v.text("editor_mode", if s.mode == .Visual { "Visual mode" } else { "Source mode" }, muted)
                         if sitecrafter.app.TabSession.count(s.session) > 0u64 {
                             v.button("editor_references", "References", Msg.References(ShellReferencesMsg.Open))
+                            if s.mode == .Source {
+                                v.button("editor_complete", "Complete", Msg.Completion(ShellCompletionMsg.Open))
+                            }
+                            v.button("editor_checks", "Checks", Msg.Advisory(ShellAdvisoryMsg.Open))
                         }
                     }
                     v.text("editor_note", s.editor_note, muted)
@@ -339,6 +358,8 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
         shell_missing_page_draw(mut v, s.missing_page)
         shell_inspector_draw(mut v, s.inspector)
         shell_references_draw(mut v, s.references)
+        shell_advisory_draw(mut v, s.advisory)
+        shell_completion_draw(mut v, s.completion)
         shell_search_draw(mut v, s.search)
         shell_ui_draw_toast(mut v, s.ui, true, Msg.DismissToast)
     }
@@ -501,6 +522,7 @@ priv fn shell_activate_content_tab(mut s: ShellState, id: u64, label: str, locat
         return
     }
     s.active_id = id
+    s.folded = []
     let offset = match location {
         Option.Some(target) => target.offset,
         Option.None => 0u64,
@@ -1072,6 +1094,8 @@ priv fn shell_source_input_reply(move input: sitecrafter.editor.ui.SourceInput) 
                         if key is .Char { ch: 100u32 } { return .Send(.Key(.DuplicateLine)) }
                         if key is .Char { ch: 108u32 } { return .Send(.Key(.ToggleTask)) }
                     }
+                    if key is .Space { return .Send(.Completion(ShellCompletionMsg.Open)) }
+                    if key is .Char { ch: 32u32 } { return .Send(.Completion(ShellCompletionMsg.Open)) }
                     if key is .Char { ch: 115u32 } { return .Send(.Save) }
                     if key is .Char { ch: 122u32 } {
                         if event.mods.shift { return .Send(.Command(.Redo)) }
@@ -1148,7 +1172,8 @@ priv fn shell_reload_editor(mut s: ShellState, next_generation: u64) -> bool {
     let text = text_opt ?? ""
     let path_opt = sitecrafter.app.TabSession.tab_path(s.session, s.active_id)
     let path = path_opt ?? ""
-    let outline = sitecrafter.editor.outline_for(text, sitecrafter.editor.language_for_path(path))
+    let structure = sitecrafter.editor.structure_for(text, sitecrafter.editor.language_for_path(path))
+    let outline = structure.outline
     let next_visual = sitecrafter.editor.parse_visual(text)
     let book_key = "editor_book_${next_generation}"
     let book_opt = ui.SharedDocument.new(ui.key(book_key), text, ui.doc.HistoryLimit {}, 1u64)
@@ -1166,6 +1191,7 @@ priv fn shell_reload_editor(mut s: ShellState, next_generation: u64) -> bool {
     s.pane = pane
     s.path = path
     s.outline = outline
+    s.folds = structure.folds
     s.visual_doc = next_visual
     s.editor_generation = next_generation
     let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: s.selection_anchor, caret: s.selection_caret }, 0.0)
@@ -1810,6 +1836,8 @@ priv fn shell_close_tab(mut s: ShellState, id: u64, mut cmds: ui.Cmds<Msg>) need
             Option.None => {
                 s.active_id = 0u64
                 s.path = ""
+                s.folds = []
+                s.folded = []
                 s.mode = EditorMode.Source
                 s.selection_anchor = 0u64
                 s.selection_caret = 0u64
@@ -1829,6 +1857,7 @@ priv fn shell_close_tab(mut s: ShellState, id: u64, mut cmds: ui.Cmds<Msg>) need
 priv fn shell_host_poll(mut s: ShellState, now_ms: u64) needs { std.sys.Fs, std.sys.Clock } {
     if now_ms < s.last_host_poll_ms + 1000u64 { return }
     s.last_host_poll_ms = now_ms
+    shell_session_persist(mut s)
     if !s.workspace.recovery_open {
         let recovery_tabs = sitecrafter.app.TabSession.recovery_tabs(s.session)
         let payload = sitecrafter.app.encode_recovery(recovery_tabs)
@@ -2319,7 +2348,9 @@ pub fn main() -> u8 {
         let file_path = sitecrafter.app.TabSession.tab_path(session, active_id) ?? initial_file
         let selected_content = shell_project_relative(project_root, file_path)
         let content_selected: Option<str> = if selected_content.is_empty() { Option.None } else { Option.Some(selected_content) }
-        let outline = sitecrafter.editor.outline_for(initial_text, sitecrafter.editor.language_for_path(file_path))
+        let initial_structure = sitecrafter.editor.structure_for(initial_text, sitecrafter.editor.language_for_path(file_path))
+        let outline = initial_structure.outline
+        let initial_folds = initial_structure.folds
         let book_opt = ui.SharedDocument.new(ui.key("editor_book_0"), initial_text, ui.doc.HistoryLimit {}, 1u64)
         let book = match book_opt {
             Option.Some(book) => book,
@@ -2381,6 +2412,7 @@ pub fn main() -> u8 {
             pane,
             path: file_path,
             outline,
+            folds: initial_folds,
             dirty: initial_dirty,
             mode: initial_mode,
             visual_doc: initial_visual,
@@ -2405,6 +2437,7 @@ pub fn main() -> u8 {
             data_dir,
             workspace: initial_workspace,
         }
+        let _ = shell_session_restore(mut state)
         sitecrafter.app.PreviewRuntime.request_initial_build(mut runtime, std.perf.now_ns() / 1_000_000u64)
         let build_slot = BuildSlot {}
         let preview_slot = ExportPreviewSlot {}
@@ -2451,7 +2484,10 @@ pub fn main() -> u8 {
                         }
                         shell_refresh_view(mut s, runtime)
                     }
-                    .Quit => cmds.quit(),
+                    .Quit => {
+                        shell_session_persist(mut s)
+                        cmds.quit()
+                    },
                     .ToggleMode => shell_toggle_mode(mut s, mut cmds),
                     .SetHighlighted(show) => {
                         s.highlighted = show
@@ -2525,6 +2561,27 @@ pub fn main() -> u8 {
                     },
                     .Key(key) => shell_apply_document_input(mut s, .Key(key), mut cmds),
                     .ExtendKey(key) => shell_apply_document_input(mut s, .Extend(key), mut cmds),
+                    .SourceNavigate { offset } => {
+                        let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+                        let bounded = if offset > text.len() { text.len() } else { offset }
+                        s.selection_anchor = bounded
+                        s.selection_caret = bounded
+                        s.dragging = false
+                        let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: bounded, caret: bounded }, 0.0)
+                        cmds.focus(shell_editor_field_key())
+                        s.editor_note = "Jumped to outline item."
+                    },
+                    .ToggleFold { start } => {
+                        let kept: Vec<u64> = []
+                        let mut_found = false
+                        for value in s.folded {
+                            if value == start { mut_found = true } else { kept.push(value) }
+                        }
+                        if !mut_found { kept.push(start) }
+                        s.folded = kept
+                        cmds.focus(shell_editor_field_key())
+                        s.editor_note = if mut_found { "Expanded outline section." } else { "Collapsed outline section." }
+                    },
                     .Caret { offset, extend } => shell_place_caret(mut s, offset, extend, mut cmds),
                     .Drag { offset } => shell_drag_selection(mut s, offset, mut cmds),
                     .Release => shell_pointer_release(mut s),
@@ -2557,8 +2614,10 @@ pub fn main() -> u8 {
                     .RuntimeUpdate(message) => shell_runtime_update_handle(mut s, move message),
                     .GitHubPages(message) => shell_github_pages_handle(mut s, move message),
                     .MissingPage(message) => shell_missing_page_handle(mut s, move message),
-                    .Inspector(message) => shell_inspector_handle(mut s, move message),
+                    .Inspector(message) => shell_inspector_handle(mut s, move message, mut cmds),
                     .References(message) => shell_references_handle(mut s, move message, mut cmds),
+                    .Advisory(message) => shell_advisory_handle(mut s, move message, mut cmds),
+                    .Completion(message) => shell_completion_handle(mut s, move message, mut cmds),
                     .Search(message) => shell_search_handle(mut s, move message, mut cmds),
                     .Clipboard(op) => shell_clipboard_action(mut s, op, mut cmds),
                 }

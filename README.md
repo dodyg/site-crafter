@@ -25,9 +25,9 @@ Use **Tree** in the content browser to browse folders and **Groups** to return t
 
 Press **Ctrl+P** to search files and commands. Use the arrow keys to select a result, **Enter** to open it, or **Esc** to dismiss the palette. The [SerumUI package](packages/serum_ui/README.md) also supplies the diff viewer, status indicators, tables and progress steps.
 
-In the Source editor, **Enter** continues Markdown lists and carries indentation, brackets and quotes auto-pair, **Tab**/**Shift+Tab** indent and outdent lines, **Ctrl+D** duplicates the current or selected lines, **Alt+Up**/**Alt+Down** move them, and **Ctrl+L** toggles a task checkbox.
+In the Source editor, **Enter** continues Markdown lists and carries indentation, brackets and quotes auto-pair, **Tab**/**Shift+Tab** indent and outdent lines, **Ctrl+D** duplicates the current or selected lines, **Alt+Up**/**Alt+Down** move them, and **Ctrl+L** toggles a task checkbox. The Outline entries jump to source locations and fold nested outline ranges. Use **Complete** or **Ctrl+Space** for deterministic completions and **Checks** for non-blocking advisory warnings. Site Crafter also restores each project's open tabs, active tab, cursor, mode, and sidebar state.
 
-Open a content page and choose **Inspector** to review its effective metadata, inherited value sources, unresolved Liquid or pagination values, and layout chain. Use **References** in the editor footer to list the active file's layout, include, link, and image targets and open any resolved project file; missing and dynamic targets are labelled instead of guessed.
+Open a content page and choose **Inspector** to review its effective metadata, inherited value sources, unresolved Liquid or pagination values, and layout chain. Inspector layers and layouts can open their source files directly. Use **References** in the editor footer to list the active file's layout, include, data, link, and image targets and open any resolved project file; missing and dynamic targets are labelled instead of guessed.
 
 Open the URL shown in the preview card in a browser. Use **<** and **>** in the desktop app to switch between Mobile, Tablet, Desktop and Wide. The preview resizes in place without rebuilding the site. Scroll the browser window to inspect a preset larger than your screen.
 

@@ -2,11 +2,12 @@ namespace sitecrafter.desktop
 
 // DEV-04 page and scope inspector dialog.
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum ShellInspectorMsg {
     Open
     Close
     Refresh
+    OpenSource { path: str }
 }
 
 pub struct ShellInspectorState {
@@ -105,7 +106,14 @@ pub fn shell_inspector_draw(mut v: ui.View<Msg>, s: ShellInspectorState) {
                             let step = info.layouts[i]
                             let status = if step.unresolved { "unresolved" } else if step.present { "found" } else { "missing" }
                             let path = if step.path.is_empty() { "(unresolved path)" } else { step.path.clone() }
-                            v.text_box("inspector_layout_${i}", "${i + 1u64}. ${step.name} -> ${path} [${status}]", .Fill, .Hug, ui.StyleId.none())
+                            v.row("inspector_layout_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                v.text_box("inspector_layout_text_${i}", "${i + 1u64}. ${step.name} -> ${path} [${status}]", .Fill, .Hug, ui.StyleId.none())
+                                if step.present && !step.unresolved && !step.path.is_empty() {
+                                    blood_ui.components.button.button(mut v, "inspector_layout_open_${i}", "Open",
+                                        blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
+                                        Msg.Inspector(ShellInspectorMsg.OpenSource { path: step.path.clone() }))
+                                }
+                            })
                         }
                         v.text("inspector_merged_heading", "Effective metadata (${info.merged.len()})", ui.StyleId.none())
                         if info.merged.len() == 0u64 {
@@ -121,7 +129,14 @@ pub fn shell_inspector_draw(mut v: ui.View<Msg>, s: ShellInspectorState) {
                         v.text("inspector_layers_heading", "Layers (highest precedence first)", ui.StyleId.none())
                         for li in 0..info.layers.len() {
                             let layer = info.layers[li]
-                            v.text_box("inspector_layer_${li}_header", "${layer.label} (${layer.source_path})", .Fill, .Hug, ui.StyleId.none())
+                            v.row("inspector_layer_${li}_header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                v.text_box("inspector_layer_${li}_header_text", "${layer.label} (${layer.source_path})", .Fill, .Hug, ui.StyleId.none())
+                                if !layer.source_path.is_empty() {
+                                    blood_ui.components.button.button(mut v, "inspector_layer_${li}_open", "Open",
+                                        blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
+                                        Msg.Inspector(ShellInspectorMsg.OpenSource { path: layer.source_path.clone() }))
+                                }
+                            })
                             if !layer.note.is_empty() {
                                 v.text_box("inspector_layer_${li}_note", layer.note, .Fill, .Hug, ui.StyleId.none())
                             }
@@ -154,10 +169,34 @@ pub fn shell_inspector_draw(mut v: ui.View<Msg>, s: ShellInspectorState) {
 pub fn shell_inspector_handle(
     mut s: ShellState,
     move message: ShellInspectorMsg,
+    mut cmds: ui.Cmds<Msg>,
 ) needs { std.sys.Fs } {
     match move message {
         ShellInspectorMsg.Open => shell_inspector_open(mut s),
         ShellInspectorMsg.Close => s.inspector.open = false,
         ShellInspectorMsg.Refresh => shell_inspector_open(mut s),
+        ShellInspectorMsg.OpenSource { path } => shell_inspector_open_source(mut s, path, mut cmds),
+    }
+}
+
+priv fn shell_inspector_open_source(
+    mut s: ShellState,
+    path: str,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let rel = shell_project_relative(s.project_root, path)
+    let label = if rel.is_empty() { path.clone() } else { rel.clone() }
+    let disk = if rel.is_empty() {
+        if path.contains(":") || path.starts_with("/") { path.clone() } else { shell_project_disk_path(s.project_root, path) }
+    } else {
+        shell_project_disk_path(s.project_root, rel)
+    }
+    let outcome = sitecrafter.app.open_file_tab(mut s.session, disk)
+    s.inspector.open = false
+    match outcome {
+        .Opened { id } => shell_activate_content_tab(mut s, id, label, Option.None, mut cmds),
+        .Existing { id } => shell_activate_content_tab(mut s, id, label, Option.None, mut cmds),
+        .ReadFailed => s.editor_note = "Could not open ${label}.",
     }
 }

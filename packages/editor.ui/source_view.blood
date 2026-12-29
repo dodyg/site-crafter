@@ -4,6 +4,8 @@ namespace sitecrafter.editor.ui
 @derive(Copy, Eq)
 pub enum SourceMsg {
     Command(sitecrafter.editor.EditorCommand)
+    Navigate { offset: u64 }
+    ToggleFold { start: u64 }
 }
 
 /// Input surfaced from the Source view editor to a host-owned document projection.
@@ -41,6 +43,8 @@ pub fn draw_source_mapped<Msg>(
         pane,
         path,
         outline,
+        [],
+        [],
         "",
         "",
         false,
@@ -63,7 +67,7 @@ pub fn draw_source_editable<Msg>(
     on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
     mut v: ui.View<Msg>,
 ) {
-    draw_source_core(book, pane, path, outline, text, composition, false,
+    draw_source_core(book, pane, path, outline, [], [], text, composition, false,
         |_show: bool| -> Option<Msg> { .None }, wrap, on_input, mut v)
 }
 
@@ -82,7 +86,27 @@ pub fn draw_source_with_highlights<Msg>(
     on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
     mut v: ui.View<Msg>,
 ) {
-    draw_source_core(book, pane, path, outline, text, composition, highlighted,
+    draw_source_core(book, pane, path, outline, [], [], text, composition, highlighted,
+        |show: bool| -> Option<Msg> { .Some(set_highlighted(show)) }, wrap, on_input, mut v)
+}
+
+/// Draw the Source view with structural fold state and clickable outline entries.
+pub fn draw_source_polished<Msg>(
+    book: ui.SharedDocument,
+    pane: ui.authority.Owner,
+    path: str,
+    outline: Vec<sitecrafter.editor.OutlineItem>,
+    folds: Vec<sitecrafter.editor.FoldRange>,
+    folded: Vec<u64>,
+    text: str,
+    composition: str,
+    highlighted: bool,
+    set_highlighted: |bool| -> Msg from { set_highlighted },
+    wrap: |SourceMsg| -> Msg from { wrap },
+    on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
+    mut v: ui.View<Msg>,
+) {
+    draw_source_core(book, pane, path, outline, folds, folded, text, composition, highlighted,
         |show: bool| -> Option<Msg> { .Some(set_highlighted(show)) }, wrap, on_input, mut v)
 }
 
@@ -91,6 +115,8 @@ priv fn draw_source_core<Msg>(
     pane: ui.authority.Owner,
     path: str,
     outline: Vec<sitecrafter.editor.OutlineItem>,
+    folds: Vec<sitecrafter.editor.FoldRange>,
+    folded: Vec<u64>,
     text: str,
     composition: str,
     highlighted: bool,
@@ -103,8 +129,16 @@ priv fn draw_source_core<Msg>(
     let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(8.0) })
     let muted = v.style(ui.Style { color: .Some(t.muted) })
     let commands = sitecrafter.editor.commands_for_path(path, false)
+    let view_height = v.height()
     v.col("source_root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
-        v.col("toolbar", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        let toolbar_box = if commands.len() <= 6u64 {
+            ui.Box { h: .Hug, w: .Fill, gap: 4.0 }
+        } else if view_height > 0.0 && view_height < 900.0 {
+            ui.Box { h: .Fixed { pt: 40.0 }, w: .Fill, gap: 4.0 }
+        } else {
+            ui.Box { h: .Fixed { pt: 76.0 }, w: .Fill, gap: 4.0 }
+        }
+        v.scroll("source_toolbar_scroll", toolbar_box, |mut v| {
             let per_row = 6u64
             let row_count = (commands.len() + per_row - 1u64) / per_row
             for row in 0..row_count {
@@ -117,18 +151,31 @@ priv fn draw_source_core<Msg>(
                     }
                 }
             }
-        }
+        })
         v.row("source_body", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
-            v.col("outline_panel", ui.Box { w: .Fixed { pt: 180.0 }, gap: 4.0 }) { mut v =>
+            let outline_width = if v.width() < 720.0 { 120.0 } else { 180.0 }
+            v.col("outline_panel", ui.Box { w: .Fixed { pt: outline_width }, h: .Fill, gap: 4.0 }) { mut v =>
                 if toggle(!highlighted) is .Some(msg) {
                     let label = if highlighted { "Hide highlights" } else { "Show highlights" }
                     v.button("toggle_highlights", label, move msg)
                 }
                 v.text("outline_title", "Outline", muted)
-                for i in 0..outline.len() {
-                    let item = outline[i]
-                    v.text("outline_${i}", "Line ${item.line + 1u64}", muted)
-                }
+                v.scroll("outline_scroll", ui.Box { h: .Fill, w: .Fill, gap: 4.0 }, |mut v| {
+                    for i in 0..outline.len() {
+                        let item = outline[i]
+                        if source_outline_hidden(item.span.start, folds, folded) { continue }
+                        let raw = sitecrafter.editor.slice_text(text, item.title_span) ?? ""
+                        let label = if raw.trim().is_empty() { "Line ${item.line + 1u64}" } else { source_outline_title(raw.trim()) }
+                        let fold_opt = source_fold_at_start(item.span.start, folds)
+                        v.row("outline_row_${i}", ui.Box { h: .Hug, w: .Fill, gap: 3.0, align: .Center }) { mut v =>
+                            if fold_opt is .Some(start) {
+                                let marker = if folded.contains(start) { "▸" } else { "▾" }
+                                v.button("outline_fold_${i}", marker, wrap(SourceMsg.ToggleFold { start }))
+                            }
+                            v.button("outline_${i}", label, wrap(SourceMsg.Navigate { offset: item.span.start }))
+                        }
+                    }
+                })
             }
             v.col("editor_panel", ui.Box { h: .Fill, w: .Fill }) { mut v =>
                 let font = ui.Font.body()
@@ -193,6 +240,31 @@ priv fn draw_source_core<Msg>(
             }
         }
     }
+}
+
+priv fn source_fold_at_start(start: u64, folds: Vec<sitecrafter.editor.FoldRange>) -> Option<u64> {
+    for i in 0..folds.len() {
+        if folds[i].span.start == start { return .Some(start) }
+    }
+    .None
+}
+
+priv fn source_outline_hidden(start: u64, folds: Vec<sitecrafter.editor.FoldRange>, folded: Vec<u64>) -> bool {
+    for i in 0..folds.len() {
+        let fold = folds[i]
+        if folded.contains(fold.span.start) && start > fold.span.start && start < fold.span.end {
+            return true
+        }
+    }
+    false
+}
+
+priv fn source_outline_title(raw: str) -> str {
+    if raw.len() <= 28u64 { return raw.clone() }
+    let end = 28u64
+    let safe = end
+    while safe > 0u64 && !sitecrafter.editor.is_utf8_boundary(raw, safe) { safe -= 1u64 }
+    if safe == 0u64 { raw.clone() } else { "${raw[0u64..safe]}..." }
 }
 
 priv fn source_measure_lines<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font) -> Vec<(u64, u64, f32)> {

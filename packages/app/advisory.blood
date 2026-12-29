@@ -1,0 +1,267 @@
+namespace sitecrafter.app
+
+// DEV-05 advisory validation. These checks are static and non-blocking: the
+// real Bouze build remains authoritative.
+
+@derive(Copy, Eq, Show)
+pub enum AdvisoryKind {
+    Config
+    RequiredFrontMatter
+    MissingLayout
+    MissingInclude
+}
+
+@derive(Eq, Show)
+pub struct AdvisoryWarning {
+    pub kind: AdvisoryKind
+    pub path: str
+    pub line: u64
+    pub message: str
+    pub detail: str = ""
+}
+
+@derive(Eq, Show)
+pub struct AdvisoryInput {
+    pub project_root: str = ""
+    pub source_path: str
+    pub source_text: str
+    pub config_path: str = ""
+    pub config_text: str = ""
+    pub files: Vec<sitecrafter.editor.ContentFileInput> = []
+    pub roots: sitecrafter.editor.ContentRoots = sitecrafter.editor.ContentRoots.new()
+}
+
+@derive(Eq, Show)
+priv struct AdvisoryRequirement {
+    key: str
+    line: u64
+}
+
+/// Run deterministic advisory checks against the active source file, active
+/// configuration, and project snapshot. Findings never block saves or builds.
+pub fn advisory_build(input: AdvisoryInput) -> Vec<AdvisoryWarning> {
+    let warnings: Vec<AdvisoryWarning> = []
+    adv_config_warnings(input, mut warnings)
+    adv_frontmatter_warnings(input, mut warnings)
+    adv_reference_warnings(input, mut warnings)
+    warnings.sort_by(|a: AdvisoryWarning, b: AdvisoryWarning| -> std.Ordering {
+        adv_warning_order(a, b)
+    })
+    warnings
+}
+
+priv fn adv_config_warnings(input: AdvisoryInput, mut warnings: Vec<AdvisoryWarning>) {
+    if input.config_text.trim().is_empty() { return }
+    let doc = site_config_parse(input.config_text, input.project_root)
+    let config_path = if input.config_path.trim().is_empty() { "bouze.yml" } else { input.config_path.trim() }
+    for i in 0..doc.issues.len() {
+        let issue = doc.issues[i]
+        let line = if issue.line == 0u64 { 1u64 } else { issue.line }
+        let detail = if issue.guidance.is_empty() { issue.key.clone() } else { issue.guidance.clone() }
+        warnings.push(AdvisoryWarning {
+            kind: .Config
+            path: config_path.clone()
+            line
+            message: issue.message.clone()
+            detail
+        })
+    }
+}
+
+priv fn adv_frontmatter_warnings(input: AdvisoryInput, mut warnings: Vec<AdvisoryWarning>) {
+    if input.config_text.trim().is_empty() { return }
+    let required = adv_frontmatter_requirements(input.config_text)
+    if required.len() == 0u64 { return }
+    let lang = sitecrafter.editor.language_for_path(input.source_path)
+    if lang != .Markdown && lang != .Html { return }
+    let form = sitecrafter.editor.metadata_form_parse(input.source_text)
+    let config_path = if input.config_path.trim().is_empty() { "bouze.yml" } else { input.config_path.trim() }
+    for i in 0..required.len() {
+        let req = required[i]
+        let present = for field in form.fields {
+            if field.key == req.key { break true }
+        } else { false }
+        if !present {
+            warnings.push(AdvisoryWarning {
+                kind: .RequiredFrontMatter
+                path: input.source_path.trim().replace("\\", "/")
+                line: 1u64
+                message: "Missing required front matter key '${req.key}'."
+                detail: "Required by ${config_path}:${req.line} (frontmatter.require)."
+            })
+        }
+    }
+}
+
+priv fn adv_reference_warnings(input: AdvisoryInput, mut warnings: Vec<AdvisoryWarning>) {
+    let result = reference_nav_build(ReferenceNavInput {
+        source_path: input.source_path.trim().replace("\\", "/")
+        source_text: input.source_text.clone()
+        files: input.files.clone()
+        roots: sitecrafter.editor.ContentRoots {
+            content: input.roots.content.clone()
+            data: input.roots.data.clone()
+            includes: input.roots.includes.clone()
+        }
+    })
+    for i in 0..result.references.len() {
+        let item = result.references[i]
+        if item.kind != .Layout && item.kind != .Include { continue }
+        if item.status != .Missing { continue }
+        let label = if item.kind is .Layout { "layout" } else { "include" }
+        let message = if item.target_path.is_empty() {
+            "Missing ${label} '${item.raw}'."
+        } else {
+            "Missing ${label} '${item.raw}' (expected ${item.target_path})."
+        }
+        warnings.push(AdvisoryWarning {
+            kind: if item.kind is .Layout { .MissingLayout } else { .MissingInclude }
+            path: result.source_path.clone()
+            line: item.line
+            message
+        })
+    }
+}
+
+/// Extract `frontmatter.require` keys from either a top-level `frontmatter:`
+/// section or a workflow step with `uses: frontmatter` and `with.require`.
+priv fn adv_frontmatter_requirements(config_text: str) -> Vec<AdvisoryRequirement> {
+    let lines: Vec<str> = []
+    let start = 0u64
+    let i = 0u64
+    while i <= config_text.len() {
+        let at_end = i == config_text.len()
+        if at_end || config_text.byte(i) == 10u8 {
+            let mut_end = i
+            if mut_end > start && config_text.byte(mut_end - 1u64) == 13u8 { mut_end -= 1u64 }
+            lines.push(config_text[start..mut_end].clone())
+            start = i + 1u64
+        }
+        if at_end { break }
+        i += 1u64
+    }
+
+    let out: Vec<AdvisoryRequirement> = []
+    for li in 0..lines.len() {
+        let text = lines[li].clone()
+        let trimmed = text.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let indent = adv_indent(text)
+        let is_frontmatter_block = false
+        let block_indent = indent
+        if indent == 0u64 && trimmed.starts_with("frontmatter:") {
+            is_frontmatter_block = true
+        } else if trimmed.starts_with("uses:") {
+            let value = trimmed["uses:".len()..].trim()
+            if value == "frontmatter" {
+                is_frontmatter_block = true
+                let parent_indent = 0u64
+                let scan = li
+                while scan > 0u64 {
+                    scan -= 1u64
+                    let parent = lines[scan].clone()
+                    let parent_trim = parent.trim()
+                    if parent_trim.is_empty() || parent_trim.starts_with("#") { continue }
+                    let pi = adv_indent(parent)
+                    if pi < indent {
+                        parent_indent = pi
+                        break
+                    }
+                }
+                block_indent = parent_indent
+            }
+        }
+        if !is_frontmatter_block { continue }
+        let next = li + 1u64
+        while next < lines.len() {
+            let child = lines[next].clone()
+            let child_trimmed = child.trim()
+            if child_trimmed.is_empty() || child_trimmed.starts_with("#") { next += 1u64; continue }
+            let child_indent = adv_indent(child)
+            if child_indent <= block_indent { break }
+            if child_trimmed.starts_with("require:") {
+                let after = child_trimmed["require:".len()..].trim()
+                if !after.is_empty() {
+                    adv_add_require_items(after, next + 1u64, mut out)
+                } else {
+                    let item_indent = child_indent
+                    let item_line = next + 2u64
+                    while item_line <= lines.len() {
+                        let item_index = item_line - 1u64
+                        let item_text = lines[item_index].clone()
+                        let item_trim = item_text.trim()
+                        if item_trim.is_empty() || item_trim.starts_with("#") { item_line += 1u64; continue }
+                        if adv_indent(item_text) <= item_indent || !item_trim.starts_with("- ") { break }
+                        let key = adv_unquote(item_trim[2u64..].trim())
+                        if !key.is_empty() { adv_add_requirement(key, item_line, mut out) }
+                        item_line += 1u64
+                    }
+                }
+            }
+            next += 1u64
+        }
+    }
+    out
+}
+
+priv fn adv_add_require_items(raw: str, line: u64, mut out: Vec<AdvisoryRequirement>) {
+    if raw.starts_with("[") && raw.ends_with("]") {
+        let inner = raw[1u64..raw.len() - 1u64].clone()
+        for part in inner.split(",") {
+            let key = adv_unquote(part.trim())
+            if !key.is_empty() { adv_add_requirement(key, line, mut out) }
+        }
+    } else {
+        let key = adv_unquote(raw)
+        if !key.is_empty() { adv_add_requirement(key, line, mut out) }
+    }
+}
+
+priv fn adv_add_requirement(key: str, line: u64, mut out: Vec<AdvisoryRequirement>) {
+    for i in 0..out.len() {
+        if out[i].key == key { return }
+    }
+    out.push(AdvisoryRequirement { key: key.clone(), line })
+}
+
+priv fn adv_unquote(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2u64 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        return t[1u64..t.len() - 1u64].trim().clone()
+    }
+    t.clone()
+}
+
+priv fn adv_indent(line: str) -> u64 {
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 32u8 { i += 1u64 } else if b == 9u8 { i += 2u64 } else { break }
+    }
+    i
+}
+
+priv fn adv_warning_order(a: AdvisoryWarning, b: AdvisoryWarning) -> std.Ordering {
+    let ap = adv_lower(a.path)
+    let bp = adv_lower(b.path)
+    if ap != bp {
+        if ap < bp { return .Less }
+        return .Greater
+    }
+    if a.line != b.line {
+        if a.line < b.line { return .Less }
+        return .Greater
+    }
+    let am = adv_lower(a.message)
+    let bm = adv_lower(b.message)
+    if am < bm { .Less } else if am > bm { .Greater } else { .Equal }
+}
+
+priv fn adv_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}

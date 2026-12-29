@@ -10,6 +10,7 @@ pub enum ReferenceNavKind {
     MarkdownImage
     HtmlLink
     HtmlAsset
+    Data
 }
 
 @derive(Copy, Eq, Show)
@@ -59,6 +60,7 @@ pub fn reference_nav_build(input: ReferenceNavInput) -> ReferenceNavResult {
 
     rn_add_layout_ref(input, input.files, mut references)
     rn_scan_liquid_includes(input, input.files, mut references)
+    rn_scan_liquid_data(input, input.files, mut references)
     rn_add_link_refs(input, input.files, tree, mut references)
     references.sort_by(|a: ReferenceNavLink, b: ReferenceNavLink| -> std.Ordering {
         if a.line < b.line { .Less } else if a.line > b.line { .Greater } else { .Equal }
@@ -213,6 +215,106 @@ priv fn rn_handle_liquid_tag(
             note: "Include path escapes the includes root"
         }),
     }
+}
+
+priv fn rn_scan_liquid_data(
+    input: ReferenceNavInput,
+    files: Vec<sitecrafter.editor.ContentFileInput>,
+    mut references: Vec<ReferenceNavLink>,
+) {
+    let text = input.source_text
+    let marker = "site.data."
+    let i = 0u64
+    while i + marker.len() <= text.len() {
+        let matched = for j in 0..marker.len() {
+            if text.byte(i + j) != marker.byte(j) { break false }
+        } else { true }
+        if !matched {
+            i += 1u64
+            continue
+        }
+        let start = i + marker.len()
+        let mut_end = start
+        while mut_end < text.len() && rn_ident_byte(text.byte(mut_end)) {
+            mut_end += 1u64
+        }
+        if mut_end > start {
+            let root = text[start..mut_end].clone()
+            let line = rn_line_at(text, i)
+            let found = rn_resolve_data_root(files, input.roots, root)
+            match found {
+                .Some(path) => references.push(ReferenceNavLink {
+                    kind: .Data
+                    raw: root.clone()
+                    target_path: path
+                    line
+                    status: .Found
+                }),
+                .None => {
+                    let data_root = rn_clean_root(input.roots.data)
+                    let expected = if data_root.is_empty() { root.clone() } else { "${data_root}/${root}" }
+                    references.push(ReferenceNavLink {
+                        kind: .Data
+                        raw: root.clone()
+                        target_path: expected
+                        line
+                        status: .Missing
+                    })
+                },
+            }
+        }
+        i = mut_end
+    }
+}
+
+priv fn rn_resolve_data_root(
+    files: Vec<sitecrafter.editor.ContentFileInput>,
+    roots: sitecrafter.editor.ContentRoots,
+    root: str,
+) -> Option<str> {
+    let data_root = rn_clean_root(roots.data)
+    let prefix = if data_root.is_empty() { "" } else { "${data_root}/" }
+    let mut_found: Option<str> = .None
+    for i in 0..files.len() {
+        let path = rn_normalize(files[i].path)
+        if !prefix.is_empty() && !path.starts_with(prefix) { continue }
+        let rel = if prefix.is_empty() { path.clone() } else { path[prefix.len()..path.len()].clone() }
+        if rel.is_empty() { continue }
+        let slash = rn_find_char(rel, 47u8)
+        let first = if slash is .Some(pos) {
+            rel[0u64..pos].clone()
+        } else {
+            let base = rn_basename(rel)
+            let name = rn_strip_extension(base)
+            name
+        }
+        if first == root {
+            if mut_found is .None || path < (mut_found ?? "") {
+                mut_found = .Some(path)
+            }
+        }
+    }
+    mut_found
+}
+
+priv fn rn_ident_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8
+}
+
+priv fn rn_find_char(text: str, needle: u8) -> Option<u64> {
+    for i in 0..text.len() {
+        if text.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rn_strip_extension(name: str) -> str {
+    let i = name.len()
+    while i > 0u64 {
+        i -= 1u64
+        if name.byte(i) == 46u8 { return name[0u64..i].clone() }
+    }
+    name.clone()
 }
 
 priv fn rn_add_link_refs(
