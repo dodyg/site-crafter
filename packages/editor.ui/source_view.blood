@@ -209,7 +209,7 @@ priv fn draw_source_core<Msg>(
             }
         }
         if inserting && inserts.len() > 0u64 {
-            draw_source_inserts(inserts, wrap, mut v)
+            draw_source_inserts(inserts, width, wrap, mut v)
         }
         if page is .Some(_) && !split {
             let muted = v.style(ui.Style { font: serum.font(12.0, ui.FACE_REGULAR), color: .Some(t.muted), pad: ui.Insets.xy(8.0, 0.0) })
@@ -406,7 +406,7 @@ priv fn source_command_label(command: sitecrafter.editor.EditorCommand) -> str {
     }
 }
 
-/// Drawn for the everyday commands; the rest are named in the Insert panel.
+/// Containers are drawn in a square and GitHub alerts are not, as they share their names.
 priv fn source_command_icon(command: sitecrafter.editor.EditorCommand) -> serum.icons.Icon {
     match command {
         .Undo => .Undo,
@@ -421,7 +421,30 @@ priv fn source_command_icon(command: sitecrafter.editor.EditorCommand) -> serum.
         .WrapLink => .Link,
         .ToggleInlineCode => .Code,
         .ToggleComment => .Comment,
-        _ => .More,
+        .ToggleStrike => .Strike,
+        .ToggleHighlight => .Highlight,
+        .ContinueList => .ListPlus,
+        .ToggleFence => .CodeBlock,
+        .InsertFootnote => .Superscript,
+        .InsertInlineMath => .Root,
+        .InsertMathBlock => .Sigma,
+        .InsertMermaidFence => .Workflow,
+        .InsertGraphvizFence => .Graph,
+        .InsertChartFence => .Chart,
+        .InsertTableRow => .TableRow,
+        .NextTableCell => .TableNext,
+        .FormatTable => .Table,
+        .InsertNote => .BoxNote,
+        .InsertTip => .BoxTip,
+        .InsertCaution => .BoxCaution,
+        .InsertDanger => .BoxDanger,
+        .InsertAlertNote => .Info,
+        .InsertAlertTip => .Lightbulb,
+        .InsertAlertImportant => .Important,
+        .InsertAlertWarning => .Warning,
+        .InsertAlertCaution => .Stop,
+        // These have controls of their own.
+        .Save | .ToggleMatchCase | .ToggleRegex | .ToggleWholeWord | .ToggleSourceMode | .ToggleVisualMode => .More,
     }
 }
 
@@ -431,6 +454,15 @@ priv fn source_command_detail(command: sitecrafter.editor.EditorCommand) -> str 
         .Redo => "Ctrl+Y",
         .ToggleComment => "Ctrl+/",
         .CycleHeading => "Heading 2, heading 3, then plain text",
+        .InsertNote => ":::note",
+        .InsertTip => ":::tip",
+        .InsertCaution => ":::caution",
+        .InsertDanger => ":::danger",
+        .InsertAlertNote => "> [!NOTE]",
+        .InsertAlertTip => "> [!TIP]",
+        .InsertAlertImportant => "> [!IMPORTANT]",
+        .InsertAlertWarning => "> [!WARNING]",
+        .InsertAlertCaution => "> [!CAUTION]",
         _ => "",
     }
 }
@@ -442,9 +474,21 @@ priv fn source_toolbar_line<Msg>(key: str, style: ui.StyleId, mut v: ui.View<Msg
     }
 }
 
+/// A line between groups, with the gap after it.
+priv const SOURCE_INSERT_LINE: f32 = 13.0
+
+/// The first of each kind of block in the Insert panel.
+priv fn source_insert_starts_group(command: sitecrafter.editor.EditorCommand) -> bool {
+    match command {
+        .ToggleStrike | .InsertInlineMath | .InsertMermaidFence | .InsertTableRow | .InsertNote | .InsertAlertNote => true,
+        _ => false,
+    }
+}
+
 /// Lay the insert commands out in as many rows as the editor column needs.
 priv fn draw_source_inserts<Msg>(
     inserts: Vec<sitecrafter.editor.EditorCommand>,
+    width: f32,
     wrap: |SourceMsg| -> Msg from { wrap },
     mut v: ui.View<Msg>,
 ) needs { serum.Appearance } {
@@ -456,23 +500,34 @@ priv fn draw_source_inserts<Msg>(
         radius: 8.0
         pad: ui.Insets.all(8.0)
     })
-    let font = serum.font(12.5, ui.FACE_MEDIUM)
-    let room = std.num.max(v.width() - 320.0, 240.0)
+    let rule = v.style(ui.Style { bg: .Some(p.border) })
+    let button = serum.scaled(serum.components.CONTROL_HEIGHT) + 2.0
+    // The root's padding and the panel's own, and its border.
+    let room = (width - 34.0).max(button)
     v.col("source_inserts", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: panel }) { mut v =>
         let first = 0u64
         while first < inserts.len() {
             let end = first
             let used = 0.0f32
+            let lefts: Vec<f32> = []
             while end < inserts.len() {
-                let wide = v.measure_text(source_command_label(inserts[end]), font) + 30.0
-                if end > first && used + wide > room { break }
-                used += wide
+                let line = if end > first && source_insert_starts_group(inserts[end]) { SOURCE_INSERT_LINE } else { 0.0 }
+                if end > first && used + line + button > room { break }
+                lefts.push(used + line)
+                used += line + button
                 end += 1u64
             }
-            v.row("insert_row_${first}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.row("insert_row_${first}", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
                 for i in first..end {
                     let command = inserts[i]
-                    serum.components.action(mut v, "insert_${i}", source_command_label(command), .Secondary, wrap(SourceMsg.Command(command)))
+                    if i > first && source_insert_starts_group(command) { source_toolbar_line("line_${i}", rule, mut v) }
+                    let left = lefts[i - first]
+                    serum.components.icon_action(mut v, serum.components.IconAction {
+                        key: "insert_${i}", label: source_command_label(command), icon: source_command_icon(command),
+                        detail: source_command_detail(command)
+                        // Names are wide, so near an edge they reach inward.
+                        tip: if left < 110.0 { .Start } else if left + 140.0 > room { .End } else { .Middle }
+                    }, wrap(SourceMsg.Command(command)))
                 }
             }
             first = end

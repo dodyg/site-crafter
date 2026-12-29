@@ -12,6 +12,7 @@ enum LauncherMsg {
     BrowseDest
     SubmitCreate
     UseCurrent
+    Help(ShellHelpMsg)
 }
 
 pub enum LauncherOutcome {
@@ -30,11 +31,19 @@ struct LauncherState {
     error: str = ""
     outcome: Option<LauncherOutcome> = Option.None
     appearance: ShellAppearanceState
+    help: ShellHelpState = ShellHelpState {}
+    help_open: bool = false
 }
 
 priv fn launcher_draw(s: LauncherState, mut v: ui.View<LauncherMsg>) needs { serum.Appearance } {
     let p = serum.palette()
     let view_width = v.width()
+    if s.help_open {
+        v.col("launcher_help", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(p.bg) }) }) { mut v =>
+            shell_help_draw(mut v, s.help, "Back to the start screen", view_width, |move message| LauncherMsg.Help(move message))
+        }
+        return
+    }
     let wide = view_width >= 780.0
     let title = v.style(ui.Style { font: serum.font(26.0, ui.FACE_SEMIBOLD) })
     let muted = v.style(ui.Style { font: serum.font(14.0, ui.FACE_REGULAR), color: .Some(p.muted) })
@@ -44,11 +53,17 @@ priv fn launcher_draw(s: LauncherState, mut v: ui.View<LauncherMsg>) needs { ser
     let side = std.num.max((view_width - page_width) / 2.0, 32.0)
     let root = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.xy(side, 32.0) })
     v.scroll("launcher_root", ui.Box { h: .Fill, w: .Fill, style: root }) { mut v =>
+        v.key(ui.KeyIn.F { n: 1u8 }, ui.Mods {}, LauncherMsg.Help(.Open))
         v.col("launcher_page", ui.Box { w: .Fixed { pt: page_width }, h: .Hug, gap: 24.0 }) { mut v =>
-            v.col("launcher_heading", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                v.text("launcher_title", "Site Crafter", title)
-                v.describe_heading()
-                v.text("launcher_subtitle", "Open a site you are working on, or start a new one.", muted)
+            v.row("launcher_top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                v.col("launcher_heading", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.text("launcher_title", "Site Crafter", title)
+                    v.describe_heading()
+                    v.text("launcher_subtitle", "Open a site you are working on, or start a new one.", muted)
+                }
+                serum.components.icon_action(mut v, serum.components.IconAction {
+                    key: "launcher_help_open", label: "Help", icon: .Help, text: true, detail: "F1", tip: .End
+                }, LauncherMsg.Help(.Open))
             }
             if !s.error.is_empty() {
                 serum.components.problem(mut v, "launcher_error", s.error)
@@ -241,6 +256,12 @@ pub fn shell_run_launcher(data_dir: str, current_root: str) -> LauncherOutcome n
                     s.error = ""
                 },
                 LauncherMsg.SubmitCreate => launcher_create(mut s, mut cmds),
+                LauncherMsg.Help(.Open) => {
+                    if s.help.topics.is_empty() { shell_help_go(mut s.help, "first-site") }
+                    s.help_open = true
+                },
+                LauncherMsg.Help(.Close) => s.help_open = false,
+                LauncherMsg.Help(message) => shell_help_update(mut s.help, move message),
                 LauncherMsg.UseCurrent => launcher_choose(mut s, s.current_root.clone(), mut cmds),
             }
         },

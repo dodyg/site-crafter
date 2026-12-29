@@ -1,0 +1,496 @@
+namespace sitecrafter.app
+
+// Help topics that finish one job, and topics for when something goes wrong.
+
+priv fn help_topics_recipes() -> Vec<HelpTopic> {
+    [
+        help_topic("recipe-blog", .Recipes, "Build a blog", "posts articles index archive", ["pagination", "recipe-feed", "recipe-tags"], r##"
+The Blog starter has all of this already. To add a blog to a site you have:
+
+## 1. Settings for every post
+
+```yaml
+# _content/posts/posts.yml
+layout: post.html
+collection: post
+```
+
+## 2. A post
+
+Save it as `_content/posts/hello.md`:
+
+```markdown
+---
+title: Hello
+date: 2026-11-18
+tags: [news]
+---
+
+This part shows in the list.
+
+<!-- more -->
+
+This part shows only on the post's own page.
+```
+
+## 3. A layout for posts
+
+Save it as `_includes/post.html`:
+
+```html
+---
+layout: base.html
+---
+<article>
+  <h1>{{ title }}</h1>
+  <p>{{ date | date: "%B %-d, %Y" }}, {{ content | reading_time }} minute read</p>
+  {{ content | raw }}
+</article>
+```
+
+## 4. The list
+
+Save it as `_content/blog.md`:
+
+```liquid
+---
+title: Blog
+layout: base.html
+pagination:
+  data: collections.post
+  size: 10
+  reverse: true
+---
+
+{% for post in pagination.items %}
+<h2><a href="{{ post.url | replace: 'index.html', '' }}">{{ post.data.title }}</a></h2>
+{{ post | excerpt }}
+{% endfor %}
+```
+
+To write ahead, give a post a later date. It appears in the first build on or after that day, so somebody or something has to run the build then.
+"##),
+        help_topic("recipe-tags", .Recipes, "Make a page for each tag", "tag archive category taxonomy", ["collections", "pagination"], r##"
+One file makes all of them. Save it as `_content/tags.md`:
+
+```liquid
+---
+title: "Tagged {{ pagination.group.label }}"
+layout: base.html
+pagination:
+  data: collections.post
+  by: tags
+  reverse: true
+permalink: "/tags/{{ pagination.group.slug }}/"
+---
+
+<ul>
+  {% for post in pagination.items %}
+  <li><a href="{{ post.url | replace: 'index.html', '' }}">{{ post.data.title }}</a></li>
+  {% endfor %}
+</ul>
+```
+
+Link to them from a post:
+
+```liquid
+{% for name in tags %}
+  {% assign tag = name | term: "tags" %}
+  <a href="/tags/{{ tag.slug }}/">{{ tag.label }}</a>
+{% endfor %}
+```
+
+For an archive by month, use `by: date` with `format: "%Y/%m"`.
+
+If two tags end up with the same slug, the build stops. Give one of them its own slug in `_data/taxonomies.yml`.
+"##),
+        help_topic("recipe-feed", .Recipes, "Add a feed", "rss atom json feed subscribe", ["recipe-blog", "config-site"], r##"
+**Build workflow** has a recipe for this: **Add RSS feed**. By hand, save this one line as `_content/feed.xml.liquid`:
+
+```liquid
+{{ collections.post | feed: "rss" }}
+```
+
+The feed is at `/feed.xml`. Use `"atom"` or `"json"` for the other kinds.
+
+It needs `site.url`. It takes the site's title, description, language and author from `_data/site.yml`.
+
+You can change some of it:
+
+```liquid
+{{ collections.post | feed: "rss", title: "News only", limit: 50 }}
+```
+
+It normally has the 20 newest posts, each with its beginning. `content: "none"` leaves the text out.
+
+Tell feed readers where it is, in the `head` of your layout:
+
+```html
+<link rel="alternate" type="application/rss+xml" title="{{ site.title }}" href="/feed.xml">
+```
+"##),
+        help_topic("recipe-search", .Recipes, "Add site search", "search box minisearch find", ["step-minisearch", "step-headings"], r##"
+The **Add site search** recipe in **Build workflow** adds the two steps. Or write them yourself:
+
+```yaml
+steps:
+  headings:
+    needs: markdown
+    uses: headings
+  layout:
+    needs: headings
+    uses: layout
+  search:
+    needs: layout
+    uses: minisearch
+  write:
+    needs: [layout, search]
+    uses: write
+```
+
+These replace the steps with the same names. Keep the rest of your list.
+
+## The search box
+
+Put this in a layout or on a page of its own:
+
+```html
+<link rel="stylesheet" href="/search/search.css">
+<div id="search"></div>
+<script src="/search/search.js"></script>
+<script>
+  new DouzeSearchUI({ element: "#search", base: "/search/", showSubResults: true });
+</script>
+```
+
+## What is searched
+
+Add `data-search-body` to the element that holds the text, so the menu and footer are not searched. Use `data-search-ignore` for a part to skip. `search: false` in the front matter hides a whole page.
+
+To match your site's colors, set CSS variables such as `--douze-search-primary`, `--douze-search-background` and `--douze-search-text`.
+"##),
+        help_topic("recipe-redirects", .Recipes, "Redirect old addresses", "moved renamed page url 301", ["step-redirects", "files"], r##"
+When a page moves, send people from its old address to the new one. The **Add redirects** recipe in **Build workflow** sets up the step. The list is in `_data/redirects.yml`:
+
+```yaml
+- from: /old-page/
+  to: /new-page/
+
+- from: /blog/2025/*
+  to: /archive/2025/*
+
+- from: /help/
+  to: /guide/
+  status: 302
+```
+
+A star moves a whole folder. `status` is written to the optional JSON file for hosts that use it, and is 301 if you leave it out.
+
+If you split a long page, links to its headings can go to different places:
+
+```yaml
+- from: /manual/
+  to: /guide/
+  fragments:
+    install: /guide/install/
+    billing: /account/billing/
+```
+
+These are ordinary web pages that move the visitor on, so they work on any host.
+"##),
+        help_topic("recipe-sitemap", .Recipes, "Add a sitemap", "sitemap robots search engines google", ["step-sitemap", "config-site"], r##"
+With the standard steps, set the site's address and you are done:
+
+```yaml
+site:
+  url: https://example.com
+```
+
+The build now writes `sitemap.xml` and `robots.txt`. If you have your own steps, use the **Add sitemap and robots.txt** recipe in **Build workflow**.
+
+## Leave a page out
+
+Write `sitemap: false` in its front matter. The 404 page, and pages with `noindex: true`, are left out anyway.
+
+## Dates
+
+Each page gets a date from `lastmod`, `updated`, Git or `date`, whichever is found first. Add the `git` step for dates that look after themselves.
+"##),
+        help_topic("recipe-highlighting", .Recipes, "Color your code samples", "syntax highlighting theme dark light css", ["step-highlight", "code-blocks"], r##"
+The **Add syntax highlighting** recipe in **Build workflow** adds the step. Then link its stylesheet in the `head` of your layout:
+
+```html
+<link rel="stylesheet" href="/assets/code.css">
+```
+
+To choose the themes:
+
+```yaml
+steps:
+  highlight:
+    needs: markdown
+    uses: highlight
+    with:
+      themes: [github-light, github-dark]
+      stylesheet: assets/code.css
+```
+
+A theme can also be a VS Code theme file in your site, such as `themes/mine.json`.
+
+If the code has no colors, look at the page's source. If the words are wrapped in `span` tags, the step works and the stylesheet link is wrong. If they are not, `layout` is probably not waiting for `highlight`.
+"##),
+        help_topic("recipe-toc", .Recipes, "Add a table of contents", "toc on this page headings", ["step-headings", "layouts"], r##"
+Add the `headings` step between `markdown` and `layout`:
+
+```yaml
+steps:
+  headings:
+    needs: markdown
+    uses: headings
+    with:
+      levels: [2, 3]
+  layout:
+    needs: headings
+    uses: layout
+```
+
+Then print the list in your layout:
+
+```liquid
+{% if toc.size > 0 %}
+<nav aria-label="On this page">
+  {{ toc | toc: class: "toc", max-depth: 3 | raw }}
+</nav>
+{% endif %}
+```
+
+The Documentation starter does this already.
+"##),
+        help_topic("recipe-sidebar", .Recipes, "Add a documentation sidebar", "navigation menu tree breadcrumbs previous next docs", ["filters", "data"], r##"
+List the pages in `_data/sidebar.yml`, in the order you want them:
+
+```yaml
+- label: Guide
+  items:
+    - /guide/
+    - /guide/install/
+    - label: Long name shortened
+      link: /guide/a-page-with-a-long-name/
+- label: Reference
+  items:
+    - /reference/
+```
+
+An entry with only an address takes its label from the title of that page.
+
+Print it in the layout. `nav_active` marks the current page, and `open` is true for the group it is in:
+
+```liquid
+{% assign menu = sidebar | nav_active: url %}
+{% for group in menu %}
+  <h2>{{ group.label }}</h2>
+  {% for item in group.items %}
+    <a href="{{ item.link }}"{% if item.active %} aria-current="page"{% endif %}>{{ item.label }}</a>
+  {% endfor %}
+{% endfor %}
+```
+
+## Links to the next page
+
+```liquid
+{% assign near = sidebar | nav_prev_next: url, across: true %}
+{% if near.prev %}<a href="{{ near.prev.link }}">{{ near.prev.label }}</a>{% endif %}
+{% if near.next %}<a href="{{ near.next.link }}">{{ near.next.label }}</a>{% endif %}
+```
+
+Without `across: true` it stops at the end of each group.
+"##),
+        help_topic("recipe-dated-urls", .Recipes, "Put the date in post addresses", "permalink blog year month slug", ["urls", "data"], r##"
+Set the pattern once, in the data file of the folder:
+
+```yaml
+# _content/posts/posts.yml
+layout: post.html
+collection: post
+permalink: "/blog/{{ date | date: '%Y/%m' }}/{{ title | slug }}/"
+```
+
+A post called Hello with the date 2026-04-15 is now at `/blog/2026/04/hello/`.
+
+The title is part of the address, so changing the title later moves the page. Add a redirect, or give the post its own `permalink`.
+
+Every post needs a `date`. To be told when one is missing, add `date` to `require` in the `frontmatter` step.
+"##),
+        help_topic("recipe-updated", .Recipes, "Show when a page was updated", "last updated git authors date", ["step-git", "github-pages"], r##"
+Add the `git` step after the one that reads the pages:
+
+```yaml
+steps:
+  git:
+    needs: pages
+    uses: git
+  permalink:
+    needs: git
+    uses: permalink
+    with:
+      root: _content
+```
+
+Then print the date in your layout:
+
+```liquid
+{% unless page.uncommitted %}
+<p>Updated {{ page.updated | date: "%B %-d, %Y" }}</p>
+{% endunless %}
+```
+
+If every page shows the same date on GitHub, the build there did not get the full history. Turn on **Fetch the full Git history** in the **GitHub Pages** dialog and save the workflow file again.
+"##),
+        help_topic("recipe-subfolder", .Recipes, "Host the site in a subfolder", "base path project site github pages prefix", ["step-links", "github-pages"], r##"
+If the site lives at an address like `https://example.com/docs/`, a link such as `/about/` goes to the wrong place. Put the whole address in `site.url` and let the `links` step add the folder:
+
+```yaml
+site:
+  url: https://example.com/docs
+
+steps:
+  links:
+    needs: layout
+    uses: links
+    with:
+      base-path: true
+  write:
+    needs: links
+    uses: write
+```
+
+It changes links and images that start with `/` in HTML pages. Addresses inside your stylesheets and scripts stay as they are, so use relative ones there.
+
+`write` must need `links` in place of `layout`, or the old pages are written.
+"##),
+    ]
+}
+
+priv fn help_topics_problems() -> Vec<HelpTopic> {
+    [
+        help_topic("page-missing", .Problems, "A page is not in the site", "missing draft future permalink false 404 not showing", ["checks", "preview", "steps"], r##"
+Open the page, press **Checks**, and use **Why is this page missing?** at the end of the list. It covers the usual reasons:
+
+- The page has `draft: true`.
+- Its date is in the future. The published site waits for that day.
+- It has `permalink: false`.
+- Another page has the same address. Only one of them can be written.
+- The file is not in the content folder.
+- A pattern in `inputs` leaves it out.
+- The last build failed, so you are looking at an older one.
+
+If the page is in the preview but not in the published site, the preview is probably showing drafts. Click the preview status and choose **As published**.
+
+If the page is there but nothing links to it, check that it has the right `collection` or `tags`.
+"##),
+        help_topic("build-fails", .Problems, "The build fails", "error diagnostics log problem stopped", ["config-errors", "template-errors", "links-broken", "checks"], r##"
+The problem is listed under the editor. Click it to go to the file and line, if Bouze gave one. **Build log** shows everything Bouze printed.
+
+Your published site is safe. A build that fails does not replace anything.
+
+## Find the cause
+
+1. Read the first message. Later ones are often caused by it.
+2. If the site worked a minute ago, look at what you last saved. **History** shows the difference.
+3. Turn off a step you just added, on the **Build workflow** page, and see if the rest builds.
+
+## Common messages
+
+| The message mentions | Look at |
+| --- | --- |
+| unknown key, step, cycle | **Problems in bouze.yml** |
+| required key is missing | The page's front matter. A step asks for that name |
+| folder data must contain a mapping | A data file in `_content` that holds a list. Move it to `_data` |
+| unclosed code fence | The page. A code block is never closed |
+| invalid yaml, json or toml fence | A code sample. Fix it, or write `nocheck` after the language |
+| broken link | **Broken links** |
+| needs site.url, or absolute urls | Set **Site URL** in **Site settings** |
+"##),
+        help_topic("config-errors", .Problems, "Problems in bouze.yml", "unknown key cycle needs step invalid name duplicate configuration error", ["config", "steps", "yaml"], r##"
+| Message | What to do |
+| --- | --- |
+| must be a YAML mapping | The file has to start with names such as `site:`, not with a list |
+| unknown top-level key | Only `site`, `markdown`, `steps` and `vars` are allowed. Put your own values in `_data/site.yml` |
+| unknown key in 'site' | The name is misspelled, or belongs under `markdown` |
+| must be true or false | Write `true` without quotes |
+| invalid step name | Use small letters, digits and dashes, starting with a letter |
+| duplicate step name | Rename one of the two |
+| must specify 'uses' | The step does not say what to run |
+| unknown built-in step | `uses` is misspelled. The names are in the **Build steps** group |
+| unknown field in step | Options belong under `with` |
+| needs unknown step | `needs` takes the name you gave the step, not the value of `uses` |
+| dependency cycle | Two steps wait for each other. Follow each `needs` back to the start |
+
+## No message, but wrong
+
+| What you see | Likely reason |
+| --- | --- |
+| Search, sitemap or redirect files are missing | `write` does not need that step |
+| `collections` is empty in a page | `render` does not need the `collect` step |
+| A step changes nothing | Its `match` does not fit the path at that point |
+| Search or the sitemap stopped after you added steps | Your list replaced the standard one. Add them to it |
+"##),
+        help_topic("template-errors", .Problems, "Templates and Liquid go wrong", "html text escaped raw empty variable not printed layout", ["liquid", "variables", "layouts"], r##"
+## HTML tags show up as text
+
+Add `| raw` where you print it:
+
+```liquid
+{{ content | raw }}
+```
+
+## Nothing is printed
+
+- Check the spelling. Liquid prints nothing for a name it does not know.
+- In a list of pages, use `post.data.title`, not `post.title`.
+- Values from `render` files have to be passed in. `include` can see the page's own.
+- `toc` needs the `headings` step, and `page.updated` needs `git`.
+
+To see what a variable holds, print it as JSON for a moment:
+
+```liquid
+<pre>{{ nav | json }}</pre>
+```
+
+## Liquid runs when it should not
+
+In a code block it never runs. In a sentence, put `raw` and `endraw` tags around it, or set `liquid: false` for the page.
+
+## The page has no design
+
+- **Page details** shows which layout the page uses, if any.
+- The layout has to print `content`.
+- Check that the address of the stylesheet starts with `/`. Without it, the browser looks next to the page.
+"##),
+        help_topic("links-broken", .Problems, "Broken links", "link anchor 404 not found image missing", ["urls", "step-check-links", "recipe-redirects"], r##"
+**References** lists the links in the open page and marks the ones that lead nowhere.
+
+- Link to a page by its file, such as `../about.md`, or by its address, such as `/about/`. An address does not include `_content` or `.md`.
+- Capital letters matter on most hosts, even though Windows ignores them. `Photo.JPG` and `photo.jpg` are different files there.
+- A link to a heading needs the `headings` step. Its id is the heading in small letters with dashes, such as `#getting-started`.
+- Links that work in the preview but not online usually mean the site is in a subfolder.
+
+## Check the whole site
+
+The **Check internal links** recipe in **Build workflow** adds the `links` and `check-links` steps. From then on, a broken link stops the build.
+"##),
+        help_topic("bouze-missing", .Problems, "The preview is off", "bouze runtime not found program missing executable set up version", ["site-settings", "preview"], r##"
+If the bar at the top says **Preview is off**, Site Crafter cannot find or start Bouze. You can still edit and save.
+
+1. Press **Set up Bouze**. It opens **Site settings**, then **Runtime**.
+2. Clear the **Bouze program** field to use the one that comes with the app, and press **Apply**.
+3. If that does not help, press **Download or update…**.
+
+If you chose a program yourself, check that the file is still there and is made for Windows.
+
+## Features that seem to be missing
+
+These topics describe Bouze 0.2. An older version may stop at a setting it does not know. The preview options show which program is in use, and **Download or update…** gets the latest.
+"##),
+    ]
+}

@@ -1,0 +1,351 @@
+namespace sitecrafter.app
+
+// One help topic for each step of Bouze 0.2. The id is `step-` and the value of `uses`.
+
+priv fn help_topics_steps() -> Vec<HelpTopic> {
+    [
+        help_topic("step-data", .Steps, "data", "yaml json toml csv scope root", ["data", "steps"], r##"
+Reads data files and makes their values available. The standard list uses it twice: once for `_data`, and once for the data files between the pages.
+
+```yaml
+steps:
+  site-data:
+    inputs: "_data/**/*.{yml,yaml,json}"
+    uses: data
+    with:
+      scope: site
+  folder-data:
+    inputs: "_content/**/*.{yml,yaml,json}"
+    uses: data
+    with:
+      scope: folder
+      root: _content
+```
+
+| Option | Normally | What it does |
+| --- | --- | --- |
+| `scope` | Required | `site` makes variables for every page. `folder` gives settings to the pages in the same folder |
+| `root` | The data or content folder | The folder that names are worked out from |
+
+It passes on values, not files. The step that needs the values must also need the step that carries the pages.
+"##),
+        help_topic("step-frontmatter", .Steps, "frontmatter", "require draft future pages", ["front-matter", "page-missing"], r##"
+Reads the settings at the top of each page. It also leaves out drafts and pages whose date has not come yet.
+
+```yaml
+steps:
+  pages:
+    inputs: ["_content/**", "!_content/**/*.{yml,yaml,json}"]
+    needs: [site-data, folder-data]
+    uses: frontmatter
+    with:
+      require: [title]
+```
+
+| Option | Normally | What it does |
+| --- | --- | --- |
+| `require` | Nothing | Names every page must have. The build stops if one is missing |
+
+A required value can also come from a folder's data file or from `_data`.
+"##),
+        help_topic("step-git", .Steps, "git", "last updated authors contributors commit date", ["recipe-updated", "variables"], r##"
+Looks up each page in Git to find out when it changed and who worked on it. The site has to be in a Git repository.
+
+```yaml
+steps:
+  git:
+    needs: pages
+    uses: git
+    with:
+      ignore-authors: ["*[bot]"]
+```
+
+| Option | Normally | What it does |
+| --- | --- | --- |
+| `ignore-authors` | `["*[bot]"]` | Names or email addresses to leave out. `[]` keeps everyone |
+| `date` | Off | `created` or `updated` uses that Git date for pages without one, which changes how lists are sorted |
+
+Put it after the step that reads the pages and make `permalink` need it. The values are described in **What a template can use**.
+"##),
+        help_topic("step-permalink", .Steps, "permalink", "url address output path", ["urls", "recipe-dated-urls"], r##"
+Works out the address of each page and file, and sets `url`.
+
+```yaml
+steps:
+  permalink:
+    needs: pages
+    uses: permalink
+    with:
+      root: _content
+```
+
+| Option | Normally | What it does |
+| --- | --- | --- |
+| `root` | The content folder | The part of the path that is removed |
+
+To change one page's address, set `permalink` in its front matter. You do not need to change this step.
+"##),
+        help_topic("step-collect", .Steps, "collect", "collections tags lists links", ["collections", "steps"], r##"
+Makes the lists of pages in `collections`. The `markdown` step uses them too, to turn links to `.md` files into addresses.
+
+```yaml
+steps:
+  collections:
+    needs: permalink
+    uses: collect
+```
+
+| Option | Normally | What it does |
+| --- | --- | --- |
+| `name` | `collections` | The variable to put the lists in. Change it if you use the step twice |
+| `content` | `false` | `true` adds each page's text to its item, as `item.content` |
+
+It passes on lists, not files. A later step should need both this one and the one with the pages, as in `needs: [permalink, collections]`.
+"##),
+        help_topic("step-paginate", .Steps, "paginate", "pagination split pages", ["pagination", "collections"], r##"
+Turns a page with a `pagination` setting into several pages. Pages without one pass through.
+
+```yaml
+steps:
+  paginate:
+    needs: [permalink, collections]
+    uses: paginate
+```
+
+| Option | Normally | What it does |
+| --- | --- | --- |
+| `root` | The content folder | Used only if no `permalink` step came first |
+
+Everything else is set in the page. See **Split a list over pages**.
+"##),
+        help_topic("step-liquid", .Steps, "liquid", "render template encode protect", ["liquid", "layouts"], r##"
+Runs the Liquid code inside pages, and in files such as `feed.xml.liquid`. Layouts have their own step.
+
+```yaml
+steps:
+  render:
+    needs: paginate
+    uses: liquid
+```
+
+| Option | Normally | What it does |
+| --- | --- | --- |
+| `encode` | `auto` | How printed values are made safe: `html`, `xml`, `json` or `none`. `auto` decides from the file name |
+| `protect` | `fences` | `none` also runs Liquid that is inside code blocks |
+
+Set `liquid: false` in a page to skip it.
+"##),
+        help_topic("step-check-markdown", .Steps, "check-markdown", "code fence unclosed validate", ["code-blocks", "default-steps"], r##"
+Stops the build if a code block is opened and never closed. Without it, the rest of such a page turns into code.
+
+```yaml
+steps:
+  check-markdown:
+    needs: render
+    uses: check-markdown
+  markdown:
+    needs: check-markdown
+    uses: markdown
+```
+
+It has no options. Put it before `markdown`.
+"##),
+        help_topic("step-markdown", .Steps, "markdown", "html convert", ["config-markdown", "markdown"], r##"
+Turns Markdown into HTML. A file such as `index.md` is `index.html` from here on.
+
+```yaml
+steps:
+  markdown:
+    needs: render
+    uses: markdown
+```
+
+It has no options of its own. Its settings are in the `markdown` part at the top level of `bouze.yml`.
+
+Set `markdown: false` in a page to skip it.
+"##),
+        help_topic("step-headings", .Steps, "headings", "anchor id table of contents toc", ["recipe-toc", "variables"], r##"
+Gives each heading an id, so you can link to it, and collects the headings for a table of contents.
+
+```yaml
+steps:
+  headings:
+    needs: markdown
+    uses: headings
+    with:
+      anchors: true
+      levels: [2, 3]
+```
+
+| Option | Normally | What it does |
+| --- | --- | --- |
+| `anchors` | `false` | Adds a small link to each heading |
+| `levels` | `[2, 3]` | Which headings go in the table of contents |
+| `anchor-class` | `heading-anchor` | The class of the small link |
+| `anchor-html` | `#` | What the link shows |
+| `anchor-label` | `Link to this heading` | What a screen reader says. `{text}` stands for the heading |
+
+Put it after `markdown` and before `layout`. Site search needs it to link to a section of a page.
+"##),
+        help_topic("step-check-code", .Steps, "check-code", "validate json yaml toml examples", ["code-blocks", "default-steps"], r##"
+Checks the JSON, YAML and TOML in your code blocks, so readers do not copy a broken example.
+
+```yaml
+steps:
+  check-code:
+    needs: markdown
+    uses: check-code
+    with:
+      errors: warn
+```
+
+| Option | Normally | What it does |
+| --- | --- | --- |
+| `errors` | `fail` | `warn` reports a problem and carries on |
+| `skip` | `nocheck` | The word after the language that skips one block |
+| `ignore` | Nothing | Pages to leave out, such as `["old/**"]` |
+
+Put it before `highlight`. To skip one block, write `nocheck` after its language.
+"##),
+        help_topic("step-highlight", .Steps, "highlight", "syntax colors themes contrast grammar stylesheet", ["recipe-highlighting", "code-blocks"], r##"
+Colors the code blocks while the site is built, so pages need no script for it.
+
+```yaml
+steps:
+  highlight:
+    needs: markdown
+    uses: highlight
+    with:
+      themes: [github-light, github-dark]
+      stylesheet: assets/code.css
+```
+
+| Option | Normally | What it does |
+| --- | --- | --- |
+| `themes` | `[github-dark, github-light]` | One or more themes, by name or as a path to a VS Code theme file |
+| `stylesheet` | Not set | Where to write the CSS. Your layout has to link to it |
+| `line-numbers` | `false` | Numbers on every block |
+| `min-contrast` | `5.5` | Makes pale colors easier to read. `0` keeps the theme's own colors |
+| `title-from-comment` | `true` | Uses a file name in the first lines as the caption |
+| `copy-terminal-comments` | `false` | Keeps comment lines when a reader copies a command |
+| `tab-width` | `0` | Turns tabs into this many spaces. `0` leaves them |
+| `aliases` | Nothing | Other names for a language, such as `conf: ini` |
+| `grammars` | Nothing | Grammar files for languages Bouze does not know |
+| `markers` | From the theme | Colors for marked, added and removed lines |
+
+Put it after `headings` and `check-code`, and before `layout`.
+"##),
+        help_topic("step-layout", .Steps, "layout", "wrap _includes html", ["layouts", "data"], r##"
+Wraps each page in its layout, and in the layout of that layout, until there are no more.
+
+```yaml
+steps:
+  layout:
+    needs: markdown
+    uses: layout
+```
+
+It has no options. The folder is set by `site.includes`, and each page chooses its own layout.
+"##),
+        help_topic("step-links", .Steps, "links", "base-path subfolder anchors", ["recipe-subfolder", "step-check-links"], r##"
+Makes a list of the links in each page, which `check-links` needs. It can also adjust links for a site in a subfolder.
+
+```yaml
+steps:
+  links:
+    needs: layout
+    uses: links
+    with:
+      base-path: true
+```
+
+| Option | Normally | What it does |
+| --- | --- | --- |
+| `base-path` | `false` | Puts the folder from `site.url` in front of links that start with `/` |
+
+Put it after `layout`, so links in the header and footer are included.
+"##),
+        help_topic("step-redirects", .Steps, "redirects", "old url moved page 301", ["recipe-redirects", "urls"], r##"
+Makes small pages at old addresses that send visitors to the new ones.
+
+```yaml
+steps:
+  redirects:
+    needs: layout
+    uses: redirects
+    with:
+      data: _data/redirects.yml
+```
+
+| Option | Normally | What it does |
+| --- | --- | --- |
+| `data` | Not set | The file with the list of redirects |
+| `manifest` | Not set | Also writes the list as JSON, for a host that can read it |
+
+It passes on only the new pages. `write` has to need this step as well as `layout`.
+"##),
+        help_topic("step-check-links", .Steps, "check-links", "broken link anchor validate", ["links-broken", "step-links"], r##"
+Stops the build if a link inside your site points to a page or heading that does not exist. It does not check links to other sites.
+
+```yaml
+steps:
+  check-links:
+    needs: links
+    uses: check-links
+```
+
+It has no options. It needs the `links` step, and everything else that makes pages you link to, such as `redirects`. If you link to headings, run `headings` earlier.
+"##),
+        help_topic("step-minisearch", .Steps, "minisearch", "site search index", ["recipe-search", "step-headings"], r##"
+Makes the search index for your site, and the script and styles of the search box.
+
+```yaml
+steps:
+  search:
+    needs: layout
+    uses: minisearch
+    with:
+      output: search
+      skip: ["index.html", "404.html"]
+```
+
+| Option | Normally | What it does |
+| --- | --- | --- |
+| `output` | `search` | The folder for the files |
+| `skip` | Nothing | Pages to leave out |
+
+It passes on only its own files. `write` has to need this step as well as `layout`.
+"##),
+        help_topic("step-sitemap", .Steps, "sitemap", "sitemap.xml robots.txt search engines", ["recipe-sitemap", "config-site"], r##"
+Writes `sitemap.xml` and `robots.txt`. `site.url` has to be set.
+
+```yaml
+steps:
+  sitemap:
+    needs: layout
+    uses: sitemap
+```
+
+| Option | Normally | What it does |
+| --- | --- | --- |
+| `output` | `sitemap.xml` | The name of the file |
+| `robots` | `true` | `false` skips `robots.txt` |
+
+It passes on only its own files. `write` has to need this step as well as `layout`.
+"##),
+        help_topic("step-write", .Steps, "write", "output save finish last", ["default-steps", "steps"], r##"
+Saves the finished files to the output folder. It is the last step.
+
+```yaml
+steps:
+  write:
+    needs: [layout, sitemap, search]
+    uses: write
+```
+
+It has no options. The folder is set by `site.output`.
+
+It writes only the files it is given. If a feature works but its files are missing from the site, its step is probably not in this list.
+"##),
+    ]
+}

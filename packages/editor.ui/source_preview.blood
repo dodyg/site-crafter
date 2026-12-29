@@ -208,3 +208,35 @@ priv fn preview_block<Msg>(
         _ => visual_render_block(text, block, index, room, |msg: VisualMsg| -> Msg { wrap(SourceMsg.Page(msg)) }, mut v),
     }
 }
+
+/// Markdown to read, not to edit: no hover, no links back to a source. Used for help.
+pub fn draw_reading<Msg>(
+    text: str,
+    blocks: Vec<sitecrafter.editor.VisualBlock>,
+    width: f32,
+    wrap: |SourceMsg| -> Msg from { wrap },
+    mut v: ui.View<Msg>,
+) needs { serum.Appearance } {
+    let p = serum.palette()
+    for i in 0..blocks.len() {
+        let block = blocks[i]
+        let boxed = visual_is_card(block.kind)
+        let item = block.kind is .ListItem { .. } || block.kind is .Task { .. }
+        let heading = block.kind is .Heading { .. }
+        let style = v.style(ui.Style {
+            bg: .Some(if boxed { p.surface } else { ui.Color.clear() })
+            border_w: if boxed { 1.0 } else { 0.0 }
+            border: .Some(p.border)
+            radius: 8.0
+            pad: if boxed { ui.Insets.xy(12.0, 9.0) } else { ui.Insets { left: 0.0, top: if heading { 12.0 } else if item { 1.0 } else { 3.0 }, right: 0.0, bottom: 1.0 } }
+        })
+        v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style }) { mut v =>
+            if block.kind is .Code { .. } {
+                let body = sitecrafter.editor.visual_content_text(text, block).trim_end()
+                v.text_box("code", body, .Fill, .Hug, visual_code_style(mut v))
+            } else {
+                preview_block(text, block, i, if boxed { width - 26.0 } else { width }, wrap, mut v)
+            }
+        }
+    }
+}
