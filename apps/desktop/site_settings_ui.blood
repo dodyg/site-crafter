@@ -14,6 +14,9 @@ enum ShellSiteFieldKind {
 pub enum ShellSettingsSection {
     Site
     Markdown
+    /// From the template: name, logo and colours.
+    Look
+    Navigation
     /// Kept in app data for this computer, not in the site's file.
     Runtime
 }
@@ -219,6 +222,13 @@ pub fn shell_site_settings_open(mut s: ShellState) needs { std.sys.Fs } {
     s.site_settings.error = ""
     shell_site_settings_sync(mut s)
     shell_project_seed(mut s)
+    let edited = s.template.settings_dirty || s.template.nav_dirty
+    if !edited {
+        let manifest = shell_template_disk_path(s.project_root, sitecrafter.app.template_manifest_file_path())
+        let managed = sitecrafter.app.read_text_file(manifest) is .Some(_)
+        s.template = if managed { shell_template_load(s.project_root) } else { ShellTemplateState {} }
+    }
+    if s.template.manifest_status is .Observed && s.site_settings.section is .Look | .Navigation { s.site_settings.section = .Site }
 }
 
 /// Section names carry a dot while they hold unsaved edits.
@@ -226,11 +236,20 @@ priv fn shell_settings_mark(name: str, changed: bool) -> str {
     if changed { "${name}  •" } else { name.clone() }
 }
 
-priv fn shell_site_settings_list_draw(mut v: ui.View<Msg>, s: ShellSiteSettingsState, runtime_changed: bool) {
+priv fn shell_site_settings_list_draw(mut v: ui.View<Msg>, s: ShellSiteSettingsState, template: ShellTemplateState, runtime_changed: bool) {
     serum.components.nav_item(mut v, "settings_site", shell_settings_mark("Site", shell_site_settings_changes(s, "Site") > 0u64),
         s.section is .Site, Msg.SiteSettings(.Section(.Site)))
     serum.components.nav_item(mut v, "settings_markdown", shell_settings_mark("Markdown", shell_site_settings_changes(s, "Markdown") > 0u64),
         s.section is .Markdown, Msg.SiteSettings(.Section(.Markdown)))
+    if !(template.manifest_status is .Observed) {
+        shell_page_caption(mut v, "settings_template_caption", if template.manifest_name.is_empty() { "Template" } else { "Template: ${template.manifest_name}" })
+        serum.components.nav_item(mut v, "settings_look", shell_settings_mark("Name and look", template.settings_dirty),
+            s.section is .Look, Msg.SiteSettings(.Section(.Look)))
+        if shell_template_settings_available(template) {
+            serum.components.nav_item(mut v, "settings_navigation", shell_settings_mark("Navigation", template.nav_dirty),
+                s.section is .Navigation, Msg.SiteSettings(.Section(.Navigation)))
+        }
+    }
     shell_page_caption(mut v, "settings_local_caption", "This computer only")
     serum.components.nav_item(mut v, "settings_runtime", shell_settings_mark("Runtime", runtime_changed),
         s.section is .Runtime, Msg.SiteSettings(.Section(.Runtime)))
@@ -296,22 +315,33 @@ priv fn shell_site_settings_save_bar(mut v: ui.View<Msg>, s: ShellSiteSettingsSt
     }
 }
 
-pub fn shell_site_settings_draw(mut v: ui.View<Msg>, s: ShellSiteSettingsState, runtime: ShellProjectState, runtime_status: str) {
-    let detail = if s.section is .Runtime { "These choices stay on this computer and are not part of the site." } else {
+pub fn shell_site_settings_draw(mut v: ui.View<Msg>, s: ShellSiteSettingsState, template: ShellTemplateState, runtime: ShellProjectState, runtime_status: str) {
+    let from_template = s.section is .Look | .Navigation
+    let detail = if s.section is .Runtime { "These choices stay on this computer and are not part of the site." }
+        else if from_template { "Saved in the site's own data and style files." } else {
         "Saved in ${serum.components.one_line(s.config_path, 440.0, 6.4)}. Comments and other keys in the file are kept."
     }
     shell_page_frame(mut v, "Site settings", detail,
         |mut v| {
-            if s.section is .Runtime { return }
+            if s.section is .Runtime || from_template { return }
             serum.components.action(mut v, "site_settings_edit_source", "Edit file", .Secondary, Msg.SiteSettings(.EditSource))
         },
         |mut v| {
             shell_page_split(mut v,
-                |mut v| shell_site_settings_list_draw(mut v, s, shell_project_changed(runtime)),
+                |mut v| shell_site_settings_list_draw(mut v, s, template, shell_project_changed(runtime)),
                 |mut v| {
                     if s.section is .Runtime {
                         shell_page_scroll(mut v, "settings_runtime_scroll", 14.0) { mut v =>
                             shell_project_draw(mut v, runtime, runtime_status)
+                        }
+                        return
+                    }
+                    if from_template {
+                        shell_page_scroll(mut v, if s.section is .Look { "settings_look_scroll" } else { "settings_navigation_scroll" }, 14.0) { mut v =>
+                            if s.section is .Look { shell_template_look_draw(mut v, template) } else { shell_template_nav_draw(mut v, template) }
+                        }
+                        if shell_template_settings_available(template) {
+                            shell_template_save_bar(mut v, template, template.settings_dirty || template.nav_dirty, .ResetSettings, .ApplySettings)
                         }
                         return
                     }

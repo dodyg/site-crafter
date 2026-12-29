@@ -15,6 +15,8 @@ pub enum MissingPageCause {
     MissingNeedsWiring
     UnmatchedInputs
     UnmatchedMatch
+    /// Not a cause: the page was found in the build.
+    Built
     Unknown
 }
 
@@ -56,6 +58,8 @@ pub struct MissingPageSnapshot {
     pub preview_includes_drafts: bool = false
     /// Expected built output path (for example `about/index.html`) when known.
     pub output_path: str = ""
+    /// The page's file in the current preview, when it is there.
+    pub built_output: str = ""
 }
 
 @derive(Eq, Show)
@@ -209,24 +213,28 @@ pub fn missing_page_explain_snapshot(snapshot: MissingPageSnapshot) -> MissingPa
             ))
         }
 
-        let match_evidence: Vec<str> = []
         for step in snapshot.workflow_steps {
-            if !step.enabled || step.match_globs.len() == 0u64 || !mp_is_page_step(step.uses) {
-                continue
-            }
-            if !mp_match_candidates(step.match_globs, page_path, snapshot.output_path) {
-                match_evidence.push("step '${step.name}' (uses: ${step.uses}) match: ${mp_join(step.match_globs, ", ")} does not match '${page_path}'")
-            }
-        }
-        if match_evidence.len() > 0u64 {
+            if !step.enabled || step.match_globs.len() == 0u64 { continue }
+            let effect = mp_skip_effect(step.uses, page_path)
+            if effect.is_empty() || mp_match_candidates(step.match_globs, page_path, snapshot.output_path) { continue }
             explanations.push(mp_explanation(
                 .UnmatchedMatch,
                 .Likely,
-                "A workflow match rule excludes the page",
-                "At least one enabled page step has a 'match' rule that does not match '${page_path}' or its expected output. Adjust the step's 'match' patterns so the page continues through the workflow.".clone(),
-                match_evidence,
+                "A workflow match rule skips this page",
+                "${effect} Change the step's 'match' patterns so they include '${page_path}'.",
+                ["step '${step.name}' (uses: ${step.uses}) match: ${mp_join(step.match_globs, ", ")} does not match '${page_path}'"],
             ))
         }
+    }
+
+    if !snapshot.built_output.is_empty() {
+        explanations.push(mp_explanation(
+            .Built,
+            .Confirmed,
+            "This page is in the preview",
+            "The last good build wrote it to '${snapshot.built_output}'.",
+            ["built_output: ${snapshot.built_output}"],
+        ))
     }
 
     if explanations.is_empty() {
@@ -413,18 +421,42 @@ priv fn mp_list_contains(items: Vec<str>, name: str) -> bool {
     false
 }
 
-priv fn mp_is_page_step(uses: str) -> bool {
-    uses == "frontmatter"
-        || uses == "permalink"
-        || uses == "collect"
-        || uses == "paginate"
-        || uses == "liquid"
-        || uses == "markdown"
-        || uses == "headings"
-        || uses == "highlight"
-        || uses == "layout"
-        || uses == "links"
-        || uses == "write"
+/// What a page loses when a step's `match` leaves it out; empty when it is still built.
+/// Most steps pass a file they do not match straight on to the next step.
+priv fn mp_skip_effect(uses: str, page_path: str) -> str {
+    match uses {
+        "write" => "Files that the write step does not match are never written."
+        "permalink" => "Without the permalink step the page is written under its source path instead of its own address."
+        "markdown" => {
+            let lower = mp_lower_ascii(page_path)
+            if lower.ends_with(".md") || lower.ends_with(".markdown") {
+                "Without the markdown step the page is written as Markdown instead of an HTML page."
+            } else { "" }
+        }
+        _ => "",
+    }
+}
+
+/// Where Bouze may write a page, most likely first, relative to the output folder.
+/// `page_path` is relative to the project; `permalink` is the page's own, if any.
+pub fn missing_page_outputs(page_path: str, content_root: str, permalink: str) -> Vec<str> {
+    let link = permalink.trim()
+    if link.is_empty() {
+        let root = mp_normalize_rel(content_root)
+        let page = mp_normalize_rel(page_path)
+        let prefix = "${root}/"
+        let sub = if !root.is_empty() && page.starts_with(prefix) { page[prefix.len()..page.len()].clone() } else { page }
+        let output = mp_default_output_path(sub)
+        return if output.is_empty() { [] } else { [output] }
+    }
+    // The build fills in a permalink that holds placeholders.
+    if link.contains("{") || link.contains(":") { return [] }
+    let path = if link.starts_with("/") { link[1u64..link.len()].clone() } else { link.clone() }
+    if path.is_empty() || path.ends_with("/") { return ["${path}index.html"] }
+    let slash = mp_last_index(path, 47u8)
+    let start = if slash is .Some(at) { at + 1u64 } else { 0u64 }
+    if path[start..path.len()].contains(".") { return [path] }
+    ["${path}/index.html", "${path}.html", path]
 }
 
 priv fn mp_match_candidates(patterns: Vec<str>, page_path: str, output_path: str) -> bool {
@@ -433,6 +465,13 @@ priv fn mp_match_candidates(patterns: Vec<str>, page_path: str, output_path: str
     if !output.is_empty() && mp_patterns_match(patterns, output) { return true }
     let derived = mp_default_output_path(page_path)
     if !derived.is_empty() && mp_patterns_match(patterns, derived) { return true }
+    // Before the markdown step a page still carries its source extension.
+    let page = mp_normalize_rel(page_path)
+    let sub = if page.starts_with("_content/") { page["_content/".len()..page.len()].clone() } else { page }
+    if mp_patterns_match(patterns, sub) { return true }
+    if mp_last_index(sub, 46u8) is .Some(dot) && derived.ends_with(".html") {
+        return mp_patterns_match(patterns, "${derived[0u64..derived.len() - 5u64]}${sub[dot..sub.len()]}")
+    }
     false
 }
 

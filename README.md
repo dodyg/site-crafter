@@ -27,7 +27,7 @@ The sidebar lists the site pages above the files. They open beside the sidebar, 
 
 - **Media** shows the images and files in the site. Select one to see its size and insert it into the open page, or import a new one.
 - **Build workflow** lists the steps Bouze runs, adds steps and recipes, and shows each change as a diff before writing it.
-- **Site settings** edits the site and Markdown settings. Its **Runtime** section chooses the Bouze program and workflow file for this computer only.
+- **Site settings** edits the site and Markdown settings. For a site made from a Site Crafter template, **Name and look** and **Navigation** edit the site's title, colors and menu. Its **Runtime** section chooses the Bouze program and workflow file for this computer only.
 
 **History** in the page toolbar compares earlier saves of the open file with the editor and restores them. **Page** beside it renames, moves, duplicates or deletes the file. In a narrow window History is in the **Page** menu.
 
@@ -35,9 +35,15 @@ The sidebar lists the site pages above the files. They open beside the sidebar, 
 
 Press **Ctrl+P** to search files and commands. Use the arrow keys to select a result, **Enter** to open it, or **Esc** to dismiss the palette. **Ctrl+Q** quits the app. The [SerumUI package](packages/serum_ui/README.md) also supplies the diff viewer, status indicators, tables and progress steps.
 
-In the Source editor, **Enter** continues Markdown lists and carries indentation, brackets and quotes auto-pair, **Tab**/**Shift+Tab** indent and outdent lines, **Ctrl+D** duplicates the current or selected lines, **Alt+Up**/**Alt+Down** move them, and **Ctrl+L** toggles a task checkbox. **Insert** opens the less common Markdown blocks. The Outline entries jump to source locations and fold nested outline ranges. Use **Complete** or **Ctrl+Space** for deterministic completions and **Checks** for non-blocking advisory warnings. Site Crafter also restores each project's open tabs, active tab, cursor, mode, and sidebar state.
+In the Source editor, **Enter** continues Markdown lists and carries indentation, brackets and quotes auto-pair, **Tab**/**Shift+Tab** indent and outdent lines, **Ctrl+D** duplicates the current or selected lines, **Alt+Up**/**Alt+Down** move them, and **Ctrl+L** toggles a task checkbox. **Insert** opens the less common Markdown blocks. The Outline entries jump to source locations and fold nested outline ranges. **Ctrl+Space** suggests front-matter keys, layouts, includes and data names at the cursor; use the arrow keys and **Enter** to insert one. Site Crafter also restores each project's open tabs, active tab, cursor, mode, and sidebar state.
 
-Open a content page and choose **Inspector** to review its effective metadata, inherited value sources, unresolved Liquid or pagination values, and layout chain. Inspector layers and layouts can open their source files directly. Use **References** in the page toolbar to list the active file's layout, include, data, link, and image targets and open any resolved project file; missing and dynamic targets are labelled instead of guessed.
+Three buttons in the page toolbar open a panel beside the editor, or over it in a narrow window:
+
+- **Page details** edits the page's title, layout, tags and other front matter. **Apply** writes them to the open file, and **Save** applies them first. Below the fields, **Where values come from** shows the layout chain and the file that sets each value.
+- **References** lists the layouts, includes, data, links and images the file uses, and opens them. Missing and dynamic targets are labelled instead of guessed.
+- **Checks** lists possible problems, with their number on the button, and jumps to each one. **Why is this page missing?** explains why a page is not in the preview.
+
+**Sections** appears on pages built from template sections, such as the landing page. It edits, adds, removes and reorders them. Unsaved changes in Page details, Sections and Site settings are kept while you work elsewhere in the app. Quitting, closing the window or switching sites lists anything unsaved and asks first. Unsaved text can be recovered when you open the site again; the other changes are lost.
 
 **Open preview** shows the site in your browser. Click the preview status beside it to choose Mobile, Tablet, Desktop or Wide, include drafts, or set a build date. The preview resizes in place without rebuilding the site. Scroll the browser window to inspect a preset larger than your screen.
 

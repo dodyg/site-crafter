@@ -1,128 +1,64 @@
 namespace sitecrafter.desktop
 
-// DEV-05 reference navigation dialog for the active source file.
+// DEV-05 reference navigation: the side panel's list of what the open file links to.
 
 @derive(Copy, Eq, Show)
 pub enum ShellReferencesMsg {
-    Open
-    Close
-    Refresh
     OpenReference { index: u64 }
 }
 
 pub struct ShellReferencesState {
-    pub open: bool = false
     pub source_path: str = ""
     pub result: Option<sitecrafter.app.ReferenceNavResult> = Option.None
+    /// The entry opened last, so stepping through the list keeps its place.
+    pub opened: Option<u64> = Option.None
     pub note: str = ""
 }
 
-pub fn shell_references_open(mut s: ShellState) needs { std.sys.Fs } {
-    s.references.open = true
-    s.references.source_path = ""
-    s.references.result = Option.None
+fn shell_references_build(mut s: ShellState, move files: Vec<sitecrafter.editor.ContentFileInput>) {
     s.references.note = ""
-    s.authoring.dialog = ShellAuthoringDialog.None
-    s.production.dialog = ShellProductionDialog.None
-    s.workspace.projects_open = false
-    s.media.open = false
-    s.template.open = false
-    s.runtime_update.open = false
-    s.github_pages.open = false
-    s.missing_page.open = false
-    s.inspector.open = false
-    s.search.open = false
-
-    let rel = shell_project_relative(s.project_root, s.path)
-    if rel.is_empty() {
-        s.references.note = "Open a project file to find its references."
+    s.references.result = Option.None
+    s.references.source_path = shell_project_relative(s.project_root, s.path)
+    if s.references.source_path.is_empty() {
+        s.references.note = "This file is outside the site."
         return
     }
-    let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
-        ?? sitecrafter.app.read_text_file(s.path) ?? ""
-    let files: Vec<sitecrafter.editor.ContentFileInput> = []
-    shell_collect_content_files(s.project_root, "", s.content_roots, s.content_rules, mut files)
-    let input = sitecrafter.app.ReferenceNavInput {
-        source_path: rel.clone()
-        source_text: text
-        files
+    s.references.result = Option.Some(sitecrafter.app.reference_nav_build(sitecrafter.app.ReferenceNavInput {
+        source_path: s.references.source_path.clone()
+        source_text: sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+        files: move files
         roots: sitecrafter.editor.ContentRoots.duplicate(s.content_roots)
-    }
-    s.references.source_path = rel
-    s.references.result = Option.Some(sitecrafter.app.reference_nav_build(input))
+    }))
 }
 
-pub fn shell_references_draw(mut v: ui.View<Msg>, s: ShellReferencesState) {
-    if !s.open { return }
-    let theme = shell_ui_theme(true)
-    let props = blood_ui.components.dialog.DialogProps {
-        open: true
-        variant: .Default
-        size: .Lg
-        modal: true
-        show_close_button: true
-        dismiss_on_escape: true
-        dismiss_on_outside: true
+pub fn shell_references_draw(mut v: ui.View<Msg>, s: ShellReferencesState, held: bool) {
+    shell_panel_head(mut v, "References", if s.source_path.is_empty() { "" } else { "In ${s.source_path}" }, held)
+    shell_panel_scroll(mut v, "references_body", 6.0) { mut v =>
+        if !s.note.is_empty() { serum.components.hint(mut v, "references_note", s.note) }
+        if s.result is .Some(result) {
+            if result.references.is_empty() {
+                serum.components.hint(mut v, "references_empty", "This file links to no layouts, includes, pages, images or data.")
+            }
+            for i in 0..result.references.len() {
+                let item = result.references[i]
+                let detail = shell_reference_detail(item)
+                if item.status is .Found && !item.target_path.is_empty() {
+                    serum.components.choice_row(mut v, "reference_item_${i}", item.raw, detail, s.opened == .Some(i),
+                        Msg.References(ShellReferencesMsg.OpenReference { index: i }))
+                } else {
+                    shell_panel_problem(mut v, "reference_item_${i}", item.raw, detail, item.status is .Missing)
+                }
+            }
+        }
     }
-    blood_ui.components.dialog.dialog(mut v, "shell_references_dialog", props, theme,
-        Msg.References(ShellReferencesMsg.Close),
-        |mut v| {
-            blood_ui.components.dialog.dialog_header(mut v, "header", "References",
-                "Open layouts, includes, links, and images referenced by the active file. Missing and dynamic targets are reported without guessing.", theme)
-            if !s.note.is_empty() {
-                v.text_box("references_note", s.note, .Fill, .Hug, ui.StyleId.none())
-            }
-            match s.result.clone() {
-                Option.Some(result) => {
-                    v.text_box("references_source",
-                        "Source: ${result.source_path} · ${result.references.len()} reference(s)",
-                        .Fill, .Hug, ui.StyleId.none())
-                    let body_height = (v.height() - 245.0).max(180.0).min(500.0)
-                    v.scroll("references_body", ui.Box { w: .Fill, max_h: body_height, gap: 5.0 }, |mut v| {
-                        if result.references.len() == 0u64 {
-                            v.text_box("references_empty",
-                                "No internal references were found in this file.",
-                                .Fill, .Hug, ui.StyleId.none())
-                        } else {
-                            for i in 0..result.references.len() {
-                                let item = result.references[i].clone()
-                                let kind = shell_reference_kind_label(item.kind)
-                                let status = shell_reference_status_label(item.status)
-                                let text = shell_reference_text(item, kind, status)
-                                v.row("reference_item_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                                    v.text_box("reference_text_${i}", text, .Fill, .Hug, ui.StyleId.none())
-                                    if item.status is .Found && !item.target_path.is_empty() {
-                                        blood_ui.components.button.button(mut v, "reference_open_${i}", "Open",
-                                            blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
-                                            Msg.References(ShellReferencesMsg.OpenReference { index: i }))
-                                    }
-                                })
-                            }
-                        }
-                    })
-                },
-                Option.None => (),
-            }
-            v.row("references_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
-                blood_ui.components.button.button(mut v, "references_refresh", "Refresh",
-                    blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
-                    Msg.References(ShellReferencesMsg.Refresh))
-                blood_ui.components.button.button(mut v, "references_close", "Close",
-                    blood_ui.components.button.ButtonProps { size: .Sm }, theme,
-                    Msg.References(ShellReferencesMsg.Close))
-            })
-        })
 }
 
 pub fn shell_references_handle(
     mut s: ShellState,
-    move message: ShellReferencesMsg,
+    message: ShellReferencesMsg,
     mut cmds: ui.Cmds<Msg>,
 ) needs { std.sys.Fs } {
-    match move message {
-        ShellReferencesMsg.Open => shell_references_open(mut s),
-        ShellReferencesMsg.Close => s.references.open = false,
-        ShellReferencesMsg.Refresh => shell_references_open(mut s),
+    match message {
         ShellReferencesMsg.OpenReference { index } => shell_references_open_target(mut s, index, mut cmds),
     }
 }
@@ -132,47 +68,30 @@ priv fn shell_references_open_target(
     index: u64,
     mut cmds: ui.Cmds<Msg>,
 ) needs { std.sys.Fs } {
-    let result_opt = s.references.result.clone()
-    let result = match result_opt {
-        Option.Some(value) => value,
-        Option.None => return,
+    let target_path = match s.references.result {
+        Option.Some(result) => if index < result.references.len() { result.references[index].target_path.clone() } else { "" },
+        Option.None => "",
     }
-    if index >= result.references.len() { return }
-    let item = result.references[index].clone()
-    if item.status != .Found || item.target_path.is_empty() {
-        s.references.note = "This reference has no project file to open."
-        return
-    }
-    let target_path = item.target_path.clone()
-    let disk = shell_project_disk_path(s.project_root, target_path)
-    let outcome = sitecrafter.app.open_file_tab(mut s.session, disk)
-    s.references.open = false
-    match outcome {
-        .Opened { id } => shell_activate_content_tab(mut s, id, target_path, Option.None, mut cmds),
-        .Existing { id } => shell_activate_content_tab(mut s, id, target_path, Option.None, mut cmds),
-        .ReadFailed => s.editor_note = "Could not open ${target_path}.",
+    if target_path.is_empty() { return }
+    match sitecrafter.app.open_file_tab(mut s.session, shell_project_disk_path(s.project_root, target_path)) {
+        .Opened { id } | .Existing { id } => {
+            s.references.opened = Option.Some(index)
+            shell_side_hold(mut s, id)
+            shell_activate_content_tab(mut s, id, target_path, Option.None, mut cmds)
+        },
+        .ReadFailed => s.references.note = "${target_path} cannot be opened as text.",
     }
 }
 
-priv fn shell_reference_text(
-    item: sitecrafter.app.ReferenceNavLink,
-    kind: str,
-    status: str,
-) -> str {
-    let detail = if item.status is .Found {
-        item.target_path.clone()
-    } else if !item.note.is_empty() && !item.target_path.is_empty() {
-        "${item.note} · ${item.target_path}"
-    } else if !item.note.is_empty() {
-        item.note.clone()
-    } else {
-        item.target_path.clone()
+/// Kind and line, then where the reference leads or why it leads nowhere.
+priv fn shell_reference_detail(item: sitecrafter.app.ReferenceNavLink) -> str {
+    let place = "${shell_reference_kind_label(item.kind)} on line ${item.line}"
+    let outcome = match item.status {
+        .Found => item.target_path.clone(),
+        .Missing => if item.target_path.is_empty() { "Not found" } else { "Not found: ${item.target_path}" },
+        .Unresolved => if item.note.is_empty() { "Known only during the build" } else { item.note.clone() },
     }
-    if detail.is_empty() {
-        "Line ${item.line} · ${kind} · ${status} · ${item.raw}"
-    } else {
-        "Line ${item.line} · ${kind} · ${status} · ${item.raw}\n${detail}"
-    }
+    if outcome.is_empty() { place } else { "${place}\n${outcome}" }
 }
 
 priv fn shell_reference_kind_label(kind: sitecrafter.app.ReferenceNavKind) -> str {
@@ -184,13 +103,5 @@ priv fn shell_reference_kind_label(kind: sitecrafter.app.ReferenceNavKind) -> st
         .HtmlLink => "HTML link",
         .HtmlAsset => "HTML asset",
         .Data => "Data",
-    }
-}
-
-priv fn shell_reference_status_label(status: sitecrafter.app.ReferenceNavStatus) -> str {
-    match status {
-        .Found => "found",
-        .Missing => "missing",
-        .Unresolved => "unresolved",
     }
 }

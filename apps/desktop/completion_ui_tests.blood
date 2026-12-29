@@ -1,46 +1,38 @@
 namespace sitecrafter.desktop
 
-priv fn completion_test_draw(s: ShellCompletionState, mut v: ui.View<Msg>) {
-    shell_completion_draw(mut v, s)
-}
-
-test "completion dialog lists deterministic source candidates" {
+priv fn completion_test_plan() -> Option<sitecrafter.app.EditorCompletionPlan> {
     let files: Vec<sitecrafter.editor.ContentFileInput> = [
         sitecrafter.editor.ContentFileInput.new("_includes/post.html", "<main>{{ content }}</main>\n"),
     ]
-    let plan = sitecrafter.app.editor_completions(sitecrafter.app.EditorCompletionInput {
+    sitecrafter.app.editor_completions(sitecrafter.app.EditorCompletionInput {
         source_path: "_content/page.md"
         source_text: "---\nlayout: po\n---\n"
         caret: 14u64
         files
     })
-    assert plan is .Some(_)
-    let state = ShellCompletionState {
-        open: true
-        plan: plan
-        selected: 0u64
-    }
-    let w = ui.Scene.open<Msg>(512u64, 960.0, 700.0)
-    let sh = ui.Window.headless(.Dark)
-    w.prefer(.Instant)
-    let _ = w.step_with(state, mut sh, ui.OutlineText {}, completion_test_draw)
-    let body = ui.key("shell_completion_dialog").child("center").child("middle").child("panel").child("panel_stack").child("body")
-    assert w.rect_of(body.child("completion_summary")) is .Some
-    let scroll = body.child("completion_body")
-    assert w.rect_of(scroll.child("completion_item_0")) is .Some
-    assert w.rect_of(body.child("completion_actions").child("completion_accept")) is .Some
-    assert w.rect_of(body.child("completion_actions").child("completion_close")) is .Some
 }
 
-test "completion dialog shows context note when no context exists" {
-    let state = ShellCompletionState {
-        open: true
-        note: "No completion context at the caret."
-    }
-    let w = ui.Scene.open<Msg>(513u64, 960.0, 700.0)
-    let sh = ui.Window.headless(.Dark)
-    w.prefer(.Instant)
-    let _ = w.step_with(state, mut sh, ui.OutlineText {}, completion_test_draw)
-    let body = ui.key("shell_completion_dialog").child("center").child("middle").child("panel").child("panel_stack").child("body")
-    assert w.rect_of(body.child("completion_note")) is .Some
+test "the suggestions follow the plan, and an empty list says so" {
+    assert shell_completion_popup(ShellCompletionState { plan: completion_test_plan() }) is .None
+    let .Some(popup) = shell_completion_popup(ShellCompletionState { open: true, plan: completion_test_plan() }) else { assert false; return }
+    assert popup.items.len() > 0u64
+    assert popup.items[0].label == "post.html"
+    let .Some(empty) = shell_completion_popup(ShellCompletionState { open: true, note: "No suggestions here" }) else { assert false; return }
+    assert empty.items.is_empty() && empty.note == "No suggestions here"
+}
+
+test "typing narrows the suggestions and moving away closes them" {
+    assert shell_completion_effect(.Text { text: "a" }) is .Narrow
+    assert shell_completion_effect(.Key(.Backspace)) is .Narrow
+    assert shell_completion_effect(.Tick) is .Keep
+    assert shell_completion_effect(.Blur) is .Keep
+    assert shell_completion_effect(.Caret { offset: 0u64, extend: false }) is .Close
+    assert shell_completion_effect(.Key(.Left)) is .Close
+    assert shell_completion_effect(.Save) is .Close
+}
+
+test "Ctrl+Space opens the suggestions" {
+    let event = ui.InputEvent { kind: .Key { key: .Space, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, mods: ui.Mods { cmd: true }, time_ns: 0u64 }
+    let reply = shell_source_input_reply(.Event(event))
+    assert reply is .Send(.Completion(.Open))
 }

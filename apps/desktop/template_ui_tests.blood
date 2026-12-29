@@ -99,7 +99,6 @@ test "shell template settings plan changes title and nav while preserving commen
     let manifest = template_ui_test_page_manifest()
     let serialized = template_ui_test_serialized(manifest)
     let state = template_ui_test_state(serialized)
-    assert state.open
     assert state.manifest_status == .Managed
     assert state.manifest_id == "sitecrafter.landing"
     assert state.manifest_name == "Landing page"
@@ -147,11 +146,8 @@ test "shell template settings plan changes title and nav while preserving commen
     assert nav_plan.planned_text.contains("- label: Home # start\n  url: /\n  icon: home\n")
     assert nav_plan.planned_text.contains("- label: About us\n  url: /about/\n")
 
-    assert shell_template_handle(mut state, ShellTemplateMsg.Tab(.Sections))
-    assert state.active_tab is sitecrafter.app.TemplateFormTab.Sections
     assert shell_template_handle(mut state, ShellTemplateMsg.ResetSettings)
     assert !state.settings_dirty && !state.nav_dirty
-    assert state.active_tab is sitecrafter.app.TemplateFormTab.Sections
     match sitecrafter.app.template_form_setting_draft(state.form, "site_title") {
         .Some(draft) => assert draft.value == "Old Name",
         .None => assert false,
@@ -164,7 +160,6 @@ test "shell template refuses observed and incompatible projects without writes" 
         std.sys.Fs.make_dir_all("C:/work/plain/_data")?
         assert sitecrafter.app.write_text_atomic("C:/work/plain/_data/site.yml", "# Plain\ntitle: Plain\n")
         let state = shell_template_load(root)
-        assert state.open
         assert state.manifest_status == .Observed
         assert !shell_template_settings_available(state)
         assert !shell_template_sections_available(state)
@@ -180,12 +175,6 @@ test "shell template refuses observed and incompatible projects without writes" 
         assert state.error.contains("no template manifest")
         assert sitecrafter.app.read_text_file("C:/work/plain/_data/site.yml") == .Some("# Plain\ntitle: Plain\n")
         assert !std.sys.Fs.exists("C:/work/plain/.bouze/site-crafter/template-manifest.json")?
-
-        let other = ShellTemplateState {}
-        shell_template_update(mut other, ShellTemplateMsg.Open { project_root: root.clone() })
-        assert other.open
-        assert other.manifest_status == .Observed
-        assert !shell_template_settings_available(other)
 
         std.sys.Fs.make_dir_all("C:/work/plain/.bouze/site-crafter")?
         assert sitecrafter.app.write_text_atomic(
@@ -219,7 +208,6 @@ test "shell template applies settings and sections atomically through file plans
         )
 
         let state = shell_template_load(root)
-        assert state.open
         assert state.project_root == root
         assert state.manifest_status == .Managed
         assert shell_template_settings_available(state)
@@ -242,8 +230,7 @@ test "shell template applies settings and sections atomically through file plans
         assert state.settings_dirty && state.nav_dirty
         shell_template_update(mut state, ShellTemplateMsg.ApplySettings)
         assert state.error.is_empty()
-        assert state.status.contains("Applied settings")
-        assert state.open
+        assert state.status.contains("_data/site.yml")
         assert !state.settings_dirty && !state.nav_dirty
         match sitecrafter.app.template_form_setting_draft(state.form, "site_title") {
             .Some(draft) => assert draft.value == "New Studio",
@@ -261,8 +248,6 @@ test "shell template applies settings and sections atomically through file plans
 
         // Sections: add a CTA, fail validation while required title is blank,
         // fill it, reorder it above the gallery, then remove the gallery.
-        assert shell_template_handle(mut state, ShellTemplateMsg.Tab(.Sections))
-        assert state.active_tab is sitecrafter.app.TemplateFormTab.Sections
         assert shell_template_handle(mut state, ShellTemplateMsg.SectionAdd { schema_id: "cta" })
         assert !shell_template_handle(mut state, ShellTemplateMsg.SectionAdd { schema_id: "missing_schema" })
         assert state.form.section_drafts.len() == 3u64
@@ -274,7 +259,6 @@ test "shell template applies settings and sections atomically through file plans
         assert bad_plan.error.contains("missing required field")
         shell_template_update(mut state, ShellTemplateMsg.ApplySections)
         assert !state.error.is_empty()
-        assert state.status.contains("not applied")
         assert sitecrafter.app.read_text_file("C:/work/site/_content/index.md") == .Some(template_ui_test_page_text())
 
         assert shell_template_handle(mut state, ShellTemplateMsg.SectionField {
@@ -305,10 +289,8 @@ test "shell template applies settings and sections atomically through file plans
 
         shell_template_update(mut state, ShellTemplateMsg.ApplySections)
         assert state.error.is_empty()
-        assert state.status.contains("Applied sections to _content/index.md")
-        assert state.open
+        assert state.status.contains("_content/index.md")
         assert !state.sections_dirty
-        assert state.active_tab is sitecrafter.app.TemplateFormTab.Sections
         assert state.form.section_drafts.len() == 2u64
         assert state.form.section_drafts[0u64].schema_id == "hero"
         assert state.form.section_drafts[1u64].schema_id == "cta"
@@ -327,173 +309,60 @@ test "shell template applies settings and sections atomically through file plans
     }
 }
 
-struct TemplateUiTestApp {
+priv struct SectionsTestState {
     template: ShellTemplateState
-    received: Vec<ShellTemplateMsg> = []
-    apply_count: u64 = 0u64
-    edit_source: str = ""
+    settings: ShellSiteSettingsState = ShellSiteSettingsState {}
+    sections: bool = true
 }
 
-priv fn template_ui_test_draw(s: TemplateUiTestApp, mut v: ui.View<Msg>) {
-    v.stack("template_ui_test_root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
-        shell_template_draw(mut v, s.template)
-    })
-}
-
-priv fn template_ui_test_on(
-    mut s: TemplateUiTestApp,
-    move msg: Msg,
-    move cmds: ui.Cmds<Msg>,
-) -> ui.Cmds<Msg> {
-    match msg {
-        Msg.Template(inner) => {
-            s.received.push(inner.clone())
-            match inner.clone() {
-                ShellTemplateMsg.ApplySettings => s.apply_count += 1u64,
-                ShellTemplateMsg.ApplySections => s.apply_count += 1u64,
-                ShellTemplateMsg.EditSource { path } => s.edit_source = path.clone(),
-                _ => {
-                    let _ = shell_template_handle(mut s.template, inner)
-                },
-            }
-        },
-        _ => (),
+priv fn sections_test_draw(s: SectionsTestState, mut v: ui.View<Msg>) {
+    if s.sections { shell_sections_draw(mut v, s.template) } else {
+        shell_site_settings_draw(mut v, s.settings, s.template, ShellProjectState {}, "")
     }
-    cmds
 }
 
-test "shell template dialog routes tabs fields buttons and fallback headlessly" {
-    let manifest = template_ui_test_page_manifest()
-    let serialized = template_ui_test_serialized(manifest)
-    let state = template_ui_test_state(serialized)
-    let observed = shell_template_open_state("C:/work/plain", Option.None, [], [], "")
-
-    let app = TemplateUiTestApp { template: state }
-    let w = ui.Scene.open<Msg>(64u64, 1100.0, 2400.0)
-    let sh = ui.Window.headless(.Dark)
-    w.prefer(.Instant)
-    let _ = w.step_with(app, mut sh, ui.OutlineText {}, template_ui_test_draw)
-
-    let base = ui.key("template_ui_test_root")
-        .child("template_dialog")
-        .child("center")
-        .child("middle")
-        .child("panel")
-        .child("panel_stack")
-        .child("body")
-    assert ui.Scene.rect_of(w, base) is .Some
-    assert ui.Scene.rect_of(w, base.child("template_header")) is .Some
-    assert ui.Scene.rect_of(w, base.child("template_tabs").child("template_tabs_list").child("template_tab_settings")) is .Some
-    let settings_panel = base.child("template_tabs").child("template_tab_content_settings").child("template_settings_panel")
-    assert ui.Scene.rect_of(w, settings_panel.child("template_setting_site_title").child("input")) is .Some
-    assert ui.Scene.rect_of(w, settings_panel.child("template_nav_row_0").child("template_nav_fields_0").child("template_nav_label_0").child("input")) is .Some
-    assert ui.Scene.rect_of(w, base.child("template_actions").child("template_apply_settings")) is .Some
-    assert ui.Scene.rect_of(w, base.child("template_edit_source_note")) is .Some
-
-    // Click the Sections tab.
-    let sections_tab = base.child("template_tabs").child("template_tabs_list").child("template_tab_sections")
-    let .Some(tab_rect) = ui.Scene.rect_of(w, sections_tab) else { assert false; return }
-    w.input_with(mut app, .Down { x: tab_rect.x + tab_rect.w / 2.0, y: tab_rect.y + tab_rect.h / 2.0 }, template_ui_test_draw, template_ui_test_on)
-    w.input_with(mut app, .Up { x: tab_rect.x + tab_rect.w / 2.0, y: tab_rect.y + tab_rect.h / 2.0 }, template_ui_test_draw, template_ui_test_on)
-    assert app.template.active_tab is sitecrafter.app.TemplateFormTab.Sections
-    let _ = w.step_with(app, mut sh, ui.OutlineText {}, template_ui_test_draw)
-    let sections_content = base.child("template_tabs").child("template_tab_content_sections")
-    let sections_panel = sections_content.child("template_sections_panel")
-    let select_second = sections_panel.child("template_section_list").child("template_section_row_1").child("template_section_select_1")
-    assert ui.Scene.rect_of(w, select_second) is .Some
-    assert ui.Scene.rect_of(w, sections_panel.child("template_section_add_row").child("template_section_add_cta")) is .Some
-    let .Some(select_rect) = ui.Scene.rect_of(w, select_second) else { assert false; return }
-    w.input_with(mut app, .Down { x: select_rect.x + select_rect.w / 2.0, y: select_rect.y + select_rect.h / 2.0 }, template_ui_test_draw, template_ui_test_on)
-    w.input_with(mut app, .Up { x: select_rect.x + select_rect.w / 2.0, y: select_rect.y + select_rect.h / 2.0 }, template_ui_test_draw, template_ui_test_on)
-    assert app.template.selected_section == .Some(1u64)
-    let _ = w.step_with(app, mut sh, ui.OutlineText {}, template_ui_test_draw)
-    assert ui.Scene.rect_of(w, sections_panel.child("template_section_editor").child("template_section_field_1_title").child("input")) is .Some
-
-    // Click Apply sections and confirm the routed message.
-    let apply_sections = base.child("template_actions").child("template_apply_sections")
-    let .Some(apply_rect) = ui.Scene.rect_of(w, apply_sections) else { assert false; return }
-    w.input_with(mut app, .Down { x: apply_rect.x + apply_rect.w / 2.0, y: apply_rect.y + apply_rect.h / 2.0 }, template_ui_test_draw, template_ui_test_on)
-    w.input_with(mut app, .Up { x: apply_rect.x + apply_rect.w / 2.0, y: apply_rect.y + apply_rect.h / 2.0 }, template_ui_test_draw, template_ui_test_on)
-    assert app.apply_count == 1u64
-    assert app.received[app.received.len() - 1u64] == ShellTemplateMsg.ApplySections
-
-    // Back to Settings, edit the site title field with focus and typing.
-    let settings_tab_trigger = base.child("template_tabs").child("template_tabs_list").child("template_tab_settings")
-    let .Some(tab_rect2) = ui.Scene.rect_of(w, settings_tab_trigger) else { assert false; return }
-    w.input_with(mut app, .Down { x: tab_rect2.x + tab_rect2.w / 2.0, y: tab_rect2.y + tab_rect2.h / 2.0 }, template_ui_test_draw, template_ui_test_on)
-    w.input_with(mut app, .Up { x: tab_rect2.x + tab_rect2.w / 2.0, y: tab_rect2.y + tab_rect2.h / 2.0 }, template_ui_test_draw, template_ui_test_on)
-    assert app.template.active_tab is sitecrafter.app.TemplateFormTab.Settings
-    let _ = w.step_with(app, mut sh, ui.OutlineText {}, template_ui_test_draw)
-    let title_input = base.child("template_tabs").child("template_tab_content_settings")
-        .child("template_settings_panel").child("template_setting_site_title").child("input")
-    assert ui.Scene.rect_of(w, title_input) is .Some
-    w.input_with(mut app, .Focus { id: title_input }, template_ui_test_draw, template_ui_test_on)
-    w.input_with(mut app, .Key { key: .Char { ch: '!' } }, template_ui_test_draw, template_ui_test_on)
-    let _ = w.step_with(app, mut sh, ui.OutlineText {}, template_ui_test_draw)
-    match sitecrafter.app.template_form_setting_draft(app.template.form, "site_title") {
-        .Some(draft) => assert draft.value == "Old Name!",
-        .None => assert false,
-    }
-    assert app.received[app.received.len() - 1u64] == ShellTemplateMsg.Setting { id: "site_title", value: "Old Name!" }
-    assert app.template.settings_dirty
-
-    // Add a nav link and click Apply settings.
-    let nav_add = base.child("template_tabs").child("template_tab_content_settings")
-        .child("template_settings_panel").child("template_nav_add")
-    let .Some(add_rect) = ui.Scene.rect_of(w, nav_add) else { assert false; return }
-    w.input_with(mut app, .Down { x: add_rect.x + add_rect.w / 2.0, y: add_rect.y + add_rect.h / 2.0 }, template_ui_test_draw, template_ui_test_on)
-    w.input_with(mut app, .Up { x: add_rect.x + add_rect.w / 2.0, y: add_rect.y + add_rect.h / 2.0 }, template_ui_test_draw, template_ui_test_on)
-    assert app.template.nav_entries.len() == 3u64
-    assert app.template.nav_dirty
-    let _ = w.step_with(app, mut sh, ui.OutlineText {}, template_ui_test_draw)
-    let apply_settings = base.child("template_actions").child("template_apply_settings")
-    let .Some(apply_rect2) = ui.Scene.rect_of(w, apply_settings) else { assert false; return }
-    w.input_with(mut app, .Down { x: apply_rect2.x + apply_rect2.w / 2.0, y: apply_rect2.y + apply_rect2.h / 2.0 }, template_ui_test_draw, template_ui_test_on)
-    w.input_with(mut app, .Up { x: apply_rect2.x + apply_rect2.w / 2.0, y: apply_rect2.y + apply_rect2.h / 2.0 }, template_ui_test_draw, template_ui_test_on)
-    assert app.apply_count == 2u64
-    assert app.received[app.received.len() - 1u64] == ShellTemplateMsg.ApplySettings
-
-    // Edit source and close route their messages.
-    let edit_source = base.child("template_actions").child("template_edit_source")
-    let .Some(edit_rect) = ui.Scene.rect_of(w, edit_source) else { assert false; return }
-    w.input_with(mut app, .Down { x: edit_rect.x + edit_rect.w / 2.0, y: edit_rect.y + edit_rect.h / 2.0 }, template_ui_test_draw, template_ui_test_on)
-    w.input_with(mut app, .Up { x: edit_rect.x + edit_rect.w / 2.0, y: edit_rect.y + edit_rect.h / 2.0 }, template_ui_test_draw, template_ui_test_on)
-    assert app.edit_source == "_data/site.yml"
-    let close_button = base.child("template_actions").child("template_close")
-    let .Some(close_rect) = ui.Scene.rect_of(w, close_button) else { assert false; return }
-    w.input_with(mut app, .Down { x: close_rect.x + close_rect.w / 2.0, y: close_rect.y + close_rect.h / 2.0 }, template_ui_test_draw, template_ui_test_on)
-    w.input_with(mut app, .Up { x: close_rect.x + close_rect.w / 2.0, y: close_rect.y + close_rect.h / 2.0 }, template_ui_test_draw, template_ui_test_on)
-    assert !app.template.open
-    let _ = w.step_with(app, mut sh, ui.OutlineText {}, template_ui_test_draw)
-    assert ui.Scene.rect_of(w, base) is .None
-
-    // Unavailable projects render only the edit-source fallback state.
-    let fallback_app = TemplateUiTestApp { template: observed }
-    let w2 = ui.Scene.open<Msg>(65u64, 1000.0, 800.0)
-    let sh2 = ui.Window.headless(.Dark)
-    w2.prefer(.Instant)
-    let _ = w2.step_with(fallback_app, mut sh2, ui.OutlineText {}, template_ui_test_draw)
-    let fallback_base = ui.key("template_ui_test_root")
-        .child("template_dialog")
-        .child("center")
-        .child("middle")
-        .child("panel")
-        .child("panel_stack")
-        .child("body")
-    assert ui.Scene.rect_of(w2, fallback_base.child("template_unavailable")) is .Some
-    assert ui.Scene.rect_of(w2, fallback_base.child("template_edit_source_note")) is .Some
-    assert ui.Scene.rect_of(w2, fallback_base.child("template_tab_settings")) is .None
-}
-
-test "template settings keep their actions visible in a small window" {
-    let state = template_ui_test_state(template_ui_test_serialized(template_ui_test_page_manifest()))
-    let app = TemplateUiTestApp { template: state }
+priv fn sections_test_rect(s: SectionsTestState, ids: [str]) -> Option<ui.Rect> {
     let w = ui.Scene.open<Msg>(1024u64, 960.0, 640.0)
     let sh = ui.Window.headless(.Dark)
     w.prefer(.Instant)
-    let _ = w.step_with(app, mut sh, ui.OutlineText {}, template_ui_test_draw)
-    let body = ui.key("template_ui_test_root").child("template_dialog").child("center").child("middle")
-        .child("panel").child("panel_stack").child("body")
-    let .Some(apply) = w.rect_of(body.child("template_actions").child("template_apply_settings")) else { assert false; return }
-    assert apply.y >= 0.0 && apply.y + apply.h <= 640.0
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, sections_test_draw)
+    let id = ui.key("page").child("page_split")
+    for name in ids { id = id.child(name) }
+    w.rect_of(id)
+}
+
+test "the sections view lists sections and keeps save in a small window" {
+    let state = template_ui_test_state(template_ui_test_serialized(template_ui_test_page_manifest()))
+    shell_template_clamp_section_selection(mut state, 0u64)
+    let s = SectionsTestState { template: move state }
+    assert sections_test_rect(s, ["page_list", "section_1"]) is .Some
+    assert sections_test_rect(s, ["page_list", "section_add_cta"]) is .Some
+    assert sections_test_rect(s, ["page_detail", "sections_scroll", "section_0_hero", "field_title", "field", "input"]) is .Some
+    let .Some(save) = sections_test_rect(s, ["page_detail", "template_bar", "template_actions", "template_apply"]) else { assert false; return }
+    assert save.y + save.h <= 640.0
+}
+
+test "site settings offer the template parts only when the site has a template" {
+    let managed = template_ui_test_state(template_ui_test_serialized(template_ui_test_page_manifest()))
+    let s = SectionsTestState { template: move managed, settings: ShellSiteSettingsState { section: .Look }, sections: false }
+    assert sections_test_rect(s, ["page_list", "settings_navigation"]) is .Some
+    assert sections_test_rect(s, ["page_detail", "settings_look_scroll", "template_settings", "template_setting_site_title", "field", "input"]) is .Some
+    let plain = SectionsTestState { template: ShellTemplateState {}, sections: false }
+    assert sections_test_rect(plain, ["page_list", "settings_site"]) is .Some
+    assert sections_test_rect(plain, ["page_list", "settings_look"]) is .None
+    assert sections_test_rect(plain, ["page_list", "settings_template_caption"]) is .None
+}
+
+test "sections show only on pages that the template describes, HTML pages included" {
+    provide { std.sys.MemFs } {
+        let root = "C:/work/landing"
+        std.sys.Fs.make_dir_all("${root}/.bouze/site-crafter")?
+        let base = sitecrafter.app.template_manifest_with_page_binding(sitecrafter.app.template_manifest_default(.Landing),
+            sitecrafter.app.TemplateManifestPageBinding { page_path: "_content/index.html", layout: "home.html", section_ids: ["hero"] })
+        assert sitecrafter.app.write_text_atomic("${root}/.bouze/site-crafter/template-manifest.json", template_ui_test_serialized(base))
+        assert shell_sections_bound(root, "_content/index.html")
+        assert !shell_sections_bound(root, "_content/about.md")
+        assert !shell_sections_bound(root, "")
+        assert !shell_sections_bound("C:/work/other", "_content/index.html")
+    }
 }

@@ -4,7 +4,6 @@ namespace sitecrafter.desktop
 @derive(Copy, Eq)
 pub enum ShellAuthoringDialog {
     None
-    Metadata
     PageCreate
     PageRename
     PageMove
@@ -68,12 +67,11 @@ pub struct ShellMetadataDraft {
 /// Messages emitted by the metadata and page-operation dialogs.
 @derive(Eq)
 pub enum ShellAuthoringMsg {
-    OpenMetadata
     Close
     MetaText { field: ShellMetaField, value: str }
     MetaBool { field: ShellMetaField, value: bool }
-    MetaTab { index: u64 }
     MetaApply
+    MetaDiscard
     PageCreateOpen
     PageDuplicate
     PageRenameOpen
@@ -87,7 +85,6 @@ pub enum ShellAuthoringMsg {
     PageMoveSubmit
     RelocateConfirm { update_links: bool }
     DeleteConfirm
-    PageExplain
 }
 
 /// Complete shell state for the authoring dialogs.
@@ -104,7 +101,10 @@ pub struct ShellAuthoringState {
     pub meta_draft: ShellMetadataDraft = ShellMetadataDraft {}
     pub meta_custom_key: str = ""
     pub meta_custom_value: str = ""
-    pub meta_tab: u64 = 0u64
+    pub meta_error: str = ""
+    /// Tab that the form was read from.
+    pub meta_tab_id: u64 = 0u64
+    pub meta_kept: Vec<ShellKeptDetails> = []
 
     pub create_title: str = ""
     pub create_slug: str = ""
@@ -253,20 +253,6 @@ priv fn shell_authoring_copy_draft(draft: ShellMetadataDraft) -> ShellMetadataDr
         sitemap: draft.sitemap
         noindex: draft.noindex
     }
-}
-
-pub fn shell_authoring_open_metadata(mut state: ShellAuthoringState, text: str, tab_id: u64) {
-    let parsed = shell_authoring_draft_from_form(text)
-    let draft = parsed.0
-    state.meta_status = parsed.1
-    state.meta_initial = shell_authoring_copy_draft(draft)
-    state.meta_draft = shell_authoring_copy_draft(draft)
-    state.meta_custom_key = ""
-    state.meta_custom_value = ""
-    state.meta_tab = 0u64
-    state.tab_id = tab_id
-    state.error = ""
-    state.dialog = .Metadata
 }
 
 /// Name the page that the rename, move, duplicate and delete actions apply to.
@@ -522,140 +508,6 @@ priv fn shell_authoring_cancel_button(
         theme,
         Msg.Authoring(ShellAuthoringMsg.Close),
     )
-}
-
-priv fn shell_authoring_draw_metadata(
-    mut v: ui.View<Msg>,
-    s: ShellAuthoringState,
-    theme: blood_ui.styles.theme.Theme,
-) {
-    blood_ui.components.dialog.dialog_header(
-        mut v,
-        "header",
-        "Page metadata",
-        "Edit YAML front matter; untouched fields, comments, and bytes stay exact.",
-        theme,
-    )
-    shell_authoring_error_alert(mut v, s.error, theme)
-    if !shell_authoring_metadata_editable(s.meta_status) {
-        blood_ui.components.alert.alert(
-            mut v,
-            "metadata_read_only",
-            "Raw source required",
-            shell_authoring_metadata_status_message(s.meta_status),
-            .Info,
-            theme,
-        )
-        v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
-            shell_authoring_cancel_button(mut v, "Close", theme)
-        })
-        return
-    }
-    v.text("metadata_status", shell_authoring_metadata_status_message(s.meta_status), ui.StyleId.none())
-    blood_ui.components.tabs.tabs(mut v, "meta_tabs", |mut v| {
-        blood_ui.components.tabs.tabs_list(mut v, "list", theme, |mut v| {
-            blood_ui.components.tabs.tabs_trigger(
-                mut v, "tab_basics", "Basics", s.meta_tab == 0u64, theme,
-                Msg.Authoring(ShellAuthoringMsg.MetaTab { index: 0u64 }),
-            )
-            blood_ui.components.tabs.tabs_trigger(
-                mut v, "tab_taxonomy", "Taxonomy", s.meta_tab == 1u64, theme,
-                Msg.Authoring(ShellAuthoringMsg.MetaTab { index: 1u64 }),
-            )
-            blood_ui.components.tabs.tabs_trigger(
-                mut v, "tab_flags", "Flags", s.meta_tab == 2u64, theme,
-                Msg.Authoring(ShellAuthoringMsg.MetaTab { index: 2u64 }),
-            )
-            blood_ui.components.tabs.tabs_trigger(
-                mut v, "tab_custom", "Custom", s.meta_tab == 3u64, theme,
-                Msg.Authoring(ShellAuthoringMsg.MetaTab { index: 3u64 }),
-            )
-        })
-    })
-    if s.meta_tab == 0u64 {
-        v.row("meta_row_title", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-            blood_ui.components.input.input_field(
-                mut v, "meta_title", "Title", "Page title", s.meta_draft.title,
-                "", blood_ui.components.input.InputProps { size: .Sm }, theme,
-                |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.MetaText { field: .Title, value: move value }) },
-            )
-            blood_ui.components.input.input_field(
-                mut v, "meta_date", "Date", "YYYY-MM-DD", s.meta_draft.date,
-                "", blood_ui.components.input.InputProps { size: .Sm }, theme,
-                |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.MetaText { field: .Date, value: move value }) },
-            )
-        })
-        v.row("meta_row_desc", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-            blood_ui.components.input.input_field(
-                mut v, "meta_description", "Description", "Short description", s.meta_draft.description,
-                "", blood_ui.components.input.InputProps { size: .Sm }, theme,
-                |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.MetaText { field: .Description, value: move value }) },
-            )
-            blood_ui.components.input.input_field(
-                mut v, "meta_layout", "Layout", "layout.html", s.meta_draft.layout,
-                "", blood_ui.components.input.InputProps { size: .Sm }, theme,
-                |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.MetaText { field: .Layout, value: move value }) },
-            )
-        })
-    } else if s.meta_tab == 1u64 {
-        v.row("meta_row_taxonomy", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-            blood_ui.components.input.input_field(
-                mut v, "meta_collection", "Collection", "post", s.meta_draft.collection,
-                "", blood_ui.components.input.InputProps { size: .Sm }, theme,
-                |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.MetaText { field: .Collection, value: move value }) },
-            )
-            blood_ui.components.input.input_field(
-                mut v, "meta_tags", "Tags (comma-separated)", "news, release", s.meta_draft.tags,
-                "", blood_ui.components.input.InputProps { size: .Sm }, theme,
-                |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.MetaText { field: .Tags, value: move value }) },
-            )
-        })
-        v.row("meta_row_links", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-            blood_ui.components.input.input_field(
-                mut v, "meta_permalink", "Permalink", "/custom/", s.meta_draft.permalink,
-                "", blood_ui.components.input.InputProps { size: .Sm }, theme,
-                |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.MetaText { field: .Permalink, value: move value }) },
-            )
-            blood_ui.components.input.input_field(
-                mut v, "meta_robots", "Robots", "noindex, nofollow", s.meta_draft.robots,
-                "", blood_ui.components.input.InputProps { size: .Sm }, theme,
-                |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.MetaText { field: .Robots, value: move value }) },
-            )
-        })
-    } else if s.meta_tab == 2u64 {
-        v.row("meta_flags1", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-            blood_ui.components.checkbox.checkbox_row(mut v, "meta_draft", "Draft", "", if s.meta_draft.draft { .Checked } else { .Unchecked }, false, theme, Msg.Authoring(ShellAuthoringMsg.MetaBool { field: .Draft, value: !s.meta_draft.draft }))
-            blood_ui.components.checkbox.checkbox_row(mut v, "meta_future", "Future", "", if s.meta_draft.future { .Checked } else { .Unchecked }, false, theme, Msg.Authoring(ShellAuthoringMsg.MetaBool { field: .Future, value: !s.meta_draft.future }))
-        })
-        v.row("meta_flags2", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-            blood_ui.components.checkbox.checkbox_row(mut v, "meta_search", "Search", "", if s.meta_draft.search { .Checked } else { .Unchecked }, false, theme, Msg.Authoring(ShellAuthoringMsg.MetaBool { field: .Search, value: !s.meta_draft.search }))
-            blood_ui.components.checkbox.checkbox_row(mut v, "meta_sitemap", "Sitemap", "", if s.meta_draft.sitemap { .Checked } else { .Unchecked }, false, theme, Msg.Authoring(ShellAuthoringMsg.MetaBool { field: .Sitemap, value: !s.meta_draft.sitemap }))
-        })
-        v.row("meta_flags3", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-            blood_ui.components.checkbox.checkbox_row(mut v, "meta_noindex", "Noindex", "", if s.meta_draft.noindex { .Checked } else { .Unchecked }, false, theme, Msg.Authoring(ShellAuthoringMsg.MetaBool { field: .Noindex, value: !s.meta_draft.noindex }))
-        })
-    } else {
-        v.row("meta_custom_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-            blood_ui.components.input.input_field(
-                mut v, "meta_custom_key", "Custom key", "custom-key", s.meta_custom_key,
-                "", blood_ui.components.input.InputProps { size: .Sm }, theme,
-                |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.MetaText { field: .CustomKey, value: move value }) },
-            )
-            blood_ui.components.input.input_field(
-                mut v, "meta_custom_value", "Custom value", "value", s.meta_custom_value,
-                "", blood_ui.components.input.InputProps { size: .Sm }, theme,
-                |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.MetaText { field: .CustomValue, value: move value }) },
-            )
-        })
-    }
-    v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
-        shell_authoring_cancel_button(mut v, "Cancel", theme)
-        blood_ui.components.button.button(
-            mut v, "apply", "Apply metadata",
-            blood_ui.components.button.ButtonProps { size: .Sm }, theme,
-            Msg.Authoring(ShellAuthoringMsg.MetaApply),
-        )
-    })
 }
 
 priv fn shell_authoring_draw_page_create(
@@ -922,7 +774,7 @@ priv fn shell_authoring_draw_delete_confirm(
     }
 }
 
-/// Draw the metadata or page-operation dialog above the shell workspace.
+/// Draw the page-operation dialog above the shell workspace.
 pub fn shell_authoring_draw(mut v: ui.View<Msg>, s: ShellAuthoringState) {
     if s.dialog is ShellAuthoringDialog.None { return }
     let theme = shell_ui_theme(true)
@@ -943,7 +795,6 @@ pub fn shell_authoring_draw(mut v: ui.View<Msg>, s: ShellAuthoringState) {
         Msg.Authoring(ShellAuthoringMsg.Close),
         |mut v| {
             match s.dialog {
-                ShellAuthoringDialog.Metadata => shell_authoring_draw_metadata(mut v, s, theme),
                 ShellAuthoringDialog.PageCreate => shell_authoring_draw_page_create(mut v, s, theme),
                 ShellAuthoringDialog.PageRename => shell_authoring_draw_single_field(mut v, s, theme, true),
                 ShellAuthoringDialog.PageMove => shell_authoring_draw_single_field(mut v, s, theme, false),

@@ -1,0 +1,42 @@
+namespace sitecrafter.desktop
+
+priv fn quit_test_draw(s: ShellQuitState, mut v: ui.View<Msg>) {
+    shell_quit_draw(mut v, s)
+}
+
+priv fn quit_test_on(mut s: ShellQuitState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Quitting(message) => s.next_site = if message is .Confirm { "confirm" } else { "cancel" },
+        _ => (),
+    }
+    cmds
+}
+
+test "the quit question lists what is unsaved and routes both answers" {
+    let app = ShellQuitState {
+        open: true
+        unsaved: [
+            ShellUnsaved { label: "_content/index.md", kept: true },
+            ShellUnsaved { label: "Page details of _content/index.md", kept: false },
+        ]
+    }
+    let w = ui.Scene.open<Msg>(256u64, 960.0, 640.0)
+    let sh = ui.Window.headless(.Dark)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, quit_test_draw)
+    let body = ui.key("shell_quit_dialog").child("center").child("middle").child("panel").child("panel_stack").child("body")
+    assert w.rect_of(body.child("quit_list").child("quit_item_1")) is .Some
+    for (name, answer) in [("quit_cancel", "cancel"), ("quit_confirm", "confirm")] {
+        let .Some(rect) = w.rect_of(body.child("quit_actions").child(name)) else { assert false; return }
+        w.input_with(mut app, .Down { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, quit_test_draw, quit_test_on)
+        w.input_with(mut app, .Up { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, quit_test_draw, quit_test_on)
+        assert app.next_site == answer
+    }
+}
+
+test "nothing is drawn while the quit question is closed" {
+    let w = ui.Scene.open<Msg>(64u64, 960.0, 640.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(ShellQuitState {}, mut sh, ui.OutlineText {}, quit_test_draw)
+    assert w.rect_of(ui.key("shell_quit_dialog")) is .None
+}

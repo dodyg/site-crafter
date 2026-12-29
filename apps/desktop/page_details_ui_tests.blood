@@ -1,0 +1,41 @@
+namespace sitecrafter.desktop
+
+const DETAILS_TEST_TEXT: str = "---\ntitle: Old\nlayout: post.html\n---\nBody\n"
+
+test "details typed and not applied survive an edit of the file" {
+    let a = ShellAuthoringState {}
+    shell_details_sync(mut a, DETAILS_TEST_TEXT, 1u64)
+    assert !shell_details_changed(a)
+    a.meta_draft.title = "Typed"
+    shell_details_sync(mut a, "---\ntitle: Old\nlayout: other.html\n---\nBody\n", 1u64)
+    assert a.meta_draft.title == "Typed"
+    assert a.meta_draft.layout == "other.html"
+    assert shell_details_pending(a, 1u64)
+}
+
+test "details typed for one page wait while another page is open" {
+    let a = ShellAuthoringState {}
+    shell_details_sync(mut a, DETAILS_TEST_TEXT, 1u64)
+    a.meta_draft.title = "Typed"
+    a.meta_custom_key = "hero"
+    shell_details_sync(mut a, "---\ntitle: Second\n---\n", 2u64)
+    assert a.meta_draft.title == "Second" && a.meta_custom_key.is_empty()
+    assert shell_details_pending(a, 1u64) && !shell_details_pending(a, 2u64)
+    shell_details_sync(mut a, DETAILS_TEST_TEXT, 1u64)
+    assert a.meta_draft.title == "Typed" && a.meta_custom_key == "hero"
+    assert a.meta_kept.is_empty()
+    let applied = shell_authoring_apply_metadata(DETAILS_TEST_TEXT, a)
+    assert applied.ok && applied.text.contains("title: Typed") && applied.text.contains("layout: post.html")
+}
+
+test "discarding or closing the tab drops the typed details" {
+    let a = ShellAuthoringState {}
+    shell_details_sync(mut a, DETAILS_TEST_TEXT, 1u64)
+    a.meta_draft.draft = true
+    shell_details_discard(mut a)
+    assert !shell_details_pending(a, 1u64)
+    a.meta_draft.draft = true
+    shell_details_sync(mut a, "", 2u64)
+    shell_details_forget(mut a, 1u64)
+    assert !shell_details_pending(a, 1u64)
+}

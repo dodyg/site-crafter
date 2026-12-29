@@ -1,0 +1,30 @@
+namespace sitecrafter.editor.ui
+
+priv fn popup_test_draw(s: SourcePopup, mut v: ui.View<SourceMsg>) {
+    v.stack("pane", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        draw_source_popup(s, 380.0, 180.0, 200.0, 400.0, 300.0, |msg: SourceMsg| -> SourceMsg { msg }, mut v)
+    }
+}
+
+test "suggestions stay inside the pane and keep the selected one on screen" {
+    let s = SourcePopup { selected: 11u64 }
+    for i in 0..20u64 { s.items.push(SourcePopupItem { label: "item-${i}", detail: "file" }) }
+    let w = ui.Scene.open<SourceMsg>(256u64, 400.0, 300.0)
+    let sh = ui.Window.headless(.Dark)
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, popup_test_draw)
+    let id = ui.key("pane").child("popup_place").child("source_popup")
+    let .Some(area) = w.rect_of(id) else { assert false; return }
+    assert area.x >= 0.0 && area.x + area.w <= 400.0
+    assert area.y >= 0.0 && area.y + area.h <= 300.0
+    let .Some(row) = w.rect_of(id.child("item_11")) else { assert false; return }
+    assert row.y + row.h <= area.y + area.h
+    assert w.rect_of(id.child("item_0")) is .None
+}
+
+test "suggestions open below the line, or above it near the bottom" {
+    assert source_popup_top(20.0, 40.0, 100.0, 300.0) == 42.0
+    assert source_popup_top(250.0, 270.0, 100.0, 300.0) == 148.0
+    assert source_popup_first(3u64, 20u64) == 0u64
+    assert source_popup_first(19u64, 20u64) == 12u64
+}

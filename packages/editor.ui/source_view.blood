@@ -11,6 +11,8 @@ pub enum SourceMsg {
     Navigate { offset: u64 }
     ToggleFold { start: u64 }
     ToggleInsert
+    /// A suggestion in the popup was clicked.
+    Pick { index: u64 }
 }
 
 /// Input surfaced from the Source view editor to a host-owned document projection.
@@ -61,6 +63,7 @@ pub fn draw_source_mapped<Msg>(
         false,
         v.width(),
         SourceViewport {},
+        .None,
         |_show: bool| -> Option<Msg> { .None },
         wrap,
         |move _input: SourceInput, _view: SourceViewport| -> ui.Reply<Msg> { .Pass },
@@ -80,7 +83,7 @@ pub fn draw_source_editable<Msg>(
     on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
     mut v: ui.View<Msg>,
 ) {
-    draw_source_core(book, pane, path, outline, [], [], text, composition, false, true, false, v.width(), SourceViewport {},
+    draw_source_core(book, pane, path, outline, [], [], text, composition, false, true, false, v.width(), SourceViewport {}, .None,
         |_show: bool| -> Option<Msg> { .None }, wrap,
         |move input: SourceInput, _view: SourceViewport| -> ui.Reply<Msg> { on_input(move input) }, mut v)
 }
@@ -101,12 +104,14 @@ pub fn draw_source_with_highlights<Msg>(
     on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
     mut v: ui.View<Msg>,
 ) {
-    draw_source_core(book, pane, path, outline, [], [], text, composition, highlighted, true, false, v.width(), SourceViewport {},
+    draw_source_core(book, pane, path, outline, [], [], text, composition, highlighted, true, false, v.width(), SourceViewport {}, .None,
         |show: bool| -> Option<Msg> { .Some(set_highlighted(show)) }, wrap,
         |move input: SourceInput, _view: SourceViewport| -> ui.Reply<Msg> { on_input(move input) }, mut v)
 }
 
 /// Draw the Source view with structural fold state and clickable outline entries.
+/// While there is a `popup`, the arrow keys reach `on_input` as plain key events
+/// instead of moving the caret.
 pub fn draw_source_polished<Msg>(
     book: ui.SharedDocument,
     pane: ui.authority.Owner,
@@ -121,12 +126,13 @@ pub fn draw_source_polished<Msg>(
     inserting: bool,
     width: f32,
     view: SourceViewport,
+    popup: Option<SourcePopup>,
     set_highlighted: |bool| -> Msg from { set_highlighted },
     wrap: |SourceMsg| -> Msg from { wrap },
     on_input: |move SourceInput, SourceViewport| -> ui.Reply<Msg> from { on_input },
     mut v: ui.View<Msg>,
 ) {
-    draw_source_core(book, pane, path, outline, folds, folded, text, composition, highlighted, focused, inserting, width, view,
+    draw_source_core(book, pane, path, outline, folds, folded, text, composition, highlighted, focused, inserting, width, view, popup,
         |show: bool| -> Option<Msg> { .Some(set_highlighted(show)) }, wrap, on_input, mut v)
 }
 
@@ -144,6 +150,7 @@ priv fn draw_source_core<Msg>(
     inserting: bool,
     width: f32,
     view: SourceViewport,
+    popup: Option<SourcePopup>,
     toggle: |bool| -> Option<Msg> from { toggle },
     wrap: |SourceMsg| -> Msg from { wrap },
     on_input: |move SourceInput, SourceViewport| -> ui.Reply<Msg> from { on_input },
@@ -260,7 +267,7 @@ priv fn draw_source_core<Msg>(
                             },
                             .Key { key, .. } => {
                                 let rows = source_key_rows(key, pane_h)
-                                if rows != 0i64 && !event.mods.ctrl && !event.mods.cmd && !event.mods.opt {
+                                if rows != 0i64 && popup is .None && !event.mods.ctrl && !event.mods.cmd && !event.mods.opt {
                                     let goal_x = if view.goal_x >= 0.0 { view.goal_x } else { source_caret(surface, text, selection.caret).x }
                                     let offset = source_move_rows(surface, text, selection.caret, goal_x, rows)
                                     return on_input(SourceInput.MoveTo { offset, extend: event.mods.shift }, SourceViewport { goal_x, ..now })
@@ -291,6 +298,11 @@ priv fn draw_source_core<Msg>(
                         }) { mut v =>
                             v.text_box("preedit_text", composition, .Hug, .Hug, preedit_style)
                         }
+                    }
+                    if popup is .Some(found) {
+                        let caret = source_caret(surface, text, source_clamp_offset(text, selection.caret))
+                        let line_top = (caret.y - top).max(0.0).min(height)
+                        draw_source_popup(found, caret.x, line_top, line_top + caret.height, editor_width, height, wrap, mut v)
                     }
                 }
             }

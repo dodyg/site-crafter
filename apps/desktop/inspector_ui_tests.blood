@@ -1,10 +1,10 @@
 namespace sitecrafter.desktop
 
 priv fn inspector_test_draw(s: ShellInspectorState, mut v: ui.View<Msg>) {
-    shell_inspector_draw(mut v, s)
+    v.col("panel", ui.Box { w: .Fill, h: .Fill }) { mut v => shell_details_draw(mut v, ShellAuthoringState {}, s, true) }
 }
 
-test "page inspector dialog shows layout chain metadata and resolved layers" {
+test "page details show the fields, then where values come from" {
     let files: Vec<sitecrafter.editor.ContentFileInput> = [
         sitecrafter.editor.ContentFileInput.new("_content/blog/blog.yml", "layout: post.html\ncategory: blog\n"),
         sitecrafter.editor.ContentFileInput.new("_data/site.yml", "title: Site title\n"),
@@ -19,27 +19,16 @@ test "page inspector dialog shows layout chain metadata and resolved layers" {
         files
         roots: sitecrafter.editor.ContentRoots.new()
     })
-    let state = ShellInspectorState {
-        open: true
-        page_path: "_content/blog/post.md"
-        inspection: Option.Some(info)
-    }
-    let w = ui.Scene.open<Msg>(512u64, 960.0, 700.0)
+    let state = ShellInspectorState { inspection: Option.Some(info) }
+    let w = ui.Scene.open<Msg>(1024u64, 340.0, 2400.0)
     let sh = ui.Window.headless(.Dark)
     w.prefer(.Instant)
     let _ = w.step_with(state, mut sh, ui.OutlineText {}, inspector_test_draw)
-    let body = ui.key("shell_inspector_dialog").child("center").child("middle").child("panel").child("panel_stack").child("body")
-    let scroll = body.child("inspector_body")
-    assert w.rect_of(body.child("inspector_page")) is .Some
-    assert w.rect_of(scroll) is .Some
-    assert w.rect_of(scroll.child("inspector_layouts_heading")) is .Some
-    assert w.rect_of(scroll.child("inspector_layout_0")) is .Some
-    assert w.rect_of(scroll.child("inspector_layout_0").child("inspector_layout_open_0")) is .Some
-    assert w.rect_of(scroll.child("inspector_merged_heading")) is .Some
-    assert w.rect_of(scroll.child("inspector_key_0")) is .Some
-    assert w.rect_of(scroll.child("inspector_layers_heading")) is .Some
-    assert w.rect_of(scroll.child("inspector_layer_0_header")) is .Some
-    assert w.rect_of(scroll.child("inspector_layer_0_header").child("inspector_layer_0_open")) is .Some
-    assert w.rect_of(body.child("inspector_actions").child("inspector_refresh")) is .Some
-    assert w.rect_of(body.child("inspector_actions").child("inspector_close")) is .Some
+    let body = ui.key("panel").child("details_body")
+    let .Some(title) = w.rect_of(body.child("meta_title").child("input")) else { assert false; return }
+    let from = body.child("inspector")
+    let .Some(layout) = w.rect_of(from.child("inspector_layout_1")) else { assert false; return }
+    assert title.y < layout.y && layout.x + layout.w <= 340.0
+    assert w.rect_of(from.child("inspector_key_0")) is .Some
+    assert w.rect_of(from.child("inspector_layer_1")) is .Some
 }

@@ -14,15 +14,10 @@ priv fn shell_modal_open(s: ShellState) -> bool {
         || s.workspace.conflict_open
         || s.workspace.close_tab is .Some(_)
         || s.media.open
-        || s.template.open
         || s.runtime_update.open
         || s.github_pages.open
-        || s.missing_page.open
-        || s.inspector.open
-        || s.references.open
-        || s.advisory.open
-        || s.completion.open
         || s.search.open
+        || s.quit.open
 }
 
 priv fn shell_has_tabs(s: ShellState) -> bool {
@@ -97,7 +92,7 @@ priv fn shell_topbar(s: ShellState, mut v: ui.View<Msg>) {
             serum.components.action(mut v, "shell_open_preview", "Open preview", .Secondary, Msg.OpenPreview)
         }
         serum.components.action(mut v, "shell_production", "Publish", .Secondary, Msg.Production(ShellProductionMsg.Open))
-        if s.dirty {
+        if s.dirty || shell_details_pending(s.authoring, s.active_id) {
             serum.components.action(mut v, "shell_save", "Save", .Primary, Msg.Save)
         } else if shell_has_tabs(s) {
             v.text("shell_saved_state", "Saved", muted)
@@ -197,19 +192,14 @@ priv fn shell_page_toolbar(s: ShellState, visual_supported: bool, mut v: ui.View
                 |i| Msg.ShowVisual(i == 0u64))
         }
         v.space()
-        if visual_supported {
-            serum.components.action(mut v, "shell_metadata", "Page details", .Ghost, Msg.Authoring(ShellAuthoringMsg.OpenMetadata))
-            serum.components.action(mut v, "shell_template", "Template", .Ghost,
-                Msg.Template(ShellTemplateMsg.Open { project_root: s.project_root.clone() }))
+        if shell_details_available(s) { shell_panel_button(s, "shell_metadata", "Page details", .Details, mut v) }
+        if s.side.has_sections {
+            let shown = s.page is .Sections
+            serum.components.action(mut v, "shell_sections", "Sections", if shown { .Secondary } else { .Ghost },
+                if shown { Msg.ShowEditor } else { Msg.Template(ShellTemplateMsg.OpenSections) })
         }
-        if shell_inspector_available(s) {
-            serum.components.action(mut v, "shell_inspector", "Inspector", .Ghost, Msg.Inspector(ShellInspectorMsg.Open))
-        }
-        serum.components.action(mut v, "editor_references", "References", .Ghost, Msg.References(ShellReferencesMsg.Open))
-        serum.components.action(mut v, "editor_checks", "Checks", .Ghost, Msg.Advisory(ShellAdvisoryMsg.Open))
-        if s.mode == .Source {
-            serum.components.action(mut v, "editor_complete", "Complete", .Ghost, Msg.Completion(ShellCompletionMsg.Open))
-        }
+        shell_panel_button(s, "editor_references", "References", .References, mut v)
+        shell_panel_button(s, "editor_checks", if s.advisory.count == 0u64 { "Checks" } else { "Checks ${s.advisory.count}" }, .Checks, mut v)
         if shell_toolbar_roomy(s, mut v) {
             serum.components.action(mut v, "shell_history", "History", if s.page is .History { .Secondary } else { .Ghost },
                 if s.page is .History { Msg.ShowEditor } else { Msg.History(ShellHistoryMsg.Open) })
@@ -221,8 +211,14 @@ priv fn shell_page_toolbar(s: ShellState, visual_supported: bool, mut v: ui.View
     }
 }
 
+priv fn shell_panel_button(s: ShellState, key: str, label: str, panel: ShellPanel, mut v: ui.View<Msg>) {
+    let shown = shell_panel_shown(s) && s.side.open == panel
+    serum.components.action(mut v, key, label, if shown { .Secondary } else { .Ghost }, Msg.Panel(.Toggle(panel)))
+    v.describe(if shown { ui.EXPANDED } else { 0u8 }, "")
+}
+
 priv fn shell_toolbar_roomy(s: ShellState, mut v: ui.View<Msg>) -> bool {
-    shell_editor_width(s, mut v) >= 780.0
+    shell_main_width(s, mut v) >= 780.0
 }
 
 /// Changes to the open file itself. History moves in here when the toolbar is short of room.
@@ -233,7 +229,6 @@ priv fn shell_page_menu_entries(s: ShellState, mut v: ui.View<Msg>) -> Vec<ui.ki
         entries.push(.Action { id: "rename", label: "Rename…" })
         entries.push(.Action { id: "move", label: "Move…" })
         entries.push(.Action { id: "duplicate", label: "Duplicate" })
-        entries.push(.Action { id: "explain", label: "Why is this page missing?" })
         entries.push(.Separator)
         entries.push(.Action { id: "delete", label: "Delete…", destructive: true })
     }
@@ -247,8 +242,7 @@ priv fn shell_page_menu_msg(entry: ui.kit.MenuEntry) -> Msg {
             "rename" => Msg.Authoring(ShellAuthoringMsg.PageRenameOpen)
             "move" => Msg.Authoring(ShellAuthoringMsg.PageMoveOpen)
             "duplicate" => Msg.Authoring(ShellAuthoringMsg.PageDuplicate)
-            "delete" => Msg.Authoring(ShellAuthoringMsg.PageDeleteOpen)
-            _ => Msg.Authoring(ShellAuthoringMsg.PageExplain)
+            _ => Msg.Authoring(ShellAuthoringMsg.PageDeleteOpen)
         },
         .Separator | .SectionHeader { .. } => Msg.TogglePageMenu,
     }

@@ -148,55 +148,61 @@ test "missing page explains unmatched frontmatter inputs" {
     assert mp_test_has(matched, .Unknown)
 }
 
-test "missing page explains unmatched match rules against source or output" {
-    let excluded_steps: Vec<MissingPageWorkflowStep> = [
-        MissingPageWorkflowStep {
-            name: "pages",
-            uses: "frontmatter",
-            inputs: ["_content/**"],
-        },
-        MissingPageWorkflowStep {
-            name: "layout",
-            uses: "layout",
-            needs: ["pages"],
-            match_globs: ["docs/**"],
-        },
-        MissingPageWorkflowStep { name: "write", uses: "write", needs: ["layout"] },
-    ]
-    let report = missing_page_explain_snapshot(MissingPageSnapshot {
-        metadata: MissingPageMetadata { path: "_content/blog/post.md" },
-        output_path: "blog/post/index.html",
-        workflow_steps: excluded_steps,
+priv fn mp_test_match_report(uses: str, pattern: str, page: str) -> MissingPageReport {
+    missing_page_explain_snapshot(MissingPageSnapshot {
+        metadata: MissingPageMetadata { path: page.clone() },
+        workflow_steps: [
+            MissingPageWorkflowStep { name: "pages", uses: "frontmatter", inputs: ["_content/**"] },
+            MissingPageWorkflowStep { name: "step", uses: uses.clone(), needs: ["pages"], match_globs: [pattern.clone()] },
+            MissingPageWorkflowStep { name: "write", uses: "write", needs: ["step"] },
+        ],
     })
-    assert report.explanations.len() == 1u64
-    let explanation = report.explanations[0u64]
-    assert explanation.cause is .UnmatchedMatch
-    assert explanation.certainty is .Likely
-    assert explanation.advisory
-    assert explanation.evidence[0u64].contains("layout")
-    assert explanation.evidence[0u64].contains("docs/**")
+}
 
-    let allowed_steps: Vec<MissingPageWorkflowStep> = [
-        MissingPageWorkflowStep {
-            name: "pages",
-            uses: "frontmatter",
-            inputs: ["_content/**"],
-        },
-        MissingPageWorkflowStep {
-            name: "layout",
-            uses: "layout",
-            needs: ["pages"],
-            match_globs: ["**/*.html"],
-        },
-        MissingPageWorkflowStep { name: "write", uses: "write", needs: ["layout"] },
-    ]
-    let allowed = missing_page_explain_snapshot(MissingPageSnapshot {
-        metadata: MissingPageMetadata { path: "_content/blog/post.md" },
-        output_path: "blog/post/index.html",
-        workflow_steps: allowed_steps,
-    })
-    assert !mp_test_has(allowed, .UnmatchedMatch)
-    assert mp_test_has(allowed, .Unknown)
+test "a step that passes the page along does not explain a missing page" {
+    // Bouze still writes a page that these steps leave out.
+    for uses in ["headings", "layout", "liquid", "collect", "paginate"] {
+        let report = mp_test_match_report(uses, "docs/**", "_content/blog/post.md")
+        assert !mp_test_has(report, .UnmatchedMatch)
+        assert mp_test_has(report, .Unknown)
+    }
+    assert !mp_test_has(mp_test_match_report("markdown", "docs/**", "_content/index.html"), .UnmatchedMatch)
+}
+
+test "missing page explains match rules that stop the page" {
+    for uses in ["write", "markdown", "permalink"] {
+        let report = mp_test_match_report(uses, "docs/**", "_content/blog/post.md")
+        assert report.explanations.len() == 1u64
+        let explanation = report.explanations[0u64]
+        assert explanation.cause is .UnmatchedMatch
+        assert explanation.certainty is .Likely
+        assert explanation.evidence[0u64].contains("docs/**")
+    }
+    for pattern in ["**/*.html", "blog/**", "_content/**", "blog/post/index.md"] {
+        assert !mp_test_has(mp_test_match_report("write", pattern, "_content/blog/post.md"), .UnmatchedMatch)
+    }
+}
+
+test "a page found in the preview is reported as built unless something hides it" {
+    let snapshot = MissingPageSnapshot {
+        metadata: MissingPageMetadata { path: "_content/about.md" },
+        built_output: "about/index.html",
+    }
+    assert mp_test_primary(missing_page_explain_snapshot(snapshot)) is .Built
+    snapshot.metadata.draft = true
+    snapshot.preview_includes_drafts = true
+    let report = missing_page_explain_snapshot(snapshot)
+    assert mp_test_has(report, .Draft)
+    assert mp_test_primary(move report) is .Built
+}
+
+test "expected output follows the permalink and the content folder" {
+    assert missing_page_outputs("_content/about.md", "_content", "") == ["about/index.html"]
+    assert missing_page_outputs("pages/blog/index.md", "pages", "") == ["blog/index.html"]
+    assert missing_page_outputs("_content/x.md", "_content", "/hello/") == ["hello/index.html"]
+    assert missing_page_outputs("_content/x.md", "_content", "/feed.xml") == ["feed.xml"]
+    assert missing_page_outputs("_content/x.md", "_content", "/hello")[0] == "hello/index.html"
+    assert missing_page_outputs("_content/x.md", "_content", "/{{ page.slug }}/").is_empty()
 }
 
 test "missing page explains missing needs wiring including generated steps" {
@@ -321,12 +327,12 @@ test "missing page reports uncertainty when draft preview includes drafts and an
             inputs: ["_content/**"],
         },
         MissingPageWorkflowStep {
-            name: "layout",
-            uses: "layout",
+            name: "markdown",
+            uses: "markdown",
             needs: ["pages"],
             match_globs: ["docs/**"],
         },
-        MissingPageWorkflowStep { name: "write", uses: "write", needs: ["layout"] },
+        MissingPageWorkflowStep { name: "write", uses: "write", needs: ["markdown"] },
     ]
     let report = missing_page_explain_snapshot(MissingPageSnapshot {
         metadata: MissingPageMetadata {

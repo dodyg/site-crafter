@@ -1,6 +1,6 @@
 namespace sitecrafter.desktop
 
-// DEV-05 deterministic source completion dialog.
+// DEV-05 deterministic source completion: Ctrl+Space lists suggestions beside the caret.
 
 @derive(Copy, Eq, Show)
 pub enum ShellCompletionMsg {
@@ -17,134 +17,95 @@ pub struct ShellCompletionState {
     pub plan: Option<sitecrafter.app.EditorCompletionPlan> = Option.None
     pub selected: u64 = 0u64
     pub note: str = ""
+    /// The site's files, read when the list opens and kept while it narrows.
+    pub files: Vec<sitecrafter.editor.ContentFileInput> = []
+}
+
+/// What a message does to an open list: typing narrows it, moving away closes it.
+@derive(Copy, Eq, Show)
+enum ShellCompletionEffect {
+    Keep
+    Narrow
+    Close
+}
+
+fn shell_completion_effect(msg: Msg) -> ShellCompletionEffect {
+    match msg {
+        // The pointer sends Drag while it only passes over the text.
+        .Tick | .Completion(_) | .SourceScroll | .SourceFocus | .Blur | .Release | .Drag { .. } | .Composing { .. } | .DismissToast => .Keep,
+        .Text { .. } | .Key(.Backspace) => .Narrow,
+        _ => .Close,
+    }
+}
+
+/// Keys that steer the open list instead of the text.
+fn shell_completion_key(input: sitecrafter.editor.ui.SourceInput) -> Option<ShellCompletionMsg> {
+    let .Event(event) = input else { return Option.None }
+    let .Key { key, .. } = event.kind else { return Option.None }
+    if event.mods.ctrl || event.mods.cmd || event.mods.opt || event.mods.shift { return Option.None }
+    match key {
+        .Down => Option.Some(.Next),
+        .Up => Option.Some(.Previous),
+        .Enter | .Tab => Option.Some(.AcceptSelected),
+        .Escape => Option.Some(.Close),
+        _ => Option.None,
+    }
 }
 
 pub fn shell_completion_open(mut s: ShellState) needs { std.sys.Fs } {
-    s.completion.open = true
-    s.completion.plan = Option.None
-    s.completion.selected = 0u64
-    s.completion.note = ""
-    s.authoring.dialog = ShellAuthoringDialog.None
-    s.production.dialog = ShellProductionDialog.None
-    s.workspace.projects_open = false
-    s.media.open = false
-    s.template.open = false
-    s.runtime_update.open = false
-    s.github_pages.open = false
-    s.missing_page.open = false
-    s.inspector.open = false
-    s.references.open = false
-    s.advisory.open = false
-    s.search.open = false
-
-    if s.mode != .Source {
-        s.completion.note = "Switch to Source mode to use completions."
-        return
-    }
-    let rel = shell_project_relative(s.project_root, s.path)
-    if rel.is_empty() {
-        s.completion.note = "Open a project source file to complete."
-        return
-    }
-    let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
-        ?? sitecrafter.app.read_text_file(s.path) ?? ""
+    if s.mode != .Source || shell_project_relative(s.project_root, s.path).is_empty() { return }
     let files: Vec<sitecrafter.editor.ContentFileInput> = []
     shell_collect_content_files(s.project_root, "", s.content_roots, s.content_rules, mut files)
+    s.completion = ShellCompletionState { open: true, files: move files }
+    shell_completion_plan(mut s)
+    if s.completion.plan is .None { s.completion.note = "No suggestions here" }
+}
+
+/// Look the text before the caret up again.
+priv fn shell_completion_plan(mut s: ShellState) {
+    s.completion.selected = 0u64
     let plan_opt = sitecrafter.app.editor_completions(sitecrafter.app.EditorCompletionInput {
-        source_path: rel
-        source_text: text
+        source_path: shell_project_relative(s.project_root, s.path)
+        source_text: sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
         caret: s.selection_caret
-        files
+        files: s.completion.files.clone()
         roots: sitecrafter.editor.ContentRoots.duplicate(s.content_roots)
     })
-    match plan_opt {
-        Option.Some(plan) => {
-            s.completion.plan = Option.Some(plan.clone())
-            if plan.items.len() == 0u64 {
-                s.completion.note = "No matching completions for '${plan.query}'."
-            }
-        },
-        Option.None => s.completion.note = "No completion context at the caret.",
+    s.completion.plan = match plan_opt {
+        Option.Some(plan) => if plan.items.is_empty() { Option.None } else { Option.Some(plan) },
+        Option.None => Option.None,
     }
 }
 
-pub fn shell_completion_draw(mut v: ui.View<Msg>, s: ShellCompletionState) {
-    if !s.open { return }
-    let theme = shell_ui_theme(true)
-    let props = blood_ui.components.dialog.DialogProps {
-        open: true
-        variant: .Default
-        size: .Lg
-        modal: true
-        show_close_button: true
-        dismiss_on_escape: true
-        dismiss_on_outside: true
-    }
-    blood_ui.components.dialog.dialog(mut v, "shell_completion_dialog", props, theme,
-        Msg.Completion(ShellCompletionMsg.Close),
-        |mut v| {
-            v.key(ui.KeyIn.Down, ui.Mods {}, Msg.Completion(ShellCompletionMsg.Next))
-            v.key(ui.KeyIn.Up, ui.Mods {}, Msg.Completion(ShellCompletionMsg.Previous))
-            v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Completion(ShellCompletionMsg.AcceptSelected))
-            blood_ui.components.dialog.dialog_header(mut v, "header", "Complete",
-                "Choose a deterministic completion from project files, documented keys, or content metadata.", theme)
-            if !s.note.is_empty() {
-                v.text_box("completion_note", s.note, .Fill, .Hug, ui.StyleId.none())
-            }
-            match s.plan.clone() {
-                Option.Some(plan) => {
-                    let context = shell_completion_kind_label(plan.kind)
-                    let summary = if plan.query.is_empty() {
-                        "${context} completion · ${plan.items.len()} option(s)"
-                    } else {
-                        "${context} completion for '${plan.query}' · ${plan.items.len()} option(s)"
-                    }
-                    v.text_box("completion_summary", summary, .Fill, .Hug, ui.StyleId.none())
-                    let body_height = (v.height() - 245.0).max(180.0).min(500.0)
-                    v.scroll("completion_body", ui.Box { w: .Fill, h: .Fixed { pt: body_height }, gap: 4.0 }, |mut v| {
-                        if plan.items.len() == 0u64 {
-                            v.text_box("completion_empty", "No matches.", .Fill, .Hug, ui.StyleId.none())
-                        } else {
-                            for i in 0..plan.items.len() {
-                                let item = plan.items[i].clone()
-                                let label = if item.detail.is_empty() {
-                                    item.label.clone()
-                                } else {
-                                    "${item.label} · ${item.detail}"
-                                }
-                                let variant = if i == s.selected {
-                                    blood_ui.components.button.ButtonVariant.Default
-                                } else {
-                                    blood_ui.components.button.ButtonVariant.Outline
-                                }
-                                blood_ui.components.button.button(mut v, "completion_item_${i}", label,
-                                    blood_ui.components.button.ButtonProps { size: .Sm, variant }, theme,
-                                    Msg.Completion(ShellCompletionMsg.Accept { index: i }))
-                            }
-                        }
-                    })
-                },
-                Option.None => (),
-            }
-            v.row("completion_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
-                blood_ui.components.button.button(mut v, "completion_accept", "Accept selected",
-                    blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
-                    Msg.Completion(ShellCompletionMsg.AcceptSelected))
-                blood_ui.components.button.button(mut v, "completion_close", "Close",
-                    blood_ui.components.button.ButtonProps { size: .Sm }, theme,
-                    Msg.Completion(ShellCompletionMsg.Close))
+/// Narrow the list to what was typed. It closes once nothing fits.
+fn shell_completion_narrow(mut s: ShellState) {
+    shell_completion_plan(mut s)
+    if s.completion.plan is .None { s.completion = ShellCompletionState {} }
+}
+
+/// The list for the Source view to draw, when it is open.
+fn shell_completion_popup(s: ShellCompletionState) -> Option<sitecrafter.editor.ui.SourcePopup> {
+    if !s.open { return Option.None }
+    let popup = sitecrafter.editor.ui.SourcePopup { selected: s.selected, note: s.note.clone() }
+    if s.plan is .Some(plan) {
+        for item in plan.items {
+            popup.items.push(sitecrafter.editor.ui.SourcePopupItem {
+                label: item.label.clone()
+                detail: if item.detail.is_empty() { shell_completion_kind_label(plan.kind) } else { item.detail.clone() }
             })
-        })
+        }
+    }
+    Option.Some(popup)
 }
 
 pub fn shell_completion_handle(
     mut s: ShellState,
-    move message: ShellCompletionMsg,
+    message: ShellCompletionMsg,
     mut cmds: ui.Cmds<Msg>,
 ) needs { std.sys.Fs } {
-    match move message {
+    match message {
         ShellCompletionMsg.Open => shell_completion_open(mut s),
-        ShellCompletionMsg.Close => s.completion.open = false,
+        ShellCompletionMsg.Close => s.completion = ShellCompletionState {},
         ShellCompletionMsg.Next => shell_completion_move(mut s.completion, 1i64),
         ShellCompletionMsg.Previous => shell_completion_move(mut s.completion, -1i64),
         ShellCompletionMsg.Accept { index } => shell_completion_accept(mut s, index, mut cmds),
@@ -174,38 +135,32 @@ priv fn shell_completion_accept(
 ) {
     let plan = match s.completion.plan.clone() {
         Option.Some(value) => value,
-        Option.None => return,
+        Option.None => {
+            s.completion = ShellCompletionState {}
+            return
+        },
     }
-    if index >= plan.items.len() {
-        s.completion.note = "Choose a completion first."
-        return
-    }
+    if index >= plan.items.len() { return }
     let label = plan.items[index].label.clone()
-    let revision_opt = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id)
-    if revision_opt is Option.None {
-        s.completion.note = "No active source tab."
-        return
-    }
-    let revision = revision_opt ?? 0u64
+    let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+    s.completion = ShellCompletionState {}
     let edit = sitecrafter.editor.Edit.replace(
         sitecrafter.editor.Span.new(plan.start, plan.end),
         label,
     )
     match sitecrafter.app.TabSession.apply_edits(mut s.session, s.active_id, revision, [edit]) {
         .Applied { .. } => {
-            s.completion.open = false
             s.selection_anchor = plan.start + label.len()
             s.selection_caret = plan.start + label.len()
             s.inline_state.active = Option.None
             if shell_reload_editor(mut s, s.editor_generation + 1u64) {
                 cmds.focus(shell_editor_field_key())
-                s.editor_note = "Inserted completion '${label}'."
+                s.editor_note = "Inserted '${label}'."
             } else {
                 s.editor_note = "Completion applied, but the editor could not refresh."
             }
         },
-        .Rejected(_) => s.completion.note = "The document changed; reopen completion and try again.",
-        .MissingTab => s.completion.note = "No active source tab.",
+        .Rejected(_) | .MissingTab => s.editor_note = "The text changed at the same moment. Try again.",
     }
 }
 
