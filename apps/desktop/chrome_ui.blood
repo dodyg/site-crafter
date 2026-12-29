@@ -188,8 +188,9 @@ priv fn shell_page_toolbar(s: ShellState, visual_supported: bool, mut v: ui.View
     let bar = v.style(ui.Style { pad: ui.Insets.xy(12.0, 6.0) })
     v.row("page_toolbar", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center, style: bar }) { mut v =>
         if visual_supported {
-            ui.kit.segments(mut v, "shell_mode", ["Visual", "Source"], if s.mode == .Visual { 0u64 } else { 1u64 }, 150.0, .Dark,
-                |i| Msg.ShowVisual(i == 0u64))
+            ui.kit.segments(mut v, "shell_mode", ["Visual", "Source", "Split"],
+                if s.mode == .Visual { 0u64 } else if s.split { 2u64 } else { 1u64 }, 210.0, .Dark,
+                |i| Msg.ShowView(if i == 0u64 { .Visual } else if i == 1u64 { .Source } else { .Split }))
         }
         v.space()
         if shell_details_available(s) { shell_panel_button(s, "shell_metadata", "Page details", .Details, mut v) }
@@ -218,7 +219,7 @@ priv fn shell_panel_button(s: ShellState, key: str, label: str, panel: ShellPane
 }
 
 priv fn shell_toolbar_roomy(s: ShellState, mut v: ui.View<Msg>) -> bool {
-    shell_main_width(s, mut v) >= 780.0
+    shell_main_width(s, mut v) >= 840.0
 }
 
 /// Changes to the open file itself. History moves in here when the toolbar is short of room.
@@ -257,25 +258,35 @@ priv fn shell_page_menu(s: ShellState, mut v: ui.View<Msg>) {
 }
 
 priv fn shell_editor_empty(s: ShellState, mut v: ui.View<Msg>) {
-    let p = serum.palette(.Dark)
-    let title = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) })
-    let muted = v.style(ui.Style { color: .Some(p.muted) })
     let has_pages = for i in 0..s.content.entries.len() {
         if !s.content.entries[i].is_dir && s.content.entries[i].kind is .Page { break true }
     } else { false }
-    v.col("editor_empty", ui.Box { h: .Fill, w: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+    shell_page_empty(mut v, "editor_empty", if has_pages { .Layers } else { .Plus },
+        if has_pages { "No page open" } else { "This folder has no pages yet" },
         if has_pages {
-            v.text("editor_empty_title", "No page open", title)
-            v.text("editor_empty_text", "Pick a file on the left, or create a page.", muted)
+            "Pick a file on the left, or create a page."
         } else {
-            v.text("editor_empty_title", "This folder has no pages yet", title)
-            v.text("editor_empty_text", "Create the first page here, or switch to a folder that holds a Bouze site.", muted)
-        }
-        v.row("editor_empty_actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
-            serum.components.action(mut v, "empty_pages", "New page", .Primary, Msg.Authoring(ShellAuthoringMsg.PageCreateOpen))
-            serum.components.action(mut v, "empty_projects", "Switch site", .Secondary, Msg.Workspace(ShellWorkspaceMsg.OpenProjects))
-        }
+            "Create the first page here, or switch to a folder that holds a Bouze site."
+        }) { mut v =>
+        serum.components.action(mut v, "empty_pages", "New page", .Primary, Msg.Authoring(ShellAuthoringMsg.PageCreateOpen))
+        serum.components.action(mut v, "empty_projects", "Switch site", .Secondary, Msg.Workspace(ShellWorkspaceMsg.OpenProjects))
     }
+}
+
+/// Where the caret is, and how long the page is.
+priv fn shell_text_facts(s: ShellState) -> str {
+    if !(s.page is .Editor) { return "" }
+    let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+    let place = if s.mode == .Source {
+        let (line, column) = sitecrafter.editor.line_and_column(text, s.selection_caret)
+        "Ln ${line}, Col ${column}"
+    } else {
+        ""
+    }
+    if !sitecrafter.editor.supports_visual_mode(sitecrafter.editor.language_for_path(s.path)) { return place }
+    let words = sitecrafter.editor.visual_word_count(text, s.visual_doc.blocks)
+    let length = if words == 1u64 { "1 word" } else { "${words} words" }
+    if place.is_empty() { length } else { "${place}  ·  ${length}" }
 }
 
 priv fn shell_status_bar(s: ShellState, mut v: ui.View<Msg>) {
@@ -291,7 +302,10 @@ priv fn shell_status_bar(s: ShellState, mut v: ui.View<Msg>) {
         v.space()
         if !s.path.is_empty() && shell_page_shows_file(s.page) {
             let rel = shell_project_relative(s.project_root, s.path)
-            v.text("editor_path", serum.components.one_line(if rel.is_empty() { s.path } else { rel }, half, 6.0), muted)
+            let facts = shell_text_facts(s)
+            let room = (half - v.measure_text(facts, ui.Font.sized(11.5, ui.FACE_REGULAR)) - 16.0).max(60.0)
+            if !facts.is_empty() { v.text("editor_facts", facts, muted) }
+            v.text("editor_path", serum.components.one_line(if rel.is_empty() { s.path } else { rel }, room, 6.0), muted)
         }
     }
 }

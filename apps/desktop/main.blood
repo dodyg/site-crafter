@@ -2,6 +2,14 @@ namespace sitecrafter.desktop
 
 const TICK_MS: i64 = 50i64
 
+/// The view buttons of a Markdown file.
+@derive(Copy, Eq, Show)
+enum ShellView {
+    Visual
+    Source
+    Split
+}
+
 @derive(Copy, Eq, Show)
 enum EditorMode {
     Source
@@ -21,7 +29,9 @@ enum Msg {
     Quit
     Quitting(ShellQuitMsg)
     Save
-    ShowVisual(bool)
+    ShowView(ShellView)
+    /// Bring back the page the current notice says was deleted.
+    UndoDelete
     ToggleSidebar
     ToggleInsert
     TogglePreviewPanel
@@ -115,6 +125,8 @@ struct ShellState {
     folded: Vec<u64> = []
     dirty: bool
     mode: EditorMode
+    /// Show the page beside the source. Applies while `mode` is Source, and to pages opened next.
+    split: bool = false
     highlighted: bool = true
     source_focused: bool = false
     source_view: sitecrafter.editor.ui.SourceViewport = sitecrafter.editor.ui.SourceViewport {}
@@ -257,6 +269,7 @@ priv fn shell_main_area(s: ShellState, mut v: ui.View<Msg>) {
                             shell_editor_width(s, mut v),
                             shell_source_view(s),
                             shell_completion_popup(s.completion),
+                            if s.split && visual_supported { .Some(s.visual_doc.blocks.clone()) } else { .None },
                             |show: bool| -> Msg { .SetHighlighted(show) },
                             |msg: sitecrafter.editor.ui.SourceMsg| -> Msg {
                                 match msg {
@@ -264,6 +277,9 @@ priv fn shell_main_area(s: ShellState, mut v: ui.View<Msg>) {
                                     .Navigate { offset } => .SourceNavigate { offset },
                                     .ToggleFold { start } => .ToggleFold { start },
                                     .ToggleInsert => .ToggleInsert,
+                                    // Task boxes are the only controls in the page beside the source.
+                                    .Page(.ToggleTask { index }) => .ToggleTask { index },
+                                    .Page(_) => .SourceScroll,
                                     .Pick { index } => .Completion(.Accept { index }),
                                 }
                             },
@@ -328,7 +344,7 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
         shell_github_pages_draw(mut v, s.github_pages)
         shell_search_draw(mut v, s.search)
         shell_quit_draw(mut v, s.quit)
-        shell_ui_draw_toast(mut v, s.ui, true, Msg.DismissToast)
+        shell_ui_draw_toast(mut v, s.ui, true, Msg.DismissToast, Msg.UndoDelete)
     }
 }
 
@@ -505,7 +521,7 @@ priv fn shell_activate_content_tab(mut s: ShellState, id: u64, label: str, locat
     s.composition_caret = 0u64
     let path = sitecrafter.app.TabSession.tab_path(s.session, id) ?? label.clone()
     let language = sitecrafter.editor.language_for_path(path)
-    s.mode = if location is .None && sitecrafter.editor.supports_visual_mode(language) { EditorMode.Visual } else { EditorMode.Source }
+    s.mode = if location is .None { shell_opening_mode(s, language) } else { EditorMode.Source }
     if !shell_reload_editor(mut s, s.editor_generation + 1u64) {
         s.editor_note = "Could not open ${label}."
         return
@@ -950,6 +966,7 @@ priv fn shell_auth_host_confirm_delete(mut s: ShellState, mut cmds: ui.Cmds<Msg>
             shell_auth_host_close_after_removal(mut s, mut cmds)
             shell_refresh_content_tree(mut s)
             shell_ui_show_toast(mut s.ui, .Success, "Page moved to project trash", target_rel)
+            s.ui.toast_undo = Option.Some(ShellTrashedPage { root: s.project_root.clone(), page: action.source_path.clone(), copy: target_rel.clone() })
         },
         sitecrafter.app.PageOpsDeleteStrategy.PermanentDelete => {
             if !shell_auth_host_remove_disk(src_disk) {
@@ -1186,6 +1203,11 @@ priv fn shell_reload_editor(mut s: ShellState, next_generation: u64) -> bool {
     }
     s.dirty = sitecrafter.app.TabSession.tab_is_dirty(s.session, s.active_id) ?? false
     true
+}
+
+/// How a file opens: Markdown as a page, unless the page is wanted beside the source.
+fn shell_opening_mode(s: ShellState, lang: sitecrafter.editor.Language) -> EditorMode {
+    if sitecrafter.editor.supports_visual_mode(lang) && !s.split { .Visual } else { .Source }
 }
 
 priv fn shell_toggle_mode(mut s: ShellState, mut cmds: ui.Cmds<Msg>) {
@@ -1820,7 +1842,7 @@ priv fn shell_close_tab(mut s: ShellState, id: u64, mut cmds: ui.Cmds<Msg>) need
                 s.active_id = next
                 let path = sitecrafter.app.TabSession.tab_path(s.session, next) ?? ""
                 let lang = sitecrafter.editor.language_for_path(path)
-                s.mode = if sitecrafter.editor.supports_visual_mode(lang) { EditorMode.Visual } else { EditorMode.Source }
+                s.mode = shell_opening_mode(s, lang)
                 s.source_focused = s.mode == .Source
                 s.selection_anchor = 0u64
                 s.selection_caret = 0u64
@@ -2512,9 +2534,11 @@ pub fn main() -> u8 {
                     }
                     .Quit => shell_quit(mut s, "", mut cmds),
                     .Quitting(message) => shell_quit_handle(mut s, message, mut cmds),
-                    .ShowVisual(visual) => {
+                    .UndoDelete => shell_restore_handle(mut s, mut cmds),
+                    .ShowView(view) => {
                         shell_show_editor(mut s)
-                        if visual != (s.mode == .Visual) { shell_toggle_mode(mut s, mut cmds) }
+                        s.split = view is .Split
+                        if (view is .Visual) != (s.mode == .Visual) { shell_toggle_mode(mut s, mut cmds) }
                     },
                     .ToggleInsert => s.inserting = !s.inserting,
                     .TogglePreviewPanel => s.preview_panel_open = !s.preview_panel_open,
@@ -2616,7 +2640,7 @@ pub fn main() -> u8 {
                         s.dragging = false
                         let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: bounded, caret: bounded }, 0.0)
                         cmds.focus(shell_editor_field_key())
-                        s.editor_note = "Jumped to outline item."
+                        s.editor_note = ""
                     },
                     .ToggleFold { start } => {
                         let kept: Vec<u64> = []

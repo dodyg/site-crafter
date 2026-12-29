@@ -14,7 +14,7 @@ The copies keep upstream namespaces (`blood_ui.*`) and source paths under `src/`
 
 Upstream targets Blood 0.0.23. Site Crafter builds and tests the vendored widgets with Blood 0.0.26. When adding upstream widgets such as drawer, sheet, switch or accordion, use `motion.Token` and `motion.Spring` in place of `ui.motion.Token` and `ui.motion.Spring`.
 
-Local adaptations: `CheckboxPalette` and `TextareaPalette` are marked `@derive(Copy)` to satisfy the workspace lint gate; the root `blood-lint.json` allows `bool_param_flag` and `swappable_str_params` because the vendored public component signatures intentionally preserve upstream positional arguments. `src/vendor_tests.blood` adds headless render and interaction coverage for the vendored subset.
+Local adaptations: `CheckboxPalette` and `TextareaPalette` are marked `@derive(Copy)` to satisfy the workspace lint gate; the root `blood-lint.json` allows `bool_param_flag` and `swappable_str_params` because the vendored public component signatures intentionally preserve upstream positional arguments. `toast_viewport` takes an optional action button. `src/vendor_tests.blood` adds headless render and interaction coverage for the vendored subset.
 
 ## Licensing
 

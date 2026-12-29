@@ -8,6 +8,14 @@ pub enum ShellUiNoticeKind {
     Danger
 }
 
+/// A deleted page and the copy kept in the project trash, both relative to the project at `root`.
+@derive(Eq, Show)
+pub struct ShellTrashedPage {
+    pub root: str
+    pub page: str
+    pub copy: str
+}
+
 /// Shared shell UI state for overlays mounted above the workspace.
 @derive(Eq)
 pub struct ShellUiState {
@@ -15,6 +23,8 @@ pub struct ShellUiState {
     pub toast_title: str = ""
     pub toast_description: str = ""
     pub toast_kind: ShellUiNoticeKind = .Info
+    /// The page that the notice's Undo button brings back.
+    pub toast_undo: Option<ShellTrashedPage> = .None
 }
 
 /// Adapt Site Crafter's compact `ui.Theme` palette to BloodUI's semantic token set.
@@ -47,6 +57,7 @@ pub fn shell_ui_theme(dark: bool) -> blood_ui.styles.theme.Theme {
 
 pub fn shell_ui_dismiss_toast(mut state: ShellUiState) {
     state.toast_open = false
+    state.toast_undo = Option.None
 }
 
 pub fn shell_ui_show_toast(
@@ -56,6 +67,7 @@ pub fn shell_ui_show_toast(
     description: str,
 ) {
     state.toast_open = true
+    state.toast_undo = Option.None
     state.toast_kind = kind
     state.toast_title = title.clone()
     state.toast_description = description.clone()
@@ -67,11 +79,14 @@ pub fn shell_ui_draw_toast<Msg>(
     state: ShellUiState,
     dark: bool,
     move on_dismiss: Msg,
+    move on_undo: Msg,
 ) {
     if !state.toast_open {
         let _ = move on_dismiss
+        let _ = move on_undo
         return
     }
+    let undo: Option<Msg> = if state.toast_undo is .Some(_) { Option.Some(move on_undo) } else { let _ = move on_undo; Option.None }
     let variant = match state.toast_kind {
         ShellUiNoticeKind.Info => blood_ui.components.toast.ToastVariant.Default,
         ShellUiNoticeKind.Success => blood_ui.components.toast.ToastVariant.Success,
@@ -86,5 +101,7 @@ pub fn shell_ui_draw_toast<Msg>(
         variant,
         shell_ui_theme(dark),
         move on_dismiss,
+        "Undo",
+        move undo,
     )
 }

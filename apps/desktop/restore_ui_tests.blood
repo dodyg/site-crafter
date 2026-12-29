@@ -1,0 +1,23 @@
+namespace sitecrafter.desktop
+
+test "undoing a delete puts the page back once and never over another file" {
+    provide { std.sys.MemFs } {
+        let trashed = ShellTrashedPage { root: "/site", page: "_content/a/about.md", copy: ".bouze/trash/_content/a/about.md" }
+        assert shell_restore_trashed(trashed) == .Missing
+        std.sys.Fs.make_dir_all("/site/.bouze/trash/_content/a")?
+        assert sitecrafter.app.write_text_atomic("/site/.bouze/trash/_content/a/about.md", "old")
+        assert shell_restore_trashed(trashed) == .Restored
+        assert sitecrafter.app.read_text_file("/site/_content/a/about.md") == .Some("old")
+        assert sitecrafter.app.write_text_atomic("/site/.bouze/trash/_content/a/about.md", "older")
+        assert shell_restore_trashed(trashed) == .Taken
+        assert sitecrafter.app.read_text_file("/site/_content/a/about.md") == .Some("old")
+    }
+}
+
+test "a new notice drops the undo of the one before" {
+    let state = ShellUiState {}
+    shell_ui_show_toast(mut state, .Success, "Page moved to project trash", "x")
+    state.toast_undo = Option.Some(ShellTrashedPage { root: "", page: "a", copy: "b" })
+    shell_ui_show_toast(mut state, .Success, "Saved", "")
+    assert state.toast_undo is .None
+}

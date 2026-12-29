@@ -1,0 +1,45 @@
+namespace sitecrafter.desktop
+
+// Undo for deleting a page: the copy in the project trash goes back to where it was.
+
+@derive(Copy, Eq, Show)
+enum ShellRestoreOutcome {
+    Restored
+    /// Another file took the page's place, so nothing was moved.
+    Taken
+    Missing
+    Failed
+}
+
+fn shell_restore_trashed(trashed: ShellTrashedPage) -> ShellRestoreOutcome needs { std.sys.Fs } {
+    let page = shell_project_disk_path(trashed.root, trashed.page)
+    let copy = shell_project_disk_path(trashed.root, trashed.copy)
+    if !shell_auth_host_disk_exists(copy) { return .Missing }
+    if shell_auth_host_disk_exists(page) { return .Taken }
+    if shell_auth_host_move_disk(copy, page) { .Restored } else { .Failed }
+}
+
+fn shell_restore_handle(mut s: ShellState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let trashed = match s.ui.toast_undo {
+        .Some(found) => found.clone(),
+        .None => return,
+    }
+    if trashed.root != s.project_root {
+        shell_ui_show_toast(mut s.ui, .Danger, "Not restored", "The page belongs to another site. Its copy is in ${trashed.copy} there.")
+        return
+    }
+    match shell_restore_trashed(trashed) {
+        .Restored => {
+            shell_refresh_content_tree(mut s)
+            shell_search_invalidate(mut s.search)
+            shell_show_editor(mut s)
+            shell_open_content_entry(mut s, trashed.page, .Page, false, mut cmds)
+            shell_ui_show_toast(mut s.ui, .Success, "Page restored", trashed.page)
+        },
+        .Taken => shell_ui_show_toast(mut s.ui, .Danger, "Not restored",
+            "${trashed.page} exists again. The deleted page is still in ${trashed.copy}."),
+        .Missing => shell_ui_show_toast(mut s.ui, .Danger, "Not restored", "${trashed.copy} is no longer there."),
+        .Failed => shell_ui_show_toast(mut s.ui, .Danger, "Not restored",
+            "Could not move the page back. It is still in ${trashed.copy}."),
+    }
+}

@@ -331,15 +331,21 @@ fn shell_library_draw(mut v: ui.View<Msg>, s: ShellLibraryState, target: str, wi
     shell_page_frame(mut v, "Media", "Images and files in this site.",
         |mut v| {
             serum.components.action(mut v, "library_refresh", "Refresh", .Ghost, Msg.Library(.Refresh))
-            serum.components.action(mut v, "library_import", "Import file…", .Primary, Msg.Media(ShellMediaMsg.Open))
+            // The empty page has its own import button.
+            if !s.items.is_empty() {
+                serum.components.action(mut v, "library_import", "Import file…", .Primary, Msg.Media(ShellMediaMsg.Open))
+            }
         },
         |mut v| {
+            if s.items.is_empty() {
+                shell_page_empty(mut v, "library_empty", .Inbox, "No media yet",
+                    "Import an image or another file. It is copied into the site, and your original stays where it is.") { mut v =>
+                    serum.components.action(mut v, "library_import_first", "Import file…", .Primary, Msg.Media(ShellMediaMsg.Open))
+                }
+                return
+            }
             v.row("library_body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 shell_page_scroll(mut v, "library_scroll", LIBRARY_GAP) { mut v =>
-                    if s.items.is_empty() {
-                        shell_page_text(mut v, "library_empty", "No media yet. Import a file to copy it into the site.")
-                        return
-                    }
                     v.row("library_filters", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
                         serum.components.field(mut v, "library_filter", "Filter files", s.filter,
                             ui.FieldSpec { w: .Fixed { pt: filter_width }, h: .Fixed { pt: serum.components.CONTROL_HEIGHT } },
@@ -350,7 +356,12 @@ fn shell_library_draw(mut v: ui.View<Msg>, s: ShellLibraryState, target: str, wi
                         serum.components.hint(mut v, "library_count", "${matches.len()} ${noun}")
                     }
                     if matches.is_empty() {
-                        shell_page_text(mut v, "library_no_match", "No files match this filter.")
+                        let typed = !s.filter.is_empty()
+                        shell_page_empty(mut v, "library_no_match", .Search, if typed { "No files match “${s.filter}”" } else { "No images yet" },
+                            if typed { "Check the spelling, or clear the filter to see everything." } else { "This site has other files, but no images." }) { mut v =>
+                            serum.components.action(mut v, "library_show_all", if typed { "Clear filter" } else { "Show all files" }, .Secondary,
+                                Msg.Library(if typed { .Filter("") } else { .ImagesOnly(false) }))
+                        }
                     }
                     shell_library_grid(mut v, s, matches, room)
                 }
