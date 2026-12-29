@@ -1,0 +1,163 @@
+namespace sitecrafter.desktop
+
+// DEV-04 page and scope inspector dialog.
+
+@derive(Copy, Eq, Show)
+pub enum ShellInspectorMsg {
+    Open
+    Close
+    Refresh
+}
+
+pub struct ShellInspectorState {
+    pub open: bool = false
+    pub page_path: str = ""
+    pub inspection: Option<sitecrafter.app.PageInspection> = Option.None
+    pub note: str = ""
+}
+
+pub fn shell_inspector_available(s: ShellState) -> bool {
+    let rel = shell_project_relative(s.project_root, s.path)
+    !rel.is_empty() && sitecrafter.editor.content_classify_path_with_roots(rel, s.content_roots) == .Page
+}
+
+pub fn shell_inspector_open(mut s: ShellState) needs { std.sys.Fs } {
+    s.inspector.open = true
+    s.inspector.page_path = ""
+    s.inspector.inspection = Option.None
+    s.inspector.note = ""
+    s.authoring.dialog = ShellAuthoringDialog.None
+    s.production.dialog = ShellProductionDialog.None
+    s.workspace.projects_open = false
+    s.project.open = false
+    s.site_settings.open = false
+    s.workflow.open = false
+    s.history.open = false
+    s.runtime_update.open = false
+    s.github_pages.open = false
+    s.missing_page.open = false
+    s.search.open = false
+
+    let rel = shell_project_relative(s.project_root, s.path)
+    if rel.is_empty() || sitecrafter.editor.content_classify_path_with_roots(rel, s.content_roots) != .Page {
+        s.inspector.note = "Open a content page to inspect its metadata and layouts."
+        return
+    }
+    let page_text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+        ?? sitecrafter.app.read_text_file(s.path) ?? ""
+    let search_files: Vec<sitecrafter.app.ProjectSearchFile> = []
+    shell_search_walk(s.project_root, "", 0u64, mut search_files)
+    let files: Vec<sitecrafter.editor.ContentFileInput> = []
+    for i in 0..search_files.len() {
+        files.push(sitecrafter.editor.ContentFileInput {
+            path: search_files[i].path.clone()
+            text: search_files[i].text.clone()
+        })
+    }
+    let config_path = shell_workflow_config_path(s)
+    let config_text = if config_path.is_empty() {
+        ""
+    } else {
+        sitecrafter.app.read_text_file(config_path) ?? ""
+    }
+    let config_rel = shell_project_relative(s.project_root, config_path)
+    let display_config = if config_rel.is_empty() { config_path.clone() } else { config_rel.clone() }
+    let input = sitecrafter.app.PageInspectorInput {
+        page_path: rel.clone()
+        page_text
+        config_path: display_config
+        config_text
+        files
+        roots: sitecrafter.editor.ContentRoots.duplicate(s.content_roots)
+    }
+    s.inspector.page_path = rel
+    s.inspector.inspection = Option.Some(sitecrafter.app.page_inspector_build(input))
+}
+
+pub fn shell_inspector_draw(mut v: ui.View<Msg>, s: ShellInspectorState) {
+    if !s.open { return }
+    let theme = shell_ui_theme(true)
+    let props = blood_ui.components.dialog.DialogProps {
+        open: true
+        variant: .Default
+        size: .Lg
+        modal: true
+        show_close_button: true
+        dismiss_on_escape: true
+        dismiss_on_outside: true
+    }
+    blood_ui.components.dialog.dialog(mut v, "shell_inspector_dialog", props, theme,
+        Msg.Inspector(ShellInspectorMsg.Close),
+        |mut v| {
+            blood_ui.components.dialog.dialog_header(mut v, "header", "Page inspector",
+                "See metadata layers, effective values and the resolved layout chain. Liquid- and pagination-dependent values are labelled unresolved.", theme)
+            if !s.note.is_empty() { v.text_box("inspector_note", s.note, .Fill, .Hug, ui.StyleId.none()) }
+            match s.inspection.clone() {
+                Option.Some(info) => {
+                    v.text_box("inspector_page", "Page: ${info.page_path}", .Fill, .Hug, ui.StyleId.none())
+                    let body_height = (v.height() - 245.0).max(180.0).min(500.0)
+                    v.scroll("inspector_body", ui.Box { w: .Fill, h: .Fixed { pt: body_height }, gap: 5.0 }, |mut v| {
+                        v.text("inspector_layouts_heading", "Layout chain", ui.StyleId.none())
+                        if info.layouts.len() == 0u64 {
+                            v.text_box("inspector_layouts_empty", "No layout is selected; the page passes through unchanged.", .Fill, .Hug, ui.StyleId.none())
+                        }
+                        for i in 0..info.layouts.len() {
+                            let step = info.layouts[i]
+                            let status = if step.unresolved { "unresolved" } else if step.present { "found" } else { "missing" }
+                            let path = if step.path.is_empty() { "(unresolved path)" } else { step.path.clone() }
+                            v.text_box("inspector_layout_${i}", "${i + 1u64}. ${step.name} -> ${path} [${status}]", .Fill, .Hug, ui.StyleId.none())
+                        }
+                        v.text("inspector_merged_heading", "Effective metadata (${info.merged.len()})", ui.StyleId.none())
+                        if info.merged.len() == 0u64 {
+                            v.text_box("inspector_merged_empty", "No metadata keys were found.", .Fill, .Hug, ui.StyleId.none())
+                        }
+                        for i in 0..info.merged.len() {
+                            let item = info.merged[i]
+                            let origin = if item.inherited { "inherited" } else { "page" }
+                            let state = if item.resolved { "resolved" } else { "unresolved: ${item.note}" }
+                            let line = "${item.key} = ${item.value}\n  ${item.source} (${item.source_path}) · ${origin} · ${state}"
+                            v.text_box("inspector_key_${i}", line, .Fill, .Hug, ui.StyleId.none())
+                        }
+                        v.text("inspector_layers_heading", "Layers (highest precedence first)", ui.StyleId.none())
+                        for li in 0..info.layers.len() {
+                            let layer = info.layers[li]
+                            v.text_box("inspector_layer_${li}_header", "${layer.label} (${layer.source_path})", .Fill, .Hug, ui.StyleId.none())
+                            if !layer.note.is_empty() {
+                                v.text_box("inspector_layer_${li}_note", layer.note, .Fill, .Hug, ui.StyleId.none())
+                            }
+                            for ei in 0..layer.entries.len() {
+                                let entry = layer.entries[ei]
+                                v.text_box("inspector_layer_${li}_entry_${ei}", "${entry.key} = ${entry.value}", .Fill, .Hug, ui.StyleId.none())
+                            }
+                        }
+                        if info.notes.len() > 0u64 {
+                            v.text("inspector_notes_heading", "Notes", ui.StyleId.none())
+                            for ni in 0..info.notes.len() {
+                                v.text_box("inspector_note_${ni}", info.notes[ni], .Fill, .Hug, ui.StyleId.none())
+                            }
+                        }
+                    })
+                },
+                Option.None => (),
+            }
+            v.row("inspector_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+                blood_ui.components.button.button(mut v, "inspector_refresh", "Refresh",
+                    blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
+                    Msg.Inspector(ShellInspectorMsg.Refresh))
+                blood_ui.components.button.button(mut v, "inspector_close", "Close",
+                    blood_ui.components.button.ButtonProps { size: .Sm }, theme,
+                    Msg.Inspector(ShellInspectorMsg.Close))
+            })
+        })
+}
+
+pub fn shell_inspector_handle(
+    mut s: ShellState,
+    move message: ShellInspectorMsg,
+) needs { std.sys.Fs } {
+    match move message {
+        ShellInspectorMsg.Open => shell_inspector_open(mut s),
+        ShellInspectorMsg.Close => s.inspector.open = false,
+        ShellInspectorMsg.Refresh => shell_inspector_open(mut s),
+    }
+}

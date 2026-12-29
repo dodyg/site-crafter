@@ -64,6 +64,7 @@ enum Msg {
     RuntimeUpdate(ShellRuntimeUpdateMsg)
     GitHubPages(ShellGitHubPagesMsg)
     MissingPage(ShellMissingPageMsg)
+    Inspector(ShellInspectorMsg)
     Search(ShellSearchMsg)
     Clipboard(ShellClipboardOp)
 }
@@ -125,6 +126,7 @@ struct ShellState {
     runtime_update: ShellRuntimeUpdateState = ShellRuntimeUpdateState {}
     github_pages: ShellGitHubPagesState = ShellGitHubPagesState {}
     missing_page: ShellMissingPageState = ShellMissingPageState {}
+    inspector: ShellInspectorState = ShellInspectorState {}
     search: ShellSearchState = ShellSearchState {}
     bundled_program: str = ""
     local_bouze_override: str = ""
@@ -168,6 +170,7 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
             || s.runtime_update.open
             || s.github_pages.open
             || s.missing_page.open
+            || s.inspector.open
             || s.search.open
         if !modal_open {
             v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
@@ -182,6 +185,9 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
                 v.button("shell_mode_toggle", mode_label, Msg.ToggleMode)
                 v.button("shell_metadata", "Metadata", Msg.Authoring(ShellAuthoringMsg.OpenMetadata))
                 v.button("shell_template", "Template", Msg.Template(ShellTemplateMsg.Open { project_root: s.project_root.clone() }))
+            }
+            if shell_inspector_available(s) {
+                v.button("shell_inspector", "Inspector", Msg.Inspector(ShellInspectorMsg.Open))
             }
             v.button("shell_pages", "Pages", Msg.Authoring(ShellAuthoringMsg.OpenPages))
             v.button("shell_media", "Media", Msg.Media(ShellMediaMsg.Open))
@@ -325,6 +331,7 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
         shell_runtime_update_draw(mut v, s.runtime_update)
         shell_github_pages_draw(mut v, s.github_pages)
         shell_missing_page_draw(mut v, s.missing_page)
+        shell_inspector_draw(mut v, s.inspector)
         shell_search_draw(mut v, s.search)
         shell_ui_draw_toast(mut v, s.ui, true, Msg.DismissToast)
     }
@@ -2537,6 +2544,7 @@ pub fn main() -> u8 {
                     .RuntimeUpdate(message) => shell_runtime_update_handle(mut s, move message),
                     .GitHubPages(message) => shell_github_pages_handle(mut s, move message),
                     .MissingPage(message) => shell_missing_page_handle(mut s, move message),
+                    .Inspector(message) => shell_inspector_handle(mut s, move message),
                     .Search(message) => shell_search_handle(mut s, move message, mut cmds),
                     .Clipboard(op) => shell_clipboard_action(mut s, op, mut cmds),
                 }
