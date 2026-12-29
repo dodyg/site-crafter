@@ -12,7 +12,7 @@ The copies keep upstream namespaces (`blood_ui.*`) and source paths under `src/`
 
 ## Compatibility
 
-Upstream targets Blood 0.0.23. Site Crafter builds with Blood 0.0.25. This selected closure compiles and passes its headless package tests on 0.0.25 without API changes; the only known upstream 0.0.25 adaptation needed by other BloodUI widgets is moving `ui.motion.Token`/`ui.motion.Spring` to `motion.Token`/`motion.Spring` (drawer, sheet, switch, accordion), none of which are vendored here.
+Upstream targets Blood 0.0.23. Site Crafter builds and tests the vendored widgets with Blood 0.0.26. When adding upstream widgets such as drawer, sheet, switch or accordion, use `motion.Token` and `motion.Spring` in place of `ui.motion.Token` and `ui.motion.Spring`.
 
 Local adaptations: `CheckboxPalette` and `TextareaPalette` are marked `@derive(Copy)` to satisfy the workspace lint gate; the root `blood-lint.json` allows `bool_param_flag` and `swappable_str_params` because the vendored public component signatures intentionally preserve upstream positional arguments. `src/vendor_tests.blood` adds headless render and interaction coverage for the vendored subset.
 
@@ -23,5 +23,5 @@ Upstream BloodUI is MIT licensed; see `LICENSE`. Icon geometry follows Lucide (I
 ## Integration notes
 
 - Components use `blood_ui.styles.theme.Theme`; adapt Site Crafter's current `ui.Theme` colors before using them in the shell.
-- `dialog`, `alert_dialog`, `select`, and `combobox` require a full-viewport root overlay `stack` and their overlay state. Several generic entry points require `Msg: std.Clone`.
+- `dialog`, `alert_dialog`, `select`, and `combobox` require a full-viewport root overlay `stack` and their overlay state. Several generic entry points require `Msg: std.Clone`. On Blood 0.0.26, `combobox_overlay` also requires `std.Storable` because the search field can store a message in the view before the results callback runs.
 - The package is deliberately not wired into `apps/desktop` yet.
