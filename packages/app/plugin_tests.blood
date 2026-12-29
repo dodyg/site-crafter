@@ -1,0 +1,219 @@
+namespace sitecrafter.app
+
+priv const PT_PLUGIN: str = "format: 1\nid: better-writing\nname: Better writing\nversion: 1.2.0\nauthor: Sam Example\ndescription: Cards and calm colors.\n\nsnippets:\n  - id: recipe-card\n    label: Recipe card   # shown to people\n    detail: A card with a title\n    icon: image\n    in: [markdown, html]\n    text: |\n      {% render \"card.html\", title: \"$$1\" %}\n\n      Done: $$0\n  - id: price\n    label: Price\n    text: \"$$$$ $$1\"\n"
+
+priv fn pt_file(path: str, text: str) -> PluginFile { PluginFile { path: path.clone(), data: std.bytes.of_str(text) } }
+
+priv fn pt_theme(bg: str, text: str) -> str {
+    let out = ""
+    for side in ["light", "dark"] {
+        out.push("${side}:\n")
+        for color in plugin_theme_colors() {
+            out.push("  ${color}: \"${if color == "bg" || color == "surface" || color == "on_accent" { bg } else { text }}\"\n")
+        }
+    }
+    out
+}
+
+/// The first problem found with `text` as the plugin's own file.
+priv fn pt_problem(text: str) -> str {
+    let plugin = plugin_check([pt_file("plugin.yml", text)])
+    if plugin.issues.is_empty() { return "" }
+    "${plugin.issues[0u64].line}: ${plugin.issues[0u64].message}"
+}
+
+test "a plugin with snippets is read" {
+    let plugin = plugin_check([pt_file("plugin.yml", PT_PLUGIN), pt_file("setup.exe", "MZ"), pt_file("README.md", "Hello")])
+    assert plugin.issues == []
+    assert plugin.id == "better-writing" && plugin.name == "Better writing" && plugin.version == "1.2.0" && plugin.author == "Sam Example"
+    assert plugin.snippets.len() == 2u64
+    let card = plugin.snippets[0u64]
+    assert card.label == "Recipe card" && card.icon == "image" && card.languages == ["markdown", "html"]
+    assert card.text == "{% render \"card.html\", title: \"$$1\" %}\n\nDone: $$0"
+    assert plugin.snippets[1u64].languages == ["markdown"] && plugin.snippets[1u64].icon == "file"
+    // Only what the plugin names, and a readme or license, is part of it.
+    assert plugin.files == ["plugin.yml", "README.md"]
+}
+
+test "problems in plugin.yml name their line" {
+    assert pt_problem(PT_PLUGIN) == ""
+    assert pt_problem(PT_PLUGIN.replace("id: better-writing", "id: Better Writing")).starts_with("2: An id uses small letters")
+    assert pt_problem(PT_PLUGIN.replace("id: better-writing", "id: con")).starts_with("2: An id uses")
+    assert pt_problem(PT_PLUGIN.replace("id: better-writing", "id: ../up")).starts_with("2: An id uses")
+    assert pt_problem(PT_PLUGIN.replace("version: 1.2.0", "version: 1.2")).starts_with("4: Write the version")
+    assert pt_problem(PT_PLUGIN.replace("format: 1", "format: 2")).contains("newer Site Crafter")
+    assert pt_problem(PT_PLUGIN.replace("author:", "auther:")).starts_with("5: `auther` is not something")
+    assert pt_problem(PT_PLUGIN.replace("icon: image", "icon: rocket")).starts_with("12: There is no icon")
+    assert pt_problem(PT_PLUGIN.replace("[markdown, html]", "[word]")).starts_with("13: `word` is not a kind")
+    assert pt_problem(PT_PLUGIN.replace("- id: price", "- id: recipe-card")).contains("used twice")
+    assert pt_problem("${PT_PLUGIN}script: main.lua\n").contains("Scripts need a newer Site Crafter")
+    assert pt_problem("${PT_PLUGIN}app: \">=99.0.0\"\n").contains("needs Site Crafter 99.0.0")
+    assert pt_problem("${PT_PLUGIN}app: \">=0.1.0\"\n") == ""
+    assert pt_problem("format: 1\nid: a\nname: A\nversion: 1.0.0\n").contains("does not add anything")
+    assert plugin_check([pt_file("index.html", "")]).issues[0u64].message.contains("no readable `plugin.yml`")
+}
+
+test "plugin files are read as the YAML they are" {
+    let (root, issues) = plugin_yaml_read("a.yml", "---\na: 1\nlist:\n- one\n- 'two # not a comment'\nmap:\n    deep:\n        x: \"y: z\"\n    url: https://example.com/a#b\ntext: |\n  one\n    two\n\n  three\n\nlast: [a, \"b, c\"]\n")
+    assert issues == []
+    assert root.items.len() == 5u64
+    let list = plugin_node_get(root, "list") ?? PluginNode {}
+    assert list.items.len() == 2u64 && list.items[1u64].text == "two # not a comment"
+    let map = plugin_node_get(root, "map") ?? PluginNode {}
+    assert (plugin_node_get(map, "url") ?? PluginNode {}).text == "https://example.com/a#b"
+    assert (plugin_node_get(plugin_node_get(map, "deep") ?? PluginNode {}, "x") ?? PluginNode {}).text == "y: z"
+    assert (plugin_node_get(root, "text") ?? PluginNode {}).text == "one\n  two\n\nthree"
+    assert (plugin_node_get(root, "last") ?? PluginNode {}).items[1u64].text == "b, c"
+    let bad: Vec<(str, u64)> = [
+        ("a: 1\n\tb: 2\n", 2u64), ("a: 1\n  b: 2\n", 2u64), ("a: 1\na: 2\n", 2u64), ("a: \"open\n", 1u64), ("a: &x 1\n", 1u64),
+        ("a: {b: 1}\n", 1u64), ("just words\n", 1u64), ("a:\n  - 1\n  b: 2\n", 3u64), ("- 1\n", 1u64), ("a: [1, 2\n", 1u64),
+    ]
+    for (text, line) in bad {
+        let (_, found) = plugin_yaml_read("a.yml", text)
+        std.test.assert_eq(text, if found.is_empty() { 0u64 } else { found[0u64].line }, line)
+    }
+    // Very deep nesting stops instead of using up the stack.
+    let deep = ""
+    for i in 0..2000u64 { deep.push("${" ".repeat(i)}a:\n") }
+    let (_, found) = plugin_yaml_read("a.yml", deep)
+    assert found[0u64].message.contains("too deeply")
+}
+
+test "themes give every color for light and dark" {
+    let list = "format: 1\nid: calm\nname: Calm\nversion: 1.0.0\nthemes:\n  - id: harbor\n    label: Harbor\n    file: themes/harbor.yml\n"
+    let good = plugin_check([pt_file("plugin.yml", list), pt_file("themes/harbor.yml", pt_theme("#ffffff", "101820"))])
+    assert good.issues == [] && good.warnings == []
+    assert good.themes[0u64].light.len() == 21u64 && good.themes[0u64].light[0u64] == 0xffffffu32 && good.themes[0u64].dark[3u64] == 0x101820u32
+    assert good.files == ["plugin.yml", "themes/harbor.yml"]
+    let faint = plugin_check([pt_file("plugin.yml", list), pt_file("themes/harbor.yml", pt_theme("#ffffff", "#cccccc"))])
+    assert faint.issues == [] && faint.warnings.len() == 2u64 && faint.warnings[0u64].contains("hard to read in light mode: text")
+    assert plugin_check([pt_file("plugin.yml", list)]).issues[0u64].line == 8u64
+    // Without quotes, YAML takes the color for a comment.
+    let bare = plugin_check([pt_file("plugin.yml", list), pt_file("themes/harbor.yml", pt_theme("#ffffff", "#101820").replace("  link: \"#101820\"", "  link: #101820"))])
+    assert bare.issues[0u64].message.contains("in quotes") && bare.issues[0u64].file == "themes/harbor.yml"
+    let short = plugin_check([pt_file("plugin.yml", list), pt_file("themes/harbor.yml", pt_theme("#ffffff", "#101820").replace("  tag: \"#101820\"\n", ""))])
+    assert short.issues[0u64].message == "`light` has no `tag` color."
+    assert plugin_check([pt_file("plugin.yml", list.replace("themes/harbor.yml", "../harbor.yml"))]).issues[0u64].message.contains("not a safe file name")
+}
+
+priv fn pt_fill(text: str, chosen: str) -> str {
+    let (out, at) = plugin_snippet_fill(text, chosen, "  ", "\n")
+    "${out[0u64..at]}^${out[at..]}"
+}
+
+test "a snippet puts the caret where the text goes" {
+    assert pt_fill("a $$1 b $$0", "") == "a ^ b "
+    assert pt_fill("a $$1 b", "word") == "a word^ b"
+    assert pt_fill("a $$0 b $$2", "") == "a ^ b "
+    assert pt_fill("plain", "") == "plain^"
+    assert pt_fill("$$$$5 and $$x $$", "") == "$$5 and $$x $$^"
+    assert pt_fill("one\n\ntwo $$1", "") == "one\n\n  two ^"
+}
+
+priv fn pt_put(text: str, start: u64, end: u64, snippet: str) -> str {
+    let plan = plugin_snippet_plan("a.md", text, sitecrafter.editor.Span.new(start, end), snippet)
+    let out = sitecrafter.editor.apply_edits(text, plan.edits) ?? "failed"
+    "${out[0u64..plan.selection.start]}^${out[plan.selection.start..]}"
+}
+
+test "a snippet keeps the text that was selected" {
+    assert pt_put("a word here", 2u64, 6u64, "<b>$$1</b>") == "a <b>word^</b> here"
+    assert pt_put("a word here", 2u64, 6u64, "!") == "a word!^ here"
+}
+
+test "a snippet of several lines gets lines of its own" {
+    assert pt_put("", 0u64, 0u64, "one\ntwo") == "one\ntwo^"
+    assert pt_put("  ", 2u64, 2u64, "one\ntwo") == "  one\n  two^"
+    assert pt_put("a\r\nb", 4u64, 4u64, "one\ntwo") == "a\r\nb\r\n\r\none\r\ntwo^"
+    assert pt_put("a\n\n\nb", 2u64, 2u64, "one\n$$1") == "a\n\none\n^\n\nb"
+    assert pt_put("ab", 1u64, 1u64, "one\ntwo") == "a\n\none\ntwo^\n\nb"
+    let (html, _) = plugin_snippet_write("a.html", "ab", 1u64, 1u64, "", "one\ntwo")
+    assert html == "\none\ntwo\n"
+}
+
+test "a snippet never breaks the page details" {
+    let page = "---\ntitle: A\n---\nHello"
+    assert pt_put(page, 0u64, 0u64, "one\ntwo") == "---\ntitle: A\n---\none\ntwo^\n\nHello"
+    assert pt_put(page, 5u64, 9u64, "<b>$$1</b>") == "---\ntitle: A\n---\n<b>^</b>Hello"
+    assert pt_put("---\na: 1\n---", 0u64, 0u64, "one") == "---\na: 1\n---\none^"
+}
+
+priv fn pt_zip(entries: [(str, str)]) -> Vec<u8> {
+    let list: Vec<ExportZipEntry> = []
+    for (name, text) in entries { list.push(export_zip_text_entry(name, text)) }
+    match export_zip_build(move list, export_zip_default_limits()) { .Ok(archive) => archive.bytes, .Err(_) => [] }
+}
+
+priv fn pt_zip_result(data: [u8], limits: PluginLimits) -> str {
+    match plugin_read_zip(data, limits) {
+        .Ok(files) => {
+            let out = ""
+            for file in files { out.push("${file.path};") }
+            out
+        },
+        .Err(message) => message,
+    }
+}
+
+/// The same bytes with every `from` changed to `to`, which must be as long.
+priv fn pt_patch(data: Vec<u8>, from: str, to: str) -> Vec<u8> {
+    let out = data.clone()
+    let i = 0u64
+    while i + from.len() <= out.len() {
+        let same = for j in 0..from.len() { if out[i + j] != from.byte(j) { break false } } else { true }
+        if same { for j in 0..to.len() { out[i + j] = to.byte(j) } }
+        i += 1u64
+    }
+    out
+}
+
+test "a ZIP file is read without trusting it" {
+    let fine = pt_zip([("plugin.yml", PT_PLUGIN), ("themes/a.yml", "light:\n")])
+    assert pt_zip_result(fine, PluginLimits {}) == "plugin.yml;themes/a.yml;"
+    // Downloads often wrap everything in one folder, and macOS adds files of its own.
+    let wrapped = pt_zip([("kit-main/plugin.yml", PT_PLUGIN), ("kit-main/a.yml", ""), ("__MACOSX/kit-main/x", "")])
+    assert pt_zip_result(wrapped, PluginLimits {}) == "a.yml;plugin.yml;"
+    assert pt_zip_result(pt_patch(fine, "themes/a.yml", "../../../abc"), PluginLimits {}).contains("not a safe file name")
+    assert pt_zip_result(pt_patch(fine, "themes/a.yml", "C:/mes/a.yml"), PluginLimits {}).contains("not a safe file name")
+    assert pt_zip_result(pt_patch(fine, "themes/a.yml", "/hemes/a.yml"), PluginLimits {}).contains("not a safe file name")
+    assert pt_zip_result(pt_patch(fine, "themes/a.yml", "themes\\..\\ab"), PluginLimits {}).contains("not a safe file name")
+    assert pt_zip_result(pt_patch(fine, "themes/a.yml", "themes/a.nul"), PluginLimits {}) == "plugin.yml;themes/a.nul;"
+    assert pt_zip_result(pt_patch(fine, "themes/a.yml", "themes/nul.b"), PluginLimits {}).contains("not a safe file name")
+    assert pt_zip_result(pt_zip([("a.yml", "1"), ("A.yml", "2"), ("plugin.yml", "")]), PluginLimits {}).contains("two files named")
+    assert pt_zip_result(fine, PluginLimits { files: 1u64 }).contains("holds 2 files")
+    assert pt_zip_result(fine, PluginLimits { total_bytes: 20u64 }).contains("too large")
+    assert pt_zip_result(fine, PluginLimits { zip_bytes: 20u64 }).contains("too large")
+    // Changed contents no longer fit their checksum.
+    assert pt_zip_result(pt_patch(fine, "Better", "Butter"), PluginLimits {}).contains("damaged")
+    assert pt_zip_result(std.bytes.of_str("not a zip at all, just some words"), PluginLimits {}).contains("not a ZIP file")
+}
+
+test "a cut or scrambled ZIP file never crashes" {
+    let fine = pt_zip([("plugin.yml", PT_PLUGIN), ("a.yml", "x")])
+    for cut in 0..fine.len() { assert plugin_read_zip(fine.view_range(0u64, cut), PluginLimits {}) is .Err(_) }
+    for i in 0..fine.len() {
+        let bent = fine.clone()
+        bent[i] = 255u8
+        let _ = plugin_read_zip(bent, PluginLimits {})
+    }
+}
+
+test "versions compare by number" {
+    assert plugin_version_older("1.9.0", "1.10.0") && !plugin_version_older("1.10.0", "1.9.0") && !plugin_version_older("1.0.0", "1.0.0")
+    assert plugin_version_parts("1.0") is .None && plugin_version_parts("1.0.x") is .None && plugin_version_parts("1..0") is .None
+}
+
+test "snippets are suggested for the word before the caret" {
+    let snippets = plugin_check([pt_file("plugin.yml", PT_PLUGIN)]).snippets
+    let .Some(all) = plugin_snippet_completions("a.md", "Hello ", 6u64, snippets) else { assert false; return }
+    assert all.items.len() == 2u64
+    let .Some(card) = plugin_snippet_completions("a.md", "Hello car", 9u64, snippets) else { assert false; return }
+    assert card.items.len() == 1u64 && card.items[0u64].label == "Recipe card" && card.start == 6u64 && card.query == "car"
+    // It has several lines, so it starts below the text it was asked for in.
+    let taken = card.items[0u64].insert
+    assert taken[..taken.len() - card.items[0u64].back] == "\n\n{% render \"card.html\", title: \""
+    assert plugin_snippet_completions("a.md", "Hello zebra", 11u64, snippets) is .None
+    assert plugin_snippet_completions("a.md", "---\nti\n---\n", 6u64, snippets) is .None
+    assert plugin_snippet_completions("a.md", "{{ pr", 5u64, snippets) is .None
+    assert plugin_snippet_completions("bouze.yml", "pr", 2u64, snippets) is .None
+}

@@ -1,0 +1,912 @@
+namespace sitecrafter.app
+
+// Suggestions inside Liquid tags and outputs. The tags, filters and values are the ones Bouze
+// documents. Nothing is evaluated: what a name holds is worked out from how it was assigned, from
+// the site's data files and from front matter.
+
+/// The Liquid tag or output the caret is in.
+@derive(Copy)
+priv struct LiquidSpot {
+    /// After the opening braces and a trimming dash.
+    inner: u64
+    output: bool
+    /// Inside `{% liquid %}`, where a line is a tag without braces.
+    bare: bool
+}
+
+@derive(Eq, Show)
+priv struct LiquidName {
+    name: str
+    shape: str = ""
+}
+
+/// A block that is still open where the caret is.
+@derive(Eq, Show)
+priv struct LiquidBlock {
+    tag: str
+    /// The variable of a loop.
+    name: str = ""
+    shape: str = ""
+}
+
+priv struct LiquidScope {
+    names: Vec<LiquidName> = []
+    blocks: Vec<LiquidBlock> = []
+}
+
+/// Suggestions for the caret when it is in Liquid.
+pub fn liquid_completions(input: EditorCompletionInput) -> Option<EditorCompletionPlan> {
+    if !lc_path_has_liquid(input.source_path, input.source_text, input.caret) { return .None }
+    let text = input.source_text
+    let spot = match lc_spot(text, input.caret) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let scope = lc_scope(text, spot.inner)
+    let inner = text[spot.inner..input.caret].clone()
+    let inside_raw = !scope.blocks.is_empty() && lc_is_verbatim(scope.blocks[scope.blocks.len() - 1u64].tag)
+    if spot.output {
+        if inside_raw { return .None }
+        return lc_value_plan(input, spot, scope, "", inner, spot.inner)
+    }
+    let lead = ec_trim_start(inner)
+    let word_at = spot.inner + inner.len() - lead.len()
+    let word_end = 0u64
+    while word_end < lead.len() && ec_ident_byte(lead.byte(word_end)) { word_end += 1u64 }
+    if word_end == lead.len() { return lc_tag_plan(input, spot, scope, word_at, lead, inside_raw) }
+    if inside_raw { return .None }
+    let tag = lead[0u64..word_end].clone()
+    lc_value_plan(input, spot, scope, tag, lead[word_end..].clone(), word_at + word_end)
+}
+
+/// Whether what was just typed is a good moment to show suggestions without being asked.
+pub fn liquid_suggests_now(path: str, text: str, caret: u64) -> bool {
+    if caret == 0u64 || caret > text.len() || !sitecrafter.editor.is_utf8_boundary(text, caret) { return false }
+    if ec_is_config_path(path) || !lc_path_has_liquid(path, text, caret) { return false }
+    let spot = match lc_spot(text, caret) {
+        .Some(found) => found,
+        .None => return false,
+    }
+    let last = text.byte(caret - 1u64)
+    if caret == spot.inner || last == 124u8 { return true }
+    if last == 46u8 { return caret >= 2u64 && (ec_ident_byte(text.byte(caret - 2u64)) || text.byte(caret - 2u64) == 93u8) }
+    if last == 34u8 || last == 39u8 { return lc_open_quote(text[spot.inner..caret]) is .Some(_) }
+    if ec_hspace(last) {
+        // A space after the opening braces or a pipe, not one between words.
+        let at = caret
+        while at > spot.inner && ec_hspace(text.byte(at - 1u64)) { at -= 1u64 }
+        return at == spot.inner || text.byte(at - 1u64) == 124u8
+    }
+    if !ec_ident_byte(last) { return false }
+    let start = caret
+    while start > spot.inner && ec_ident_byte(text.byte(start - 1u64)) { start -= 1u64 }
+    // Not in a number.
+    !(text.byte(start) >= 48u8 && text.byte(start) <= 57u8)
+}
+
+/// Bouze leaves scripts, styles and data files alone, unless they end in `.liquid`.
+priv fn lc_path_has_liquid(path: str, text: str, caret: u64) -> bool {
+    if ec_lower(path).ends_with(".liquid") { return true }
+    match sitecrafter.editor.language_for_path(path) {
+        .Css | .JavaScript | .Yaml | .Toml | .Csv | .Tsv => {
+            // A page's own values can have Liquid, such as an address.
+            sitecrafter.editor.detect_front_matter(text) is .Some(_) && caret > 0u64
+        },
+        _ => true,
+    }
+}
+
+priv fn lc_at(text: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > text.len() { return false }
+    for i in 0..needle.len() {
+        if text.byte(at + i) != needle.byte(i) { return false }
+    }
+    true
+}
+
+/// Where `needle` is next, from `from` and before `limit`.
+priv fn lc_find(text: str, needle: str, from: u64, limit: u64) -> Option<u64> {
+    let i = from
+    while i + needle.len() <= limit {
+        if lc_at(text, i, needle) { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn lc_spot(text: str, caret: u64) -> Option<LiquidSpot> {
+    let i = caret
+    let broken = false
+    while i >= 2u64 {
+        let at = i - 2u64
+        if text.byte(at + 1u64) == 10u8 { broken = true }
+        if lc_at(text, at, "%}") || lc_at(text, at, "}}") { return .None }
+        let output = lc_at(text, at, "{{")
+        if output || lc_at(text, at, "{%") {
+            let inner = at + 2u64
+            if inner < caret && text.byte(inner) == 45u8 { inner += 1u64 }
+            if !broken { return .Some(LiquidSpot { inner, output, bare: false }) }
+            // An opening left unfinished further up says nothing about this line.
+            if !lc_closed_ahead(text, caret, output) { return .None }
+            let lead = ec_trim_start(text[inner..caret].clone())
+            if !output && lead.starts_with("liquid") && lead.len() > 6u64 && !ec_ident_byte(lead.byte(6u64)) {
+                return .Some(LiquidSpot { inner: ec_line_start(text, caret), output: false, bare: true })
+            }
+            return .Some(LiquidSpot { inner, output, bare: false })
+        }
+        i -= 1u64
+    }
+    .None
+}
+
+/// Whether the tag is finished further on, before another one begins.
+priv fn lc_closed_ahead(text: str, caret: u64, output: bool) -> bool {
+    let close = if output { "}}" } else { "%}" }
+    let i = caret
+    while i + 1u64 < text.len() {
+        if lc_at(text, i, close) { return true }
+        if lc_at(text, i, "{{") || lc_at(text, i, "{%") { return false }
+        i += 1u64
+    }
+    false
+}
+
+/// What has to be written after the caret to finish the tag, and how much of the text there it
+/// replaces: the editor pairs a brace, so `{%` is followed by a single one.
+priv fn lc_ending(text: str, caret: u64, spot: LiquidSpot) -> (str, u64) {
+    if spot.bare { return ("", caret) }
+    let close = if spot.output { "}}" } else { "%}" }
+    if lc_at(text, caret, close) || lc_at(text, caret, "-${close}") { return (" ", caret) }
+    if lc_closed_ahead(text, caret, spot.output) { return ("", caret) }
+    (" ${close}", if lc_at(text, caret, "}") { caret + 1u64 } else { caret })
+}
+
+// ---- What is open and what has a name -------------------------------------------------------
+
+priv fn lc_is_verbatim(tag: str) -> bool { tag == "raw" || tag == "comment" || tag == "doc" }
+
+priv fn lc_is_block(tag: str) -> bool {
+    match tag {
+        "if" | "unless" | "case" | "for" | "tablerow" | "capture" | "ifchanged" | "raw" | "comment" | "doc" => true,
+        _ => false,
+    }
+}
+
+/// Read the tags before `limit`.
+priv fn lc_scope(text: str, limit: u64) -> LiquidScope {
+    let scope = LiquidScope {}
+    let i = 0u64
+    while lc_find(text, "{%", i, limit) is .Some(open) {
+        let from = open + 2u64
+        let close = match lc_find(text, "%}", from, limit) {
+            .Some(at) => at,
+            .None => break,
+        }
+        i = close + 2u64
+        let end = if close > from && text.byte(close - 1u64) == 45u8 { close - 1u64 } else { close }
+        if from < end && text.byte(from) == 45u8 { from += 1u64 }
+        let body = text[from..end].trim().clone()
+        let first = lc_word(body)
+        if first == "liquid" {
+            for line in body[first.len()..].clone().split("\n") { lc_scope_tag(mut scope, line.trim().clone()) }
+        } else {
+            lc_scope_tag(mut scope, body)
+        }
+    }
+    scope
+}
+
+/// Whether the innermost open block has its end tag after the caret already.
+priv fn lc_closes_later(text: str, caret: u64, blocks: Vec<LiquidBlock>) -> bool {
+    let depth = blocks.len()
+    if depth == 0u64 { return false }
+    let scope = LiquidScope { blocks: blocks.clone() }
+    let last = "end${blocks[depth - 1u64].tag}"
+    let i = caret
+    while lc_find(text, "{%", i, text.len()) is .Some(open) {
+        let close = lc_find(text, "%}", open, text.len()) ?? text.len()
+        let from = if lc_at(text, open + 2u64, "-") { open + 3u64 } else { open + 2u64 }
+        if from >= close { return false }
+        let body = text[from..close].trim().clone()
+        let own = scope.blocks.len() == depth && lc_word(body) == last
+        lc_scope_tag(mut scope, body)
+        if own { return true }
+        if scope.blocks.len() < depth { return false }
+        i = close
+    }
+    false
+}
+
+priv fn lc_scope_tag(mut scope: LiquidScope, body: str) {
+    let tag = lc_word(body)
+    let depth = scope.blocks.len()
+    if depth > 0u64 && lc_is_verbatim(scope.blocks[depth - 1u64].tag) {
+        if tag == "end${scope.blocks[depth - 1u64].tag}" { scope.blocks.truncate(depth - 1u64) }
+        return
+    }
+    if tag.starts_with("end") {
+        // A stray end tag closes nothing, and one further out closes what was left open inside.
+        let i = depth
+        while i > 0u64 {
+            i -= 1u64
+            if tag == "end${scope.blocks[i].tag}" {
+                scope.blocks.truncate(i)
+                return
+            }
+        }
+        return
+    }
+    let rest = body[tag.len()..].trim().clone()
+    let name = lc_word(rest)
+    if tag == "for" || tag == "tablerow" {
+        let shape = ""
+        let after = rest[name.len()..].trim().clone()
+        if after.starts_with("in ") {
+            let source = after[3u64..].trim().clone()
+            let stop = 0u64
+            while stop < source.len() && !ec_hspace(source.byte(stop)) { stop += 1u64 }
+            shape = lc_element(lc_shape_of(scope, source[0u64..stop].clone()))
+        }
+        scope.blocks.push(LiquidBlock { tag, name, shape })
+    } else if lc_is_block(tag) {
+        if tag == "capture" { lc_name(mut scope.names, name, "") }
+        scope.blocks.push(LiquidBlock { tag })
+    } else if tag == "assign" {
+        let after = rest[name.len()..].trim().clone()
+        let shape = if after.starts_with("=") { lc_shape_of(scope, after[1u64..].trim().clone()) } else { "" }
+        lc_name(mut scope.names, name, shape)
+    } else if tag == "increment" || tag == "decrement" {
+        lc_name(mut scope.names, name, "")
+    }
+}
+
+priv fn lc_name(mut names: Vec<LiquidName>, name: str, shape: str) {
+    if name.is_empty() { return }
+    for i in 0..names.len() {
+        if names[i].name == name {
+            names[i].shape = shape.clone()
+            return
+        }
+    }
+    names.push(LiquidName { name: name.clone(), shape: shape.clone() })
+}
+
+/// The name at the start of `text`.
+priv fn lc_word(text: str) -> str {
+    let i = 0u64
+    while i < text.len() && (ec_ident_byte(text.byte(i)) || (i > 0u64 && text.byte(i) == 45u8)) { i += 1u64 }
+    text[0u64..i].clone()
+}
+
+// ---- What a value holds ----------------------------------------------------------------------
+//
+// A shape is a short word: `item` is a page in a collection and `items` a list of them.
+// `yaml|file|path` is a place in a data file, and with no file, in the front matter of pages.
+// `folder|path` is a folder of data files. An empty shape is a value nothing is known about.
+
+/// The shape of an expression with its filters.
+priv fn lc_shape_of(scope: LiquidScope, expression: str) -> str {
+    let parts = expression.split("|")
+    let shape = ""
+    for i in 0..parts.len() {
+        let part = parts[i].trim().clone()
+        if i == 0u64 {
+            shape = lc_path_shape(scope, part)
+            continue
+        }
+        shape = match lc_word(part) {
+            "previous_item" | "next_item" => "item",
+            "first" | "last" | "find" => lc_element(shape),
+            "reverse" | "sort" | "sort_natural" | "where" | "reject" | "uniq" | "concat" | "compact" | "slice" | "default" => shape,
+            "group_by" => "groups",
+            "term" => "term",
+            "nav_active" | "nav_flatten" | "nav_breadcrumbs" => "navs",
+            "nav_section" => "nav",
+            "nav_prev_next" => "navpair",
+            _ => "",
+        }
+    }
+    shape
+}
+
+/// The shape of a dotted path such as `post.data`.
+priv fn lc_path_shape(scope: LiquidScope, path: str) -> str {
+    let shape = ""
+    let first = true
+    let i = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 46u8 {
+            i += 1u64
+        } else if b == 91u8 {
+            while i < path.len() && path.byte(i) != 93u8 { i += 1u64 }
+            i += 1u64
+            shape = lc_element(shape)
+        } else {
+            let word = lc_word(path[i..].clone())
+            if word.is_empty() { return "" }
+            i += word.len()
+            shape = if first { lc_root_shape(scope, word) } else { lc_child(shape, word) }
+            first = false
+        }
+    }
+    shape
+}
+
+priv fn lc_root_shape(scope: LiquidScope, name: str) -> str {
+    let i = scope.blocks.len()
+    while i > 0u64 {
+        i -= 1u64
+        if scope.blocks[i].name == name { return scope.blocks[i].shape.clone() }
+        if scope.blocks[i].tag == "for" && name == "forloop" { return "forloop" }
+        if scope.blocks[i].tag == "tablerow" && name == "tablerowloop" { return "tablerowloop" }
+    }
+    for known in scope.names {
+        if known.name == name { return known.shape.clone() }
+    }
+    match name {
+        "site" | "page" | "collections" | "pagination" | "headings" => name.clone(),
+        "toc" => "headings",
+        // A data file, a folder of them, or front matter: settled when the fields are listed.
+        _ => "root|${name}",
+    }
+}
+
+/// One of the things in a list.
+priv fn lc_element(shape: str) -> str {
+    match shape {
+        "items" => "item",
+        "groups" => "group",
+        "navs" => "nav",
+        "headings" => "heading",
+        "authors" => "author",
+        "pagelinks" => "pagelink",
+        // A list in YAML has the names of its entries.
+        _ => if shape.contains("|") { shape.clone() } else { "" },
+    }
+}
+
+priv fn lc_child(shape: str, name: str) -> str {
+    if shape.contains("|") { return if name == "first" || name == "last" { shape.clone() } else { "${shape}.${name}" } }
+    if name == "first" || name == "last" {
+        if shape == "pager" { return "pagelink" }
+        return lc_element(shape)
+    }
+    match shape {
+        "collections" => if name == "urls" { "" } else { "items" },
+        "item" => if name == "data" { "front" } else { "" },
+        "front" => "front|${name}",
+        "site" => "root|site.${name}",
+        "group" => if name == "items" { "items" } else { "" },
+        "navpair" => if name == "prev" || name == "next" { "nav" } else { "" },
+        "nav" => if name == "items" { "navs" } else { "" },
+        "page" => if name == "authors" { "authors" } else { "" },
+        "heading" => if name == "children" { "headings" } else { "" },
+        "pagination" => match name {
+            "items" => "items",
+            "group" => "group",
+            "page" => "pager",
+            "pages" => "pagelinks",
+            _ => "",
+        },
+        "pager" => "pagelink",
+        _ => "",
+    }
+}
+
+/// Names that can follow a dot.
+priv fn lc_fields(input: EditorCompletionInput, shape: str) -> Vec<EditorCompletionItem> {
+    let out: Vec<EditorCompletionItem> = []
+    if shape.starts_with("root|") {
+        let path = shape[5u64..].clone()
+        for name in lc_data_fields(input, path) { lc_add(mut out, name, "from ${ec_first_segment(path)}") }
+        // A data file is found first by a layout, but a page's own value has the same name often.
+        for name in lc_front_fields(input, path) { lc_add(mut out, name, "front matter") }
+        return out
+    }
+    if shape == "front" || shape.starts_with("front|") {
+        let path = if shape == "front" { "" } else { shape[6u64..].clone() }
+        for name in lc_front_fields(input, path) { lc_add(mut out, name, "front matter") }
+        if path.is_empty() { for name in sitecrafter.editor.metadata_form_known_keys() { lc_add(mut out, name, "front matter") } }
+        return out
+    }
+    if shape == "site" {
+        for name in lc_data_fields(input, "site") { lc_add(mut out, name, "from _data/site") }
+        lc_add(mut out, "url", "address of the site")
+        return out
+    }
+    if shape == "collections" {
+        for kind in [EditorCompletionKind.Collection, EditorCompletionKind.Tag] {
+            for item in ec_items_for_kind(kind, input) { lc_add(mut out, item.label, ec_kind_detail(kind)) }
+        }
+        lc_add(mut out, "all", "every page")
+        lc_add(mut out, "urls", "pages by address")
+        return out
+    }
+    let fields: Vec<(str, str)> = match shape {
+        "item" => [("url", "its address"), ("data", "its front matter"), ("date", "its date"), ("inputPath", "its file"), ("content", "if collected")],
+        "group" => [
+            ("label", "name to show"), ("slug", "name for an address"), ("items", "what is in it"), ("size", "how many"),
+            ("name", "as written"), ("key", "grouped by"),
+        ],
+        "term" => [("label", "name to show"), ("slug", "name for an address"), ("name", "as written")],
+        "navpair" => [("prev", "the one before"), ("next", "the one after")],
+        "nav" => [("label", "text to show"), ("link", "its address"), ("active", "this page"), ("open", "has this page"), ("items", "what is under it")],
+        "page" => [
+            ("date", "file date"), ("heading", "first main heading"), ("updated", "last commit date"), ("created", "first commit date"),
+            ("authors", "from Git"), ("commit", "last commit"), ("uncommitted", "changed since"),
+        ],
+        "author" => [("name", "who"), ("commits", "how many")],
+        "pagination" => [
+            ("items", "on this page"), ("page", "next, previous"), ("pages", "every page"), ("pageNumber", "starts at 0"),
+            ("group", "current group"), ("hrefs", "every address"),
+        ],
+        "pager" => [("next", "page after"), ("previous", "page before"), ("first", "first page"), ("last", "last page")],
+        "pagelink" => [("href", "its address"), ("pageNumber", "starts at 0")],
+        "heading" => [("text", "the words"), ("id", "for a link"), ("depth", "1 to 6"), ("children", "under it")],
+        "forloop" => [
+            ("index", "starts at 1"), ("index0", "starts at 0"), ("first", "true or false"), ("last", "true or false"), ("length", "how many"),
+            ("rindex", "how many left"), ("rindex0", "left after this"), ("parentloop", "the loop around"),
+        ],
+        "tablerowloop" => [
+            ("index", "starts at 1"), ("index0", "starts at 0"), ("first", "true or false"), ("last", "true or false"), ("length", "how many"),
+            ("row", "starts at 1"), ("col", "starts at 1"), ("col0", "starts at 0"), ("col_first", "true or false"), ("col_last", "true or false"),
+        ],
+        "items" | "groups" | "navs" | "headings" | "authors" | "pagelinks" => [("size", "how many"), ("first", "first one"), ("last", "last one")],
+        _ => [],
+    }
+    for (name, detail) in fields { lc_add(mut out, name, detail) }
+    out
+}
+
+/// Names under `path` in the site's data files, where the first part names a file or folder.
+priv fn lc_data_fields(input: EditorCompletionInput, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let root = ec_clean_root(input.roots.data)
+    for file in input.files {
+        let relative = match ec_under_folder(ec_normalize(file.path), root) {
+            .Some(rel) => rel,
+            .None => continue,
+        }
+        let name = ec_strip_extension(relative).replace("/", ".")
+        if name.is_empty() { continue }
+        if path == name || path.starts_with("${name}.") {
+            let inside = if path == name { "" } else { path[name.len() + 1u64..].clone() }
+            for key in lc_yaml_names(file.text, inside) { ec_push_unique(mut out, key) }
+        } else if name.starts_with("${path}.") {
+            ec_push_unique(mut out, ec_first_segment(name[path.len() + 1u64..].clone()))
+        }
+    }
+    out
+}
+
+/// Names under `path` in front matter: this page's first, then every other page's and those a
+/// folder's data file gives to its pages.
+priv fn lc_front_fields(input: EditorCompletionInput, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in lc_yaml_names(lc_front_matter(input.source_text), path) { ec_push_unique(mut out, key) }
+    for file in input.files {
+        if file.text.is_empty() { continue }
+        let folder = sitecrafter.editor.content_classify_path_with_roots(file.path, input.roots) == .FolderData
+        for key in lc_yaml_names(if folder { file.text.clone() } else { lc_front_matter(file.text) }, path) { ec_push_unique(mut out, key) }
+    }
+    out
+}
+
+priv fn lc_front_matter(text: str) -> str {
+    if sitecrafter.editor.detect_front_matter(text) is .Some(fm) { text[fm.content.start..fm.content.end].clone() } else { "" }
+}
+
+/// The names right under `path` in YAML. Entries of a list count as one, so the names of all of
+/// them come together.
+priv fn lc_yaml_names(text: str, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let indents: Vec<u64> = []
+    let keys: Vec<str> = []
+    for line in text.split("\n") {
+        let indent = 0u64
+        while indent < line.len() && line.byte(indent) == 32u8 { indent += 1u64 }
+        while lc_at(line, indent, "- ") {
+            indent += 2u64
+            while indent < line.len() && line.byte(indent) == 32u8 { indent += 1u64 }
+        }
+        let stop = indent
+        while stop < line.len() && (ec_ident_byte(line.byte(stop)) || line.byte(stop) == 45u8) { stop += 1u64 }
+        if stop == indent || stop >= line.len() || line.byte(stop) != 58u8 { continue }
+        // `http://` is a value, not a name.
+        if stop + 1u64 < line.len() && !ec_hspace(line.byte(stop + 1u64)) && line.byte(stop + 1u64) != 13u8 { continue }
+        while !indents.is_empty() && indents[indents.len() - 1u64] >= indent {
+            indents.truncate(indents.len() - 1u64)
+            keys.truncate(keys.len() - 1u64)
+        }
+        let name = line[indent..stop].clone()
+        if std.text.join(keys, ".") == path { ec_push_unique(mut out, name) }
+        indents.push(indent)
+        keys.push(name)
+    }
+    out
+}
+
+// ---- Tags ------------------------------------------------------------------------------------
+
+/// Bouze's tags with a short description, the most used first.
+pub fn liquid_tag_catalog() -> Vec<(str, str)> {
+    [
+        ("if", "only when it is true"), ("for", "repeat for each item"), ("assign", "name a value"),
+        ("render", "insert a file"), ("include", "insert, sharing names"), ("unless", "only when it is false"),
+        ("case", "choose by value"), ("capture", "name a piece of HTML"), ("comment", "never printed"),
+        ("raw", "print Liquid as text"), ("break", "leave the loop"), ("continue", "go to the next item"),
+        ("cycle", "take turns"), ("echo", "print a value"), ("liquid", "several tags, one a line"),
+        ("tablerow", "table row for each item"), ("ifchanged", "only when it is new"), ("increment", "count up"), ("decrement", "count down"),
+    ]
+}
+
+priv fn lc_tag_plan(
+    input: EditorCompletionInput, spot: LiquidSpot, scope: LiquidScope, word_at: u64, query: str, inside_raw: bool,
+) -> Option<EditorCompletionPlan> {
+    let (ending, end) = lc_ending(input.source_text, input.caret, spot)
+    let lead = if word_at == spot.inner && !spot.bare { " " } else { "" }
+    let names: Vec<(str, str)> = []
+    let depth = scope.blocks.len()
+    let closed = !spot.bare && lc_closes_later(input.source_text, input.caret, scope.blocks)
+    if depth > 0u64 {
+        let open = scope.blocks[depth - 1u64].tag
+        if !closed { names.push(("end${open}", "close the ${open}")) }
+        match open {
+            "if" => {
+                names.push(("else", "otherwise"))
+                names.push(("elsif", "otherwise, if"))
+            },
+            "unless" => names.push(("else", "otherwise")),
+            "for" => names.push(("else", "when it is empty")),
+            "case" => {
+                names.push(("when", "one of the values"))
+                names.push(("else", "any other value"))
+            },
+            _ => (),
+        }
+    }
+    if !inside_raw {
+        let looping = for block in scope.blocks { if block.tag == "for" || block.tag == "tablerow" { break true } } else { false }
+        for (name, detail) in liquid_tag_catalog() {
+            if (name == "break" || name == "continue") && !looping { continue }
+            names.push((name.clone(), detail.clone()))
+        }
+    }
+    if closed { names.push(("end${scope.blocks[depth - 1u64].tag}", "already further on")) }
+    let items: Vec<EditorCompletionItem> = []
+    for (name, detail) in names {
+        let takes = lc_tag_takes(name)
+        let file = name == "render" || name == "include"
+        let head = if file { "${lead}${name} \"\"" } else if takes { "${lead}${name} " } else { "${lead}${name}" }
+        items.push(EditorCompletionItem {
+            insert: "${head}${ending}"
+            back: if file { ending.len() + 1u64 } else if takes { ending.len() } else { 0u64 }
+            more: file || (takes && name != "assign" && name != "for" && name != "tablerow" && name != "capture" && name != "cycle")
+            label: name.clone()
+            detail: detail.clone()
+            kind: .LiquidTag
+        })
+    }
+    lc_plan(.LiquidTag, word_at, end, query, items)
+}
+
+/// Whether something has to follow the name of a tag.
+priv fn lc_tag_takes(tag: str) -> bool {
+    if tag.starts_with("end") { return false }
+    match tag {
+        "else" | "comment" | "raw" | "break" | "continue" | "ifchanged" | "liquid" => false,
+        _ => true,
+    }
+}
+
+// ---- Filters ---------------------------------------------------------------------------------
+
+/// What follows the name of a filter.
+@derive(Copy, Eq, Show)
+pub enum LiquidFilterTakes {
+    Nothing
+    /// Text in quotes.
+    Quoted
+    Value
+}
+
+/// Bouze's filters with a short description, the most used first.
+pub fn liquid_filter_catalog() -> Vec<(str, str, LiquidFilterTakes)> {
+    [
+        ("default", "when it is empty", .Value), ("date", "write a date", .Quoted), ("raw", "print HTML as it is", .Nothing),
+        ("replace", "swap some text", .Quoted), ("absolute_url", "full address", .Nothing), ("relative_url", "address from /", .Nothing),
+        ("escape", "make safe for HTML", .Nothing), ("strip_html", "leave out the tags", .Nothing), ("truncate", "cut to a length", .Value),
+        ("truncatewords", "cut to some words", .Value), ("size", "how many", .Nothing), ("first", "first one", .Nothing), ("last", "last one", .Nothing),
+        ("join", "make a list text", .Quoted), ("split", "make text a list", .Quoted), ("sort", "put in order", .Quoted), ("reverse", "turn around", .Nothing),
+        ("where", "keep those that match", .Quoted), ("map", "take one value of each", .Quoted), ("group_by", "groups by a value", .Quoted),
+        ("slug", "text for an address", .Nothing), ("excerpt", "start of a post", .Nothing), ("reading_time", "minutes to read", .Nothing),
+        ("previous_item", "page before this", .Nothing), ("next_item", "page after this", .Nothing), ("toc", "headings as links", .Nothing),
+        ("term", "label of a tag", .Quoted), ("feed", "a whole feed", .Quoted), ("json", "write as JSON", .Nothing), ("jsonify", "write as JSON", .Nothing),
+        ("date_to_xmlschema", "date for datetime", .Nothing), ("date_to_rfc822", "date for RSS", .Nothing),
+        ("nav_active", "mark this page", .Value), ("nav_prev_next", "pages beside this", .Value), ("nav_breadcrumbs", "way to this page", .Value),
+        ("nav_section", "section it is in", .Value), ("nav_flatten", "every link in order", .Nothing), ("nav_label", "text of an entry", .Nothing),
+        ("nav_link", "address of an entry", .Nothing),
+        ("upcase", "all capitals", .Nothing), ("downcase", "no capitals", .Nothing), ("capitalize", "first letter", .Nothing),
+        ("append", "add after", .Quoted), ("prepend", "add before", .Quoted), ("remove", "take out some text", .Quoted), ("strip", "no spaces around", .Nothing),
+        ("plus", "add", .Value), ("minus", "take away", .Value), ("times", "multiply", .Value), ("divided_by", "divide", .Value),
+        ("modulo", "what is left over", .Value), ("round", "nearest number", .Nothing), ("floor", "round down", .Nothing), ("ceil", "round up", .Nothing),
+        ("abs", "without the minus", .Nothing), ("at_least", "not below", .Value), ("at_most", "not above", .Value),
+        ("uniq", "without repeats", .Nothing), ("compact", "without empty ones", .Nothing), ("concat", "join two lists", .Value),
+        ("reject", "drop those that match", .Quoted), ("find", "first that matches", .Quoted), ("find_index", "place of a match", .Quoted),
+        ("has", "any that match", .Quoted), ("sum", "add them all up", .Nothing), ("sort_natural", "in order, any case", .Quoted),
+        ("slice", "a part of it", .Value), ("lstrip", "no spaces before", .Nothing), ("rstrip", "no spaces after", .Nothing),
+        ("squish", "single spaces", .Nothing), ("strip_newlines", "one line", .Nothing), ("newline_to_br", "lines as <br>", .Nothing),
+        ("replace_first", "swap the first", .Quoted), ("replace_last", "swap the last", .Quoted), ("remove_first", "take out the first", .Quoted),
+        ("remove_last", "take out the last", .Quoted), ("handleize", "text for an address", .Nothing), ("escape_once", "safe, not twice", .Nothing),
+        ("xml_escape", "make safe for XML", .Nothing), ("uri_escape", "safe in an address", .Nothing), ("cgi_escape", "safe in an address", .Nothing),
+        ("url_encode", "safe in an address", .Nothing), ("url_decode", "back from an address", .Nothing),
+        ("base64_encode", "as Base64", .Nothing), ("base64_decode", "from Base64", .Nothing),
+        ("base64_url_safe_encode", "as Base64 for URLs", .Nothing), ("base64_url_safe_decode", "from Base64 for URLs", .Nothing),
+        ("time_zone", "move a date", .Quoted),
+    ]
+}
+
+priv fn lc_filter_plan(input: EditorCompletionInput, start: u64, query: str, lead: str) -> Option<EditorCompletionPlan> {
+    let items: Vec<EditorCompletionItem> = []
+    let has_value = input.caret < input.source_text.len() && input.source_text.byte(input.caret) == 58u8
+    for (name, detail, takes) in liquid_filter_catalog() {
+        let (after, back) = if has_value { ("", 0u64) } else {
+            match takes {
+                .Nothing => ("", 0u64),
+                .Quoted => (": \"\"", 1u64),
+                .Value => (": ", 0u64),
+            }
+        }
+        items.push(EditorCompletionItem {
+            insert: "${lead}${name}${after}"
+            back
+            more: takes != .Nothing && !has_value
+            label: name.clone()
+            detail: detail.clone()
+            kind: .LiquidFilter
+        })
+    }
+    lc_plan(.LiquidFilter, start, input.caret, query, items)
+}
+
+/// Texts a filter is usually given, for between its quotes.
+priv fn lc_quoted_values(filter: str) -> Vec<(str, str)> {
+    match filter {
+        "date" => [
+            ("%Y-%m-%d", "2026-11-08"), ("%B %-d, %Y", "November 8, 2026"), ("%-d %B %Y", "8 November 2026"), ("%-d %b %Y", "8 Nov 2026"),
+            ("%b %-d, %Y", "Nov 8, 2026"), ("%Y", "2026"), ("%A", "day of the week"), ("%H:%M", "14:05"),
+        ],
+        "feed" => [("rss", "RSS 2.0"), ("atom", "Atom 1.0"), ("json", "JSON Feed")],
+        "group_by" => [("tags", "by tag"), ("date", "by year"), ("collection", "by collection")],
+        "term" => [("tags", "name of a tag")],
+        _ => [],
+    }
+}
+
+/// Named values a filter takes.
+priv fn lc_filter_options(filter: str) -> Vec<(str, str)> {
+    match filter {
+        "feed" => [
+            ("limit", "how many entries"), ("title", "of the feed"), ("description", "of the feed"), ("content", "excerpt or none"),
+            ("language", "such as en"), ("author", "of the feed"), ("url", "home page"),
+        ],
+        "toc" => [("class", "of the list"), ("max-depth", "how deep")],
+        "group_by" => [("format", "of the date")],
+        "nav_prev_next" => [("across", "true: past a group")],
+        _ => [],
+    }
+}
+
+// ---- Values ----------------------------------------------------------------------------------
+
+/// Suggestions after the name of a tag, or in an output. `inner` starts at `inner_at`.
+priv fn lc_value_plan(
+    input: EditorCompletionInput, spot: LiquidSpot, scope: LiquidScope, tag: str, inner: str, inner_at: u64,
+) -> Option<EditorCompletionPlan> {
+    let pipe = lc_last_pipe(inner)
+    let filter = match pipe {
+        .Some(at) => lc_word(ec_trim_start(inner[at + 1u64..].clone())),
+        .None => "",
+    }
+    if lc_open_quote(inner) is .Some(quote) {
+        let query = inner[quote + 1u64..].clone()
+        let start = inner_at + quote + 1u64
+        if tag == "render" || tag == "include" {
+            if !inner[0u64..quote].trim().is_empty() { return .None }
+            return lc_plan(.Include, start, input.caret, query, ec_items_for_kind(.Include, input))
+        }
+        // Only the first text after the filter's name.
+        if filter.is_empty() || inner[(pipe ?? 0u64) + 1u64..quote].trim() != "${filter}:" { return .None }
+        return lc_plan(.LiquidValue, start, input.caret, query, lc_items(.LiquidValue, lc_quoted_values(filter)))
+    }
+    let word_from = inner.len()
+    while word_from > 0u64 && lc_path_byte(inner.byte(word_from - 1u64)) { word_from -= 1u64 }
+    let word = inner[word_from..].clone()
+    let word_at = inner_at + word_from
+    let before = inner[0u64..word_from].trim().clone()
+    if pipe is .Some(at) && inner[at + 1u64..word_from].trim().is_empty() {
+        return lc_filter_plan(input, word_at, word, if word_at == inner_at + at + 1u64 { " " } else { "" })
+    }
+    // Two names in a row: this place is for a word such as `in`, not a value.
+    let last = lc_last_word(before)
+    let free = before.is_empty() || lc_wants_value(last)
+    if !filter.is_empty() {
+        let options = lc_filter_options(filter)
+        if before.ends_with(",") && !options.is_empty() && !word.contains(".") {
+            let items: Vec<EditorCompletionItem> = []
+            for (name, detail) in options {
+                items.push(EditorCompletionItem { label: name.clone(), detail: detail.clone(), kind: .LiquidValue, insert: "${name}: " })
+            }
+            return lc_plan(.LiquidValue, word_at, input.caret, word, items)
+        }
+        return if free { lc_variable_plan(input, spot, scope, tag, word, word_at) } else { .None }
+    }
+    match tag {
+        "" | "if" | "elsif" | "unless" | "case" | "when" | "echo" | "cycle" | "ifchanged" => (),
+        "assign" => if !before.contains("=") { return .None },
+        "for" | "tablerow" => {
+            if before.is_empty() { return .None }
+            if !lc_has_word(before, "in") {
+                return lc_plan(.LiquidValue, word_at, input.caret, word, [
+                    EditorCompletionItem { label: "in", detail: "then the list", kind: .LiquidValue, insert: "in ", more: true },
+                ])
+            }
+            if last != "in" && !before.ends_with(":") {
+                let items = lc_items(.LiquidValue, [("reversed", "last one first")])
+                for (name, detail) in [("limit", "how many"), ("offset", "how many to skip")] {
+                    items.push(EditorCompletionItem { label: name.clone(), detail: detail.clone(), kind: .LiquidValue, insert: "${name}: " })
+                }
+                if tag == "tablerow" { items.push(EditorCompletionItem { label: "cols", detail: "in each row", kind: .LiquidValue, insert: "cols: " }) }
+                return lc_plan(.LiquidValue, word_at, input.caret, word, items)
+            }
+            return lc_variable_plan(input, spot, scope, tag, word, word_at)
+        },
+        "render" | "include" => if !before.ends_with(":") { return .None },
+        _ => return .None,
+    }
+    if free { return lc_variable_plan(input, spot, scope, tag, word, word_at) }
+    match tag {
+        "if" | "elsif" | "unless" => {
+            let items: Vec<EditorCompletionItem> = []
+            for (name, detail) in [
+                ("==", "is"), ("!=", "is not"), ("and", "both"), ("or", "either"), ("contains", "has it inside"),
+                (">", "more than"), ("<", "less than"), (">=", "at least"), ("<=", "at most"),
+            ] {
+                items.push(EditorCompletionItem { label: name.clone(), detail: detail.clone(), kind: .LiquidValue, insert: "${name} " })
+            }
+            lc_plan(.LiquidValue, word_at, input.caret, word, items)
+        },
+        _ => .None,
+    }
+}
+
+priv fn lc_variable_plan(
+    input: EditorCompletionInput, spot: LiquidSpot, scope: LiquidScope, tag: str, word: str, word_at: u64,
+) -> Option<EditorCompletionPlan> {
+    let dot = word.len()
+    while dot > 0u64 && word.byte(dot - 1u64) != 46u8 { dot -= 1u64 }
+    if dot > 0u64 {
+        let owner = word[0u64..dot - 1u64].clone()
+        // The site's data files by their own path, for older sites.
+        if owner == "site.data" { return lc_plan(.DataRoot, word_at + dot, input.caret, word[dot..].clone(), ec_items_for_kind(.DataRoot, input)) }
+        return lc_plan(.LiquidVariable, word_at + dot, input.caret, word[dot..].clone(), lc_fields(input, lc_path_shape(scope, owner)))
+    }
+    let items: Vec<EditorCompletionItem> = []
+    let i = scope.blocks.len()
+    while i > 0u64 {
+        i -= 1u64
+        let block = scope.blocks[i]
+        if !block.name.is_empty() { lc_add(mut items, block.name, "this item") }
+        if block.tag == "for" { lc_add(mut items, "forloop", "place in the loop") }
+        if block.tag == "tablerow" { lc_add(mut items, "tablerowloop", "place in the table") }
+    }
+    for known in scope.names { lc_add(mut items, known.name, "named above") }
+    for key in lc_yaml_names(lc_front_matter(input.source_text), "") { lc_add(mut items, key, "front matter") }
+    for (name, detail) in [
+        ("title", "front matter"), ("description", "front matter"), ("content", "the page, in a layout"), ("url", "address of the page"),
+        ("site", "about the site"), ("collections", "lists of pages"), ("page", "about the file"),
+    ] { lc_add(mut items, name, detail) }
+    for item in ec_items_for_kind(.DataRoot, input) { lc_add(mut items, item.label, "data file") }
+    for (name, detail) in [("pagination", "on a split list"), ("toc", "headings as a tree"), ("headings", "every heading")] { lc_add(mut items, name, detail) }
+    for key in lc_front_fields(input, "") { lc_add(mut items, key, "front matter") }
+    if tag != "for" && tag != "tablerow" {
+        for (name, detail) in [("true", "yes"), ("false", "no"), ("nil", "nothing"), ("empty", "no text or items"), ("blank", "empty or spaces")] {
+            lc_add(mut items, name, detail)
+        }
+    }
+    if word_at != spot.inner || !spot.output {
+        return lc_plan(.LiquidVariable, word_at, input.caret, word, items)
+    }
+    // Right after the braces: write the spaces around the name too.
+    let (ending, end) = lc_ending(input.source_text, input.caret, spot)
+    for j in 0..items.len() {
+        items[j].insert = " ${items[j].label}${ending}"
+        items[j].back = ending.len()
+    }
+    lc_plan(.LiquidVariable, word_at, end, word, items)
+}
+
+priv fn lc_path_byte(b: u8) -> bool { ec_ident_byte(b) || b == 45u8 || b == 46u8 || b == 91u8 || b == 93u8 }
+
+/// Whether a value comes after `word`.
+priv fn lc_wants_value(word: str) -> bool {
+    match word {
+        "and" | "or" | "contains" | "in" => return true,
+        _ => (),
+    }
+    if word.is_empty() { return true }
+    match word.byte(word.len() - 1u64) {
+        // = < > : , (
+        61u8 | 60u8 | 62u8 | 58u8 | 44u8 | 40u8 => true,
+        _ => false,
+    }
+}
+
+priv fn lc_last_word(text: str) -> str {
+    let i = text.len()
+    while i > 0u64 && !ec_hspace(text.byte(i - 1u64)) && text.byte(i - 1u64) != 10u8 { i -= 1u64 }
+    text[i..].clone()
+}
+
+priv fn lc_has_word(text: str, word: str) -> bool {
+    for part in text.split(" ") { if part == word { return true } }
+    false
+}
+
+/// Where a quote that is still open begins.
+priv fn lc_open_quote(text: str) -> Option<u64> {
+    let open: Option<u64> = .None
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != 34u8 && b != 39u8 { continue }
+        match open {
+            .Some(at) => if text.byte(at) == b { open = .None },
+            .None => open = .Some(i),
+        }
+    }
+    open
+}
+
+/// The last pipe that is not in quotes.
+priv fn lc_last_pipe(text: str) -> Option<u64> {
+    let quote = 0u8
+    let found: Option<u64> = .None
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+        } else if b == 34u8 || b == 39u8 {
+            quote = b
+        } else if b == 124u8 {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn lc_items(kind: EditorCompletionKind, names: [(str, str)]) -> Vec<EditorCompletionItem> {
+    let out: Vec<EditorCompletionItem> = []
+    for (label, detail) in names { out.push(EditorCompletionItem { label: label.clone(), detail: detail.clone(), kind }) }
+    out
+}
+
+/// Add a name unless it is there already: the first one is the one in effect.
+priv fn lc_add(mut items: Vec<EditorCompletionItem>, name: str, detail: str) {
+    for i in 0..items.len() { if items[i].label == name { return } }
+    items.push(EditorCompletionItem { label: name.clone(), detail: detail.clone(), kind: .LiquidVariable })
+}
+
+/// Names that begin with what was typed, then names that have it further on. Otherwise the order
+/// is kept, as the catalogues put the common ones first.
+priv fn lc_plan(kind: EditorCompletionKind, start: u64, end: u64, query: str, candidates: Vec<EditorCompletionItem>) -> Option<EditorCompletionPlan> {
+    let wanted = ec_lower(query)
+    let items: Vec<EditorCompletionItem> = []
+    let later: Vec<EditorCompletionItem> = []
+    for candidate in candidates {
+        let label = ec_lower(candidate.label)
+        if label.starts_with(wanted) { items.push(candidate.clone()) } else if label.contains(wanted) { later.push(candidate.clone()) }
+    }
+    items.append_move(later)
+    .Some(EditorCompletionPlan { kind, start, end, query: query.clone(), items })
+}

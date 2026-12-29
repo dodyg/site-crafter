@@ -1,0 +1,217 @@
+namespace sitecrafter.app
+
+// Reading a plugin from a ZIP file or a folder. Everything is held in memory and checked here,
+// before anything is written.
+
+/// One file of a plugin. The path uses forward slashes and starts at the plugin's own folder.
+@derive(Eq, Show)
+pub struct PluginFile {
+    pub path: str
+    pub data: Vec<u8>
+}
+
+/// The most a plugin may hold.
+@derive(Copy, Eq, Show)
+pub struct PluginLimits {
+    pub zip_bytes: u64 = 20_971_520u64
+    pub total_bytes: u64 = 52_428_800u64
+    pub files: u64 = 2000u64
+    pub depth: u64 = 12u64
+}
+
+/// The plugin's files, or why it cannot be used.
+pub fn plugin_read_zip(data: [u8], limits: PluginLimits) -> Result<Vec<PluginFile>, str> {
+    if data.len() > limits.zip_bytes { return .Err("This ZIP file is too large. Plugins can be up to ${limits.zip_bytes / 1_048_576u64} MB.") }
+    let end = match pf_zip_end(data) {
+        .Some(at) => at,
+        .None => return .Err("This is not a ZIP file, or it is damaged."),
+    }
+    let count = pf_u16(data, end + 10u64)
+    let at = pf_u32(data, end + 16u64)
+    if count == 65535u64 || at == 4_294_967_295u64 { return .Err("This kind of ZIP file is not supported. Make it again with Windows' own ZIP tool.") }
+    if count > limits.files { return .Err("This ZIP file holds ${count} files. A plugin can have up to ${limits.files}.") }
+    let out: Vec<PluginFile> = []
+    let total = 0u64
+    for _entry in 0..count {
+        if at + 46u64 > data.len() || pf_u32(data, at) != 0x02014b50u64 { return .Err(PF_DAMAGED) }
+        let made_by = pf_u16(data, at + 4u64) >> 8u64
+        let flags = pf_u16(data, at + 8u64)
+        let method = pf_u16(data, at + 10u64)
+        let crc = pf_u32(data, at + 16u64)
+        let packed = pf_u32(data, at + 20u64)
+        let size = pf_u32(data, at + 24u64)
+        let name_len = pf_u16(data, at + 28u64)
+        let mode = pf_u32(data, at + 38u64) >> 16u64
+        let local = pf_u32(data, at + 42u64)
+        let name_end = at + 46u64 + name_len
+        if name_end > data.len() { return .Err(PF_DAMAGED) }
+        let name = match pf_decode(data[at + 46u64..name_end]) {
+            .Some(text) => text.replace("\\", "/"),
+            .None => return .Err("A file name in this ZIP file cannot be read."),
+        }
+        at = name_end + pf_u16(data, at + 30u64) + pf_u16(data, at + 32u64)
+        if name.ends_with("/") { continue }
+        if pf_ignored(name) { continue }
+        // A link keeps its kind in the Unix file mode.
+        if made_by == 3u64 && (mode & 0xF000u64) == 0xA000u64 { return .Err("`${name}` is a link. A plugin can only hold ordinary files.") }
+        if pf_path_problem(name, limits) is .Some(problem) { return .Err(problem) }
+        if flags & 1u64 == 1u64 { return .Err("This ZIP file has a password.") }
+        if size > limits.total_bytes || total + size > limits.total_bytes { return .Err(pf_too_large(limits)) }
+        total += size
+        if local + 30u64 > data.len() || pf_u32(data, local) != 0x04034b50u64 { return .Err(PF_DAMAGED) }
+        let from = local + 30u64 + pf_u16(data, local + 26u64) + pf_u16(data, local + 28u64)
+        if from + packed > data.len() { return .Err(PF_DAMAGED) }
+        let bytes: Vec<u8> = match method {
+            0u64 => pf_copy(data[from..from + packed]),
+            8u64 => match pf_inflate(data[from..from + packed], size) {
+                .Some(plain) => plain,
+                .None => return .Err(PF_DAMAGED),
+            },
+            _ => return .Err("`${name}` is packed in a way that is not supported. Make the ZIP file again with Windows' own ZIP tool."),
+        }
+        if bytes.len() != size || export_zip_crc32(bytes).to_u64() != crc { return .Err(PF_DAMAGED) }
+        out.push(PluginFile { path: name, data: bytes })
+    }
+    pf_arrange(move out)
+}
+
+priv const PF_DAMAGED: str = "This ZIP file is damaged. Download or make it again."
+
+priv fn pf_inflate(packed: [u8], size: u64) -> Option<Vec<u8>> {
+    try {
+        .Some(std.compress.deflate.inflate_raw(packed, size)?)
+    } catch {
+        std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge
+            | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit
+            | std.compress.deflate.Error.UnsupportedDictionary => .None,
+    }
+}
+
+priv fn pf_decode(data: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    out.push_bytes(data)
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn pf_copy(data: [u8]) -> Vec<u8> {
+    let out = Vec<u8>.with_capacity(data.len())
+    out.push_bytes(data)
+    out
+}
+
+priv fn pf_u16(data: [u8], at: u64) -> u64 {
+    if at + 2u64 > data.len() { return 0u64 }
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+}
+
+priv fn pf_u32(data: [u8], at: u64) -> u64 { pf_u16(data, at) | (pf_u16(data, at + 2u64) << 16u64) }
+
+/// The record at the end of a ZIP file. A comment of up to 64 KB may follow it.
+priv fn pf_zip_end(data: [u8]) -> Option<u64> {
+    if data.len() < 22u64 { return .None }
+    let at = data.len() - 22u64
+    let last = at.saturating_sub(65535u64)
+    loop {
+        if pf_u32(data, at) == 0x06054b50u64 && at + 22u64 + pf_u16(data, at + 20u64) == data.len() { return .Some(at) }
+        if at == last { return .None }
+        at -= 1u64
+    }
+}
+
+/// Files that Windows, macOS and Git leave behind.
+priv fn pf_ignored(path: str) -> bool {
+    for part in path.split("/") {
+        if part == "__MACOSX" || part == ".DS_Store" || part == ".git" || part == "Thumbs.db" || part == "desktop.ini" { return true }
+    }
+    false
+}
+
+priv fn pf_too_large(limits: PluginLimits) -> str { "This plugin is too large. It can be up to ${limits.total_bytes / 1_048_576u64} MB unpacked." }
+
+/// Why a file cannot be in a plugin under this name.
+fn pf_path_problem(path: str, limits: PluginLimits) -> Option<str> {
+    let unsafe_name = "`${path}` is not a safe file name for a plugin."
+    if export_zip_name_problem(path) is .Some(_) || path.len() > 180u64 { return .Some(unsafe_name) }
+    let parts = path.split("/")
+    if parts.len() > limits.depth { return .Some("`${path}` is in too many folders.") }
+    for part in parts { if plugin_reserved_name(part) { return .Some(unsafe_name) } }
+    .None
+}
+
+/// Names that Windows keeps for devices, with or without an extension.
+fn plugin_reserved_name(part: str) -> bool {
+    let name = starter_lower_ascii(part)
+    let stem = name.split(".")[0u64].trim().clone()
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" || stem == "conin$$" || stem == "conout$$" { return true }
+    stem.len() == 4u64 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.byte(3u64) >= 48u8 && stem.byte(3u64) <= 57u8
+}
+
+/// Read a plugin that is not packed. Links are refused, and hidden folders of other tools are left out.
+pub fn plugin_read_folder(root: str, limits: PluginLimits) -> Result<Vec<PluginFile>, str> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    if pf_list(root, "", limits, 0u64, mut paths) is .Some(problem) { return .Err(problem) }
+    let out: Vec<PluginFile> = []
+    let total = 0u64
+    for path in paths {
+        if pf_path_problem(path, limits) is .Some(problem) { return .Err(problem) }
+        let bytes: Option<Vec<u8>> = try {
+            let size = std.sys.Fs.stat("${root}/${path}")?.len
+            if total + size > limits.total_bytes { return .Err(pf_too_large(limits)) }
+            .Some(std.sys.Fs.read("${root}/${path}")?)
+        } catch { std.sys.IoError { .. } => .None }
+        match bytes {
+            .Some(data) => {
+                total += data.len()
+                if total > limits.total_bytes { return .Err(pf_too_large(limits)) }
+                out.push(PluginFile { path: path.clone(), data })
+            },
+            .None => return .Err("`${path}` could not be read."),
+        }
+    }
+    pf_arrange(move out)
+}
+
+priv fn pf_list(root: str, prefix: str, limits: PluginLimits, depth: u64, mut out: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if depth > limits.depth { return .Some("`${prefix}` is in too many folders.") }
+    let listed: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(if prefix.is_empty() { root.clone() } else { "${root}/${prefix}" })?)
+    } catch { std.sys.IoError { .. } => .None }
+    let entries = match listed {
+        .Some(found) => found,
+        .None => return .Some("The folder could not be read."),
+    }
+    for entry in entries {
+        let path = if prefix.is_empty() { entry.name.clone() } else { "${prefix}/${entry.name}" }
+        if entry.name.starts_with(".") || pf_ignored(path) { continue }
+        match entry.kind {
+            .Dir => if pf_list(root, path, limits, depth + 1u64, mut out) is .Some(problem) { return .Some(problem) },
+            .File => out.push(path),
+            .Symlink | .Other => return .Some("`${path}` is a link. A plugin can only hold ordinary files."),
+        }
+        if out.len() > limits.files { return .Some("This folder holds more than ${limits.files} files. Pick the plugin's own folder.") }
+    }
+    .None
+}
+
+/// Drop a folder that wraps everything, as downloads often have one, and refuse names that Windows
+/// would treat as the same file.
+priv fn pf_arrange(move files: Vec<PluginFile>) -> Result<Vec<PluginFile>, str> {
+    let at_top = for file in files { if file.path == PLUGIN_MANIFEST { break true } } else { false }
+    if !at_top && !files.is_empty() {
+        let wrapper = "${files[0u64].path.split("/")[0u64]}/"
+        let wrapped = for file in files { if !file.path.starts_with(wrapper) { break false } } else { true }
+        if wrapped { for i in 0..files.len() { files[i].path = files[i].path[wrapper.len()..].clone() } }
+    }
+    files.sort_by(|a: PluginFile, b: PluginFile| -> std.Ordering { export_zip_name_order(starter_lower_ascii(a.path), starter_lower_ascii(b.path)) })
+    for i in 1..files.len() {
+        if starter_lower_ascii(files[i].path) == starter_lower_ascii(files[i - 1u64].path) {
+            return .Err("This plugin has two files named `${files[i].path}`.")
+        }
+    }
+    .Ok(files)
+}
+
+fn plugin_file_text(files: Vec<PluginFile>, path: str) -> Option<str> {
+    for file in files { if file.path == path { return pf_decode(file.data) } }
+    .None
+}

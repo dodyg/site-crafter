@@ -1,0 +1,105 @@
+namespace sitecrafter.app
+
+priv fn pit_text(version: str, label: str) -> str {
+    "format: 1\nid: kit\nname: Kit\nversion: ${version}\nauthor: Sam Example\nsnippets:\n  - id: one\n    label: ${label}\n    text: One\n"
+}
+
+priv fn pit_write(path: str, text: str) needs { std.sys.Fs } {
+    assert pi_make_dir(local_settings_parent_dir(path)) && write_text_atomic(path, text)
+}
+
+priv fn pit_review(source: str) -> PluginReview needs { std.sys.Fs } {
+    match plugin_review("/data", source) {
+        .Ok(review) => review,
+        .Err(problem) => PluginReview { plugin: Plugin { issues: [plugin_issue("", 0u64, problem)] }, files: [], installed: "", changes: [] },
+    }
+}
+
+test "installing, updating and removing a plugin" {
+    provide { std.sys.MemFs } {
+        pit_write("/src/plugin.yml", pit_text("1.0.0", "First"))
+        pit_write("/src/notes/draft.txt", "not named by the plugin")
+        let first = pit_review("/src")
+        assert first.plugin.issues == [] && first.installed.is_empty() && !pi_exists("/data/plugins")
+        assert plugin_install("/data", first) is .None
+        let list = plugins_installed("/data")
+        assert list.len() == 1u64 && list[0u64].id == "kit" && list[0u64].problem.is_empty()
+        assert !pi_exists("/data/plugins/kit/notes")
+
+        // An update says what changes, then takes the old version's place.
+        pit_write("/src/plugin.yml", "${pit_text("1.1.0", "Renamed")}  - id: two\n    label: Second\n    text: Two\n")
+        let next = pit_review("/src")
+        assert next.installed == "1.0.0" && next.changes == ["Changes the snippet Renamed.", "Adds the snippet Second."]
+        assert plugin_install("/data", next) is .None
+        assert plugins_installed("/data")[0u64].plugin.version == "1.1.0"
+        assert pi_entries("/data/plugins").len() == 1u64
+
+        assert plugin_remove("/data", "kit") is .None
+        assert plugins_installed("/data").is_empty() && pi_entries("/data/plugins").is_empty()
+        assert pi_exists("/src/plugin.yml")
+        assert plugin_remove("/data", "kit") is .Some(_) && plugin_remove("/data", "../src") is .Some(_) && plugin_remove("/data", "") is .Some(_)
+        assert pi_exists("/src/plugin.yml")
+    }
+}
+
+test "a plugin with problems is not installed" {
+    provide { std.sys.MemFs } {
+        pit_write("/src/plugin.yml", pit_text("one", "First"))
+        let review = pit_review("/src")
+        assert review.plugin.issues[0u64].line == 4u64
+        assert plugin_install("/data", review) is .Some(_) && !pi_exists("/data/plugins/kit")
+        assert plugin_review("/data", "/nowhere") is .Err(_) && plugin_review("/data", "  ") is .Err(_)
+        pit_write("/src/note.zip", "words")
+        assert plugin_review("/data", "/src/note.zip") is .Err(_)
+    }
+}
+
+test "an install that stopped halfway is put right" {
+    provide { std.sys.MemFs } {
+        // Stopped between moving the old version away and the new one in.
+        pit_write("/data/plugins/.old-kit/plugin.yml", pit_text("1.0.0", "First"))
+        pit_write("/data/plugins/.new-kit/plugin.yml", pit_text("1.1.0", "First"))
+        let list = plugins_installed("/data")
+        assert list.len() == 1u64 && list[0u64].plugin.version == "1.0.0"
+        assert pi_entries("/data/plugins").len() == 1u64
+        // Stopped after the new one was in, or while removing.
+        pit_write("/data/plugins/.old-kit/plugin.yml", pit_text("0.9.0", "First"))
+        pit_write("/data/plugins/.old-gone/.removed", "")
+        assert plugins_installed("/data")[0u64].plugin.version == "1.0.0"
+        assert pi_entries("/data/plugins").len() == 1u64
+    }
+}
+
+test "installed plugins that cannot be read say why" {
+    provide { std.sys.MemFs } {
+        pit_write("/data/plugins/other/plugin.yml", pit_text("1.0.0", "First"))
+        pit_write("/data/plugins/empty/readme.md", "")
+        pit_write("/data/plugins/stray.txt", "")
+        let list = plugins_installed("/data")
+        assert list.len() == 2u64
+        assert list[0u64].id == "empty" && list[0u64].problem.contains("no readable `plugin.yml`")
+        assert list[1u64].id == "other" && list[1u64].problem.contains("the plugin's id is `kit`")
+    }
+}
+
+test "switches are kept per plugin and per site" {
+    provide { std.sys.MemFs } {
+        assert plugin_switches_load("/data") == PluginSwitches {}
+        let s = PluginSwitches {}
+        plugin_switch(mut s, "kit", true)
+        plugin_switch(mut s, "kit", true)
+        plugin_switch_site(mut s, "/sites/blog", "kit", false)
+        assert plugin_is_on(s, "kit") && plugin_is_off_for_site(s, "/sites/blog", "kit") && !plugin_is_off_for_site(s, "/sites/shop", "kit")
+        assert plugin_switches_save("/data", s) && plugin_switches_load("/data") == s
+        plugin_switch_site(mut s, "/sites/blog", "kit", true)
+        assert s.site_off.is_empty()
+        plugin_switch_site(mut s, "/sites/blog", "kit", false)
+        plugin_switch_forget(mut s, "kit")
+        assert s == PluginSwitches {}
+        // A damaged file means everything is off.
+        pit_write("/data/plugins.json", "{\"on\": [")
+        assert plugin_switches_load("/data") == PluginSwitches {}
+        pit_write("/data/plugins.json", "{\"format\": 9, \"on\": [\"kit\"]}")
+        assert plugin_switches_load("/data") == PluginSwitches {}
+    }
+}

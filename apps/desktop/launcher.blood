@@ -13,6 +13,7 @@ enum LauncherMsg {
     SubmitCreate
     UseCurrent
     Help(ShellHelpMsg)
+    PluginsOff
 }
 
 pub enum LauncherOutcome {
@@ -31,6 +32,7 @@ struct LauncherState {
     error: str = ""
     outcome: Option<LauncherOutcome> = Option.None
     appearance: ShellAppearanceState
+    plugins: ShellPluginsState = ShellPluginsState {}
     help: ShellHelpState = ShellHelpState {}
     help_open: bool = false
 }
@@ -60,6 +62,12 @@ priv fn launcher_draw(s: LauncherState, mut v: ui.View<LauncherMsg>) needs { ser
                     v.text("launcher_title", "Site Crafter", title)
                     v.describe_heading()
                     v.text("launcher_subtitle", "Open a site you are working on, or start a new one.", muted)
+                }
+                // A plugin that gets in the way can be stopped without opening a site.
+                if !s.plugins.switches.on.is_empty() {
+                    serum.components.icon_action(mut v, serum.components.IconAction {
+                        key: "launcher_plugins_off", label: "Turn all plugins off", icon: .Plugin, text: true
+                    }, LauncherMsg.PluginsOff)
                 }
                 serum.components.icon_action(mut v, serum.components.IconAction {
                     key: "launcher_help_open", label: "Help", icon: .Help, text: true, detail: "F1", tip: .End
@@ -211,7 +219,9 @@ pub fn shell_run_launcher(data_dir: str, current_root: str) -> LauncherOutcome n
         current_root: current,
         recent,
         appearance: shell_appearance_load(data_dir),
+        plugins: shell_plugins_load(data_dir),
     }
+    state.appearance.themes = shell_plugin_themes(state.plugins)
     let runner = ui.app.Runner.open<Win, LauncherMsg>()
     defer runner.close()
     runner.set_fonts(shell_appearance_fonts(mut state.appearance))
@@ -256,6 +266,11 @@ pub fn shell_run_launcher(data_dir: str, current_root: str) -> LauncherOutcome n
                     s.error = ""
                 },
                 LauncherMsg.SubmitCreate => launcher_create(mut s, mut cmds),
+                LauncherMsg.PluginsOff => {
+                    s.plugins.switches.on = []
+                    s.appearance.themes = []
+                    s.error = if sitecrafter.app.plugin_switches_save(s.data_dir, s.plugins.switches) { "" } else { "The change could not be saved, so plugins will be on again next time." }
+                },
                 LauncherMsg.Help(.Open) => {
                     if s.help.topics.is_empty() { shell_help_go(mut s.help, "first-site") }
                     s.help_open = true

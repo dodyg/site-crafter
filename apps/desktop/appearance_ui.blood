@@ -12,7 +12,8 @@ pub enum ShellFontGroup {
 
 pub enum ShellAppearanceMsg {
     Open
-    Preset(serum.Preset)
+    /// A theme by the name it is saved under.
+    Theme(str)
     Mode(sitecrafter.app.PreferencesUiTheme)
     Family { group: ShellFontGroup, name: str }
     Size { group: ShellFontGroup, larger: bool }
@@ -29,6 +30,15 @@ pub struct ShellFontChoice {
     pub face: u8
 }
 
+/// A theme to choose from: one of the app's own, or one from a plugin that is on.
+pub struct ShellTheme {
+    pub id: str
+    pub name: str
+    pub detail: str
+    pub light: serum.Tones
+    pub dark: serum.Tones
+}
+
 pub struct ShellAppearanceState {
     pub prefs: sitecrafter.app.Preferences
     /// What Windows itself is set to, for the System mode.
@@ -43,6 +53,8 @@ pub struct ShellAppearanceState {
     pub error: str = ""
     /// Typed fonts that are not on this computer, in group order.
     pub missing: Vec<str> = ["", "", ""]
+    /// Themes of the plugins that are on.
+    pub themes: Vec<ShellTheme> = []
 }
 
 const FONT_DEFAULT: str = "Default"
@@ -185,9 +197,13 @@ fn shell_font_points(prefs: sitecrafter.app.Preferences, group: ShellFontGroup) 
 
 /// The look to draw with. A chosen font counts once the window has loaded it.
 pub fn shell_appearance_look(a: ShellAppearanceState) -> serum.Look {
+    let dark = shell_appearance_dark(a)
+    // Without its plugin, a theme's name is unknown and Crafter takes its place.
+    let custom: Option<serum.Tones> = for theme in a.themes { if theme.id == a.prefs.theme { break .Some(if dark { theme.dark } else { theme.light }) } } else { .None }
     serum.Look {
         preset: serum.preset_from_id(a.prefs.theme)
-        dark: shell_appearance_dark(a)
+        custom
+        dark
         app_size: shell_font_points(a.prefs, .App).to_f32()
         page_size: shell_font_points(a.prefs, .Page).to_f32()
         code_size: shell_font_points(a.prefs, .Code).to_f32()
@@ -289,7 +305,7 @@ pub fn shell_appearance_handle(mut s: ShellState, move msg: ShellAppearanceMsg) 
             shell_appearance_open(mut s)
             return
         },
-        .Preset(preset) => s.appearance.prefs.theme = serum.Preset.id(preset),
+        .Theme(id) => s.appearance.prefs.theme = id,
         .Mode(mode) => {
             s.appearance.prefs.ui_theme = mode
             if mode is .System { s.appearance.system_dark = shell_system_dark() }
@@ -359,23 +375,37 @@ priv fn appearance_theme_section(mut v: ui.View<Msg>, a: ShellAppearanceState, r
         serum.components.segments(mut v, "appearance_mode", ["System", "Light", "Dark"], mode, 220.0,
             |i| Msg.Appearance(.Mode(if i == 0u64 { .System } else if i == 1u64 { .Light } else { .Dark })))
     }
-    let presets = serum.presets()
+    let themes = shell_appearance_themes(a)
     let columns = if room >= 800.0 { 4u64 } else if room >= 520.0 { 3u64 } else { 2u64 }
     let gap = 12.0f32
     let each = ((room - gap * (columns - 1u64).to_f32()) / columns.to_f32()).floor()
-    let chosen = serum.preset_from_id(a.prefs.theme)
+    let known = for theme in themes { if theme.id == a.prefs.theme { break true } } else { false }
+    let chosen = if known { a.prefs.theme.clone() } else { serum.Preset.id(.Crafter) }
     let first = 0u64
-    while first < presets.len() {
-        let end = std.num.min(first + columns, presets.len())
+    while first < themes.len() {
+        let end = std.num.min(first + columns, themes.len())
         v.row("themes_${first}", ui.Box { w: .Fill, h: .Hug, gap }) { mut v =>
-            for i in first..end { appearance_theme_card(mut v, presets[i], presets[i] == chosen, each) }
+            for i in first..end { appearance_theme_card(mut v, themes[i], themes[i].id == chosen, each) }
         }
         first = end
     }
 }
 
+/// The app's own themes, then those of plugins.
+fn shell_appearance_themes(a: ShellAppearanceState) -> Vec<ShellTheme> {
+    let out: Vec<ShellTheme> = []
+    for preset in serum.presets() {
+        out.push(ShellTheme {
+            id: serum.Preset.id(preset), name: serum.Preset.name(preset), detail: serum.Preset.detail(preset),
+            light: serum.Preset.tones(preset, false), dark: serum.Preset.tones(preset, true)
+        })
+    }
+    for theme in a.themes { out.push(ShellTheme { id: theme.id.clone(), name: theme.name.clone(), detail: theme.detail.clone(), light: theme.light, dark: theme.dark }) }
+    out
+}
+
 /// A theme's name under a small picture of the app in its light and its dark colors.
-priv fn appearance_theme_card(mut v: ui.View<Msg>, preset: serum.Preset, chosen: bool, width: f32) needs { serum.Appearance } {
+priv fn appearance_theme_card(mut v: ui.View<Msg>, theme: ShellTheme, chosen: bool, width: f32) needs { serum.Appearance } {
     let p = serum.palette()
     let card = v.style(ui.Style {
         bg: .Some(if chosen { p.selected } else { p.surface })
@@ -388,25 +418,24 @@ priv fn appearance_theme_card(mut v: ui.View<Msg>, preset: serum.Preset, chosen:
     })
     let name = v.style(ui.Style { font: serum.font(13.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
     let detail = v.style(ui.Style { font: serum.font(11.5, ui.FACE_REGULAR), color: .Some(p.muted) })
-    v.col("theme_${serum.Preset.id(preset)}", ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 8.0, style: card }) { mut v =>
-        v.on_click(Msg.Appearance(.Preset(preset)))
-        v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, serum.Preset.name(preset))
+    v.col("theme_${theme.id}", ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 8.0, style: card }) { mut v =>
+        v.on_click(Msg.Appearance(.Theme(theme.id.clone())))
+        v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, theme.name)
         v.row("picture", ui.Box { w: .Fill, h: .Fixed { pt: 74.0 } }) { mut v =>
             v.decorative()
             let half = (width - 20.0) / 2.0
-            appearance_theme_half(mut v, preset, false, half)
-            appearance_theme_half(mut v, preset, true, half)
+            appearance_theme_half(mut v, theme.light, false, half)
+            appearance_theme_half(mut v, theme.dark, true, half)
         }
         v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            v.text("name", serum.Preset.name(preset), name)
-            v.text_box("detail", serum.Preset.detail(preset), .Fill, .Hug, detail)
+            v.text_box("name", theme.name, .Fill, .Hug, name)
+            v.text_box("detail", theme.detail, .Fill, .Hug, detail)
         }
     }
 }
 
-priv fn appearance_theme_half(mut v: ui.View<Msg>, preset: serum.Preset, dark: bool, width: f32) {
-    let p = serum.preset_palette(preset, dark)
-    let tones = serum.Preset.tones(preset, dark)
+priv fn appearance_theme_half(mut v: ui.View<Msg>, tones: serum.Tones, dark: bool, width: f32) {
+    let p = serum.tones_palette(tones)
     let corners = if dark {
         ui.CornerRadii { tl: 0.0, tr: 6.0, br: 6.0, bl: 0.0 }
     } else {
