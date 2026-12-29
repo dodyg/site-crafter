@@ -106,6 +106,19 @@ test "preview runtime pumps loopback requests and publishes only successful buil
         assert home.starts_with("HTTP/1.1 200 OK\r\n")
         assert home.contains("One")
         assert home.contains("fetch(\"/__sitecrafter/reload\"")
+        assert PreviewRuntime.viewport_url(runtime).ends_with("/__sitecrafter/preview")
+        assert runtime.viewport == .Desktop
+        for preset in preview_viewport_presets() {
+            runtime.viewport = preset
+            let size = preview_viewport_size(preset)
+            let page = pr_test_get(mut runtime, "/__sitecrafter/preview", 400u64) ?? ""
+            assert page.contains("<iframe title='Site preview' src='../' width='${size.width}' height='${size.height}'")
+            let dimensions = pr_test_get(mut runtime, "/__sitecrafter/viewport", 400u64) ?? ""
+            assert dimensions.ends_with("\r\n\r\n[${size.width},${size.height}]")
+            assert PreviewRuntime.reload_generation(runtime) == gen1
+            assert (std.sys.Fs.read_text("site/stage/gen-1/index.html") ?? "") == "<html><body>One</body></html>"
+            assert (pr_test_get(mut runtime, "/", 400u64) ?? "") == home
+        }
         let about = pr_test_get(mut runtime, "/about", 400u64) ?? ""
         assert about.starts_with("HTTP/1.1 301 Moved Permanently\r\n")
         assert about.contains("Location: /about/\r\n")

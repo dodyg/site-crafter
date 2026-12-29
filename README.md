@@ -25,6 +25,8 @@ Use **Tree** in the content browser to browse folders and **Groups** to return t
 
 Press **Ctrl+P** to search files and commands. Use the arrow keys to select a result, **Enter** to open it, or **Esc** to dismiss the palette. The [SerumUI package](packages/serum_ui/README.md) also supplies the diff viewer, status indicators, tables and progress steps.
 
+Open the URL shown in the preview card in a browser. Use **<** and **>** in the desktop app to switch between Mobile, Tablet, Desktop and Wide. The preview resizes in place without rebuilding the site. Scroll the browser window to inspect a preset larger than your screen.
+
 ## Development
 
 Requires [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang 16 or newer, and the Windows 10/11 SDK. See `AGENTS.md` for the Blood workflow.

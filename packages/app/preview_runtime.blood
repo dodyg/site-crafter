@@ -16,6 +16,7 @@ pub struct PreviewRuntimeConfig {
 /// Host-loop preview service: pumps loopback HTTP requests, tracks debounced edits,
 /// and publishes staged output snapshots after successful Bouze builds.
 pub linear struct PreviewRuntime {
+    pub viewport: PreviewViewportPreset
     priv server: PreviewServer
     priv poller: std.sys.Poller
     priv store: PreviewSiteStore
@@ -79,6 +80,7 @@ pub fn PreviewRuntime.start(move config: PreviewRuntimeConfig) -> Option<Preview
         generation: 0u64,
     })
     Option.Some(PreviewRuntime {
+        viewport: preview_viewport_default(),
         server,
         poller,
         store,
@@ -286,6 +288,10 @@ pub fn PreviewRuntime.status(runtime: PreviewRuntime) -> PreviewStatus {
     PreviewHostState.status(runtime.host)
 }
 
+pub fn PreviewRuntime.viewport_url(runtime: PreviewRuntime) -> str {
+    "${PreviewRuntime.url(runtime)}__sitecrafter/preview"
+}
+
 pub fn PreviewRuntime.url(runtime: PreviewRuntime) -> str {
     let base = preview_normalize_base(runtime.base_path)
     if base.is_empty() { return "http://127.0.0.1:${runtime.server.port}/" }
@@ -294,6 +300,7 @@ pub fn PreviewRuntime.url(runtime: PreviewRuntime) -> str {
 
 pub fn PreviewRuntime.stop(move runtime: PreviewRuntime) needs { std.sys.Net, std.sys.Poll } {
     let PreviewRuntime {
+        viewport: _,
         server,
         poller,
         store,
@@ -332,7 +339,7 @@ priv fn PreviewRuntime.pump_connections(mut runtime: PreviewRuntime) needs { std
             Option.Some(fd) => fd,
             Option.None => return (),
         }
-        let _ = preview_serve_connection(move conn, PreviewSiteStore.snapshot(runtime.store))
+        let _ = preview_serve_connection(move conn, PreviewSiteStore.snapshot(runtime.store), Option.Some(runtime.viewport))
         served += 1u64
     }
 }

@@ -121,6 +121,31 @@ pub struct PreviewHttpResponse {
     pub body: Vec<u8>
 }
 
+/// Keep the site's own URL and layout viewport intact, even on smaller screens.
+/// Both relative URLs resolve under the current preview mount.
+priv fn preview_viewport_response(preset: PreviewViewportPreset, page: bool) -> PreviewHttpResponse {
+    let size = preview_viewport_size(preset)
+    let body = if page {
+        let html = "<!doctype html><title>Site Crafter preview</title>"
+        html.push("<style>body{margin:0;background:#25272b}iframe{display:block;border:0;margin:auto;background:white}</style>")
+        html.push("<iframe title='Site preview' src='../' width='${size.width}' height='${size.height}'></iframe>")
+        html.push("<script>const frame=document.querySelector('iframe');")
+        html.push("async function poll(){try{const response=await fetch('viewport',{cache:'no-store'});")
+        html.push("if(response.ok){const [w,h]=await response.json();")
+        html.push("if(frame.width!=w)frame.width=w;if(frame.height!=h)frame.height=h;}}")
+        html.push("catch{}finally{setTimeout(poll,500)}}poll()</script>")
+        html
+    } else {
+        "[${size.width},${size.height}]"
+    }
+    PreviewHttpResponse {
+        status: 200u16,
+        content_type: if page { "text/html; charset=utf-8" } else { "application/json" },
+        location: "",
+        body: std.bytes.of_str(body),
+    }
+}
+
 /// Serve one preview request against a staged output tree and current reload generation.
 /// The file tree is expected to come from a successful published staging generation.
 pub fn handle_preview_request(
@@ -130,11 +155,21 @@ pub fn handle_preview_request(
     method: str,
     target: str,
     reload_generation: u64,
+    viewport: Option<PreviewViewportPreset> = Option.None,
 ) -> PreviewHttpResponse needs { std.sys.Fs } {
     if method != "GET" && method != "HEAD" {
         return PreviewHttpResponse { status: 405u16, content_type: "text/plain; charset=utf-8", location: "", body: Vec.new() }
     }
     let (path_only, _) = preview_split_target(target)
+    if viewport is .Some(preset) {
+        let base = preview_normalize_base(base_path)
+        if path_only == "${base}/__sitecrafter/preview" {
+            return preview_viewport_response(preset, true)
+        }
+        if path_only == "${base}/__sitecrafter/viewport" {
+            return preview_viewport_response(preset, false)
+        }
+    }
     if path_only == preview_live_reload_endpoint(base_path) {
         return PreviewHttpResponse {
             status: 200u16,
