@@ -46,6 +46,20 @@ blood pkg fetch --frozen
 
 `blood pkg fetch` downloads the versions in `package.lock`. The frozen check verifies the cache offline. Use `blood pkg update` only when intentionally refreshing the lockfile.
 
+### Build on Windows ARM64 with Clang
+
+Blood 0.0.26 appends `-fno-gnu-inline-asm` to C sources in fetched packages such as `ui`. On Windows ARM64, `<windows.h>` includes Clang's `<intrin.h>`, whose `__nop()` uses `__asm__` under `__aarch64__` in every Clang 16–23 release checked, so `blood test` and `blood build` fail in `pkg/ui/win/d3d12_win.c` with `GNU-style inline assembly is disabled` ([anomalyco/blood#214](https://github.com/anomalyco/blood/issues/214)). Until Blood fixes this upstream, build the repository's `BLOOD_CC` wrapper and use it for the session:
+
+```powershell
+New-Item -ItemType Directory -Force .build | Out-Null
+$clang = (Get-Command clang.exe -ErrorAction SilentlyContinue).Source
+if (-not $clang) { $clang = Join-Path $env:ProgramFiles 'LLVM\bin\clang.exe' }
+& $clang -O2 tools/blood-clang/clang-noasm.c -o .build/clang-noasm.exe
+$env:BLOOD_CC = (Resolve-Path .build/clang-noasm.exe).Path
+```
+
+The wrapper replaces `-fno-gnu-inline-asm` with `-fgnu-inline-asm` and runs the real `clang.exe` found on `PATH` or in `%ProgramFiles%\LLVM\bin`; set `BLOOD_REAL_CC` if Clang is installed elsewhere.
+
 ### Test and build
 
 ```powershell
