@@ -4,6 +4,8 @@ namespace sitecrafter.app
 pub enum DocumentInputKey {
     Backspace
     Delete
+    BackspaceWord
+    DeleteWord
     Enter
     Tab
     Space
@@ -100,6 +102,14 @@ pub fn document_input_apply(
             } else {
                 Option.Some(DocumentInputOutcome { selection: DocumentSelection { anchor: end, caret: end }, changed: false })
             }
+        },
+        .Key(.BackspaceWord) => {
+            let from = if collapsed { sitecrafter.editor.word_start_before(text, start) } else { start }
+            doc_input_remove(mut session, id, revision, from, end)
+        },
+        .Key(.DeleteWord) => {
+            let to = if collapsed { sitecrafter.editor.word_end_after(text, end) } else { end }
+            doc_input_remove(mut session, id, revision, start, to)
         },
         .Key(.Enter) => {
             if collapsed {
@@ -251,6 +261,12 @@ priv fn doc_input_boundary(text: str, offset: u64) -> u64 {
         clamped -= 1u64
     }
     clamped
+}
+
+priv fn doc_input_remove(mut session: TabSession, id: u64, revision: u64, start: u64, end: u64) -> Option<DocumentInputOutcome> {
+    let selection = DocumentSelection { anchor: start, caret: start }
+    if start == end { return Option.Some(DocumentInputOutcome { selection, changed: false }) }
+    doc_input_apply_edits(mut session, id, revision, [sitecrafter.editor.Edit.delete(sitecrafter.editor.Span.new(start, end))], selection)
 }
 
 priv fn doc_input_prev_boundary(text: str, pos: u64) -> u64 {

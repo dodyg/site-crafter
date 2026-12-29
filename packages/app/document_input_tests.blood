@@ -170,3 +170,32 @@ test "a YAML file indents under its keys and steps back out" {
     let _ = document_input_apply(mut session, id, DocumentSelection { anchor: 8u64, caret: 8u64 }, .Key(.Backspace))
     assert TabSession.tab_text(session, id) == .Some("site:\n")
 }
+
+/// The text after one key, with a `^` for the caret before and after.
+priv fn di_word(text: str, key: DocumentInputKey) -> str {
+    let parts = text.split("^")
+    let at = parts[0u64].len()
+    let (session, id) = di_session("${parts[0u64]}${parts[1u64]}")
+    let .Some(outcome) = document_input_apply(mut session, id, DocumentSelection { anchor: at, caret: at }, .Key(key)) else { return "nothing" }
+    let after = TabSession.tab_text(session, id) ?? ""
+    "${after[0u64..outcome.selection.caret]}^${after[outcome.selection.caret..]}"
+}
+
+test "words are removed in both directions" {
+    assert di_word("one ^two three", .DeleteWord) == "one ^ three"
+    assert di_word("one^ two three", .DeleteWord) == "one^ three"
+    assert di_word("on^e, two", .DeleteWord) == "on^, two"
+    assert di_word("[alerts, definitionlist^]", .BackspaceWord) == "[alerts, ^]"
+    assert di_word("[alerts, definitionlist^]", .DeleteWord) == "[alerts, definitionlist^"
+    assert di_word("one two  ^three", .BackspaceWord) == "one ^three"
+    assert di_word("caf\u{e9} na\u{ef}ve^", .BackspaceWord) == "caf\u{e9} ^"
+    // A line break goes by itself, and the ends of the text stay put.
+    assert di_word("one^\r\n  two", .DeleteWord) == "one^  two"
+    assert di_word("one  \r\n^two", .BackspaceWord) == "one  ^two"
+    assert di_word("one\n  ^two", .BackspaceWord) == "one\n^two"
+    assert di_word("one^", .DeleteWord) == "one^" && di_word("^one", .BackspaceWord) == "^one"
+
+    let (session, id) = di_session("one two")
+    let _ = document_input_apply(mut session, id, DocumentSelection { anchor: 1u64, caret: 5u64 }, .Key(.DeleteWord))
+    assert TabSession.tab_text(session, id) == .Some("owo")
+}

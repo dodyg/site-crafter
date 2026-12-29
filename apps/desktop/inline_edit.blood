@@ -24,18 +24,18 @@ priv fn shell_inline_input(mut s: ShellState, move input: sitecrafter.editor.ui.
             let start = change.selection.start()
             let end = change.selection.end()
             let action = s.inline_state.field.apply_change(change)
-            if !(action is .Changed) { return }
-            let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
-            let selection = sitecrafter.editor.Span.new(start, end)
-            let plan = sitecrafter.editor.inline_field_plan(text, s.visual_doc.blocks[index], before, selection, s.inline_state.field.value)
-            match plan {
-                .Some(found) => shell_commit_inline(mut s, index, found),
-                .None => {
-                    s.inline_state.field.set(before)
-                    s.inline_state.field.select(start, end)
-                    s.editor_note = "That edit would change Markdown structure. Open Source to make it."
-                },
-            }
+            if action is .Changed { shell_inline_changed(mut s, index, before, start, end) }
+        },
+        .Word { index, back } => {
+            if index >= s.visual_doc.blocks.len() || s.inline_state.active != .Some(index) { return }
+            let before = s.inline_state.field.value.clone()
+            let caret = sitecrafter.editor.ui.visual_inline_selection(s.inline_state)
+            sitecrafter.editor.ui.visual_inline_remove_word(mut s.inline_state, back)
+            if s.inline_state.field.value == before { return }
+            // What was cut ends where the caret was, or starts there.
+            let gone = before.len() - s.inline_state.field.value.len()
+            let start = if caret.start == caret.end && back { caret.end - gone } else { caret.start }
+            shell_inline_changed(mut s, index, before, start, start + gone)
         },
         .Format { index, command } => {
             if index >= s.visual_doc.blocks.len() || s.inline_state.active != .Some(index) { return }
@@ -46,6 +46,21 @@ priv fn shell_inline_input(mut s: ShellState, move input: sitecrafter.editor.ui.
                 .None => s.editor_note = "Select plain text or one complete formatted span. Links stay protected.",
             }
             cmds.focus(shell_inline_field_id(index))
+        },
+    }
+}
+
+/// Bring a change in the field to the page, or put the field back when the page cannot take it.
+priv fn shell_inline_changed(mut s: ShellState, index: u64, before: str, start: u64, end: u64) {
+    let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+    let selection = sitecrafter.editor.Span.new(start, end)
+    let plan = sitecrafter.editor.inline_field_plan(text, s.visual_doc.blocks[index], before, selection, s.inline_state.field.value)
+    match plan {
+        .Some(found) => shell_commit_inline(mut s, index, found),
+        .None => {
+            s.inline_state.field.set(before)
+            s.inline_state.field.select(start, end)
+            s.editor_note = "That edit would change Markdown structure. Open Source to make it."
         },
     }
 }

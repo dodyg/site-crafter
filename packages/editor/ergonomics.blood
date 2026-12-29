@@ -382,3 +382,39 @@ priv fn ergo_default_line_ending(text: str) -> str {
 priv fn ergo_hspace(b: u8) -> bool {
     b == 32u8 || b == 9u8
 }
+
+/// What deleting by word treats alike: 0 a space, 1 a line break, 2 a letter, 3 a sign.
+/// Letters outside ASCII are several bytes, all of the same kind, so a run never splits one.
+priv fn ergo_run_kind(b: u8) -> u8 {
+    if b == 32u8 || b == 9u8 { return 0u8 }
+    if b == 10u8 || b == 13u8 { return 1u8 }
+    if b >= 128u8 || ergo_word_byte(b) { 2u8 } else { 3u8 }
+}
+
+/// Where the word after `offset` ends, with the spaces before it. At the end of a line that is past its line break.
+pub fn word_end_after(text: str, offset: u64) -> u64 {
+    let i = offset
+    while i < text.len() && ergo_run_kind(text.byte(i)) == 0u8 { i += 1u64 }
+    if i >= text.len() { return i }
+    let kind = ergo_run_kind(text.byte(i))
+    if kind == 1u8 {
+        if i > offset { return i }
+        return if text.byte(i) == 13u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8 { i + 2u64 } else { i + 1u64 }
+    }
+    while i < text.len() && ergo_run_kind(text.byte(i)) == kind { i += 1u64 }
+    i
+}
+
+/// Where the word before `offset` starts, with the spaces after it. At the start of a line that is before its line break.
+pub fn word_start_before(text: str, offset: u64) -> u64 {
+    let i = offset
+    while i > 0u64 && ergo_run_kind(text.byte(i - 1u64)) == 0u8 { i -= 1u64 }
+    if i == 0u64 { return i }
+    let kind = ergo_run_kind(text.byte(i - 1u64))
+    if kind == 1u8 {
+        if i < offset { return i }
+        return if text.byte(i - 1u64) == 10u8 && i >= 2u64 && text.byte(i - 2u64) == 13u8 { i - 2u64 } else { i - 1u64 }
+    }
+    while i > 0u64 && ergo_run_kind(text.byte(i - 1u64)) == kind { i -= 1u64 }
+    i
+}
