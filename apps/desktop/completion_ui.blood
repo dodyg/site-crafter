@@ -6,6 +6,8 @@ namespace sitecrafter.desktop
 @derive(Copy, Eq, Show)
 pub enum ShellCompletionMsg {
     Open
+    /// The toolbar button: open the list and go back to the text.
+    Ask
     Close
     Next
     Previous
@@ -43,10 +45,13 @@ fn shell_completion_effect(msg: Msg) -> ShellCompletionEffect {
     match msg {
         // The pointer sends Drag while it only passes over the text.
         .Tick | .Completion(_) | .SourceScroll | .SourceFocus | .Blur | .Release | .Drag { .. } | .Composing { .. } | .DismissToast => .Keep,
-        .Text { .. } | .Key(.Backspace) => .Narrow,
+        .Text { .. } | .Key(.Backspace) | .Key(.Space) => .Narrow,
         _ => .Close,
     }
 }
+
+/// Messages after which the list may open by itself.
+fn shell_completion_types(msg: Msg) -> bool { msg is .Text { .. } | .Key(.Space) | .Key(.Enter) }
 
 /// Keys that steer the open list instead of the text.
 fn shell_completion_key(input: sitecrafter.editor.ui.SourceInput) -> Option<ShellCompletionMsg> {
@@ -66,7 +71,7 @@ pub fn shell_completion_open(mut s: ShellState) needs { std.sys.Fs } {
     if s.mode != .Source || shell_project_relative(s.project_root, s.path).is_empty() { return }
     shell_completion_read_site(mut s, 0u64)
     s.completion = ShellCompletionState { open: true }
-    shell_completion_plan(mut s)
+    shell_completion_plan(mut s, true)
     if s.completion.plan is .None { s.completion.note = "No suggestions here" }
 }
 
@@ -85,20 +90,25 @@ priv fn shell_completion_read_site(mut s: ShellState, keep_ms: u64) needs { std.
     s.completion_site = ShellCompletionSite { root: s.project_root.clone(), read_ms: now_ms, files: move files }
 }
 
-/// Open the list when the last letter typed was in a Liquid tag or output.
+/// Whether what was just typed is worth suggestions: in Liquid, or in the settings file.
+priv fn shell_completion_wanted(path: str, text: str, caret: u64) -> bool {
+    sitecrafter.app.liquid_suggests_now(path, text, caret) || sitecrafter.app.config_suggests_now(path, text, caret)
+}
+
+/// Open the list when the last letter typed was in a Liquid tag or output, or in the settings file.
 fn shell_completion_typed(mut s: ShellState) needs { std.sys.Fs } {
     if s.mode != .Source || s.selection_anchor != s.selection_caret { return }
     let path = shell_project_relative(s.project_root, s.path)
     if path.is_empty() { return }
     let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
-    if !sitecrafter.app.liquid_suggests_now(path, text, s.selection_caret) { return }
+    if !shell_completion_wanted(path, text, s.selection_caret) { return }
     shell_completion_read_site(mut s, COMPLETION_SITE_MS)
     s.completion = ShellCompletionState { open: true, auto: true }
     shell_completion_narrow(mut s)
 }
 
-/// Look the text before the caret up again.
-priv fn shell_completion_plan(mut s: ShellState) {
+/// Look the text before the caret up again. With `replace`, a finished word lists its alternatives.
+priv fn shell_completion_plan(mut s: ShellState, replace: bool) {
     s.completion.selected = 0u64
     let plan_opt = sitecrafter.app.editor_completions(sitecrafter.app.EditorCompletionInput {
         source_path: shell_project_relative(s.project_root, s.path)
@@ -106,8 +116,12 @@ priv fn shell_completion_plan(mut s: ShellState) {
         caret: s.selection_caret
         files: s.completion_site.files.clone()
         roots: sitecrafter.editor.ContentRoots.duplicate(s.content_roots)
+        replace
     })
     let found = match plan_opt { Option.Some(plan) => !plan.items.is_empty(), Option.None => false }
+    if found && plan_opt is Option.Some(plan) && replace {
+        for i in 0..plan.items.len() { if plan.items[i].label == plan.query { s.completion.selected = i; break } }
+    }
     s.completion.plan = if found { plan_opt } else if s.completion.auto { Option.None } else {
         sitecrafter.app.plugin_snippet_completions(shell_project_relative(s.project_root, s.path),
             sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? "", s.selection_caret, shell_plugin_snippets(s))
@@ -116,7 +130,7 @@ priv fn shell_completion_plan(mut s: ShellState) {
 
 /// Narrow the list to what was typed. It closes once nothing fits.
 fn shell_completion_narrow(mut s: ShellState) {
-    shell_completion_plan(mut s)
+    shell_completion_plan(mut s, false)
     let keep = match s.completion.plan {
         Option.Some(plan) => !s.completion.auto || !shell_completion_done(plan),
         Option.None => false,
@@ -124,8 +138,9 @@ fn shell_completion_narrow(mut s: ShellState) {
     if !keep { s.completion = ShellCompletionState {} }
 }
 
-/// The only suggestion is what is already written.
+/// The only suggestion is what is already written, or a value of the settings file is complete.
 fn shell_completion_done(plan: sitecrafter.app.EditorCompletionPlan) -> bool {
+    if plan.kind == .ConfigKey && !plan.items.is_empty() && plan.items[0u64].label == plan.query && plan.items[0u64].insert.is_empty() { return true }
     plan.items.len() == 1u64 && plan.items[0u64].label == plan.query
 }
 
@@ -133,7 +148,7 @@ fn shell_completion_done(plan: sitecrafter.app.EditorCompletionPlan) -> bool {
 fn shell_completion_retype(mut s: ShellState) {
     if s.completion.auto {
         let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
-        if !sitecrafter.app.liquid_suggests_now(shell_project_relative(s.project_root, s.path), text, s.selection_caret) {
+        if !shell_completion_wanted(shell_project_relative(s.project_root, s.path), text, s.selection_caret) {
             s.completion = ShellCompletionState {}
             return
         }
@@ -149,7 +164,8 @@ fn shell_completion_popup(s: ShellCompletionState) -> Option<sitecrafter.editor.
         for item in plan.items {
             popup.items.push(sitecrafter.editor.ui.SourcePopupItem {
                 label: item.label.clone()
-                detail: if item.detail.is_empty() { shell_completion_kind_label(plan.kind) } else { item.detail.clone() }
+                detail: if item.detail.is_empty() && item.about.is_empty() { shell_completion_kind_label(plan.kind) } else { item.detail.clone() }
+                about: item.about.clone()
             })
         }
     }
@@ -163,6 +179,15 @@ pub fn shell_completion_handle(
 ) needs { std.sys.Fs } {
     match message {
         ShellCompletionMsg.Open => shell_completion_open(mut s),
+        ShellCompletionMsg.Ask => {
+            let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+            if s.selection_caret <= text.len() && sitecrafter.app.config_line_is_full(text, s.selection_caret) {
+                shell_apply_document_input(mut s, .Key(.End), mut cmds)
+                shell_apply_document_input(mut s, .Key(.Enter), mut cmds)
+            }
+            shell_completion_open(mut s)
+            cmds.focus(shell_editor_field_key())
+        },
         ShellCompletionMsg.Close => s.completion = ShellCompletionState {},
         ShellCompletionMsg.Next => shell_completion_move(mut s.completion, 1i64),
         ShellCompletionMsg.Previous => shell_completion_move(mut s.completion, -1i64),
@@ -218,7 +243,7 @@ priv fn shell_completion_accept(
                 s.editor_note = "Inserted '${item.label}'."
                 // A new key goes straight on to its values, when there are any to offer.
                 if item.more || label.ends_with(": ") {
-                    s.completion = ShellCompletionState { open: true, auto: item.more }
+                    s.completion = ShellCompletionState { open: true, auto: item.more || plan.kind == .ConfigKey }
                     shell_completion_narrow(mut s)
                 }
             } else {
