@@ -52,10 +52,17 @@ pub struct PreferencesUnknownField {
 /// absent; they belong in `<project>/.bouze/site-crafter/` or Bouze source files.
 @derive(Eq, Show)
 pub struct Preferences {
-    pub ui_theme: PreferencesUiTheme = .System
-    pub editor_theme: str = "light"
-    pub editor_font_family: str = "Consolas"
-    pub editor_font_size: u64 = 14u64
+    pub ui_theme: PreferencesUiTheme = .Dark
+    /// Name of the color theme, for the app and the source editor.
+    pub theme: str = "crafter"
+    /// "Default" stands for the font the app is designed with.
+    pub app_font_family: str = "Default"
+    pub app_font_size: u64 = 13u64
+    pub page_font_family: str = "Default"
+    pub page_font_size: u64 = 14u64
+    pub editor_font_family: str = "Default"
+    pub editor_font_size: u64 = 13u64
+    pub show_outline: bool = true
     pub default_starter: str = "landing"
     pub preview_port: u64 = 0u64
     pub preview_include_drafts: bool = true
@@ -82,7 +89,9 @@ pub struct PreferencesLoadResult {
 
 @derive(Copy, Eq, Show)
 pub enum PreferencesValidationError {
-    EditorTheme
+    Theme
+    AppFont
+    PageFont
     EditorFontFamily
     EditorFontSize
     DefaultStarter
@@ -133,10 +142,15 @@ pub struct PreferencesRecentState {
 
 pub fn Preferences.default() -> Preferences {
     Preferences {
-        ui_theme: .System,
-        editor_theme: "light",
-        editor_font_family: "Consolas",
-        editor_font_size: 14u64,
+        ui_theme: .Dark,
+        theme: "crafter",
+        app_font_family: "Default",
+        app_font_size: 13u64,
+        page_font_family: "Default",
+        page_font_size: 14u64,
+        editor_font_family: "Default",
+        editor_font_size: 13u64,
+        show_outline: true,
         default_starter: "landing",
         preview_port: 0u64,
         preview_include_drafts: true,
@@ -223,11 +237,15 @@ pub fn preferences_bouze_verification_from_name(name: str) -> Option<Preferences
     .None
 }
 
+priv fn preferences_valid_size(points: u64) -> bool { points >= 8u64 && points <= 96u64 }
+
 pub fn preferences_validate(prefs: Preferences) -> Vec<PreferencesValidationError> {
     let errors: Vec<PreferencesValidationError> = []
-    if !preferences_valid_text(prefs.editor_theme, 64u64) { errors.push(.EditorTheme) }
+    if !preferences_valid_text(prefs.theme, 64u64) { errors.push(.Theme) }
+    if !preferences_valid_text(prefs.app_font_family, 128u64) || !preferences_valid_size(prefs.app_font_size) { errors.push(.AppFont) }
+    if !preferences_valid_text(prefs.page_font_family, 128u64) || !preferences_valid_size(prefs.page_font_size) { errors.push(.PageFont) }
     if !preferences_valid_text(prefs.editor_font_family, 128u64) { errors.push(.EditorFontFamily) }
-    if prefs.editor_font_size < 8u64 || prefs.editor_font_size > 96u64 { errors.push(.EditorFontSize) }
+    if !preferences_valid_size(prefs.editor_font_size) { errors.push(.EditorFontSize) }
     if !preferences_valid_identifier(prefs.default_starter) { errors.push(.DefaultStarter) }
     if prefs.preview_port > 65535u64 { errors.push(.PreviewPort) }
     if !preferences_valid_unknown_fields(prefs.unknown_fields) { errors.push(.UnknownField) }
@@ -248,14 +266,29 @@ pub fn preferences_encode(prefs: Preferences) -> str {
     preferences_json_key(mut out, "ui_theme")
     preferences_json_string(mut out, preferences_ui_theme_name(prefs.ui_theme))
     out.push_byte(44u8)
-    preferences_json_key(mut out, "editor_theme")
-    preferences_json_string(mut out, prefs.editor_theme)
+    preferences_json_key(mut out, "theme")
+    preferences_json_string(mut out, prefs.theme)
+    out.push_byte(44u8)
+    preferences_json_key(mut out, "app_font_family")
+    preferences_json_string(mut out, prefs.app_font_family)
+    out.push_byte(44u8)
+    preferences_json_key(mut out, "app_font_size")
+    out.push_u64(prefs.app_font_size)
+    out.push_byte(44u8)
+    preferences_json_key(mut out, "page_font_family")
+    preferences_json_string(mut out, prefs.page_font_family)
+    out.push_byte(44u8)
+    preferences_json_key(mut out, "page_font_size")
+    out.push_u64(prefs.page_font_size)
     out.push_byte(44u8)
     preferences_json_key(mut out, "editor_font_family")
     preferences_json_string(mut out, prefs.editor_font_family)
     out.push_byte(44u8)
     preferences_json_key(mut out, "editor_font_size")
     out.push_u64(prefs.editor_font_size)
+    out.push_byte(44u8)
+    preferences_json_key(mut out, "show_outline")
+    preferences_json_bool(mut out, prefs.show_outline)
     out.push_byte(44u8)
     preferences_json_key(mut out, "default_starter")
     preferences_json_string(mut out, prefs.default_starter)
@@ -735,10 +768,15 @@ priv fn preferences_parse_document(bytes: [u8]) -> PreferencesLoadResult fails {
     if p.next_doc()? is .None { return preferences_malformed_result() }
     p.enter_object()?
     let version = 0u64
-    let ui_theme = PreferencesUiTheme.System
-    let editor_theme = "light"
-    let editor_font_family = "Consolas"
-    let editor_font_size = 14u64
+    let ui_theme = PreferencesUiTheme.Dark
+    let theme = "crafter"
+    let app_font_family = "Default"
+    let app_font_size = 13u64
+    let page_font_family = "Default"
+    let page_font_size = 14u64
+    let editor_font_family = "Default"
+    let editor_font_size = 13u64
+    let show_outline = true
     let default_starter = "landing"
     let preview_port = 0u64
     let preview_include_drafts = true
@@ -759,8 +797,18 @@ priv fn preferences_parse_document(bytes: [u8]) -> PreferencesLoadResult fails {
             let parsed = preferences_ui_theme_from_name(value)
             if parsed is .None { return preferences_malformed_result() }
             ui_theme = parsed ?? PreferencesUiTheme.System
-        } else if key == "editor_theme" {
-            editor_theme = p.read_str()?
+        } else if key == "theme" {
+            theme = p.read_str()?
+        } else if key == "app_font_family" {
+            app_font_family = p.read_str()?
+        } else if key == "app_font_size" {
+            app_font_size = p.read_u64()?
+        } else if key == "page_font_family" {
+            page_font_family = p.read_str()?
+        } else if key == "page_font_size" {
+            page_font_size = p.read_u64()?
+        } else if key == "show_outline" {
+            show_outline = p.read_bool()?
         } else if key == "editor_font_family" {
             editor_font_family = p.read_str()?
         } else if key == "editor_font_size" {
@@ -803,9 +851,14 @@ priv fn preferences_parse_document(bytes: [u8]) -> PreferencesLoadResult fails {
     }
     let prefs = Preferences {
         ui_theme,
-        editor_theme,
+        theme,
+        app_font_family,
+        app_font_size,
+        page_font_family,
+        page_font_size,
         editor_font_family,
         editor_font_size,
+        show_outline,
         default_starter,
         preview_port,
         preview_include_drafts,
@@ -937,7 +990,12 @@ priv fn preferences_copy_bytes(raw: [u8]) -> str {
 priv fn preferences_known_key(key: str) -> bool {
     key == "schema_version"
         || key == "ui_theme"
-        || key == "editor_theme"
+        || key == "theme"
+        || key == "app_font_family"
+        || key == "app_font_size"
+        || key == "page_font_family"
+        || key == "page_font_size"
+        || key == "show_outline"
         || key == "editor_font_family"
         || key == "editor_font_size"
         || key == "default_starter"

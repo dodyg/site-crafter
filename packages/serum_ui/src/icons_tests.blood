@@ -1,0 +1,45 @@
+namespace serum.icons
+
+test "path data becomes strokes" {
+    assert strokes("M5 12h14M12 5v14") == [
+        Stroke.Line { x0: 5.0, y0: 12.0, x1: 19.0, y1: 12.0 },
+        Stroke.Line { x0: 12.0, y0: 5.0, x1: 12.0, y1: 19.0 },
+    ]
+    // Signs and second points separate numbers; later pairs of a move are lines.
+    let packed = strokes("m1 2 3-1.5.5z")
+    assert packed.len() == 3u64
+    assert packed[0] == .Line { x0: 1.0, y0: 2.0, x1: 4.0, y1: 0.5 }
+    assert strokes("O12 12 4").len() == 1u64
+    assert strokes("R3 3 18 18 2").len() == 8u64
+}
+
+test "an arc keeps its ends" {
+    let half = strokes("M4 10a4 4 0 0 1 8 0")
+    let .Arc { x, y, r, a0, a1 } = half[0] else { assert false; return }
+    assert (x - 8.0).abs() < 0.001 && (y - 10.0).abs() < 0.001 && (r - 4.0).abs() < 0.001
+    // Over the top, from the left to the right.
+    assert (a1 - a0 - PI).abs() < 0.001 && std.f32.sin((a0 + a1) / 2.0) < -0.99
+}
+
+test "every icon stays in its box" {
+    let icons: Vec<Icon> = [
+        .Undo, .Redo, .Search, .Replace, .Heading, .Bold, .Italic, .List, .Quote, .Link, .Code, .Comment, .Outline, .Highlight,
+        .Palette, .FilePlus, .Refresh, .History, .Tree, .Groups, .Plus, .Minus, .ChevronUp, .ChevronDown, .Sliders, .Sections,
+        .References, .Checks, .More, .Image, .Workflow, .Settings, .External, .Upload, .Save, .Columns, .Page, .Monitor,
+        .Sun, .Moon, .Sidebar, .Strike, .MatchCase, .Regex, .WholeWord, .Close, .Type,
+    ]
+    for icon in icons {
+        let parts = strokes(path(icon))
+        assert !parts.is_empty()
+        for part in parts {
+            let ends: Vec<f32> = match part {
+                .Line { x0, y0, x1, y1 } => [x0, y0, x1, y1],
+                .Curve { x0, y0, x1, y1, .. } => [x0, y0, x1, y1],
+                .Arc { x, y, r, a0, a1 } => [
+                    x + r * std.f32.cos(a0), y + r * std.f32.sin(a0), x + r * std.f32.cos(a1), y + r * std.f32.sin(a1),
+                ],
+            }
+            for end in ends { assert end >= 0.9 && end <= 23.1 }
+        }
+    }
+}

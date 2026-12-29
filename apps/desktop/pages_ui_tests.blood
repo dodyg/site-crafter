@@ -8,19 +8,21 @@ priv struct PagesTestState {
     library: ShellLibraryState = ShellLibraryState {}
     page: ShellPage = .Editor
     target: str = ""
+    appearance: ShellAppearanceState = ShellAppearanceState { prefs: sitecrafter.app.Preferences.default() }
 }
 
-priv fn pages_test_draw(s: PagesTestState, mut v: ui.View<Msg>) {
+priv fn pages_test_draw(s: PagesTestState, mut v: ui.View<Msg>) needs { serum.Appearance } {
     match s.page {
         .Media => shell_library_draw(mut v, s.library, s.target, v.width()),
         .Workflow => shell_workflow_draw(mut v, s.workflow),
         .SiteSettings => shell_site_settings_draw(mut v, s.settings, ShellTemplateState {}, s.project, "Bouze 1.0"),
         .History => shell_history_draw(mut v, s.history),
+        .Appearance => shell_appearance_draw(mut v, s.appearance, v.width()),
         .Editor | .Sections => shell_sidebar_nav(s.page, mut v),
     }
 }
 
-priv fn pages_test_rect(s: PagesTestState, ids: [str]) -> Option<ui.Rect> {
+priv fn pages_test_rect(s: PagesTestState, ids: [str]) -> Option<ui.Rect> needs { serum.Appearance } {
     let w = ui.Scene.open<Msg>(2048u64, 700.0, 560.0)
     w.prefer(.Instant)
     let sh = ui.Window.headless(.Dark)
@@ -50,12 +52,14 @@ priv fn pages_test_text(s: ShellSiteSettingsState, key: str) -> str {
 }
 
 test "the save bar stays in view under long settings" {
+    provide { serum.Appearance.Standard } {
     let s = PagesTestState { page: .SiteSettings, settings: pages_test_settings() }
     pages_test_set(mut s.settings, "site.url", "https://b.example")
     let .Some(save) = pages_test_rect(s, ["page", "page_split", "page_detail", "settings_bar", "site_settings_actions", "site_settings_apply"])
         else { assert false; return }
     assert save.y + save.h <= 560.0
     assert save.x + save.w <= 700.0
+    }
 }
 
 test "settings keep unsaved edits when the file is read again" {
@@ -80,6 +84,7 @@ test "editing a setting drops a save that waits for confirmation" {
 }
 
 test "a workflow change is reviewed at full height with its actions on top" {
+    provide { serum.Appearance.Standard } {
     let result = sitecrafter.app.WorkflowHostResult {
         model: sitecrafter.app.WorkflowModel { steps: [], explicit: true, parse_issues: [] }
         source: .SourceFallback, status: .Unavailable, reason: "", command: "bouze", exit_code: .None
@@ -96,6 +101,7 @@ test "a workflow change is reviewed at full height with its actions on top" {
         else { assert false; return }
     assert actions.y + actions.h <= change.y
     assert change.h > 60.0 * 20.0
+    }
 }
 
 test "clearing a pending workflow change leaves the review" {
@@ -126,12 +132,14 @@ test "library filters by kind and by part of the path" {
 }
 
 test "library offers insert only while a page can take it" {
+    provide { serum.Appearance.Standard } {
     let s = PagesTestState { page: .Media, library: pages_test_library() }
     s.library.selected = "_content/a/Logo.PNG"
     let insert = ["page", "library_body", "library_detail", "library_insert"]
     assert pages_test_rect(s, insert) is .None
     s.target = "_content/index.md"
     assert pages_test_rect(s, insert) is .Some(_)
+    }
 }
 
 test "thumbnails keep their shape and never grow" {
@@ -142,6 +150,7 @@ test "thumbnails keep their shape and never grow" {
 }
 
 test "history names each save by when it happened" {
+    provide { serum.Appearance.Standard } {
     let s = PagesTestState { page: .History, history: ShellHistoryState {
         now_ms: 1_798_545_600_000u64, selected: .Some(0u64), path: "a.md"
         entries: [sitecrafter.app.SaveHistoryEntry { path: "a.md", saved_ms: 1_798_545_600_000u64, size: 3u64, text: "a\nb" }]
@@ -152,4 +161,5 @@ test "history names each save by when it happened" {
     assert pages_test_rect(s, head) is .Some(_)
     s.history.diff = shell_history_diff("a\nb", "a\nb")
     assert pages_test_rect(s, head) is .None
+    }
 }

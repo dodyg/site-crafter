@@ -17,22 +17,25 @@ test "source highlights use path lexers and Markdown source spans" {
 }
 
 test "source highlights preserve gaps and clip across CRLF without splitting UTF-8" {
+    provide { serum.Appearance.Standard } {
+    let colors = serum.syntax()
     let text = "é /*a\r\nb*/ !"
     let tokens: Vec<sitecrafter.editor.Token> = [sitecrafter.editor.Token.new(1u64, 2u64, .Invalid), sitecrafter.editor.Token.new(3u64, 11u64, .Comment)]
-    let gap = source_run(text, tokens, 0u64, 0u64, 6u64)
+    let gap = source_run(text, tokens, 0u64, 0u64, 6u64, colors)
     assert gap.1 == 3u64
-    let first = source_run(text, tokens, gap.0, gap.1, 6u64)
+    let first = source_run(text, tokens, gap.0, gap.1, 6u64, colors)
     assert first.1 == 6u64
     assert first.2 != gap.2
-    let second = source_run(text, tokens, first.0, 8u64, text.len())
+    let second = source_run(text, tokens, first.0, 8u64, text.len(), colors)
     assert second.1 == 11u64
     assert second.2 == first.2
-    let tail = source_run(text, tokens, second.0, second.1, text.len())
+    let tail = source_run(text, tokens, second.0, second.1, text.len(), colors)
     assert tail.1 == text.len()
     assert tail.2 == gap.2
+    }
 }
 
-priv fn source_highlight_draw(s: SourceState, mut v: ui.View<SourceMsg>) {
+priv fn source_highlight_draw(s: SourceState, mut v: ui.View<SourceMsg>) needs { serum.Appearance } {
     draw_source_with_highlights(
         s.book, s.pane, s.path, s.outline, "<b>hi</b>\n", "", true,
         |_show: bool| -> SourceMsg { .Command(.Save) },
@@ -43,6 +46,7 @@ priv fn source_highlight_draw(s: SourceState, mut v: ui.View<SourceMsg>) {
 }
 
 test "source highlights keep the native editor mounted and editable" {
+    provide { serum.Appearance.Standard } {
     let w = ui.Scene.open_in<SourceMsg>(1u64, 128u64, 800.0, 600.0)
     let sh = ui.Window.headless(.Dark)
     let .Some(book) = ui.SharedDocument.new(ui.key("book"), "<b>hi</b>\n", ui.doc.HistoryLimit {}, 1u64) else {
@@ -57,6 +61,7 @@ test "source highlights keep the native editor mounted and editable" {
     let delta = w.edit_document(mut state.book, field, 0u64,
         .Replace { selection: ui.doc.Selection { anchor: 3u64, caret: 5u64 }, text: "Hello" })
     assert delta.is_some()
+    }
 }
 
 @derive(Copy, Eq)
@@ -72,7 +77,7 @@ priv struct HighlightTestState {
     toggles: Vec<bool> = []
 }
 
-priv fn highlight_test_draw(s: HighlightTestState, mut v: ui.View<HighlightTestMsg>) {
+priv fn highlight_test_draw(s: HighlightTestState, mut v: ui.View<HighlightTestMsg>) needs { serum.Appearance } {
     draw_source_with_highlights(
         s.book, s.pane, "post.md", [], "é **bold**\r\n<b>hi</b>\n", "", s.highlighted,
         |show: bool| -> HighlightTestMsg { .Toggle(show) },
@@ -94,6 +99,7 @@ priv fn highlight_test_on(mut s: HighlightTestState, move msg: HighlightTestMsg,
 }
 
 test "source highlight toggle requests the next state and keeps the native field editable" {
+    provide { serum.Appearance.Standard } {
     let w = ui.Scene.open_in<HighlightTestMsg>(1u64, 128u64, 800.0, 600.0)
     w.prefer(.Instant)
     let sh = ui.Window.headless(.Dark)
@@ -134,9 +140,11 @@ test "source highlight toggle requests the next state and keeps the native field
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, highlight_test_draw)
     assert ui.Scene.rect_of(w, panel.child("editor_stack").child("source_rich")) is .Some
     assert w.a11y_count() > 0u64
+    }
 }
 
 test "source surface paints highlighted runs, selection, and caret" {
+    provide { serum.Appearance.Standard } {
     let w = ui.Scene.open_in<HighlightTestMsg>(1u64, 128u64, 800.0, 600.0)
     w.prefer(.Instant)
     let sh = ui.Window.headless(.Dark)
@@ -152,6 +160,7 @@ test "source surface paints highlighted runs, selection, and caret" {
     assert sh.core.fb.runs.len() > 0u64
     assert sh.core.fb.quads.len() >= 3u64
     assert w.a11y_count() > 0u64
+    }
 }
 
 test "Markdown markers are coloured but code that looks like them is not" {

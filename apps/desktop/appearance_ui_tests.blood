@@ -1,0 +1,89 @@
+namespace sitecrafter.desktop
+
+priv fn appearance_test_state() -> ShellAppearanceState {
+    ShellAppearanceState { prefs: sitecrafter.app.Preferences.default() }
+}
+
+test "the standard look is what the app is designed with" {
+    assert shell_appearance_look(appearance_test_state()) == serum.Look {}
+}
+
+test "mode picks the side of the theme and System follows Windows" {
+    let a = appearance_test_state()
+    a.prefs.ui_theme = .Light
+    assert !shell_appearance_look(a).dark
+    a.prefs.ui_theme = .System
+    a.system_dark = false
+    assert !shell_appearance_dark(a)
+    a.system_dark = true
+    assert shell_appearance_dark(a)
+    assert !shell_reads_as_dark("\r\n    AppsUseLightTheme    REG_DWORD    0x1\r\n\r\n")
+    assert shell_reads_as_dark("\r\n    AppsUseLightTheme    REG_DWORD    0x0\r\n\r\n")
+    assert shell_reads_as_dark("")
+}
+
+test "a font counts once the window has loaded it" {
+    let a = appearance_test_state()
+    shell_set_family(mut a, .Page, "Georgia")
+    assert a.stale && !shell_appearance_look(a).page_font
+    assert shell_appearance_fonts(mut a).len() == 4u64
+    assert !a.stale && shell_appearance_look(a).page_font && !shell_appearance_look(a).app_font
+    shell_set_family(mut a, .Page, FONT_DEFAULT)
+    assert shell_appearance_fonts(mut a).len() == 0u64
+    assert !shell_appearance_look(a).page_font
+}
+
+test "sizes stop at their limits, also when the saved one is beyond them" {
+    let a = appearance_test_state()
+    for _ in 0..40u64 { shell_step_size(mut a, .App, true) }
+    assert a.prefs.app_font_size == 17u64
+    for _ in 0..40u64 { shell_step_size(mut a, .Code, false) }
+    assert a.prefs.editor_font_size == 10u64
+    a.prefs.page_font_size = 90u64
+    assert shell_appearance_look(a).page_size == 24.0
+    shell_step_size(mut a, .Page, false)
+    assert a.prefs.page_font_size == 23u64
+}
+
+test "the standard look comes back without touching other preferences" {
+    let a = appearance_test_state()
+    a.prefs.theme = "ember"
+    a.prefs.app_font_size = 16u64
+    a.prefs.show_outline = false
+    a.prefs.default_starter = "docs"
+    shell_appearance_reset(mut a)
+    assert a.prefs == sitecrafter.app.Preferences { show_outline: false, default_starter: "docs", ..sitecrafter.app.Preferences.default() }
+}
+
+test "only installed fonts are offered, each once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("fonts")?
+        std.sys.Fs.create_dir("mine")?
+        assert sitecrafter.app.write_text_atomic("fonts/georgia.ttf", "x")
+        assert sitecrafter.app.write_text_atomic("mine/georgia.ttf", "x")
+        assert sitecrafter.app.write_text_atomic("mine/consola.ttf", "x")
+        let found = shell_font_choices(["fonts", "mine"])
+        assert found.len() == 2u64
+        assert found[0].name == "Georgia" && !found[0].code
+        assert found[1].name == "Consolas" && found[1].code
+        assert found[0].face != found[1].face
+    }
+}
+
+test "the appearance page shows every theme and font group" {
+    provide { serum.Appearance.Standard } {
+        let s = PagesTestState { page: .Appearance }
+        let base = ["page", "appearance_scroll", "appearance_body"]
+        assert pages_test_rect(s, base) is .Some(_)
+        for preset in serum.presets() {
+            let rows = ["themes_0", "themes_3", "themes_6"]
+            let shown = for row in rows {
+                if pages_test_rect(s, ["page", "appearance_scroll", "appearance_body", row.clone(), "theme_${serum.Preset.id(preset)}"]) is .Some(_) { break true }
+            } else { false }
+            assert shown
+        }
+        for i in 0..3u64 {
+            assert pages_test_rect(s, ["page", "appearance_scroll", "appearance_body", "fonts_${i}", "names_0", "font_0"]) is .Some(_)
+        }
+    }
+}

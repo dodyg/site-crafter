@@ -20,7 +20,6 @@ priv const CONTENT_ROW_WIDTH: f32 = 244.0
 pub struct ContentBrowserState {
     pub entries: Vec<sitecrafter.editor.ContentEntry>
     pub selected: Option<str> = .None
-    pub theme: ui.tokens.Theme = .Dark
     pub tree: bool = false
     pub folded: Vec<str> = []
 }
@@ -194,7 +193,7 @@ priv fn content_tree_rows(s: ContentBrowserState) -> Vec<serum.components.TreeRo
 }
 
 /// Draw the content browser with its own message type.
-pub fn draw_content_browser(s: ContentBrowserState, mut v: ui.View<ContentBrowserMsg>) {
+pub fn draw_content_browser(s: ContentBrowserState, mut v: ui.View<ContentBrowserMsg>) needs { serum.Appearance } {
     draw_content_browser_mapped(s, |msg: ContentBrowserMsg| -> ContentBrowserMsg { msg.clone() }, mut v)
 }
 
@@ -203,22 +202,21 @@ pub fn draw_content_browser_mapped<Msg>(
     s: ContentBrowserState,
     wrap: |ContentBrowserMsg| -> Msg from { wrap },
     mut v: ui.View<Msg>,
-) {
-    let t = content_browser_theme(s.theme)
-    let p = serum.palette(s.theme)
+) needs { serum.Appearance } {
+    let p = serum.palette()
     let root_st = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 8.0 } })
     let heading_st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
-        color: .Some(t.muted)
+        font: serum.font(11.5, ui.FACE_SEMIBOLD)
+        color: .Some(p.muted)
         pad: ui.Insets.xy(8.0, 4.0)
     })
     let title_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
-        color: .Some(t.text)
+        font: serum.font(12.5, ui.FACE_MEDIUM)
+        color: .Some(p.text)
     })
     let muted_st = v.style(ui.Style {
-        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
-        color: .Some(t.muted)
+        font: serum.font(11.0, ui.FACE_REGULAR)
+        color: .Some(p.muted)
     })
     let row_normal_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
@@ -238,21 +236,16 @@ pub fn draw_content_browser_mapped<Msg>(
         v.row("header", ui.Box { h: .Hug, gap: 2.0, align: .Center }, |mut v| {
             v.text("title", "Files", heading_st)
             v.spacer("push", .Fill, .Fixed { pt: 1.0 })
-            ui.kit.button(mut v, "new_page", "New page", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme,
+            serum.components.icon_action(mut v, serum.components.IconAction { key: "new_page", label: "New page", icon: .FilePlus },
                 wrap(ContentBrowserMsg.NewPage))
-            ui.kit.button(mut v, "toggle_tree", if s.tree { "By type" } else { "Folders" },
-                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, wrap(ContentBrowserMsg.ToggleTree))
-            ui.kit.button(
-                mut v,
-                "refresh",
-                "Refresh",
-                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
-                s.theme,
-                wrap(ContentBrowserMsg.Refresh),
-            )
+            serum.components.icon_action(mut v, serum.components.IconAction {
+                key: "toggle_tree", label: if s.tree { "Group by type" } else { "Show folders" }, icon: if s.tree { .Groups } else { .Tree }
+            }, wrap(ContentBrowserMsg.ToggleTree))
+            serum.components.icon_action(mut v, serum.components.IconAction { key: "refresh", label: "Refresh files", icon: .Refresh, tip: .End },
+                wrap(ContentBrowserMsg.Refresh))
         })
         if s.entries.len() == 0u64 {
-            ui.kit.card_toned(mut v, "empty", .Outlined, s.theme, |mut v| {
+            v.col("empty", ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: ui.Insets.all(8.0) }, |mut v| {
                 v.text("title", "No content yet", title_st)
                 v.text("hint", "Add files under _content or refresh.", muted_st)
             })
@@ -291,19 +284,19 @@ pub fn draw_content_browser_mapped<Msg>(
                                     v.text("title", serum.components.one_line(title, CONTENT_ROW_WIDTH - 16.0 - badge_room, 6.8), title_st)
                                     if has_draft || has_future {
                                         v.spacer("push", .Fill, .Fixed { pt: 1.0 })
-                                        if has_draft { ui.kit.badge(mut v, "draft", "Draft", .Warn, s.theme) }
-                                        if has_future { ui.kit.badge(mut v, "future", "Future", .Accent, s.theme) }
+                                        if has_draft { serum.components.badge(mut v, "draft", "Draft", p.warn) }
+                                        if has_future { serum.components.badge(mut v, "future", "Future", p.link) }
                                     }
                                 })
                                 if collection_badges.len() > 0u64 || tag_badges.len() > 0u64 {
                                     v.row("badges", ui.Box { h: .Hug, gap: 4.0, align: .Center }, |mut v| {
                                         for ci in 0..collection_badges.len() {
                                             let name = collection_badges[ci].clone()
-                                            ui.kit.badge(mut v, "collection_${name}", name, .Link, s.theme)
+                                            serum.components.badge(mut v, "collection_${name}", name, p.link)
                                         }
                                         for ti in 0..tag_badges.len() {
                                             let name = tag_badges[ti].clone()
-                                            ui.kit.badge(mut v, "tag_${name}", "#${name}", .Neutral, s.theme)
+                                            serum.components.badge(mut v, "tag_${name}", "#${name}", p.muted)
                                         }
                                     })
                                 }
@@ -317,13 +310,6 @@ pub fn draw_content_browser_mapped<Msg>(
             })
         }
     })
-}
-
-priv fn content_browser_theme(theme: ui.tokens.Theme) -> ui.Theme {
-    match theme {
-        ui.tokens.Theme.Dark => serum.theme(.Dark),
-        ui.tokens.Theme.Light => serum.theme(.Light),
-    }
 }
 
 priv fn content_browser_row_key(path: str) -> str {

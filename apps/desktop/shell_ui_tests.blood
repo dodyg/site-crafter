@@ -1,34 +1,31 @@
 namespace sitecrafter.desktop
 
 test "preview status distinguishes failed builds from the last good generation" {
-    let p = serum.palette(.Dark)
+    provide { serum.Appearance.Standard } {
+    let p = serum.palette()
     let failed = sitecrafter.app.PreviewStatus.Failed { generation: 7u64, last_good: .Some(6u64) }
     assert shell_preview_color(failed, p) == p.danger
     assert shell_status_label(failed).contains("still serving generation 6")
     assert shell_preview_color(.Ready { generation: 6u64 }, p) == p.ok
     assert shell_preview_color(.Building { generation: 7u64 }, p) == p.warn
+    }
 }
 
-test "shell ui theme adapts Site Crafter dark and light palettes" {
-    let dark_ui = serum.theme(.Dark)
-    let light_ui = serum.theme(.Light)
-    let dark = shell_ui_theme(true)
-    let light = shell_ui_theme(false)
-    assert dark.mode is blood_ui.styles.theme.Mode.Dark
-    assert light.mode is blood_ui.styles.theme.Mode.Light
-    assert dark.background == dark_ui.bg
-    assert dark.foreground == dark_ui.text
-    assert dark.card == dark_ui.surface
-    assert dark.primary == dark_ui.accent
-    assert dark.primary_foreground == serum.on_accent()
-    assert dark.destructive != dark.primary
-    assert dark.border == dark_ui.border
-    assert dark.muted_foreground == dark_ui.muted
-    assert dark.background != light.background
-    assert light.background == light_ui.bg
-    assert light.foreground == light_ui.text
-    assert light.card == light_ui.surface
-    assert light.border == light_ui.border
+test "shell ui theme follows the chosen preset and mode" {
+    provide { serum.Appearance.Of(serum.Look { preset: .Grove, dark: false }) } {
+        let light = shell_ui_theme()
+        let p = serum.palette()
+        assert light.mode is blood_ui.styles.theme.Mode.Light
+        assert light.background == p.bg && light.foreground == p.text && light.card == p.surface
+        assert light.primary == p.accent && light.primary_foreground == p.on_accent
+        assert light.border == p.border && light.muted_foreground == p.muted
+        assert light.destructive != light.primary
+        provide { serum.Appearance.Of(serum.Look { preset: .Grove }) } {
+            let dark = shell_ui_theme()
+            assert dark.mode is blood_ui.styles.theme.Mode.Dark
+            assert dark.background != light.background && dark.background == serum.palette().bg
+        }
+    }
 }
 
 test "shell toast state opens updates and dismisses" {

@@ -12,8 +12,8 @@ pub const CONTROL_HEIGHT: f32 = 30.0
 pub const CONTROL_RADIUS: f32 = 6.0
 
 /// A push button whose shape is visible at rest (except `Ghost`) and tints on hover.
-pub fn action<Msg>(mut v: ui.View<Msg>, key: str, label: str, kind: ActionKind, move msg: Msg) {
-    let p = serum.palette(.Dark)
+pub fn action<Msg>(mut v: ui.View<Msg>, key: str, label: str, kind: ActionKind, move msg: Msg) needs { serum.Appearance } {
+    let p = serum.palette()
     let id = v.scope_id().child(key)
     let (bg, fg, border) = match kind {
         .Primary => (p.accent, serum.on_accent(), p.accent),
@@ -23,7 +23,7 @@ pub fn action<Msg>(mut v: ui.View<Msg>, key: str, label: str, kind: ActionKind, 
     // A clear fill cannot be tinted, so ghost states start from the surface.
     let base = if kind == .Ghost { p.surface } else { bg }
     let style = v.style(ui.Style {
-        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
+        font: serum.font_aligned(12.5, ui.FACE_MEDIUM, .Center)
         bg: .Some(bg)
         hover_bg: .Some(ui.Color.over_srgb(base, p.text, 0.08))
         pressed_bg: .Some(ui.Color.over_srgb(base, p.text, 0.14))
@@ -35,15 +35,16 @@ pub fn action<Msg>(mut v: ui.View<Msg>, key: str, label: str, kind: ActionKind, 
         pad: ui.Insets.xy(if kind == .Ghost { 8.0 } else { 12.0 }, 5.0)
         focus_for: id
     })
-    v.button_box(key, label, .Hug, .Fixed { pt: CONTROL_HEIGHT }, style, move msg)
+    v.button_box(key, label, .Hug, .Fixed { pt: serum.scaled(CONTROL_HEIGHT) }, style, move msg)
 }
 
 /// Input styling for callers that build their own `ui.FieldSpec`.
-pub fn field_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
-    let p = serum.palette(.Dark)
+pub fn field_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId needs { serum.Appearance } {
+    let p = serum.palette()
     v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        font: serum.font(13.0, ui.FACE_REGULAR)
         bg: .Some(p.sunken)
+        color: .Some(p.text)
         border_w: 1.0
         border: .Some(p.field_border)
         hover_border: .Some(p.muted)
@@ -55,7 +56,7 @@ pub fn field_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
 /// A single-line input with a visible boundary. An explicit `spec.style` wins.
 pub fn field<Msg>(
     mut v: ui.View<Msg>, key: str, label: str, value: str, spec: ui.FieldSpec, send: |move str| -> Msg,
-) {
+) needs { serum.Appearance } {
     let style = if spec.style == ui.StyleId.none() { field_style(mut v) } else { spec.style }
     v.field(key, label, value, ui.FieldSpec { style, ..spec }, |move next| send(move next))
 }
@@ -63,38 +64,41 @@ pub fn field<Msg>(
 /// A field under its caption, so its meaning stays visible once it holds a value.
 pub fn labeled_field<Msg>(
     mut v: ui.View<Msg>, key: str, label: str, value: str, width: ui.Sizing, send: |move str| -> Msg,
-) {
+) needs { serum.Appearance } {
     v.col(key, ui.Box { w: width, h: .Hug, gap: 4.0 }) { mut v =>
         hint(mut v, "label", label)
         // The caption names the field; repeating it as a placeholder would read as a value.
-        field(mut v, "input", "", value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: CONTROL_HEIGHT } },
+        field(mut v, "input", "", value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: serum.scaled(CONTROL_HEIGHT) } },
             |move next| send(move next))
         v.describe_label(label)
     }
 }
 
 /// Shorten `text` in the middle so it stays on one line of `width` points.
-/// `per_char` is the average advance of the font in use.
-pub fn one_line(text: str, width: f32, per_char: f32) -> str {
-    let cols = if width > per_char * 8.0 { (width / per_char).to_u64() } else { 8u64 }
+/// `per_char` is the average advance of the font in use at the standard text size.
+pub fn one_line(text: str, width: f32, per_char: f32) -> str needs { serum.Appearance } {
+    // A chosen font can be wider than the one these widths were measured in.
+    let wider = if serum.Appearance.look().app_font { 1.18f32 } else { 1.0f32 }
+    let each = per_char * wider * serum.scaled(100.0) / 100.0
+    let cols = if width > each * 8.0 { (width / each).to_u64() } else { 8u64 }
     ui.tokens.fit(text, cols, .Middle)
 }
 
 /// Muted supporting copy: help, empty states and captions. Wraps to the available width.
-pub fn hint<Msg>(mut v: ui.View<Msg>, key: str, text: str) {
+pub fn hint<Msg>(mut v: ui.View<Msg>, key: str, text: str) needs { serum.Appearance } {
     let style = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
-        color: .Some(serum.palette(.Dark).muted)
+        font: serum.font(12.5, ui.FACE_REGULAR)
+        color: .Some(serum.palette().muted)
     })
     v.text_box(key, text, .Fill, .Hug, style)
 }
 
 /// A full-width, left-aligned navigation entry. `selected` marks the one on screen.
-pub fn nav_item<Msg>(mut v: ui.View<Msg>, key: str, label: str, selected: bool, move msg: Msg) {
-    let p = serum.palette(.Dark)
+pub fn nav_item<Msg>(mut v: ui.View<Msg>, key: str, label: str, selected: bool, move msg: Msg) needs { serum.Appearance } {
+    let p = serum.palette()
     let id = v.scope_id().child(key)
     let style = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+        font: serum.font(12.5, ui.FACE_MEDIUM)
         bg: .Some(if selected { p.selected } else { ui.Color.clear() })
         hover_bg: .Some(if selected { p.selected } else { p.raised })
         pressed_bg: .Some(p.selected)
@@ -103,13 +107,37 @@ pub fn nav_item<Msg>(mut v: ui.View<Msg>, key: str, label: str, selected: bool, 
         pad: ui.Insets.xy(8.0, 5.0)
         focus_for: id
     })
-    v.button_box(key, label, .Fill, .Fixed { pt: 28.0 }, style, move msg)
+    v.button_box(key, label, .Fill, .Fixed { pt: serum.scaled(28.0) }, style, move msg)
     if selected { v.describe(ui.SELECTABLE | ui.SELECTED, "") }
 }
 
+/// A navigation entry with an icon before its label.
+pub fn icon_nav_item<Msg>(mut v: ui.View<Msg>, key: str, label: str, icon: serum.icons.Icon, selected: bool, move msg: Msg) needs { serum.Appearance } {
+    let p = serum.palette()
+    let size = serum.scaled(16.0)
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: serum.scaled(28.0) } }) { mut v =>
+        let style = v.style(ui.Style {
+            font: serum.font(12.5, ui.FACE_MEDIUM)
+            bg: .Some(if selected { p.selected } else { ui.Color.clear() })
+            hover_bg: .Some(if selected { p.selected } else { p.raised })
+            pressed_bg: .Some(p.selected)
+            color: .Some(p.text)
+            radius: 5.0
+            pad: ui.Insets { left: size + 17.0, top: 5.0, right: 8.0, bottom: 5.0 }
+            focus_for: v.scope_id().child("action")
+        })
+        v.button_box("action", label, .Fill, .Fill, style, move msg)
+        if selected { v.describe(ui.SELECTABLE | ui.SELECTED, "") }
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+            v.decorative()
+            serum.icons.draw(mut v, "icon", icon, size, if selected { p.text } else { p.muted })
+        }
+    }
+}
+
 /// A selectable two-line option such as a recent project or a starter.
-pub fn choice_row<Msg>(mut v: ui.View<Msg>, key: str, title: str, detail: str, selected: bool, move msg: Msg) {
-    let p = serum.palette(.Dark)
+pub fn choice_row<Msg>(mut v: ui.View<Msg>, key: str, title: str, detail: str, selected: bool, move msg: Msg) needs { serum.Appearance } {
+    let p = serum.palette()
     let style = v.style(ui.Style {
         bg: .Some(if selected { p.selected } else { p.raised })
         hover_bg: .Some(if selected { p.selected } else { ui.Color.over_srgb(p.raised, p.text, 0.05) })
@@ -119,8 +147,8 @@ pub fn choice_row<Msg>(mut v: ui.View<Msg>, key: str, title: str, detail: str, s
         radius: 8.0
         pad: ui.Insets.xy(12.0, 9.0)
     })
-    let title_style = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
-    let detail_style = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let title_style = v.style(ui.Style { font: serum.font(13.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let detail_style = v.style(ui.Style { font: serum.font(12.0, ui.FACE_REGULAR), color: .Some(p.muted) })
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style }) { mut v =>
         v.on_click(move msg)
         v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, detail)

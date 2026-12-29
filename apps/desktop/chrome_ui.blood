@@ -39,12 +39,12 @@ priv fn shell_status_short(status: sitecrafter.app.PreviewStatus, ready: bool) -
     }
 }
 
-priv fn shell_topbar(s: ShellState, mut v: ui.View<Msg>) {
-    let p = serum.palette(.Dark)
+priv fn shell_topbar(s: ShellState, mut v: ui.View<Msg>) needs { serum.Appearance } {
+    let p = serum.palette()
     let bar = v.style(ui.Style { bg: .Some(p.surface), pad: ui.Insets.xy(12.0, 0.0) })
-    let muted = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted), pad: ui.Insets.xy(8.0, 0.0) })
+    let muted = v.style(ui.Style { font: serum.font(12.5, ui.FACE_REGULAR), color: .Some(p.muted), pad: ui.Insets.xy(8.0, 0.0) })
     let site = v.style(ui.Style {
-        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+        font: serum.font(14.0, ui.FACE_SEMIBOLD)
         bg: .Some(ui.Color.clear())
         hover_bg: .Some(p.raised)
         pressed_bg: .Some(p.selected)
@@ -53,7 +53,7 @@ priv fn shell_topbar(s: ShellState, mut v: ui.View<Msg>) {
         pad: ui.Insets.xy(8.0, 5.0)
     })
     let search = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        font: serum.font(12.5, ui.FACE_REGULAR)
         bg: .Some(p.sunken)
         hover_bg: .Some(p.raised)
         color: .Some(p.muted)
@@ -66,17 +66,19 @@ priv fn shell_topbar(s: ShellState, mut v: ui.View<Msg>) {
     let ready = shell_runtime_ready(s)
     let roomy = v.width() >= 1080.0
     v.row("shell_header", ui.Box { h: .Fixed { pt: 48.0 }, w: .Fill, gap: 8.0, align: .Center, style: bar }) { mut v =>
-        blood_ui.components.button.icon_button(mut v, "shell_sidebar",
-            if s.sidebar_open { "Hide sidebar" } else { "Show sidebar" }, .Menu,
-            blood_ui.components.button.ButtonProps { variant: .Ghost, size: .Sm }, shell_ui_theme(true), Msg.ToggleSidebar)
+        serum.components.icon_action(mut v, serum.components.IconAction {
+            key: "shell_sidebar", label: if s.sidebar_open { "Hide sidebar" } else { "Show sidebar" }, icon: .Sidebar
+        }, Msg.ToggleSidebar)
         let name = serum.components.one_line(shell_project_name(s.project_root), 170.0, 7.5)
-        v.button_box("shell_projects", "${name}  ▾", .Hug, .Fixed { pt: 30.0 }, site, Msg.Workspace(ShellWorkspaceMsg.OpenProjects))
+        v.button_box("shell_projects", "${name}  ▾", .Hug, .Fixed { pt: serum.scaled(30.0) }, site, Msg.Workspace(ShellWorkspaceMsg.OpenProjects))
         v.describe_label("Switch site, current site ${name}")
         v.space()
         if roomy {
-            v.button_box("shell_search", "Search files and commands     Ctrl+P", .Fixed { pt: 300.0 }, .Fixed { pt: 30.0 }, search, Msg.Search(ShellSearchMsg.Open))
+            v.button_box("shell_search", "Search files and commands     Ctrl+P", .Fixed { pt: serum.scaled(300.0) }, .Fixed { pt: serum.scaled(30.0) }, search, Msg.Search(ShellSearchMsg.Open))
         } else {
-            serum.components.action(mut v, "shell_search", "Search", .Ghost, Msg.Search(ShellSearchMsg.Open))
+            serum.components.icon_action(mut v, serum.components.IconAction {
+                key: "shell_search", label: "Search files and commands", icon: .Search, detail: "Ctrl+P"
+            }, Msg.Search(ShellSearchMsg.Open))
         }
         v.space()
         let dot = v.style(ui.Style {
@@ -85,52 +87,59 @@ priv fn shell_topbar(s: ShellState, mut v: ui.View<Msg>) {
         })
         v.rect("preview_dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
         v.decorative()
-        let arrow = if s.preview_panel_open { "▴" } else { "▾" }
-        serum.components.action(mut v, "preview_status", "${shell_status_short(s.status, ready)}  ${arrow}", .Ghost, Msg.TogglePreviewPanel)
-        v.describe(if s.preview_panel_open { ui.EXPANDED } else { 0u8 }, "Preview options")
+        serum.components.icon_action(mut v, serum.components.IconAction {
+            key: "preview_status", label: shell_status_short(s.status, ready), icon: .Monitor, text: true, opens: true
+            on: s.preview_panel_open, detail: "Preview options"
+        }, Msg.TogglePreviewPanel)
         if ready {
-            serum.components.action(mut v, "shell_open_preview", "Open preview", .Secondary, Msg.OpenPreview)
+            serum.components.icon_action(mut v, serum.components.IconAction {
+                key: "shell_open_preview", label: "Open preview", icon: .External, kind: .Secondary, text: roomy
+            }, Msg.OpenPreview)
         }
-        serum.components.action(mut v, "shell_production", "Publish", .Secondary, Msg.Production(ShellProductionMsg.Open))
+        serum.components.icon_action(mut v, serum.components.IconAction {
+            key: "shell_production", label: "Publish", icon: .Upload, kind: .Secondary, text: true
+        }, Msg.Production(ShellProductionMsg.Open))
         if s.dirty || shell_details_pending(s.authoring, s.active_id) {
-            serum.components.action(mut v, "shell_save", "Save", .Primary, Msg.Save)
+            serum.components.icon_action(mut v, serum.components.IconAction {
+                key: "shell_save", label: "Save", icon: .Save, kind: .Primary, text: true, detail: "Ctrl+S", tip: .End
+            }, Msg.Save)
         } else if shell_has_tabs(s) {
             v.text("shell_saved_state", "Saved", muted)
         }
     }
 }
 
-priv fn shell_preview_panel(s: ShellState, mut v: ui.View<Msg>) {
+priv fn shell_preview_panel(s: ShellState, mut v: ui.View<Msg>) needs { serum.Appearance } {
     if !s.preview_panel_open { return }
-    let p = serum.palette(.Dark)
+    let p = serum.palette()
     let panel = v.style(ui.Style { bg: .Some(p.surface), pad: ui.Insets { left: 20.0, top: 12.0, right: 20.0, bottom: 14.0 } })
-    let label = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
-    let detail = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.muted) })
-    let problem = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.danger) })
+    let label = v.style(ui.Style { font: serum.font(12.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
+    let detail = v.style(ui.Style { font: serum.font(12.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let problem = v.style(ui.Style { font: serum.font(12.0, ui.FACE_REGULAR), color: .Some(p.danger) })
     let cols = v.width() - 40.0
     v.col("preview_card", ui.Box { h: .Hug, w: .Fill, gap: 12.0, style: panel }) { mut v =>
         v.row("preview_controls", ui.Box { h: .Hug, w: .Fill, gap: 20.0, align: .End }) { mut v =>
             v.col("preview_mode_group", ui.Box { w: .Hug, h: .Hug, gap: 5.0 }) { mut v =>
                 v.text("label", "Show", label)
                 let mode = if s.preview.mode is .ProductionEquivalent { 1u64 } else { 0u64 }
-                ui.kit.segments(mut v, "preview_mode", ["Drafts too", "As published"], mode, 210.0, .Dark,
+                serum.components.segments(mut v, "preview_mode", ["Drafts too", "As published"], mode, 210.0,
                     |i| Msg.PreviewMode { production: i == 1u64 })
             }
             v.col("preview_viewport_group", ui.Box { w: .Hug, h: .Hug, gap: 5.0 }) { mut v =>
                 v.text("label", "Screen size", label)
-                ui.kit.segments(mut v, "preview_viewport", ["Mobile", "Tablet", "Desktop", "Wide"],
-                    sitecrafter.app.preview_viewport_index(s.viewport.preset), 280.0, .Dark, |i| Msg.PreviewViewport { index: i })
+                serum.components.segments(mut v, "preview_viewport", ["Mobile", "Tablet", "Desktop", "Wide"],
+                    sitecrafter.app.preview_viewport_index(s.viewport.preset), 280.0, |i| Msg.PreviewViewport { index: i })
             }
-            v.col("preview_date_group", ui.Box { w: .Fixed { pt: 130.0 }, h: .Hug, gap: 5.0 }) { mut v =>
+            v.col("preview_date_group", ui.Box { w: .Fixed { pt: serum.scaled(130.0) }, h: .Hug, gap: 5.0 }) { mut v =>
                 v.text("label", "Build date", label)
                 serum.components.field(mut v, "preview_date", "YYYY-MM-DD", s.preview.build_date,
-                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 } },
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: serum.scaled(30.0) } },
                     |move value| Msg.PreviewDate { value: move value })
             }
-            v.col("preview_parallelism_group", ui.Box { w: .Fixed { pt: 100.0 }, h: .Hug, gap: 5.0 }) { mut v =>
+            v.col("preview_parallelism_group", ui.Box { w: .Fixed { pt: serum.scaled(100.0) }, h: .Hug, gap: 5.0 }) { mut v =>
                 v.text("label", "Parallel jobs", label)
                 serum.components.field(mut v, "preview_parallelism", "Auto", s.preview_parallelism_text,
-                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 } },
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: serum.scaled(30.0) } },
                     |move value| Msg.PreviewParallelism { value: move value })
             }
             if sitecrafter.app.PreviewControlState.has_overrides(s.preview) {
@@ -152,18 +161,18 @@ priv fn shell_preview_panel(s: ShellState, mut v: ui.View<Msg>) {
     shell_rule("preview_rule", mut v)
 }
 
-priv fn shell_rule(key: str, mut v: ui.View<Msg>) {
-    let line = v.style(ui.Style { bg: .Some(serum.palette(.Dark).border) })
+priv fn shell_rule(key: str, mut v: ui.View<Msg>) needs { serum.Appearance } {
+    let line = v.style(ui.Style { bg: .Some(serum.palette().border) })
     v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line })
 }
 
 /// Say what is wrong and offer the fix, instead of leaving it in a status line.
-priv fn shell_runtime_banner(s: ShellState, mut v: ui.View<Msg>) {
+priv fn shell_runtime_banner(s: ShellState, mut v: ui.View<Msg>) needs { serum.Appearance } {
     if shell_runtime_ready(s) { return }
-    let p = serum.palette(.Dark)
+    let p = serum.palette()
     let bar = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.surface, p.warn, 0.12)), pad: ui.Insets.xy(20.0, 8.0) })
-    let title = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(p.warn) })
-    let body = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.text) })
+    let title = v.style(ui.Style { font: serum.font(12.5, ui.FACE_SEMIBOLD), color: .Some(p.warn) })
+    let body = v.style(ui.Style { font: serum.font(12.5, ui.FACE_REGULAR), color: .Some(p.text) })
     v.row("runtime_banner", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: bar }) { mut v =>
         v.text("title", "Preview is off", title)
         v.text_box("message", "Site Crafter needs the Bouze program to build this site. You can still edit.", .Fill, .Hug, body)
@@ -172,92 +181,87 @@ priv fn shell_runtime_banner(s: ShellState, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn shell_sidebar_nav(page: ShellPage, mut v: ui.View<Msg>) {
+priv fn shell_sidebar_nav(page: ShellPage, mut v: ui.View<Msg>) needs { serum.Appearance } {
     let nav = v.style(ui.Style { pad: ui.Insets.all(8.0) })
     v.col("site_nav", ui.Box { w: .Fill, h: .Hug, gap: 1.0, style: nav }) { mut v =>
-        serum.components.nav_item(mut v, "shell_media", "Media", page is .Media, Msg.Library(ShellLibraryMsg.Open))
-        serum.components.nav_item(mut v, "shell_workflow_view", "Build workflow", page is .Workflow, Msg.Workflow(ShellWorkflowMsg.Open))
-        serum.components.nav_item(mut v, "shell_site_settings", "Site settings", page is .SiteSettings,
+        serum.components.icon_nav_item(mut v, "shell_media", "Media", .Image, page is .Media, Msg.Library(ShellLibraryMsg.Open))
+        serum.components.icon_nav_item(mut v, "shell_workflow_view", "Build workflow", .Workflow, page is .Workflow, Msg.Workflow(ShellWorkflowMsg.Open))
+        serum.components.icon_nav_item(mut v, "shell_site_settings", "Site settings", .Settings, page is .SiteSettings,
             Msg.SiteSettings(ShellSiteSettingsMsg.Open))
+        serum.components.icon_nav_item(mut v, "shell_appearance", "Appearance", .Palette, page is .Appearance, Msg.Appearance(.Open))
     }
     shell_rule("nav_rule", mut v)
 }
 
 /// Actions for the open page only.
-priv fn shell_page_toolbar(s: ShellState, visual_supported: bool, mut v: ui.View<Msg>) {
+priv fn shell_page_toolbar(s: ShellState, visual_supported: bool, mut v: ui.View<Msg>) needs { serum.Appearance } {
     let bar = v.style(ui.Style { pad: ui.Insets.xy(12.0, 6.0) })
+    let roomy = shell_toolbar_roomy(s, mut v)
     v.row("page_toolbar", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center, style: bar }) { mut v =>
         if visual_supported {
-            ui.kit.segments(mut v, "shell_mode", ["Visual", "Source", "Split"],
-                if s.mode == .Visual { 0u64 } else if s.split { 2u64 } else { 1u64 }, 210.0, .Dark,
+            serum.components.segments(mut v, "shell_mode", ["Visual", "Source", "Split"],
+                if s.mode == .Visual { 0u64 } else if s.split { 2u64 } else { 1u64 }, 210.0,
                 |i| Msg.ShowView(if i == 0u64 { .Visual } else if i == 1u64 { .Source } else { .Split }))
         }
         v.space()
-        if shell_details_available(s) { shell_panel_button(s, "shell_metadata", "Page details", .Details, mut v) }
+        if shell_details_available(s) { shell_panel_button(s, "shell_metadata", "Page details", .Sliders, .Details, mut v) }
         if s.side.has_sections {
             let shown = s.page is .Sections
-            serum.components.action(mut v, "shell_sections", "Sections", if shown { .Secondary } else { .Ghost },
-                if shown { Msg.ShowEditor } else { Msg.Template(ShellTemplateMsg.OpenSections) })
+            serum.components.icon_action(mut v, serum.components.IconAction {
+                key: "shell_sections", label: "Sections", icon: .Sections, text: roomy, on: shown
+            }, if shown { Msg.ShowEditor } else { Msg.Template(ShellTemplateMsg.OpenSections) })
         }
-        shell_panel_button(s, "editor_references", "References", .References, mut v)
-        shell_panel_button(s, "editor_checks", if s.advisory.count == 0u64 { "Checks" } else { "Checks ${s.advisory.count}" }, .Checks, mut v)
-        if shell_toolbar_roomy(s, mut v) {
-            serum.components.action(mut v, "shell_history", "History", if s.page is .History { .Secondary } else { .Ghost },
-                if s.page is .History { Msg.ShowEditor } else { Msg.History(ShellHistoryMsg.Open) })
-        }
-        if !shell_page_menu_entries(s, mut v).is_empty() {
-            serum.components.action(mut v, "shell_page_menu", "Page  ▾", .Ghost, Msg.TogglePageMenu)
-            v.describe(if s.page_menu_open { ui.EXPANDED } else { 0u8 }, "Rename, move, duplicate or delete")
+        shell_panel_button(s, "editor_references", "References", .References, .References, mut v)
+        shell_panel_button(s, "editor_checks", if s.advisory.count == 0u64 { "Checks" } else { "Checks ${s.advisory.count}" }, .Checks, .Checks, mut v)
+        serum.components.icon_action(mut v, serum.components.IconAction {
+            key: "shell_history", label: "History", icon: .History, text: roomy, on: s.page is .History
+        }, if s.page is .History { Msg.ShowEditor } else { Msg.History(ShellHistoryMsg.Open) })
+        if !shell_page_menu_items(s).is_empty() {
+            serum.components.icon_action(mut v, serum.components.IconAction {
+                key: "shell_page_menu", label: "Page", icon: .Page, text: roomy, opens: true, on: s.page_menu_open
+                detail: "Rename, move, duplicate or delete", tip: .End
+            }, Msg.TogglePageMenu)
         }
     }
 }
 
-priv fn shell_panel_button(s: ShellState, key: str, label: str, panel: ShellPanel, mut v: ui.View<Msg>) {
+priv fn shell_panel_button(s: ShellState, key: str, label: str, icon: serum.icons.Icon, panel: ShellPanel, mut v: ui.View<Msg>) needs { serum.Appearance } {
     let shown = shell_panel_shown(s) && s.side.open == panel
-    serum.components.action(mut v, key, label, if shown { .Secondary } else { .Ghost }, Msg.Panel(.Toggle(panel)))
-    v.describe(if shown { ui.EXPANDED } else { 0u8 }, "")
+    let text = shell_toolbar_roomy(s, mut v)
+    serum.components.icon_action(mut v, serum.components.IconAction { key: key.clone(), label: label.clone(), icon, text, on: shown }, Msg.Panel(.Toggle(panel)))
 }
 
-priv fn shell_toolbar_roomy(s: ShellState, mut v: ui.View<Msg>) -> bool {
-    shell_main_width(s, mut v) >= 840.0
+priv fn shell_toolbar_roomy(s: ShellState, mut v: ui.View<Msg>) -> bool needs { serum.Appearance } {
+    shell_main_width(s, mut v) >= serum.scaled(880.0)
 }
 
-/// Changes to the open file itself. History moves in here when the toolbar is short of room.
-priv fn shell_page_menu_entries(s: ShellState, mut v: ui.View<Msg>) -> Vec<ui.kit.MenuEntry> {
-    let entries: Vec<ui.kit.MenuEntry> = []
-    if !shell_toolbar_roomy(s, mut v) { entries.push(.Action { id: "history", label: "History" }) }
-    if !shell_auth_host_relative_page(s).is_empty() {
-        entries.push(.Action { id: "rename", label: "Rename…" })
-        entries.push(.Action { id: "move", label: "Move…" })
-        entries.push(.Action { id: "duplicate", label: "Duplicate" })
-        entries.push(.Separator)
-        entries.push(.Action { id: "delete", label: "Delete…", destructive: true })
-    }
-    entries
+/// Changes to the open file itself.
+priv fn shell_page_menu_items(s: ShellState) -> Vec<serum.components.MenuItem> {
+    if shell_auth_host_relative_page(s).is_empty() { return [] }
+    [
+        serum.components.MenuItem { id: "rename", label: "Rename…" },
+        serum.components.MenuItem { id: "move", label: "Move…" },
+        serum.components.MenuItem { id: "duplicate", label: "Duplicate" },
+        serum.components.MenuItem { id: "delete", label: "Delete…", danger: true, apart: true },
+    ]
 }
 
-priv fn shell_page_menu_msg(entry: ui.kit.MenuEntry) -> Msg {
-    match entry {
-        .Action { id, .. } => match id {
-            "history" => Msg.History(ShellHistoryMsg.Open)
-            "rename" => Msg.Authoring(ShellAuthoringMsg.PageRenameOpen)
-            "move" => Msg.Authoring(ShellAuthoringMsg.PageMoveOpen)
-            "duplicate" => Msg.Authoring(ShellAuthoringMsg.PageDuplicate)
-            _ => Msg.Authoring(ShellAuthoringMsg.PageDeleteOpen)
-        },
-        .Separator | .SectionHeader { .. } => Msg.TogglePageMenu,
+priv fn shell_page_menu_msg(id: str) -> Msg {
+    match id {
+        "rename" => Msg.Authoring(ShellAuthoringMsg.PageRenameOpen)
+        "move" => Msg.Authoring(ShellAuthoringMsg.PageMoveOpen)
+        "duplicate" => Msg.Authoring(ShellAuthoringMsg.PageDuplicate)
+        _ => Msg.Authoring(ShellAuthoringMsg.PageDeleteOpen)
     }
 }
 
 /// Drawn over the top right of the editor, under the button that opens it.
-priv fn shell_page_menu(s: ShellState, mut v: ui.View<Msg>) {
-    let entries = shell_page_menu_entries(s, mut v)
-    ui.kit.menu_with(mut v, "page_menu", ui.kit.MenuState { open: s.page_menu_open }, entries.view_of(), .Dark,
-        ui.kit.MenuConfig { width: 210.0, side: .Top, align: .End }, Msg.TogglePageMenu,
-        |i| shell_page_menu_msg(entries[i.to_u64()]))
+priv fn shell_page_menu(s: ShellState, mut v: ui.View<Msg>) needs { serum.Appearance } {
+    if !s.page_menu_open { return }
+    serum.components.corner_menu(mut v, "page_menu", 190.0, shell_page_menu_items(s), Msg.TogglePageMenu, |id: str| shell_page_menu_msg(id))
 }
 
-priv fn shell_editor_empty(s: ShellState, mut v: ui.View<Msg>) {
+priv fn shell_editor_empty(s: ShellState, mut v: ui.View<Msg>) needs { serum.Appearance } {
     let has_pages = for i in 0..s.content.entries.len() {
         if !s.content.entries[i].is_dir && s.content.entries[i].kind is .Page { break true }
     } else { false }
@@ -289,13 +293,13 @@ priv fn shell_text_facts(s: ShellState) -> str {
     if place.is_empty() { length } else { "${place}  ·  ${length}" }
 }
 
-priv fn shell_status_bar(s: ShellState, mut v: ui.View<Msg>) {
-    let p = serum.palette(.Dark)
+priv fn shell_status_bar(s: ShellState, mut v: ui.View<Msg>) needs { serum.Appearance } {
+    let p = serum.palette()
     let bar = v.style(ui.Style { bg: .Some(p.surface), pad: ui.Insets.xy(16.0, 0.0) })
-    let muted = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let muted = v.style(ui.Style { font: serum.font(11.5, ui.FACE_REGULAR), color: .Some(p.muted) })
     let half = v.width() / 2.0 - 24.0
     shell_rule("status_rule", mut v)
-    v.row("editor_footer", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, gap: 16.0, align: .Center, style: bar }) { mut v =>
+    v.row("editor_footer", ui.Box { w: .Fill, h: .Fixed { pt: serum.scaled(26.0) }, gap: 16.0, align: .Center, style: bar }) { mut v =>
         let note = if !shell_has_tabs(s) { "" } else if s.composition_text.is_empty() { s.editor_note.clone() } else { "Composing: ${s.composition_text}" }
         v.text("editor_note", serum.components.one_line(note, half, 6.0), muted)
         v.describe_live_polite()
@@ -303,7 +307,7 @@ priv fn shell_status_bar(s: ShellState, mut v: ui.View<Msg>) {
         if !s.path.is_empty() && shell_page_shows_file(s.page) {
             let rel = shell_project_relative(s.project_root, s.path)
             let facts = shell_text_facts(s)
-            let room = (half - v.measure_text(facts, ui.Font.sized(11.5, ui.FACE_REGULAR)) - 16.0).max(60.0)
+            let room = (half - v.measure_text(facts, serum.font(11.5, ui.FACE_REGULAR)) - 16.0).max(60.0)
             if !facts.is_empty() { v.text("editor_facts", facts, muted) }
             v.text("editor_path", serum.components.one_line(if rel.is_empty() { s.path } else { rel }, room, 6.0), muted)
         }

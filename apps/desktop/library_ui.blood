@@ -237,10 +237,10 @@ priv fn shell_library_type_label(item: ShellLibraryItem) -> str {
 }
 
 /// The picture itself, or the file type when there is no picture.
-priv fn shell_library_picture(mut v: ui.View<Msg>, item: ShellLibraryItem, w: f32, h: f32) {
-    let p = serum.palette(.Dark)
+priv fn shell_library_picture(mut v: ui.View<Msg>, item: ShellLibraryItem, w: f32, h: f32) needs { serum.Appearance } {
+    let p = serum.palette()
     let frame = v.style(ui.Style { bg: .Some(p.sunken), radius: 6.0, clip_children: true })
-    let label = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(p.faint) })
+    let label = v.style(ui.Style { font: serum.font(13.0, ui.FACE_SEMIBOLD), color: .Some(p.faint) })
     v.row("picture", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: frame }) { mut v =>
         v.decorative()
         if item.thumb is .Ready {
@@ -253,8 +253,8 @@ priv fn shell_library_picture(mut v: ui.View<Msg>, item: ShellLibraryItem, w: f3
     }
 }
 
-priv fn shell_library_tile(mut v: ui.View<Msg>, item: ShellLibraryItem, selected: bool) {
-    let p = serum.palette(.Dark)
+priv fn shell_library_tile(mut v: ui.View<Msg>, item: ShellLibraryItem, selected: bool) needs { serum.Appearance } {
+    let p = serum.palette()
     let id = v.scope_id().child(item.path)
     let tile = v.style(ui.Style {
         bg: .Some(if selected { p.selected } else { p.surface })
@@ -265,8 +265,8 @@ priv fn shell_library_tile(mut v: ui.View<Msg>, item: ShellLibraryItem, selected
         pad: ui.Insets.all(7.0)
         focus_for: id
     })
-    let name = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(p.text) })
-    let detail = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let name = v.style(ui.Style { font: serum.font(12.5, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let detail = v.style(ui.Style { font: serum.font(11.5, ui.FACE_REGULAR), color: .Some(p.muted) })
     v.col(item.path, ui.Box { w: .Fixed { pt: LIBRARY_TILE_W }, h: .Hug, gap: 5.0, style: tile }) { mut v =>
         v.on_click(Msg.Library(.Select(item.path.clone())))
         v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, item.path)
@@ -276,7 +276,7 @@ priv fn shell_library_tile(mut v: ui.View<Msg>, item: ShellLibraryItem, selected
     }
 }
 
-priv fn shell_library_grid(mut v: ui.View<Msg>, s: ShellLibraryState, matches: Vec<u64>, width: f32) {
+priv fn shell_library_grid(mut v: ui.View<Msg>, s: ShellLibraryState, matches: Vec<u64>, width: f32) needs { serum.Appearance } {
     let columns = std.num.max(((width + LIBRARY_GAP) / (LIBRARY_TILE_W + LIBRARY_GAP)).to_u64(), 1u64)
     let count = std.num.min(matches.len(), s.shown)
     let row = 0u64
@@ -295,8 +295,8 @@ priv fn shell_library_grid(mut v: ui.View<Msg>, s: ShellLibraryState, matches: V
 }
 
 /// What is selected, and the actions for it.
-priv fn shell_library_detail(mut v: ui.View<Msg>, s: ShellLibraryState, item: ShellLibraryItem, target: str) {
-    let p = serum.palette(.Dark)
+priv fn shell_library_detail(mut v: ui.View<Msg>, s: ShellLibraryState, item: ShellLibraryItem, target: str) needs { serum.Appearance } {
+    let p = serum.palette()
     let side = v.style(ui.Style { bg: .Some(p.surface), pad: ui.Insets.all(16.0) })
     let is_image = item.kind is .Image
     v.scroll("library_detail", ui.Box { w: .Fixed { pt: LIBRARY_DETAIL_W }, h: .Fill, gap: 12.0, style: side }) { mut v =>
@@ -321,7 +321,7 @@ priv fn shell_library_detail(mut v: ui.View<Msg>, s: ShellLibraryState, item: Sh
 }
 
 /// `target` is the page that takes inserted media; `width` is the page's width.
-fn shell_library_draw(mut v: ui.View<Msg>, s: ShellLibraryState, target: str, width: f32) {
+fn shell_library_draw(mut v: ui.View<Msg>, s: ShellLibraryState, target: str, width: f32) needs { serum.Appearance } {
     let matches = shell_library_matches(s)
     let chosen = shell_library_index(s)
     let side = if chosen is .Some(_) { LIBRARY_DETAIL_W + 1.0 } else { 0.0 }
@@ -348,10 +348,10 @@ fn shell_library_draw(mut v: ui.View<Msg>, s: ShellLibraryState, target: str, wi
                 shell_page_scroll(mut v, "library_scroll", LIBRARY_GAP) { mut v =>
                     v.row("library_filters", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
                         serum.components.field(mut v, "library_filter", "Filter files", s.filter,
-                            ui.FieldSpec { w: .Fixed { pt: filter_width }, h: .Fixed { pt: serum.components.CONTROL_HEIGHT } },
+                            ui.FieldSpec { w: .Fixed { pt: filter_width }, h: .Fixed { pt: serum.scaled(serum.components.CONTROL_HEIGHT) } },
                             |move value| Msg.Library(.Filter(move value)))
-                        ui.kit.segments(mut v, "library_kind", ["All files", "Images"], if s.images_only { 1u64 } else { 0u64 },
-                            160.0, .Dark, |i| Msg.Library(.ImagesOnly(i == 1u64)))
+                        serum.components.segments(mut v, "library_kind", ["All files", "Images"], if s.images_only { 1u64 } else { 0u64 },
+                            160.0, |i| Msg.Library(.ImagesOnly(i == 1u64)))
                         let noun = if matches.len() == 1u64 { "file" } else { "files" }
                         serum.components.hint(mut v, "library_count", "${matches.len()} ${noun}")
                     }
@@ -366,7 +366,7 @@ fn shell_library_draw(mut v: ui.View<Msg>, s: ShellLibraryState, target: str, wi
                     shell_library_grid(mut v, s, matches, room)
                 }
                 if chosen is .Some(index) {
-                    let line = v.style(ui.Style { bg: .Some(serum.palette(.Dark).border) })
+                    let line = v.style(ui.Style { bg: .Some(serum.palette().border) })
                     v.rect("library_rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
                     shell_library_detail(mut v, s, s.items[index], target)
                 }

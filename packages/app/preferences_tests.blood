@@ -2,10 +2,13 @@ namespace sitecrafter.app
 
 test "preferences defaults and enum names are stable" {
     let defaults = Preferences.default()
-    assert defaults.ui_theme is .System
-    assert defaults.editor_theme == "light"
-    assert defaults.editor_font_family == "Consolas"
-    assert defaults.editor_font_size == 14u64
+    assert defaults.ui_theme is .Dark
+    assert defaults.theme == "crafter"
+    assert defaults.editor_font_family == "Default"
+    assert defaults.editor_font_size == 13u64
+    assert defaults.app_font_family == "Default" && defaults.app_font_size == 13u64
+    assert defaults.page_font_family == "Default" && defaults.page_font_size == 14u64
+    assert defaults.show_outline
     assert defaults.default_starter == "landing"
     assert defaults.preview_port == 0u64
     assert defaults.preview_include_drafts
@@ -35,24 +38,28 @@ test "preferences validation rejects unsafe or out of range values" {
     assert preferences_validate(Preferences.default()).is_empty()
 
     let invalid = Preferences.default()
-    invalid.editor_theme = ""
+    invalid.theme = ""
     invalid.editor_font_family = "Bad\nFont"
     invalid.editor_font_size = 7u64
+    invalid.app_font_size = 97u64
+    invalid.page_font_family = ""
     invalid.default_starter = "../escape"
     invalid.preview_port = 65536u64
     invalid.unknown_fields.push(PreferencesUnknownField { key: "schema_version", raw_json: "1" })
     let errors = preferences_validate(invalid)
-    assert errors.len() == 6u64
-    assert errors.contains(PreferencesValidationError.EditorTheme)
+    assert errors.len() == 8u64
+    assert errors.contains(PreferencesValidationError.Theme)
     assert errors.contains(PreferencesValidationError.EditorFontFamily)
     assert errors.contains(PreferencesValidationError.EditorFontSize)
+    assert errors.contains(PreferencesValidationError.AppFont)
+    assert errors.contains(PreferencesValidationError.PageFont)
     assert errors.contains(PreferencesValidationError.DefaultStarter)
     assert errors.contains(PreferencesValidationError.PreviewPort)
     assert errors.contains(PreferencesValidationError.UnknownField)
     assert !preferences_is_valid(invalid)
 
     let edge = Preferences.default()
-    edge.editor_theme = "theme"
+    edge.theme = "theme"
     edge.editor_font_family = "Cascadia Mono, \"Courier New\", monospace"
     edge.editor_font_size = 96u64
     edge.default_starter = "sitecrafter.landing"
@@ -72,7 +79,12 @@ test "preferences validation rejects unsafe or out of range values" {
 test "preferences JSON round trips values and preserves unknown fields" {
     let prefs = Preferences.default()
     prefs.ui_theme = .Dark
-    prefs.editor_theme = "sitecrafter.dark"
+    prefs.theme = "orchid"
+    prefs.app_font_family = "Verdana"
+    prefs.app_font_size = 15u64
+    prefs.page_font_family = "Georgia"
+    prefs.page_font_size = 18u64
+    prefs.show_outline = false
     prefs.editor_font_family = "Font \"A\" \\ é"
     prefs.editor_font_size = 18u64
     prefs.default_starter = "blog"
@@ -107,7 +119,7 @@ test "preferences JSON round trips values and preserves unknown fields" {
 test "preferences decode applies defaults to missing known fields and keeps escaped unknown keys" {
     let decoded = preferences_decode(r#"{"schema_version":1,"ui_theme":"light","weird \"key\"":[1,2]}"#) ?? Preferences.default()
     assert decoded.ui_theme is .Light
-    assert decoded.editor_font_family == "Consolas"
+    assert decoded.editor_font_family == "Default"
     assert decoded.preview_include_drafts
     assert decoded.unknown_fields.len() == 1u64
     assert decoded.unknown_fields[0u64].key == "weird \"key\""
@@ -153,7 +165,7 @@ test "preferences persistence is atomic and falls back without overwriting inval
         let path = "C:/Users/me/AppData/Roaming/SiteCrafter/preferences.json"
         let prefs = Preferences.default()
         prefs.ui_theme = .Dark
-        prefs.editor_theme = "sitecrafter.dark"
+        prefs.theme = "sitecrafter.dark"
         prefs.editor_font_family = "Cascadia Mono"
         prefs.editor_font_size = 16u64
         prefs.default_starter = "docs"

@@ -74,7 +74,8 @@ fn preview_reading_point(content: f32, view: f32, top: f32, caret_y: f32) -> (f3
 }
 
 /// About how tall a block is drawn. Only positions far from the reading point depend on it.
-priv fn preview_height(text: str, block: sitecrafter.editor.VisualBlock, room: f32) -> f32 {
+priv fn preview_height(text: str, block: sitecrafter.editor.VisualBlock, room: f32) -> f32 needs { serum.Appearance } {
+    let grow = serum.page_scale()
     match block.kind {
         .FrontMatter { .. } => 0.0,
         .Rule => 15.0,
@@ -83,11 +84,11 @@ priv fn preview_height(text: str, block: sitecrafter.editor.VisualBlock, room: f
                 .Some(table) => table.row_count.saturating_sub(1u64),
                 .None => 1u64,
             }
-            24.0 + rows.to_f32() * 31.0
+            (24.0 + rows.to_f32() * 31.0) * grow
         },
         .Code { .. } | .Protected { .. } => {
             let body = sitecrafter.editor.visual_content_text(text, block).trim_end()
-            46.0 + sitecrafter.editor.LineIndex.new(body).line_count().to_f32() * 16.0
+            46.0 + sitecrafter.editor.LineIndex.new(body).line_count().to_f32() * 16.0 * grow
         },
         .Container { .. } => {
             let body = sitecrafter.editor.visual_container_body(text, block)
@@ -96,7 +97,7 @@ priv fn preview_height(text: str, block: sitecrafter.editor.VisualBlock, room: f
             height
         },
         _ => {
-            let size = match block.kind { .Heading { level } => visual_heading_size(level), _ => 14.0f32 }
+            let size = match block.kind { .Heading { level } => visual_heading_size(level), _ => 14.0f32 } * grow
             let height: f32 = if visual_is_card(block.kind) { 44.0 } else if block.kind is .ListItem { .. } || block.kind is .Task { .. } { 4.0 } else { 14.0 }
             for line in sitecrafter.editor.visual_prose(text, block) {
                 height += (line.text.len().to_f32() * size * 0.5 / room.max(40.0)).ceil().max(1.0) * size * 1.35
@@ -117,10 +118,10 @@ fn draw_source_preview<Msg>(
     height: f32,
     wrap: |SourceMsg| -> Msg from { wrap },
     mut v: ui.View<Msg>,
-) {
-    let p = serum.palette(.Dark)
+) needs { serum.Appearance } {
+    let p = serum.palette()
     if blocks.is_empty() {
-        let muted = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted), pad: ui.Insets.all(12.0) })
+        let muted = v.style(ui.Style { font: serum.page_font(12.5, ui.FACE_REGULAR), color: .Some(p.muted), pad: ui.Insets.all(12.0) })
         v.text_box("preview_empty", "The page appears here as you write.", .Fill, .Hug, muted)
         return
     }
@@ -162,12 +163,12 @@ priv fn preview_block<Msg>(
     room: f32,
     wrap: |SourceMsg| -> Msg from { wrap },
     mut v: ui.View<Msg>,
-) {
-    let p = serum.palette(.Dark)
+) needs { serum.Appearance } {
+    let p = serum.palette()
     match block.kind {
         .Container { .. } => {
             let title = sitecrafter.editor.visual_detail_text(text, block)
-            let label = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+            let label = v.style(ui.Style { font: serum.page_font(13.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
             v.text("preview_title", if title.is_empty() { sitecrafter.editor.visual_block_label(block) } else { title }, label)
             // Without its `:::` lines, or the container would hold itself.
             let body = sitecrafter.editor.visual_container_body(text, block)

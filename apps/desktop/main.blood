@@ -95,6 +95,8 @@ enum Msg {
     Search(ShellSearchMsg)
     Clipboard(ShellClipboardOp)
     Panel(ShellPanelMsg)
+    ToggleOutline
+    Appearance(ShellAppearanceMsg)
 }
 
 @derive(Copy, Eq, Show)
@@ -185,16 +187,20 @@ struct ShellState {
     workspace_session_payload: str = ""
     last_host_poll_ms: u64 = 0u64
     host_handle: u64 = 0u64
+    appearance: ShellAppearanceState
+    appearance_checked_ms: u64 = 0u64
+    /// The typed font to look for in the window.
+    font_wanted: Option<ShellFontGroup> = .None
 }
 
 /// Everything beside the sidebar: a full page, or the open file with its tabs and toolbar.
-priv fn shell_main_area(s: ShellState, mut v: ui.View<Msg>) {
+priv fn shell_main_area(s: ShellState, mut v: ui.View<Msg>) needs { serum.Appearance } {
     if !shell_page_shows_file(s.page) {
         shell_site_page_draw(s, mut v)
         return
     }
-    let p = serum.palette(.Dark)
-    let muted = v.style(ui.Style { color: .Some(p.muted) })
+    let p = serum.palette()
+    let muted = v.style(ui.Style { font: serum.font(13.0, ui.FACE_REGULAR), color: .Some(p.muted) })
     let card = v.style(ui.Style {
         radius: 8.0
         bg: .Some(p.surface)
@@ -266,6 +272,7 @@ priv fn shell_main_area(s: ShellState, mut v: ui.View<Msg>) {
                             s.highlighted,
                             s.source_focused,
                             s.inserting,
+                            s.appearance.prefs.show_outline,
                             shell_editor_width(s, mut v),
                             shell_source_view(s),
                             shell_completion_popup(s.completion),
@@ -277,6 +284,7 @@ priv fn shell_main_area(s: ShellState, mut v: ui.View<Msg>) {
                                     .Navigate { offset } => .SourceNavigate { offset },
                                     .ToggleFold { start } => .ToggleFold { start },
                                     .ToggleInsert => .ToggleInsert,
+                                    .ToggleOutline => .ToggleOutline,
                                     // Task boxes are the only controls in the page beside the source.
                                     .Page(.ToggleTask { index }) => .ToggleTask { index },
                                     .Page(_) => .SourceScroll,
@@ -305,8 +313,8 @@ priv fn shell_main_area(s: ShellState, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
-    let p = serum.palette(.Dark)
+priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) needs { serum.Appearance } {
+    let p = serum.palette()
     let root = v.style(ui.Style { bg: .Some(p.bg) })
 
     v.stack("shell_root_stack", ui.Box { h: .Fill, w: .Fill }) { mut v =>
@@ -344,7 +352,7 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) {
         shell_github_pages_draw(mut v, s.github_pages)
         shell_search_draw(mut v, s.search)
         shell_quit_draw(mut v, s.quit)
-        shell_ui_draw_toast(mut v, s.ui, true, Msg.DismissToast, Msg.UndoDelete)
+        shell_ui_draw_toast(mut v, s.ui, Msg.DismissToast, Msg.UndoDelete)
     }
 }
 
@@ -1823,8 +1831,8 @@ priv fn shell_bouze_version_probe(program: str) -> Option<str> needs { std.sys.P
     }
 }
 
-priv fn shell_draw_title(_s: ShellState, mut sh: ui.app.Shell<Win, Msg>) {
-    sh.window(.Main, "Site Crafter", 1200.0, 780.0)
+priv fn shell_draw_title(s: ShellState, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Main, "Site Crafter", shell_window_spec(s.appearance, 1200.0, 780.0))
     // The window stays open until the app has asked about unsaved changes.
     sh.on_close(.Quit)
     sh.every("preview-tick", std.time.millis(TICK_MS), .Tick)
@@ -2455,7 +2463,6 @@ pub fn main() -> u8 {
             content: sitecrafter.editor.ui.ContentBrowserState {
                 entries: content_entries
                 selected: content_selected
-                theme: .Dark
                 tree: true
             },
             content_roots,
@@ -2463,6 +2470,7 @@ pub fn main() -> u8 {
             ui: ShellUiState {},
             authoring: ShellAuthoringState {},
             production: ShellProductionState {},
+            appearance: shell_appearance_load(data_dir),
             data_dir,
             workspace: initial_workspace,
             preview_root: staging_root,
@@ -2474,13 +2482,14 @@ pub fn main() -> u8 {
 
         let runner = ui.app.Runner.open<Win, Msg>()
         defer runner.close()
+        runner.set_fonts(shell_appearance_fonts(mut state.appearance))
         while runner.next(
             mut state,
             |s: ShellState, mut sh: ui.app.Shell<Win, Msg>| {
                 shell_draw_title(s, mut sh)
             },
             |wid: Win, s: ShellState, mut v: ui.View<Msg>| {
-                shell_draw(wid, s, mut v)
+                provide { serum.Appearance.Of(shell_appearance_look(s.appearance)) } { shell_draw(wid, s, mut v) }
             },
             |mut s: ShellState, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
                 let msg = match move msg {
@@ -2502,6 +2511,7 @@ pub fn main() -> u8 {
                     .Tick => {
                         let now_ms = std.perf.now_ns() / 1_000_000u64
                         shell_host_poll(mut s, now_ms)
+                        shell_appearance_follow(mut s, now_ms)
                         if s.watched_workflow != s.content_rules.workflow_path {
                             sitecrafter.app.PreviewRuntime.update_watch_rules(mut runtime, s.content_rules)
                             s.watched_workflow = s.content_rules.workflow_path.clone()
@@ -2541,6 +2551,7 @@ pub fn main() -> u8 {
                         if (view is .Visual) != (s.mode == .Visual) { shell_toggle_mode(mut s, mut cmds) }
                     },
                     .ToggleInsert => s.inserting = !s.inserting,
+                    .ToggleOutline => shell_toggle_outline(mut s),
                     .TogglePreviewPanel => s.preview_panel_open = !s.preview_panel_open,
                     .OpenPreview => {
                         s.editor_note = if shell_workspace_open_url(s.url) {
@@ -2697,11 +2708,22 @@ pub fn main() -> u8 {
                     .Search(message) => shell_search_handle(mut s, move message, mut cmds),
                     .Clipboard(op) => shell_clipboard_action(mut s, op, mut cmds),
                     .Panel(message) => shell_side_handle(mut s, message),
+                    .Appearance(.OtherUse(group)) => s.font_wanted = .Some(group),
+                    .Appearance(message) => shell_appearance_handle(mut s, move message),
                 }
                 if completion is .Narrow { shell_completion_narrow(mut s) }
             },
         ) {
             state.host_handle = runner.window_handle(Win.Main)
+            if state.font_wanted is .Some(group) {
+                state.font_wanted = .None
+                let name = state.appearance.other[shell_font_index(group)].trim().clone()
+                let found = false
+                let _ = runner.with_window(Win.Main) { mut sh => found = sh.font(FONT_PROBE_FACE, name, 0u8) }
+                shell_appearance_use_other(mut state, group, found)
+                runner.invalidate(Win.Main)
+            }
+            if state.appearance.stale { runner.set_fonts(shell_appearance_fonts(mut state.appearance)) }
             if shell_library_has_uploads(state.library) {
                 let _ = runner.with_window(Win.Main) { mut sh => shell_library_upload(mut state.library, mut sh) }
                 runner.invalidate(Win.Main)

@@ -32,8 +32,8 @@ priv fn visual_inline_field<Msg>(
     send: |move VisualInlineMsg| -> Option<Msg> from { send },
     wrap: |VisualMsg| -> Msg from { wrap },
     mut v: ui.View<Msg>,
-) {
-    let t = serum.theme(.Dark)
+) needs { serum.Appearance } {
+    let t = serum.theme()
     let style = v.style(ui.Style {
         bg: .Some(t.bg)
         border_w: 1.0
@@ -41,15 +41,17 @@ priv fn visual_inline_field<Msg>(
         radius: 5.0
         pad: ui.Insets.xy(8.0, 4.0)
     })
+    let height = (38.0 * serum.page_scale()).round()
     v.text_field("inline_field", "Edit block text", state.field,
-        ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, font: .Some(font), style },
+        ui.FieldSpec { w: .Fill, h: .Fixed { pt: height }, font: .Some(font), style },
         |move change| send(move VisualInlineMsg.Input { index, change: move change }) ?? wrap(VisualMsg.ActivateBlock { index }))
     v.row("inline_tools", ui.Box { h: .Hug, w: .Fill, gap: 6.0, align: .Center }) { mut v =>
         let commands: Vec<sitecrafter.editor.EditorCommand> = [.ToggleStrong, .ToggleEmphasis, .ToggleStrike, .ToggleHighlight, .ToggleInlineCode]
         let names = ["Bold", "Italic", "Strike", "Mark", "Code"]
+        let icons: Vec<serum.icons.Icon> = [.Bold, .Italic, .Strike, .Highlight, .Code]
         for i in 0..commands.len() {
             if send(move VisualInlineMsg.Format { index, command: commands[i] }) is .Some(action) {
-                serum.components.action(mut v, "format_${i}", names[i], .Ghost, move action)
+                serum.components.icon_action(mut v, serum.components.IconAction { key: "format_${i}", label: names[i].clone(), icon: icons[i] }, move action)
             }
         }
         v.space()
@@ -57,23 +59,24 @@ priv fn visual_inline_field<Msg>(
     }
 }
 
-priv fn visual_run_font(kind: sitecrafter.editor.InlineRunKind, size: f32, heading: bool) -> ui.Font {
-    if kind == .InlineCode { return ui.Font.sized(size, ui.FACE_MONO) }
-    if kind == .Strong { return ui.Font.sized(size, ui.FACE_BOLD) }
-    if heading || kind == .Emphasis { return ui.Font.sized(size, ui.FACE_SEMIBOLD) }
-    ui.Font.sized(size, ui.FACE_REGULAR)
+priv fn visual_run_font(kind: sitecrafter.editor.InlineRunKind, size: f32, heading: bool) -> ui.Font needs { serum.Appearance } {
+    if kind == .InlineCode { return serum.page_font(size, ui.FACE_MONO) }
+    if kind == .Strong { return serum.page_font(size, ui.FACE_BOLD) }
+    if heading || kind == .Emphasis { return serum.page_font(size, ui.FACE_SEMIBOLD) }
+    serum.page_font(size, ui.FACE_REGULAR)
 }
 
-priv fn visual_run_style<Msg>(kind: sitecrafter.editor.InlineRunKind, font: ui.Font, mut v: ui.View<Msg>) -> ui.StyleId {
-    let t = serum.theme(.Dark)
+priv fn visual_run_style<Msg>(kind: sitecrafter.editor.InlineRunKind, font: ui.Font, mut v: ui.View<Msg>) -> ui.StyleId needs { serum.Appearance } {
+    let t = serum.palette()
+    let code = serum.syntax()
     let color = match kind {
-        .Link => source_color(.Function),
-        .InlineCode => source_color(.String),
-        .Emphasis => source_color(.Info),
+        .Link => t.link,
+        .InlineCode => code.string,
+        .Emphasis => code.variable,
         .Strike => t.muted,
         _ => t.text,
     }
-    let background = if kind == .Highlight { ui.Color.srgb(107u8, 77u8, 8u8, 1.0) } else { ui.Color.clear() }
+    let background = if kind == .Highlight { ui.Color.over_srgb(t.surface, t.warn, 0.28) } else { ui.Color.clear() }
     v.style(ui.Style { font, color: .Some(color), bg: .Some(background) })
 }
 
@@ -143,7 +146,7 @@ priv fn visual_text_width<Msg>(text: str, font: ui.Font, mut v: ui.View<Msg>) ->
 }
 
 /// Draw styled runs wrapped to `room` points. One plain run is left to native text layout.
-priv fn visual_inline_runs<Msg>(runs: Vec<sitecrafter.editor.InlineRun>, size: f32, heading: bool, room: f32, mut v: ui.View<Msg>) {
+priv fn visual_inline_runs<Msg>(runs: Vec<sitecrafter.editor.InlineRun>, size: f32, heading: bool, room: f32, mut v: ui.View<Msg>) needs { serum.Appearance } {
     if runs.len() == 1u64 {
         let style = visual_run_style(runs[0u64].kind, visual_run_font(runs[0u64].kind, size, heading), mut v)
         v.text_box("run_0", runs[0u64].text, .Fill, .Hug, style)
@@ -170,10 +173,10 @@ priv fn visual_inline_runs<Msg>(runs: Vec<sitecrafter.editor.InlineRun>, size: f
 priv const VISUAL_MARKER_WIDTH: f32 = 18.0
 priv const VISUAL_MARKER_GAP: f32 = 6.0
 
-priv fn visual_check_style<Msg>(checked: bool, mut v: ui.View<Msg>) -> ui.StyleId {
-    let p = serum.palette(.Dark)
+priv fn visual_check_style<Msg>(checked: bool, mut v: ui.View<Msg>) -> ui.StyleId needs { serum.Appearance } {
+    let p = serum.palette()
     v.style(ui.Style {
-        font: ui.Font.aligned(11.0, ui.FACE_BOLD, .Center)
+        font: serum.page_font_aligned(11.0, ui.FACE_BOLD, .Center)
         color: .Some(serum.on_accent())
         bg: .Some(if checked { p.accent } else { ui.Color.clear() })
         hover_border: .Some(p.text)
@@ -185,8 +188,8 @@ priv fn visual_check_style<Msg>(checked: bool, mut v: ui.View<Msg>) -> ui.StyleI
 }
 
 /// Colour that identifies a quote or a callout kind.
-priv fn visual_quote_color(kind: sitecrafter.editor.VisualBlockKind) -> ui.Color {
-    let p = serum.palette(.Dark)
+priv fn visual_quote_color(kind: sitecrafter.editor.VisualBlockKind) -> ui.Color needs { serum.Appearance } {
+    let p = serum.palette()
     match kind {
         .Callout { kind: alert } => match alert {
             .Tip => p.ok,
@@ -207,9 +210,9 @@ priv fn visual_prose_block<Msg>(
     room: f32,
     wrap: |VisualMsg| -> Msg from { wrap },
     mut v: ui.View<Msg>,
-) {
-    let p = serum.palette(.Dark)
-    let muted = v.style(ui.Style { color: .Some(p.muted) })
+) needs { serum.Appearance } {
+    let p = serum.palette()
+    let muted = v.style(ui.Style { font: serum.page_font(13.0, ui.FACE_REGULAR), color: .Some(p.muted) })
     let size = match block.kind {
         .Heading { level } => visual_heading_size(level),
         _ => 14.0f32,
@@ -218,7 +221,8 @@ priv fn visual_prose_block<Msg>(
     let quoted = block.kind is .Quote { .. } || block.kind is .Callout { .. }
     let item = block.kind is .ListItem { .. } || block.kind is .Task { .. }
     let indent = if item { (sitecrafter.editor.visual_list_indent(text, block).to_f32() * 10.0).min(200.0) } else { 0.0 }
-    let marker_w = match block.kind {
+    let grow = serum.page_scale()
+    let marker_w = grow * match block.kind {
         .ListItem { kind: .Ordered { start } } => if start > 99u64 { 32.0 } else { VISUAL_MARKER_WIDTH + 4.0 },
         _ => VISUAL_MARKER_WIDTH,
     }
@@ -244,7 +248,7 @@ priv fn visual_prose_block<Msg>(
                         .Bullet => "•",
                         .Ordered { start } => "${start}.",
                     }
-                    let style = v.style(ui.Style { font: ui.Font.aligned(size, ui.FACE_REGULAR, .Right), color: .Some(p.muted) })
+                    let style = v.style(ui.Style { font: serum.page_font_aligned(size, ui.FACE_REGULAR, .Right), color: .Some(p.muted) })
                     v.text_box("marker", prefix, .Fixed { pt: marker_w }, .Hug, style)
                 },
                 _ => (),
@@ -252,7 +256,7 @@ priv fn visual_prose_block<Msg>(
         }
         v.col("runs", ui.Box { h: .Hug, w: .Fill, gap: 4.0 }) { mut v =>
             if block.kind is .Callout { kind } {
-                let title = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(visual_quote_color(block.kind)) })
+                let title = v.style(ui.Style { font: serum.page_font(13.0, ui.FACE_SEMIBOLD), color: .Some(visual_quote_color(block.kind)) })
                 v.text("callout_title", sitecrafter.editor.visual_alert_name(kind), title)
             }
             for i in 0..lines.len() {

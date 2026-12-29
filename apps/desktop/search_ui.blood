@@ -96,7 +96,7 @@ priv fn shell_palette_item(s: ShellSearchState, index: u64) -> serum.components.
     if index < s.palette.len() {
         let command = s.palette[index]
         return serum.components.PaletteItem {
-            label: command.label.clone(), hint: command.shortcut.clone(), shortcut: true,
+            label: command.label.clone(), hint: command.shortcut.clone(), shortcut: !command.shortcut.is_empty(),
         }
     }
     let result = s.results[index - s.palette.len()]
@@ -150,9 +150,9 @@ pub fn shell_search_open(mut s: ShellState) needs { std.sys.Fs } {
     s.github_pages.open = false
 }
 
-pub fn shell_search_draw(mut v: ui.View<Msg>, s: ShellSearchState) {
+pub fn shell_search_draw(mut v: ui.View<Msg>, s: ShellSearchState) needs { serum.Appearance } {
     if !s.open { return }
-    let theme = shell_ui_theme(true)
+    let theme = shell_ui_theme()
     let props = blood_ui.components.dialog.DialogProps {
         open: true
         variant: .Default
@@ -172,7 +172,7 @@ pub fn shell_search_draw(mut v: ui.View<Msg>, s: ShellSearchState) {
             blood_ui.components.dialog.dialog_header(mut v, "header", "Search and commands",
                 "Find files by name, title or text, or run a command.", theme)
             serum.components.field(mut v, "search_query", "Search project or commands", s.query,
-                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 } },
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: serum.scaled(32.0) } },
                 |move value| Msg.Search(ShellSearchMsg.Query(move value)))
             let count = s.palette.len() + s.results.len()
             if count > 0u64 {
@@ -181,9 +181,9 @@ pub fn shell_search_draw(mut v: ui.View<Msg>, s: ShellSearchState) {
                 v.key(.Enter, ui.Mods {}, Msg.Search(shell_palette_pick(s, s.selected)))
                 v.key(.Char { ch: 112u32 }, ui.Mods { ctrl: true }, Msg.Search(.RunCommand("open-page")))
             }
-            serum.components.command_palette(mut v, "palette", count, s.selected, .Dark,
+            serum.components.command_palette(mut v, "palette", count, s.selected,
                 |i| shell_palette_item(s, i), |i| Msg.Search(shell_palette_pick(s, i)))
-            if !s.notice.is_empty() { v.text_box("search_notice", s.notice, .Fill, .Hug, ui.StyleId.none()) }
+            if !s.notice.is_empty() { v.text_box("search_notice", s.notice, .Fill, .Hug, serum.body(mut v)) }
             v.row("search_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
                 if s.selected >= serum.components.PALETTE_PAGE {
                     serum.components.action(mut v, "back", "Previous", .Secondary, Msg.Search(.PageBack))
@@ -205,7 +205,7 @@ pub fn shell_search_handle(
     mut s: ShellState,
     move message: ShellSearchMsg,
     mut cmds: ui.Cmds<Msg>,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     match move message {
         ShellSearchMsg.Open => {
             shell_search_open(mut s)
@@ -261,6 +261,9 @@ pub fn shell_search_handle(
                 s.rebuild_requested = true
                 s.search.open = false
                 s.editor_note = "Rebuild requested."
+            } else if id == "change-appearance" {
+                s.search.open = false
+                shell_appearance_open(mut s)
             } else if id == "show-workflow" {
                 s.search.open = false
                 shell_workflow_handle(mut s, ShellWorkflowMsg.Open, mut cmds)

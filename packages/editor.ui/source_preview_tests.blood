@@ -49,10 +49,10 @@ priv enum SplitMsg {
     Scrolled { top: f32, height: f32, caret: u64, len: u64 }
 }
 
-priv fn split_draw(s: SplitState, mut v: ui.View<SplitMsg>) {
+priv fn split_draw(s: SplitState, mut v: ui.View<SplitMsg>) needs { serum.Appearance } {
     let blocks = sitecrafter.editor.parse_visual(s.text).blocks
     let outline = sitecrafter.editor.outline_for(s.text, .Markdown)
-    draw_source_polished(s.book, s.pane, "post.md", outline, [], s.text, "", false, true, false, v.width(), s.view, .None, .Some(blocks),
+    draw_source_polished(s.book, s.pane, "post.md", outline, [], s.text, "", false, true, false, true, v.width(), s.view, .None, .Some(blocks),
         |_show: bool| -> SplitMsg { .View(.ToggleInsert) },
         |msg: SourceMsg| -> SplitMsg { .View(msg) },
         |move input: SourceInput, view: SourceViewport| -> ui.Reply<SplitMsg> {
@@ -78,6 +78,7 @@ priv fn split_page() -> str {
 }
 
 test "split view shows the page beside the source and scrolls both to the end" {
+    provide { serum.Appearance.Standard } {
     let text = split_page()
     let .Some(book) = ui.SharedDocument.new(ui.key("split_book"), text.clone(), ui.doc.HistoryLimit {}, 1u64) else { assert false; return }
     let .Some(pane) = book.mount(ui.key("split_editor"), 1u64) else { assert false; return }
@@ -113,9 +114,11 @@ test "split view shows the page beside the source and scrolls both to the end" {
     let .Some(last) = w.rect_of(list.index(count - 1u64)) else { assert false; return }
     let bottom = last.y + last.h
     assert bottom <= right.y + right.h + 30.0 && bottom > right.y + right.h - 60.0
+    }
 }
 
 test "a narrow split shows the source alone and says why" {
+    provide { serum.Appearance.Standard } {
     let text = "# A\n"
     let .Some(book) = ui.SharedDocument.new(ui.key("narrow_book"), text.clone(), ui.doc.HistoryLimit {}, 1u64) else { assert false; return }
     let .Some(pane) = book.mount(ui.key("narrow_editor"), 1u64) else { assert false; return }
@@ -125,4 +128,5 @@ test "a narrow split shows the source alone and says why" {
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, split_draw)
     assert w.rect_of(ui.key("source_root").child("source_body").child("preview_panel")) is .None
     assert w.rect_of(ui.key("source_root").child("split_narrow")) is .Some
+    }
 }

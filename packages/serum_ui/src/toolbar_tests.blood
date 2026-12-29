@@ -1,0 +1,48 @@
+namespace serum.components
+
+@derive(Copy)
+priv struct ToolbarTest {
+    pressed: u64 = 0u64
+}
+
+priv fn toolbar_test_draw(_s: ToolbarTest, mut v: ui.View<u64>) needs { serum.Appearance } {
+    v.row("bar", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        icon_action(mut v, IconAction { key: "first", label: "Show the outline of this page", icon: .Outline, tip: .Start }, 1u64)
+        v.space()
+        icon_action(mut v, IconAction { key: "middle", label: "Bold", icon: .Bold, detail: "Ctrl+B" }, 2u64)
+        v.space()
+        icon_action(mut v, IconAction { key: "last", label: "Turn color highlighting off", icon: .Type, tip: .End }, 3u64)
+    }
+}
+
+priv fn toolbar_test_on(mut s: ToolbarTest, move msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    s.pressed = msg
+    cmds
+}
+
+test "an icon button is pressed on its icon and explains itself under the pointer" {
+    provide { serum.Appearance.Standard } {
+        let s = ToolbarTest {}
+        let w = ui.Scene.open<u64>(256u64, 600.0, 200.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, toolbar_test_draw)
+        for name in ["first", "middle", "last"] {
+            let id = ui.key("bar").child(name)
+            let bubble = id.child("tip").child("bubble")
+            assert w.rect_of(bubble) is .None
+            let .Some(r) = w.rect_of(id.child("action")) else { assert false; return }
+            let x = r.x + r.w / 2.0
+            let y = r.y + r.h / 2.0
+            w.input_with(mut s, .Move { x, y }, toolbar_test_draw, toolbar_test_on)
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, toolbar_test_draw)
+            let .Some(tip) = w.rect_of(bubble) else { assert false; return }
+            assert tip.y >= r.y + r.h && tip.h > 10.0
+            if name == "middle" { assert (tip.x + tip.w / 2.0 - x).abs() < 1.0 }
+            assert tip.x >= 0.0 && tip.x + tip.w <= 600.5
+            w.input_with(mut s, .Down { x, y }, toolbar_test_draw, toolbar_test_on)
+            w.input_with(mut s, .Up { x, y }, toolbar_test_draw, toolbar_test_on)
+        }
+        assert s.pressed == 3u64
+    }
+}

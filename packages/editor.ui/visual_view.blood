@@ -31,7 +31,7 @@ priv const VISUAL_PAGE_WIDTH: f32 = 860.0
 
 /// Prose blocks read as a page and only show their edges on hover. Blocks that hold
 /// structured source keep a visible card.
-priv fn visual_block_style(kind: sitecrafter.editor.VisualBlockKind) -> ui.Style {
+priv fn visual_block_style(kind: sitecrafter.editor.VisualBlockKind) -> ui.Style needs { serum.Appearance } {
     let boxed = visual_is_card(kind)
     let pad = match kind {
         _ if boxed => 10.0,
@@ -39,7 +39,7 @@ priv fn visual_block_style(kind: sitecrafter.editor.VisualBlockKind) -> ui.Style
         .ListItem { .. } | .Task { .. } => 1.0,
         _ => 6.0,
     }
-    let p = serum.palette(.Dark)
+    let p = serum.palette()
     ui.Style {
         bg: .Some(if boxed { p.surface } else { ui.Color.clear() })
         hover_bg: .Some(if boxed { p.raised } else { p.surface })
@@ -63,8 +63,8 @@ priv fn visual_room(width: f32) -> f32 {
 }
 
 /// Source shown inside a card keeps its columns.
-priv fn visual_code_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
-    v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MONO) })
+priv fn visual_code_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId needs { serum.Appearance } {
+    v.style(ui.Style { font: serum.page_font(12.5, ui.FACE_MONO) })
 }
 
 /// Draw Markdown blocks as non-destructive Visual cards; clicking a block opens its source span.
@@ -73,10 +73,10 @@ pub fn draw_visual<Msg>(
     blocks: Vec<sitecrafter.editor.VisualBlock>,
     wrap: |VisualMsg| -> Msg from { wrap },
     mut v: ui.View<Msg>,
-) {
-    let t = serum.theme(.Dark)
+) needs { serum.Appearance } {
+    let t = serum.theme()
     let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(8.0) })
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let muted = v.style(ui.Style { font: serum.font(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
     let room = visual_room(v.width())
     v.col("visual_root", ui.Box { h: .Fill, w: .Fill, gap: 8.0, align: .Center, style: root }) { mut v =>
         v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { ctrl: true }, wrap(VisualMsg.Save))
@@ -107,9 +107,9 @@ priv fn visual_render_block<Msg>(
     room: f32,
     wrap: |VisualMsg| -> Msg from { wrap },
     mut v: ui.View<Msg>,
-) {
-    let t = serum.theme(.Dark)
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
+) needs { serum.Appearance } {
+    let t = serum.theme()
+    let muted = v.style(ui.Style { font: serum.font(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
     let label = sitecrafter.editor.visual_block_label(block)
     let body = sitecrafter.editor.visual_content_text(text, block)
     let detail = sitecrafter.editor.visual_detail_text(text, block)
@@ -123,7 +123,7 @@ priv fn visual_render_block<Msg>(
         },
         .Container { kind } => {
             let detail_style = v.style(ui.Style {
-                font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+                font: serum.page_font(16.0, ui.FACE_SEMIBOLD)
                 color: .Some(t.text)
             })
             v.row("container_header_${index}", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
@@ -151,7 +151,7 @@ priv fn visual_render_block<Msg>(
                 if child.depth == 0u64 {
                     for li in 0..sections[si].lines.len() {
                         let id = if si == 0u64 && li == 0u64 { "block_body_${index}" } else { "block_body_${index}_${si}_${li}" }
-                        v.text(id, sitecrafter.editor.slice_text(text, sections[si].lines[li].span) ?? "", ui.StyleId.none())
+                        v.text(id, sitecrafter.editor.slice_text(text, sections[si].lines[li].span) ?? "", serum.body(mut v))
                     }
                     continue
                 }
@@ -169,7 +169,7 @@ priv fn visual_render_block<Msg>(
                     }
                     for li in 0..sections[si].lines.len() {
                         let id = if li == 0u64 { "nested_container_body_${index}_${ci}" } else { "nested_line_${li}" }
-                        v.text(id, sitecrafter.editor.slice_text(text, sections[si].lines[li].span) ?? "", ui.StyleId.none())
+                        v.text(id, sitecrafter.editor.slice_text(text, sections[si].lines[li].span) ?? "", serum.body(mut v))
                     }
                 }
             }
@@ -185,7 +185,7 @@ priv fn visual_render_block<Msg>(
                 .Some(table) => {
                     v.text("block_label_${index}", label, muted)
                     let header_style = v.style(ui.Style {
-                        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+                        font: serum.page_font(13.0, ui.FACE_SEMIBOLD)
                         color: .Some(t.text)
                     })
                     for row in 0..table.row_count {
@@ -220,7 +220,7 @@ priv fn visual_render_block<Msg>(
             }
         },
         .Rule => {
-            let line = v.style(ui.Style { bg: .Some(serum.palette(.Dark).field_border) })
+            let line = v.style(ui.Style { bg: .Some(serum.palette().field_border) })
             v.rect("block_body_${index}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line })
         },
         .Protected { .. } => {
@@ -244,7 +244,7 @@ pub fn visctl_draw_visual_editable<Msg>(
     wrap: |VisualMsg| -> Msg from { wrap },
     on_edit: |move VisctlEditMsg| -> Msg from { on_edit },
     mut v: ui.View<Msg>,
-) {
+) needs { serum.Appearance } {
     draw_visual_document(text, blocks, wrap, on_edit, VisualInlineState {}, v.width(),
         |move _input: VisualInlineMsg| -> Option<Msg> { .None }, mut v)
 }
@@ -258,10 +258,10 @@ pub fn draw_visual_document<Msg>(
     width: f32,
     inline_msg: |move VisualInlineMsg| -> Option<Msg> from { inline_msg },
     mut v: ui.View<Msg>,
-) {
-    let t = serum.theme(.Dark)
+) needs { serum.Appearance } {
+    let t = serum.theme()
     let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(8.0) })
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let muted = v.style(ui.Style { font: serum.font(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
     let room = visual_room(width)
     v.col("visual_root", ui.Box { h: .Fill, w: .Fill, gap: 8.0, align: .Center, style: root }) { mut v =>
         v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { ctrl: true }, wrap(VisualMsg.Save))
@@ -269,10 +269,10 @@ pub fn draw_visual_document<Msg>(
             v.text("visual_hint", "Click a block to edit it", muted)
             v.space()
             if inline_msg(move VisualInlineMsg.History { redo: false }) is .Some(undo) {
-                serum.components.action(mut v, "undo", "Undo", .Ghost, move undo)
+                serum.components.icon_action(mut v, serum.components.IconAction { key: "undo", label: "Undo", icon: .Undo }, move undo)
             }
             if inline_msg(move VisualInlineMsg.History { redo: true }) is .Some(redo) {
-                serum.components.action(mut v, "redo", "Redo", .Ghost, move redo)
+                serum.components.icon_action(mut v, serum.components.IconAction { key: "redo", label: "Redo", icon: .Redo, tip: .End }, move redo)
             }
         }
         if blocks.len() == 0u64 {
@@ -315,7 +315,7 @@ priv fn visctl_v_render_block_editable<Msg>(
     wrap: |VisualMsg| -> Msg from { wrap },
     on_edit: |move VisctlEditMsg| -> Msg from { on_edit },
     mut v: ui.View<Msg>,
-) {
+) needs { serum.Appearance } {
     match block.kind {
         .Container { kind } => visctl_v_render_container_editable(text, block, kind, index, wrap, on_edit, mut v),
         .Table => visctl_v_render_table_editable(text, block, index, wrap, on_edit, mut v),
@@ -330,9 +330,9 @@ priv fn visctl_v_render_table_editable<Msg>(
     wrap: |VisualMsg| -> Msg from { wrap },
     on_edit: |move VisctlEditMsg| -> Msg from { on_edit },
     mut v: ui.View<Msg>,
-) {
-    let t = serum.theme(.Dark)
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
+) needs { serum.Appearance } {
+    let t = serum.theme()
+    let muted = v.style(ui.Style { font: serum.font(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
     let label = sitecrafter.editor.visual_block_label(block)
     let body = sitecrafter.editor.visual_content_text(text, block)
     let table_opt = sitecrafter.editor.visual_table(text, block)
@@ -359,7 +359,7 @@ priv fn visctl_v_render_table_editable<Msg>(
             }
             for row in 0..table.row_count {
                 if row == 1u64 { continue }
-                let cell_font = if row == 0u64 { ui.Font.sized(13.0, ui.FACE_SEMIBOLD) } else { ui.Font.body() }
+                let cell_font = if row == 0u64 { serum.page_font(13.0, ui.FACE_SEMIBOLD) } else { serum.page_font(13.0, ui.FACE_REGULAR) }
                 v.row("table_row_${index}_${row}", ui.Box { h: .Hug, gap: 4.0, align: .Center }) { mut v =>
                     for column in 0..table.columns {
                         match sitecrafter.editor.visual_table_cell(table, row, column) {
@@ -372,7 +372,7 @@ priv fn visctl_v_render_table_editable<Msg>(
                                 }
                                 let spec = ui.FieldSpec {
                                     w: .Fill
-                                    h: .Fixed { pt: 28.0 }
+                                    h: .Fixed { pt: serum.scaled(28.0) }
                                     font: .Some(cell_font)
                                     style: cell_style
                                 }
@@ -397,7 +397,7 @@ priv fn visctl_v_render_table_editable<Msg>(
         },
         .None => {
             v.text("block_label_${index}", label, muted)
-            v.text("block_body_${index}", body, ui.StyleId.none())
+            v.text("block_body_${index}", body, serum.body(mut v))
         },
     }
 }
@@ -410,14 +410,14 @@ priv fn visctl_v_render_container_editable<Msg>(
     wrap: |VisualMsg| -> Msg from { wrap },
     on_edit: |move VisctlEditMsg| -> Msg from { on_edit },
     mut v: ui.View<Msg>,
-) {
+) needs { serum.Appearance } {
     let sections = sitecrafter.editor.visctl_container_sections(text, block)
     if sections.len() == 0u64 {
-        v.text("block_body_${index}", sitecrafter.editor.visual_source_text(text, block), ui.StyleId.none())
+        v.text("block_body_${index}", sitecrafter.editor.visual_source_text(text, block), serum.body(mut v))
         return
     }
-    let t = serum.theme(.Dark)
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let t = serum.theme()
+    let muted = v.style(ui.Style { font: serum.font(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
     let label = sitecrafter.editor.visual_block_label(block)
     let detail = sitecrafter.editor.visual_detail_text(text, block)
     let title_field_style = v.style(ui.Style {
@@ -427,7 +427,7 @@ priv fn visctl_v_render_container_editable<Msg>(
         radius: 5.0
         pad: ui.Insets.xy(8.0, 4.0)
     })
-    let title_font = ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+    let title_font = serum.page_font(14.0, ui.FACE_SEMIBOLD)
     v.row("container_header_${index}", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
         v.text("block_label_${index}", label, muted)
         if sitecrafter.editor.visctl_safe_title(text, block) {
@@ -435,7 +435,7 @@ priv fn visctl_v_render_container_editable<Msg>(
                                 "container_title_${index}",
                 "Container title",
                 detail,
-                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, font: .Some(title_font), style: title_field_style },
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: serum.scaled(28.0) }, font: .Some(title_font), style: title_field_style },
                 |move value| on_edit(move VisctlEditMsg.CommitContainerTitle { index, value: move value }),
             )
         } else {
@@ -466,8 +466,8 @@ priv fn visctl_v_render_container_editable<Msg>(
     }
 }
 
-priv fn visctl_nested_style<Msg>(depth: u64, mut v: ui.View<Msg>) -> ui.StyleId {
-    let t = serum.theme(.Dark)
+priv fn visctl_nested_style<Msg>(depth: u64, mut v: ui.View<Msg>) -> ui.StyleId needs { serum.Appearance } {
+    let t = serum.theme()
     let indent = 10.0 * depth.to_f32()
     v.style(ui.Style {
         bg: .Some(t.bg)
@@ -482,7 +482,7 @@ priv fn visctl_body_fields<Msg>(
     text: str, section: sitecrafter.editor.VisctlContainerSection, key: str, index: u64,
     on_edit: |move VisctlEditMsg| -> Msg from { on_edit },
     mut v: ui.View<Msg>,
-) {
+) needs { serum.Appearance } {
     for li in 0..section.lines.len() {
         let line = section.lines[li]
         let span = line.span
@@ -490,10 +490,10 @@ priv fn visctl_body_fields<Msg>(
         let id = if li == 0u64 { key } else { "${key}_${li}" }
         if line.editable {
             let style = serum.components.field_style(mut v)
-            v.field(id, "Container body", body, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style },
+            v.field(id, "Container body", body, ui.FieldSpec { w: .Fill, h: .Fixed { pt: serum.scaled(28.0) }, style },
                 |move value| on_edit(move VisctlEditMsg.CommitContainerBody { index, span, value: move value }))
         } else {
-            v.text(id, body, ui.StyleId.none())
+            v.text(id, body, serum.body(mut v))
         }
     }
 }
@@ -505,9 +505,9 @@ priv fn visctl_v_render_nested_editable<Msg>(
     ci: u64,
     on_edit: |move VisctlEditMsg| -> Msg from { on_edit },
     mut v: ui.View<Msg>,
-) {
-    let t = serum.theme(.Dark)
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
+) needs { serum.Appearance } {
+    let t = serum.theme()
+    let muted = v.style(ui.Style { font: serum.font(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
     let label = sitecrafter.editor.visual_block_label(child.block)
     let detail = sitecrafter.editor.visual_detail_text(text, child.block)
     let title_field_style = v.style(ui.Style {
@@ -517,7 +517,7 @@ priv fn visctl_v_render_nested_editable<Msg>(
         radius: 5.0
         pad: ui.Insets.xy(8.0, 4.0)
     })
-    let title_font = ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+    let title_font = serum.page_font(14.0, ui.FACE_SEMIBOLD)
     let child_kind = match child.block.kind {
         .Container { kind } => kind,
         _ => sitecrafter.editor.ContainerKind.Unknown,
@@ -530,7 +530,7 @@ priv fn visctl_v_render_nested_editable<Msg>(
                                 "nested_container_title_${index}_${ci}",
                 "Container title",
                 detail,
-                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, font: .Some(title_font), style: title_field_style },
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: serum.scaled(26.0) }, font: .Some(title_font), style: title_field_style },
                 |move value| on_edit(move VisctlEditMsg.CommitNestedContainerTitle { index, child: ci, value: move value }),
             )
         } else {

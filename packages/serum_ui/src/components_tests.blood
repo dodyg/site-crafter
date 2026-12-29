@@ -9,8 +9,8 @@ priv struct Panel {
     picked: Option<u64> = .None
 }
 
-priv fn draw_panel(state: Panel, mut v: ui.View<Action>) {
-    let p = serum.palette(.Light)
+priv fn draw_panel(state: Panel, mut v: ui.View<Action>) needs { serum.Appearance } {
+    let p = serum.palette()
     v.row("work", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         action(mut v, "toggle", "Files", .Ghost, .Toggle)
         collapsible_sidebar(mut v, "files", state.expanded, 260.0, p) { mut v =>
@@ -32,12 +32,13 @@ priv fn update_panel(mut state: Panel, move action: Action, move cmds: ui.Cmds<A
     cmds
 }
 
-priv fn draw_columns(_state: Panel, mut v: ui.View<Action>) {
+priv fn draw_columns(_state: Panel, mut v: ui.View<Action>) needs { serum.Appearance } {
     let rows: Vec<TableRow> = [TableRow { cells: ["Error", "index.md", "A long message"] }]
-    data_table(mut v, "issues", ["Severity", "File", "Message"], [72.0, 120.0], rows, serum.palette(.Dark), |i| Action.Pick(i))
+    data_table(mut v, "issues", ["Severity", "File", "Message"], [72.0, 120.0], rows, serum.palette(), |i| Action.Pick(i))
 }
 
 test "table columns without a width share the remaining space" {
+    provide { serum.Appearance.Standard } {
     let w = ui.Scene.open<Action>(128u64, 840.0, 440.0)
     let sh = ui.Window.headless(.Dark)
     w.prefer(.Instant)
@@ -47,9 +48,11 @@ test "table columns without a width share the remaining space" {
     let .Some(rest) = w.rect_of(row.child("c2")) else { assert false; return }
     assert fixed.w == 72.0
     assert rest.w > 400.0
+    }
 }
 
 test "serum sidebar releases space and table actions keep their source index" {
+    provide { serum.Appearance.Standard } {
     let w = ui.Scene.open<Action>(128u64, 840.0, 440.0)
     let sh = ui.Window.headless(.Light)
     w.prefer(.Instant)
@@ -72,4 +75,5 @@ test "serum sidebar releases space and table actions keep their source index" {
     assert w.rect_of(side) is .None
     w.input_with(mut state, .Activate { id: ui.key("work").child("toggle") }, draw_panel, update_panel)
     assert state.expanded
+    }
 }

@@ -1,0 +1,533 @@
+namespace sitecrafter.desktop
+
+// Theme and fonts. They are kept in this computer's app data and never touch the site.
+
+/// The part of the app a font choice applies to.
+@derive(Copy, Eq, Show)
+pub enum ShellFontGroup {
+    App
+    Page
+    Code
+}
+
+pub enum ShellAppearanceMsg {
+    Open
+    Preset(serum.Preset)
+    Mode(sitecrafter.app.PreferencesUiTheme)
+    Family { group: ShellFontGroup, name: str }
+    Size { group: ShellFontGroup, larger: bool }
+    /// Typing the name of a font that is not listed, and using it.
+    OtherName { group: ShellFontGroup, name: str }
+    OtherUse(ShellFontGroup)
+    Reset
+}
+
+/// A font found on this computer, and the slot it is previewed from.
+pub struct ShellFontChoice {
+    pub name: str
+    pub code: bool
+    pub face: u8
+}
+
+pub struct ShellAppearanceState {
+    pub prefs: sitecrafter.app.Preferences
+    /// What Windows itself is set to, for the System mode.
+    pub system_dark: bool = true
+    pub choices: Vec<ShellFontChoice> = []
+    /// Families that the open window has loaded, in group order. Empty stands for the built-in font.
+    pub loaded: Vec<str> = ["", "", ""]
+    /// The window must load fonts again.
+    pub stale: bool = false
+    pub other: Vec<str> = ["", "", ""]
+    /// Why the last change was not saved.
+    pub error: str = ""
+    /// Typed fonts that are not on this computer, in group order.
+    pub missing: Vec<str> = ["", "", ""]
+}
+
+const FONT_DEFAULT: str = "Default"
+const APPEARANCE_WIDTH: f32 = 900.0
+const FONT_PREVIEW_FACES: u8 = 40u8
+/// Slot used only to find out whether a font exists.
+const FONT_PROBE_FACE: u8 = 30u8
+
+/// Families worth offering, whether they are for code, and a file that shows they are installed.
+priv fn shell_font_catalog() -> Vec<(str, bool, str)> {
+    [
+        ("Segoe UI", false, "segoeui.ttf"),
+        ("Segoe UI Variable Text", false, "SegUIVar.ttf"),
+        ("Inter", false, "Inter-Regular.ttf"),
+        ("Arial", false, "arial.ttf"),
+        ("Bahnschrift", false, "bahnschrift.ttf"),
+        ("Calibri", false, "calibri.ttf"),
+        ("Candara", false, "Candara.ttf"),
+        ("Century Gothic", false, "GOTHIC.TTF"),
+        ("Corbel", false, "corbel.ttf"),
+        ("Gill Sans MT", false, "GIL_____.TTF"),
+        ("Tahoma", false, "tahoma.ttf"),
+        ("Trebuchet MS", false, "trebuc.ttf"),
+        ("Verdana", false, "verdana.ttf"),
+        ("Book Antiqua", false, "BKANT.TTF"),
+        ("Cambria", false, "cambria.ttc"),
+        ("Constantia", false, "constan.ttf"),
+        ("Garamond", false, "GARA.TTF"),
+        ("Georgia", false, "georgia.ttf"),
+        ("Palatino Linotype", false, "pala.ttf"),
+        ("Sitka Text", false, "SitkaVF.ttf"),
+        ("Cascadia Code", true, "CascadiaCode.ttf"),
+        ("Cascadia Mono", true, "CascadiaMono.ttf"),
+        ("Consolas", true, "consola.ttf"),
+        ("Courier New", true, "cour.ttf"),
+        ("Lucida Console", true, "lucon.ttf"),
+        ("JetBrains Mono", true, "JetBrainsMono-Regular.ttf"),
+        ("Fira Code", true, "FiraCode-Regular.ttf"),
+        ("Google Sans Code", true, "GoogleSansCode-VariableFont_wght.ttf"),
+        ("Hack", true, "Hack-Regular.ttf"),
+        ("IBM Plex Mono", true, "IBMPlexMono-Regular.ttf"),
+        ("Monaspace Neon", true, "MonaspaceNeon-Regular.otf"),
+        ("Monaspace Argon", true, "MonaspaceArgon-Regular.otf"),
+        ("Monaspace Xenon", true, "MonaspaceXenon-Regular.otf"),
+        ("Source Code Pro", true, "SourceCodePro-Regular.ttf"),
+        ("Ubuntu Mono", true, "UbuntuMono[wght].ttf"),
+        ("Comic Mono", true, "ComicMono.ttf"),
+    ]
+}
+
+/// Catalog fonts that are in one of `folders`.
+fn shell_font_choices(folders: Vec<str>) -> Vec<ShellFontChoice> needs { std.sys.Fs } {
+    let out: Vec<ShellFontChoice> = []
+    let face = FONT_PREVIEW_FACES
+    for (name, code, file) in shell_font_catalog() {
+        for folder in folders {
+            let path = sitecrafter.app.preferences_join_path(folder, file)
+            let found = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+            if !found { continue }
+            out.push(ShellFontChoice { name: name.clone(), code, face })
+            face += 1u8
+            break
+        }
+    }
+    out
+}
+
+priv fn shell_font_folders() -> Vec<str> needs { std.sys.Env } {
+    let windows = std.sys.Env.var_non_empty("WINDIR") ?? "C:/Windows"
+    let folders = [sitecrafter.app.preferences_join_path(windows, "Fonts")]
+    if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(local) {
+        folders.push(sitecrafter.app.preferences_join_path(local, "Microsoft/Windows/Fonts"))
+    }
+    folders
+}
+
+/// Whether Windows shows apps dark. It says so in the registry; without an answer the app stays dark.
+priv fn shell_system_dark() -> bool needs { std.sys.Process } {
+    let command = std.sys.command("reg")
+    command.args = ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "/v", "AppsUseLightTheme"]
+    let answer: str = try {
+        std.sys.Process.run(command)?.stdout
+    } catch {
+        std.sys.Nonzero { .. } => "no answer",
+        std.sys.IoError { .. } => "no answer",
+    }
+    shell_reads_as_dark(answer)
+}
+
+fn shell_reads_as_dark(answer: str) -> bool { !answer.trim().ends_with("0x1") }
+
+fn shell_preferences_path(data_dir: str) -> str {
+    sitecrafter.app.preferences_join_path(data_dir, "preferences.json")
+}
+
+pub fn shell_appearance_load(data_dir: str) -> ShellAppearanceState needs { std.sys.Fs, std.sys.Process } {
+    let prefs = sitecrafter.app.preferences_load(shell_preferences_path(data_dir))
+    let system_dark = if prefs.ui_theme is .System { shell_system_dark() } else { true }
+    ShellAppearanceState { prefs, system_dark, stale: true }
+}
+
+pub fn shell_appearance_dark(a: ShellAppearanceState) -> bool {
+    match a.prefs.ui_theme {
+        .Dark => true,
+        .Light => false,
+        .System => a.system_dark,
+    }
+}
+
+priv fn shell_font_index(group: ShellFontGroup) -> u64 {
+    match group { .App => 0u64, .Page => 1u64, .Code => 2u64 }
+}
+
+fn shell_font_family(prefs: sitecrafter.app.Preferences, group: ShellFontGroup) -> str {
+    match group {
+        .App => prefs.app_font_family.clone(),
+        .Page => prefs.page_font_family.clone(),
+        .Code => prefs.editor_font_family.clone(),
+    }
+}
+
+fn shell_font_size(prefs: sitecrafter.app.Preferences, group: ShellFontGroup) -> u64 {
+    match group {
+        .App => prefs.app_font_size,
+        .Page => prefs.page_font_size,
+        .Code => prefs.editor_font_size,
+    }
+}
+
+/// Smallest and largest size offered. The app's own controls have less room to grow.
+priv fn shell_font_limits(group: ShellFontGroup) -> (u64, u64) {
+    match group { .App => (11u64, 17u64), .Page => (11u64, 24u64), .Code => (10u64, 24u64) }
+}
+
+/// The size in use: the saved one, kept within the limits.
+fn shell_font_points(prefs: sitecrafter.app.Preferences, group: ShellFontGroup) -> u64 {
+    let (least, most) = shell_font_limits(group)
+    std.num.clamp(shell_font_size(prefs, group), least, most)
+}
+
+/// The look to draw with. A chosen font counts once the window has loaded it.
+pub fn shell_appearance_look(a: ShellAppearanceState) -> serum.Look {
+    serum.Look {
+        preset: serum.preset_from_id(a.prefs.theme)
+        dark: shell_appearance_dark(a)
+        app_size: shell_font_points(a.prefs, .App).to_f32()
+        page_size: shell_font_points(a.prefs, .Page).to_f32()
+        code_size: shell_font_points(a.prefs, .Code).to_f32()
+        app_font: !a.loaded[0].is_empty()
+        page_font: !a.loaded[1].is_empty()
+        code_font: !a.loaded[2].is_empty()
+    }
+}
+
+/// The window's own frame follows the theme too.
+pub fn shell_window_spec(a: ShellAppearanceState, w: f32, h: f32) -> ui.app.WindowSpec {
+    ui.app.WindowSpec { theme: if shell_appearance_dark(a) { .Dark } else { .Light }, ..ui.app.WindowSpec.standard(w, h) }
+}
+
+/// Every font the window needs now, and note them as loaded.
+pub fn shell_appearance_fonts(mut a: ShellAppearanceState) -> ui.app.FontSet {
+    let fonts = ui.app.FontSet.new()
+    let groups: Vec<ShellFontGroup> = [.App, .Page, .Code]
+    for group in groups {
+        let family = shell_font_family(a.prefs, group)
+        let at = shell_font_index(group)
+        if family == FONT_DEFAULT {
+            a.loaded[at] = ""
+            continue
+        }
+        let (first, weights) = match group {
+            .App => (serum.APP_FACES, 4u8),
+            .Page => (serum.PAGE_FACES, 4u8),
+            .Code => (serum.CODE_FACES, 1u8),
+        }
+        for weight in 0u8..weights { fonts.add(first + weight, family, weight) }
+        a.loaded[at] = family
+    }
+    for choice in a.choices { fonts.add(choice.face, choice.name) }
+    a.stale = false
+    fonts
+}
+
+priv fn shell_appearance_save(mut s: ShellState) needs { std.sys.Fs } {
+    s.appearance.error = if sitecrafter.app.preferences_save(shell_preferences_path(s.data_dir), s.appearance.prefs) {
+        ""
+    } else {
+        "The change could not be saved, so it lasts until you close the app."
+    }
+}
+
+pub fn shell_appearance_open(mut s: ShellState) needs { std.sys.Fs, std.sys.Env } {
+    shell_show_page(mut s, .Appearance)
+    if s.appearance.choices.is_empty() {
+        s.appearance.choices = shell_font_choices(shell_font_folders())
+        s.appearance.stale = true
+    }
+}
+
+pub fn shell_toggle_outline(mut s: ShellState) needs { std.sys.Fs } {
+    s.appearance.prefs.show_outline = !s.appearance.prefs.show_outline
+    shell_appearance_save(mut s)
+}
+
+fn shell_set_family(mut a: ShellAppearanceState, group: ShellFontGroup, name: str) {
+    match group {
+        .App => a.prefs.app_font_family = name.clone(),
+        .Page => a.prefs.page_font_family = name.clone(),
+        .Code => a.prefs.editor_font_family = name.clone(),
+    }
+    a.stale = true
+}
+
+fn shell_step_size(mut a: ShellAppearanceState, group: ShellFontGroup, larger: bool) {
+    let (least, most) = shell_font_limits(group)
+    let now = shell_font_points(a.prefs, group)
+    let next = if larger { std.num.min(now + 1u64, most) } else { std.num.max(now - 1u64, least) }
+    match group {
+        .App => a.prefs.app_font_size = next,
+        .Page => a.prefs.page_font_size = next,
+        .Code => a.prefs.editor_font_size = next,
+    }
+}
+
+/// Standard theme and fonts again. Other preferences stay.
+fn shell_appearance_reset(mut a: ShellAppearanceState) {
+    let standard = sitecrafter.app.Preferences.default()
+    a.prefs.ui_theme = standard.ui_theme
+    a.prefs.theme = standard.theme
+    a.prefs.app_font_family = standard.app_font_family
+    a.prefs.app_font_size = standard.app_font_size
+    a.prefs.page_font_family = standard.page_font_family
+    a.prefs.page_font_size = standard.page_font_size
+    a.prefs.editor_font_family = standard.editor_font_family
+    a.prefs.editor_font_size = standard.editor_font_size
+    a.other = ["", "", ""]
+    a.missing = ["", "", ""]
+    a.stale = true
+}
+
+pub fn shell_appearance_handle(mut s: ShellState, move msg: ShellAppearanceMsg) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match move msg {
+        .Open => {
+            shell_appearance_open(mut s)
+            return
+        },
+        .Preset(preset) => s.appearance.prefs.theme = serum.Preset.id(preset),
+        .Mode(mode) => {
+            s.appearance.prefs.ui_theme = mode
+            if mode is .System { s.appearance.system_dark = shell_system_dark() }
+        },
+        .Family { group, name } => shell_set_family(mut s.appearance, group, name),
+        .Size { group, larger } => shell_step_size(mut s.appearance, group, larger),
+        .OtherName { group, name } => {
+            s.appearance.other[shell_font_index(group)] = name
+            s.appearance.missing[shell_font_index(group)] = ""
+            return
+        },
+        // Handled where the window is, because only it can tell whether the font exists.
+        .OtherUse(_) => return,
+        .Reset => shell_appearance_reset(mut s.appearance),
+    }
+    shell_appearance_save(mut s)
+}
+
+/// Use the typed font when the window could load it, or say that it is not installed.
+pub fn shell_appearance_use_other(mut s: ShellState, group: ShellFontGroup, found: bool) needs { std.sys.Fs } {
+    let at = shell_font_index(group)
+    let name = s.appearance.other[at].trim().clone()
+    if !found {
+        s.appearance.missing[at] = "“${name}” is not installed on this computer. Check the name in Windows font settings."
+        return
+    }
+    s.appearance.other[at] = ""
+    shell_set_family(mut s.appearance, group, name)
+    shell_appearance_save(mut s)
+}
+
+/// Follow Windows between light and dark while the mode is System.
+pub fn shell_appearance_follow(mut s: ShellState, now_ms: u64) needs { std.sys.Process } {
+    if !(s.appearance.prefs.ui_theme is .System) || now_ms < s.appearance_checked_ms + 10_000u64 { return }
+    s.appearance_checked_ms = now_ms
+    s.appearance.system_dark = shell_system_dark()
+}
+
+fn shell_appearance_draw(mut v: ui.View<Msg>, a: ShellAppearanceState, width: f32) needs { serum.Appearance } {
+    shell_page_frame(mut v, "Appearance", "How Site Crafter looks on this computer. Your site does not change.",
+        |mut v| {
+            serum.components.action(mut v, "appearance_reset", "Use standard look", .Secondary, Msg.Appearance(.Reset))
+        },
+        |mut v| {
+            let room = (width - SHELL_PAGE_PAD * 2.0).min(APPEARANCE_WIDTH).max(280.0)
+            shell_page_scroll(mut v, "appearance_scroll", 0.0) { mut v =>
+                v.col("appearance_body", ui.Box { w: .Fixed { pt: room }, h: .Hug, gap: 14.0 }) { mut v =>
+                    if !a.error.is_empty() { serum.components.problem(mut v, "appearance_error", a.error) }
+                    appearance_theme_section(mut v, a, room)
+                    let groups: Vec<ShellFontGroup> = [.App, .Page, .Code]
+                    for group in groups {
+                        v.spacer("space_${shell_font_index(group)}", .Fill, .Fixed { pt: 10.0 })
+                        appearance_font_section(mut v, a, group, room)
+                    }
+                }
+            }
+        })
+}
+
+priv fn appearance_theme_section(mut v: ui.View<Msg>, a: ShellAppearanceState, room: f32) needs { serum.Appearance } {
+    v.row("mode_row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            shell_page_heading(mut v, "heading", "Theme")
+            serum.components.hint(mut v, "hint", "Every theme has a light and a dark side. System follows Windows.")
+        }
+        let mode = match a.prefs.ui_theme { .System => 0u64, .Light => 1u64, .Dark => 2u64 }
+        serum.components.segments(mut v, "appearance_mode", ["System", "Light", "Dark"], mode, 220.0,
+            |i| Msg.Appearance(.Mode(if i == 0u64 { .System } else if i == 1u64 { .Light } else { .Dark })))
+    }
+    let presets = serum.presets()
+    let columns = if room >= 800.0 { 4u64 } else if room >= 520.0 { 3u64 } else { 2u64 }
+    let gap = 12.0f32
+    let each = ((room - gap * (columns - 1u64).to_f32()) / columns.to_f32()).floor()
+    let chosen = serum.preset_from_id(a.prefs.theme)
+    let first = 0u64
+    while first < presets.len() {
+        let end = std.num.min(first + columns, presets.len())
+        v.row("themes_${first}", ui.Box { w: .Fill, h: .Hug, gap }) { mut v =>
+            for i in first..end { appearance_theme_card(mut v, presets[i], presets[i] == chosen, each) }
+        }
+        first = end
+    }
+}
+
+/// A theme's name under a small picture of the app in its light and its dark colors.
+priv fn appearance_theme_card(mut v: ui.View<Msg>, preset: serum.Preset, chosen: bool, width: f32) needs { serum.Appearance } {
+    let p = serum.palette()
+    let card = v.style(ui.Style {
+        bg: .Some(if chosen { p.selected } else { p.surface })
+        hover_bg: .Some(if chosen { p.selected } else { p.raised })
+        border_w: if chosen { 2.0 } else { 1.0 }
+        border: .Some(if chosen { p.accent } else { p.border })
+        hover_border: .Some(if chosen { p.accent } else { p.field_border })
+        radius: 10.0
+        pad: ui.Insets.all(if chosen { 8.0 } else { 9.0 })
+    })
+    let name = v.style(ui.Style { font: serum.font(13.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let detail = v.style(ui.Style { font: serum.font(11.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    v.col("theme_${serum.Preset.id(preset)}", ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 8.0, style: card }) { mut v =>
+        v.on_click(Msg.Appearance(.Preset(preset)))
+        v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, serum.Preset.name(preset))
+        v.row("picture", ui.Box { w: .Fill, h: .Fixed { pt: 74.0 } }) { mut v =>
+            v.decorative()
+            let half = (width - 20.0) / 2.0
+            appearance_theme_half(mut v, preset, false, half)
+            appearance_theme_half(mut v, preset, true, half)
+        }
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("name", serum.Preset.name(preset), name)
+            v.text_box("detail", serum.Preset.detail(preset), .Fill, .Hug, detail)
+        }
+    }
+}
+
+priv fn appearance_theme_half(mut v: ui.View<Msg>, preset: serum.Preset, dark: bool, width: f32) {
+    let p = serum.preset_palette(preset, dark)
+    let tones = serum.Preset.tones(preset, dark)
+    let corners = if dark {
+        ui.CornerRadii { tl: 0.0, tr: 6.0, br: 6.0, bl: 0.0 }
+    } else {
+        ui.CornerRadii { tl: 6.0, tr: 0.0, br: 0.0, bl: 6.0 }
+    }
+    let frame = v.style(ui.Style { bg: .Some(p.bg), border_w: 1.0, border: .Some(p.border), radii: .Some(corners), pad: ui.Insets.all(8.0) })
+    v.col(if dark { "dark" } else { "light" }, ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: 5.0, style: frame }) { mut v =>
+        let bars: Vec<(ui.Color, f32)> = [
+            (p.text, 0.62), (p.muted, 0.86), (ui.Color.from_rgb(tones.keyword, 1.0), 0.45), (ui.Color.from_rgb(tones.string, 1.0), 0.7),
+        ]
+        for i in 0..bars.len() {
+            let bar = v.style(ui.Style { bg: .Some(bars[i].0), radius: 2.0 })
+            v.rect("bar_${i}", ui.Box { w: .Fixed { pt: (width - 18.0) * bars[i].1 }, h: .Fixed { pt: 4.0 }, style: bar })
+        }
+        let button = v.style(ui.Style { bg: .Some(p.accent), radius: 4.0 })
+        v.spacer("push", .Fill, .Fill)
+        v.rect("button", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 12.0 }, style: button })
+    }
+}
+
+priv fn appearance_font_section(mut v: ui.View<Msg>, a: ShellAppearanceState, group: ShellFontGroup, room: f32) needs { serum.Appearance } {
+    let p = serum.palette()
+    let at = shell_font_index(group)
+    let (title, help) = match group {
+        .App => ("App font", "Menus, buttons, lists and settings."),
+        .Page => ("Page font", "Your writing in Visual view and beside the source. Visitors still see your site's own fonts."),
+        .Code => ("Code font", "The source editor, and code everywhere else."),
+    }
+    let size = shell_font_points(a.prefs, group)
+    v.col("fonts_${at}", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+            v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                shell_page_heading(mut v, "heading", title)
+                serum.components.hint(mut v, "hint", help)
+            }
+            serum.components.icon_action(mut v, serum.components.IconAction {
+                key: "smaller", label: "Smaller ${title}", icon: .Minus, kind: .Secondary
+            }, Msg.Appearance(.Size { group, larger: false }))
+            let number = v.style(ui.Style { font: serum.font_aligned(12.5, ui.FACE_MEDIUM, .Center), color: .Some(p.text) })
+            v.text_box("size", "${size} pt", .Fixed { pt: serum.scaled(46.0) }, .Hug, number)
+            serum.components.icon_action(mut v, serum.components.IconAction {
+                key: "larger", label: "Larger ${title}", icon: .Plus, kind: .Secondary, tip: .End
+            }, Msg.Appearance(.Size { group, larger: true }))
+        }
+        let family = shell_font_family(a.prefs, group)
+        let names: Vec<(str, u8)> = [(FONT_DEFAULT, if group == .Code { ui.FACE_MONO } else { ui.FACE_REGULAR })]
+        let listed = family == FONT_DEFAULT
+        for choice in a.choices {
+            if choice.code != (group == .Code) { continue }
+            if choice.name == family { listed = true }
+            names.push((choice.name.clone(), choice.face))
+        }
+        // A font that was typed in stays in view while it is in use.
+        if !listed {
+            names.push((family.clone(), match group { .App => serum.APP_FACES, .Page => serum.PAGE_FACES, .Code => serum.CODE_FACES }))
+        }
+        let columns = if room >= 700.0 { 4u64 } else if room >= 480.0 { 3u64 } else { 2u64 }
+        let each = ((room - 8.0 * (columns - 1u64).to_f32()) / columns.to_f32()).floor()
+        let first = 0u64
+        while first < names.len() {
+            let end = std.num.min(first + columns, names.len())
+            v.row("names_${first}", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                for i in first..end {
+                    let name = names[i].0.clone()
+                    let on = name == family
+                    let style = v.style(ui.Style {
+                        // Each font is shown in itself, at one size, whatever the app's own font is.
+                        font: ui.Font.aligned(14.0, names[i].1, .Center)
+                        bg: .Some(if on { p.selected } else { p.surface })
+                        hover_bg: .Some(if on { p.selected } else { p.raised })
+                        border_w: 1.0
+                        border: .Some(if on { p.accent } else { p.border })
+                        hover_border: .Some(if on { p.accent } else { p.field_border })
+                        color: .Some(p.text)
+                        radius: 7.0
+                        pad: ui.Insets.xy(6.0, 5.0)
+                        focus_for: v.scope_id().child("font_${i}")
+                    })
+                    v.button_box("font_${i}", name, .Fixed { pt: each }, .Fixed { pt: 36.0 }, style, Msg.Appearance(.Family { group, name: name.clone() }))
+                    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, title)
+                }
+            }
+            first = end
+        }
+        v.row("other", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            serum.components.field(mut v, "other_name", "Or type the name of another installed font", a.other[at],
+                ui.FieldSpec { w: .Fixed { pt: (each * 2.0 + 8.0).max(250.0) }, h: .Fixed { pt: serum.scaled(serum.components.CONTROL_HEIGHT) } },
+                |move value| Msg.Appearance(.OtherName { group, name: move value }))
+            if !a.other[at].trim().is_empty() {
+                serum.components.action(mut v, "other_use", "Use font", .Secondary, Msg.Appearance(.OtherUse(group)))
+            }
+        }
+        if !a.missing[at].is_empty() { serum.components.problem(mut v, "other_missing", a.missing[at]) }
+        if group != .App { appearance_sample(mut v, group) }
+    }
+}
+
+/// A few lines in the font as it is set now. The page around it already shows the app font.
+priv fn appearance_sample(mut v: ui.View<Msg>, group: ShellFontGroup) needs { serum.Appearance } {
+    let p = serum.palette()
+    let card = v.style(ui.Style { bg: .Some(p.surface), border_w: 1.0, border: .Some(p.border), radius: 8.0, pad: ui.Insets.xy(16.0, 12.0) })
+    v.col("sample", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card }) { mut v =>
+        if group == .Code {
+            let c = serum.syntax()
+            let lines: Vec<Vec<(str, ui.Color)>> = [
+                [("---", c.keyword)],
+                [("title", c.attribute), (": ", c.punctuation), ("Field notes", c.string)],
+                [("published", c.attribute), (": ", c.punctuation), ("2026", c.number)],
+                [("<p ", c.tag), ("class", c.attribute), ("=", c.punctuation), ("\"lead\"", c.string), (">", c.tag), ("Hello", c.plain), ("</p>", c.tag), ("  <!-- note -->", c.comment)],
+            ]
+            for i in 0..lines.len() {
+                v.row("line_${i}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    for j in 0..lines[i].len() {
+                        v.text("part_${j}", lines[i][j].0, v.style(ui.Style { font: serum.code_font(), color: .Some(lines[i][j].1) }))
+                    }
+                }
+            }
+            return
+        }
+        v.text("title", "Field notes from the coast", v.style(ui.Style { font: serum.page_font(22.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }))
+        v.text_box("words", "The path follows the cliff for an hour, then drops to a beach that is only there at low tide. Bring water, and read the tide table twice.",
+            .Fill, .Hug, v.style(ui.Style { font: serum.page_font(14.0, ui.FACE_REGULAR), color: .Some(p.text) }))
+    }
+}

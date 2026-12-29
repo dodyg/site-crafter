@@ -117,24 +117,24 @@ priv fn source_tokens(path: str, text: str) -> Vec<sitecrafter.editor.Token> {
     tokens
 }
 
-priv fn source_color(style: sitecrafter.editor.TokenStyle) -> ui.Color {
+priv fn source_color(style: sitecrafter.editor.TokenStyle, c: serum.Syntax) -> ui.Color {
     match style {
-        .Comment => ui.Color.srgb(150u8, 169u8, 185u8, 1.0),
-        .Keyword | .Operator | .Delimiter => ui.Color.srgb(212u8, 164u8, 255u8, 1.0),
-        .String | .Value | .Inserted => ui.Color.srgb(164u8, 222u8, 152u8, 1.0),
-        .Number | .Unit | .Constant => ui.Color.srgb(255u8, 183u8, 126u8, 1.0),
-        .Tag | .Selector | .Type | .Function | .Filter => ui.Color.srgb(126u8, 195u8, 255u8, 1.0),
-        .Attribute | .Property | .Parameter => ui.Color.srgb(255u8, 217u8, 132u8, 1.0),
-        .Variable | .Info => ui.Color.srgb(118u8, 224u8, 217u8, 1.0),
-        .Deleted | .Invalid => ui.Color.srgb(255u8, 136u8, 146u8, 1.0),
-        .Punctuation => ui.Color.srgb(188u8, 193u8, 215u8, 1.0),
+        .Comment => c.comment,
+        .Keyword | .Operator | .Delimiter => c.keyword,
+        .String | .Value | .Inserted => c.string,
+        .Number | .Unit | .Constant => c.number,
+        .Tag | .Selector | .Type | .Function | .Filter => c.tag,
+        .Attribute | .Property | .Parameter => c.attribute,
+        .Variable | .Info => c.variable,
+        .Deleted | .Invalid => c.invalid,
+        .Punctuation => c.punctuation,
     }
 }
 
 // Walk ordered spans once. Leave a multiline token in place for the next row.
-priv fn source_run(text: str, tokens: Vec<sitecrafter.editor.Token>, index: u64, start: u64, end: u64) -> (u64, u64, ui.Color) {
+priv fn source_run(text: str, tokens: Vec<sitecrafter.editor.Token>, index: u64, start: u64, end: u64, colors: serum.Syntax) -> (u64, u64, ui.Color) {
     let i = index
-    let plain = serum.theme(.Dark).text
+    let plain = colors.plain
     while i < tokens.len() {
         let token = tokens[i]
         let span = token.span
@@ -146,7 +146,7 @@ priv fn source_run(text: str, tokens: Vec<sitecrafter.editor.Token>, index: u64,
             continue
         }
         if span.start > start { return (i, span.start, plain) }
-        return (i, if span.end < end { span.end } else { end }, source_color(token.style))
+        return (i, if span.end < end { span.end } else { end }, source_color(token.style, colors))
     }
     (i, end, plain)
 }
@@ -165,8 +165,8 @@ pub fn draw_source_surface<Msg>(
     width: f32,
     height: f32,
     mut v: ui.View<Msg>,
-) {
-    let t = serum.theme(.Dark)
+) needs { serum.Appearance } {
+    let colors = serum.syntax()
     // Paint past `height`: it is one event behind when the window grows. The pane clips.
     let bottom = v.height().max(height)
     let rects = source_selection_rects(surface, text, selection)
@@ -175,7 +175,7 @@ pub fn draw_source_surface<Msg>(
         if r.y + r.h < top || r.y > top + bottom { continue }
         let _ = v.paint_rect(ui.PaintRect {
             at: ui.Rect { x: r.x, y: r.y - top, w: r.w, h: r.h }
-            fill: ui.Color.srgb(88u8, 132u8, 255u8, 0.32)
+            fill: colors.selection
         })
     }
     if focused {
@@ -183,7 +183,7 @@ pub fn draw_source_surface<Msg>(
         let ch = if caret.height > 2.0 { caret.height - 2.0 } else { caret.height }
         let _ = v.paint_rect(ui.PaintRect {
             at: ui.Rect { x: caret.x, y: caret.y - top + 1.0, w: 1.5, h: ch }
-            fill: t.text
+            fill: colors.plain
         })
     }
     let index = 0u64
@@ -195,7 +195,7 @@ pub fn draw_source_surface<Msg>(
         if y > bottom { break }
         let x = surface.pad_x
         while start < line.end {
-            let run = source_run(text, tokens, index, start, line.end)
+            let run = source_run(text, tokens, index, start, line.end, colors)
             let next = run.1
             if next <= start { break }
             let part = text[start..next]
@@ -216,7 +216,7 @@ pub fn draw_source_surface<Msg>(
         let _ = v.paint_rect(ui.PaintRect {
             at: ui.Rect { x: width - 7.0, y: top / (content - height) * (height - size), w: 4.0, h: size }
             radius: 2.0
-            fill: serum.palette(.Dark).field_border
+            fill: serum.palette().field_border
         })
     }
 }

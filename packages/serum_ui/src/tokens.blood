@@ -15,6 +15,8 @@ pub struct Palette {
     pub faint: ui.Color
     pub accent: ui.Color
     pub accent_soft: ui.Color
+    /// Text on an accent fill.
+    pub on_accent: ui.Color
     pub link: ui.Color
     pub ok: ui.Color
     pub warn: ui.Color
@@ -23,50 +25,94 @@ pub struct Palette {
     pub border_w: f32
 }
 
-/// The application theme. Blood's default accent is red, which reads as an error on
-/// selections and focus rings, so the accent is blue and red is left to `Palette.danger`.
-pub fn theme(mode: ui.tokens.Theme) -> ui.Theme {
-    let dark = mode is .Dark
-    let base = if dark { ui.Theme.dark() } else { ui.Theme.light() }
+/// Source editor colors.
+@derive(Copy)
+pub struct Syntax {
+    pub plain: ui.Color
+    pub comment: ui.Color
+    pub keyword: ui.Color
+    pub string: ui.Color
+    pub number: ui.Color
+    pub tag: ui.Color
+    pub attribute: ui.Color
+    pub variable: ui.Color
+    pub invalid: ui.Color
+    pub punctuation: ui.Color
+    /// Laid under selected text.
+    pub selection: ui.Color
+}
+
+priv fn solid(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+priv fn tones() -> Tones needs { Appearance } {
+    let look = Appearance.look()
+    Preset.tones(look.preset, look.dark)
+}
+
+/// The chosen theme in the toolkit's own terms.
+pub fn theme() -> ui.Theme needs { Appearance } {
+    let t = tones()
     ui.Theme {
-        bg: base.bg
-        surface: base.surface
-        border: if dark { ui.Color.from_rgb(0x2e2e34u32, 1.0) } else { base.border }
-        text: base.text
-        muted: base.muted
-        subtle: base.subtle
-        accent: ui.Color.from_rgb(if dark { 0x3b74e0u32 } else { 0x2459c4u32 }, 1.0)
+        bg: solid(t.bg)
+        surface: solid(t.surface)
+        border: solid(t.border)
+        text: solid(t.text)
+        muted: solid(t.muted)
+        subtle: solid(t.subtle)
+        accent: solid(t.accent)
     }
 }
 
 /// Text color on an accent fill.
-pub fn on_accent() -> ui.Color {
-    ui.Color.from_rgb(0xffffffu32, 1.0)
+pub fn on_accent() -> ui.Color needs { Appearance } { solid(tones().on_accent) }
+
+pub fn palette() -> Palette needs { Appearance } { palette_of(tones()) }
+
+/// The colors of a theme that is not in force, for showing it before it is chosen.
+pub fn preset_palette(preset: Preset, dark: bool) -> Palette { palette_of(Preset.tones(preset, dark)) }
+
+priv fn palette_of(t: Tones) -> Palette {
+    let surface = solid(t.surface)
+    let border = solid(t.border)
+    let text = solid(t.text)
+    let accent = solid(t.accent)
+    Palette {
+        bg: solid(t.bg)
+        sunken: solid(t.bg)
+        surface
+        raised: ui.Color.over_srgb(surface, text, 0.05)
+        overlay: surface
+        selected: ui.Color.over_srgb(surface, accent, 0.18)
+        border
+        subtle: solid(t.subtle)
+        text
+        muted: solid(t.muted)
+        faint: solid(t.muted)
+        accent
+        accent_soft: ui.Color.over_srgb(surface, accent, 0.14)
+        on_accent: solid(t.on_accent)
+        link: solid(t.link)
+        ok: solid(t.ok)
+        warn: solid(t.warn)
+        danger: solid(t.danger)
+        field_border: ui.Color.over_srgb(border, text, 0.14)
+        border_w: 1.0
+    }
 }
 
-/// Use the shell's surfaces and selection colors in both theme modes.
-pub fn palette(mode: ui.tokens.Theme) -> Palette {
-    let dark = mode is .Dark
-    let t = theme(mode)
-    Palette {
-        bg: t.bg
-        sunken: t.bg
-        surface: t.surface
-        raised: ui.Color.over_srgb(t.surface, t.text, 0.05)
-        overlay: t.surface
-        selected: ui.Color.over_srgb(t.surface, t.accent, 0.18)
-        border: t.border
-        subtle: t.subtle
-        text: t.text
-        muted: t.muted
-        faint: t.muted
-        accent: t.accent
-        accent_soft: ui.Color.over_srgb(t.surface, t.accent, 0.14)
-        link: ui.Color.from_rgb(if dark { 0x93baedu32 } else { 0x205592u32 }, 1.0)
-        ok: ui.Color.from_rgb(if dark { 0x7ccd8eu32 } else { 0x196334u32 }, 1.0)
-        warn: ui.Color.from_rgb(if dark { 0xe0ae57u32 } else { 0x805000u32 }, 1.0)
-        danger: ui.Color.from_rgb(if dark { 0xfb9890u32 } else { 0xa32720u32 }, 1.0)
-        field_border: ui.Color.over_srgb(t.border, t.text, 0.14)
-        border_w: 1.0
+pub fn syntax() -> Syntax needs { Appearance } {
+    let t = tones()
+    Syntax {
+        plain: solid(t.text)
+        comment: solid(t.comment)
+        keyword: solid(t.keyword)
+        string: solid(t.string)
+        number: solid(t.number)
+        tag: solid(t.tag)
+        attribute: solid(t.attribute)
+        variable: solid(t.variable)
+        invalid: solid(t.invalid)
+        punctuation: solid(t.punctuation)
+        selection: ui.Color.from_rgb(t.accent, 0.3)
     }
 }
