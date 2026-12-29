@@ -1,0 +1,602 @@
+namespace sitecrafter.app
+
+priv fn workflow_panel_test_runtime() -> BouzeRuntime {
+    bouze_runtime_select("C:\\App\\bouze.exe", "", Option.Some("bouze 0.2.0\n"))
+}
+
+priv fn workflow_panel_test_source_text() -> str {
+    "steps:\n  pages:\n    uses: frontmatter\n  layout:\n    uses: layout\n    needs: pages\n  write:\n    uses: write\n    needs: layout\n"
+}
+
+priv fn workflow_panel_test_printed_stdout() -> str {
+    "steps:\n  pages: { uses: frontmatter }\n  layout: { needs: \"pages\", uses: layout }\n  write: { needs: [\"layout\"], uses: write }\n"
+}
+
+priv fn workflow_panel_test_model() -> WorkflowModel {
+    let source = workflow_model_parse_source_steps(workflow_panel_test_source_text())
+    let printed = workflow_model_parse_printed(workflow_panel_test_printed_stdout(), true)
+    workflow_model_merge_source(printed, source)
+}
+
+priv fn workflow_panel_test_printed_result() -> WorkflowHostResult {
+    WorkflowHostResult {
+        model: workflow_panel_test_model(),
+        source: .Printed,
+        status: .Succeeded,
+        reason: "",
+        command: "bouze --print-workflow -s C:/Site",
+        exit_code: Option.Some(0i64),
+        stdout: workflow_panel_test_printed_stdout(),
+        stderr: "",
+        config_kind: .BouzeYml,
+    }
+}
+
+priv fn workflow_panel_test_result(
+    model: WorkflowModel,
+    source: WorkflowHostModelSource,
+    status: WorkflowHostProbeStatus,
+    reason: str,
+) -> WorkflowHostResult {
+    WorkflowHostResult {
+        model: model.clone(),
+        source: source,
+        status: status,
+        reason: reason.clone(),
+        command: "bouze --print-workflow -s C:/Site",
+        exit_code: Option.None,
+        stdout: "",
+        stderr: "",
+        config_kind: .BouzeYml,
+    }
+}
+
+priv fn workflow_panel_test_step(
+    name: str,
+    uses: str,
+    run_command: str,
+    enabled: bool,
+) -> WorkflowModelStep {
+    WorkflowModelStep {
+        name: name.clone(),
+        uses: uses.clone(),
+        inputs: [],
+        needs: [],
+        match_globs: [],
+        with_raw: "",
+        run_command: run_command.clone(),
+        enabled: enabled,
+        enabled_explicit: false,
+        source_line: 0u64,
+        from_source: false,
+    }
+}
+
+priv fn workflow_panel_test_issue(
+    severity: WorkflowModelIssueSeverity,
+    step: str,
+    message: str,
+) -> WorkflowModelIssue {
+    WorkflowModelIssue {
+        severity: severity,
+        kind: .UnwiredStep,
+        step: step.clone(),
+        line: 1u64,
+        message: message.clone(),
+    }
+}
+
+test "workflow panel builds ready printed view with ordered rows and provenance" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/Site")?
+        let source_text = workflow_panel_test_source_text()
+        let config_path = "C:/Site/bouze.yml"
+        assert write_text_atomic(config_path, source_text)
+        let project = project_detect("C:\\Site", "")
+        assert project.config_kind is .BouzeYml
+        let config = workflow_host_config(project, workflow_panel_test_runtime())
+        let result = workflow_host_probe_with_run(config, WorkflowHostRun.Completed {
+            exit_code: 0i64,
+            stdout: workflow_panel_test_printed_stdout(),
+            stderr: "",
+        })
+        let view = workflow_panel_build(result, WorkflowPanelState.new())
+
+        assert view.header.title == "Workflow"
+        assert view.header.config_kind is .BouzeYml
+        assert view.header.config_label == "bouze.yml"
+        assert view.header.explicit
+        assert view.header.workflow_label == "Explicit workflow"
+        assert view.header.source is .Printed
+        assert view.header.provenance_label == "Printed by Bouze"
+        assert view.header.status is .Succeeded
+        assert view.header.status_label == "Succeeded"
+        assert view.header.readiness is .Ready
+        assert view.header.readiness_label == "Ready"
+        assert view.header.reason == ""
+        assert view.header.command.contains("--print-workflow")
+        assert view.header.exit_code == Option.Some(0i64)
+        assert view.header.step_count == 3u64
+        assert view.header.error_count == 0u64
+        assert view.header.warning_count == 0u64
+        assert view.header.summary_label == "Explicit workflow - Printed by Bouze - 3 steps, 0 errors, 0 warnings"
+
+        assert !view.banner.visible
+        assert view.banner.kind is .None
+        assert view.banner.title == ""
+        assert view.banner.message == ""
+
+        assert view.issues.len() == 0u64
+        assert view.selected_index == Option.None
+        assert view.selected_step_id == ""
+        assert !view.details_expanded
+        assert view.empty_message == ""
+
+        assert view.rows.len() == 3u64
+        let pages = view.rows[0u64]
+        assert pages.index == 0u64
+        assert pages.step_id == "pages"
+        assert pages.title == "pages"
+        assert pages.command == "frontmatter"
+        assert pages.command_label == "uses: frontmatter"
+        assert pages.uses == "frontmatter"
+        assert pages.run_command == ""
+        assert pages.dependencies.len() == 0u64
+        assert pages.dependency_label == "None"
+        assert pages.inputs_label == "None"
+        assert pages.match_label == "None"
+        assert pages.enabled
+        assert pages.enabled_label == "enabled"
+        assert pages.status is .Ready
+        assert pages.status_label == "Ready"
+        assert pages.source_line == 2u64
+        assert pages.source_label == "line 2"
+        assert !pages.selected
+        assert !pages.detail_expanded
+
+        let layout = view.rows[1u64]
+        assert layout.step_id == "layout"
+        assert layout.command == "layout"
+        assert layout.command_label == "uses: layout"
+        assert layout.dependencies == ["pages"]
+        assert layout.dependency_label == "pages"
+        assert layout.source_line == 4u64
+        assert layout.source_label == "line 4"
+
+        let write = view.rows[2u64]
+        assert write.step_id == "write"
+        assert write.command == "write"
+        assert write.dependencies == ["layout"]
+        assert write.dependency_label == "layout"
+        assert write.source_line == 7u64
+        assert write.source_label == "line 7"
+
+        assert !view.dag.expanded
+        assert view.dag.nodes == ["pages", "layout", "write"]
+        assert view.dag.edges.len() == 2u64
+        assert view.dag.edge_labels == ["pages -> layout", "layout -> write"]
+        assert view.dag.order == ["pages", "layout", "write"]
+        assert view.dag.order_label == "pages -> layout -> write"
+        assert !view.dag.has_cycle
+        assert view.dag.cycle_label == ""
+        assert view.dag.summary_label == "3 steps, 2 dependencies, order: pages -> layout -> write"
+
+        assert read_text_file(config_path) == Option.Some(source_text)
+    }
+}
+
+test "workflow panel builds source fallback banner from malformed printed output" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/Site")?
+        let source_text = workflow_panel_test_source_text()
+        let config_path = "C:/Site/bouze.yml"
+        assert write_text_atomic(config_path, source_text)
+        let project = project_detect("C:\\Site", "")
+        let config = workflow_host_config(project, workflow_panel_test_runtime())
+        let result = workflow_host_probe_with_run(config, WorkflowHostRun.Completed {
+            exit_code: 0i64,
+            stdout: "not: [valid\n",
+            stderr: "",
+        })
+        let view = workflow_panel_build(result, WorkflowPanelState.new())
+
+        assert view.header.source is .SourceFallback
+        assert view.header.provenance_label == "Source fallback"
+        assert view.header.status is .MalformedOutput
+        assert view.header.status_label == "Malformed printed output"
+        assert view.header.readiness is .Ready
+        assert view.header.summary_label == "Explicit workflow - Source fallback - 3 steps, 0 errors, 0 warnings"
+        assert view.header.reason.contains("could not be parsed")
+        assert view.header.reason.contains("Showing the source workflow instead")
+
+        assert view.banner.visible
+        assert view.banner.kind is .Fallback
+        assert view.banner.title == "Malformed workflow output"
+        assert view.banner.message == view.header.reason
+
+        assert view.rows.len() == 3u64
+        assert view.rows[0u64].step_id == "pages"
+        assert view.rows[0u64].source_line == 2u64
+        assert view.rows[0u64].source_label == "line 2"
+        assert view.rows[1u64].step_id == "layout"
+        assert view.rows[2u64].step_id == "write"
+        assert view.issues.len() == 0u64
+        assert read_text_file(config_path) == Option.Some(source_text)
+    }
+}
+
+test "workflow panel reports failed timeout and unavailable probe outcomes" {
+    let model = workflow_panel_test_model()
+
+    let failed = workflow_panel_build(
+        workflow_panel_test_result(
+            model,
+            .SourceFallback,
+            .ExitFailure,
+            "Bouze --print-workflow exited with code 1: boom. Showing the source workflow instead.",
+        ),
+        WorkflowPanelState.new(),
+    )
+    assert failed.header.status_label == "Probe failed"
+    assert failed.header.provenance_label == "Source fallback"
+    assert failed.header.readiness is .Ready
+    assert failed.banner.visible
+    assert failed.banner.kind is .Fallback
+    assert failed.banner.title == "Workflow probe failed"
+    assert failed.banner.message.contains("exited with code 1")
+
+    let timed_out = workflow_panel_build(
+        workflow_panel_test_result(
+            model,
+            .SourceFallback,
+            .TimedOut,
+            "Bouze --print-workflow timed out after 10000 ms. Showing the source workflow instead.",
+        ),
+        WorkflowPanelState.new(),
+    )
+    assert timed_out.header.status_label == "Probe timed out"
+    assert timed_out.header.provenance_label == "Source fallback"
+    assert timed_out.banner.visible
+    assert timed_out.banner.kind is .Fallback
+    assert timed_out.banner.title == "Workflow probe timed out"
+    assert timed_out.banner.message.contains("timed out after 10000 ms")
+
+    let inferred = workflow_model_inferred_default(BouzeSitePaths.default(), "", false)
+    let unavailable = workflow_panel_build(
+        workflow_panel_test_result(
+            inferred,
+            .InferredFallback,
+            .Unavailable,
+            "Could not start the Bouze executable 'bouze'. Showing the inferred default workflow instead.",
+        ),
+        WorkflowPanelState.new(),
+    )
+    assert unavailable.header.status_label == "Probe unavailable"
+    assert unavailable.header.source is .InferredFallback
+    assert unavailable.header.provenance_label == "Inferred default"
+    assert !unavailable.header.explicit
+    assert unavailable.header.workflow_label == "Inferred default workflow"
+    assert unavailable.header.readiness is .Ready
+    assert unavailable.banner.visible
+    assert unavailable.banner.kind is .Fallback
+    assert unavailable.banner.title == "Workflow probe unavailable"
+    assert unavailable.banner.message.contains("Could not start the Bouze executable")
+    assert unavailable.rows.len() == unavailable.header.step_count
+    assert unavailable.rows[0u64].step_id == "site-data"
+    assert unavailable.rows[0u64].source_label == "inferred"
+    assert unavailable.rows[0u64].command_label == "uses: data"
+    assert unavailable.rows[0u64].dependency_label == "None"
+
+    let fallback_without_reason = workflow_panel_build(
+        workflow_panel_test_result(model, .SourceFallback, .Succeeded, "   "),
+        WorkflowPanelState.new(),
+    )
+    assert fallback_without_reason.banner.visible
+    assert fallback_without_reason.banner.kind is .Fallback
+    assert fallback_without_reason.banner.title == "Fallback workflow"
+    assert fallback_without_reason.banner.message == "The workflow probe did not provide printed output; showing the Source fallback workflow."
+}
+
+test "workflow panel handles empty steps with empty rows and error banner" {
+    let empty_model = WorkflowModel { steps: [], explicit: true, parse_issues: [] }
+    let result = workflow_panel_test_result(empty_model, .Printed, .Succeeded, "")
+    let view = workflow_panel_build(result, WorkflowPanelState.new())
+
+    assert view.header.step_count == 0u64
+    assert view.header.error_count == 1u64
+    assert view.header.warning_count == 0u64
+    assert view.header.readiness is .Errors
+    assert view.header.readiness_label == "Needs attention"
+    assert view.header.summary_label == "Explicit workflow - Printed by Bouze - 0 steps, 1 error, 0 warnings"
+    assert view.banner.visible
+    assert view.banner.kind is .Error
+    assert view.banner.title == "Workflow has errors"
+    assert view.banner.message.contains("no 'write' step")
+    assert view.rows.len() == 0u64
+    assert view.issues.len() == 1u64
+    assert view.issues[0u64].kind is .MissingWrite
+    assert view.empty_message == "No workflow steps."
+    assert view.selected_index == Option.None
+    assert view.selected_step_id == ""
+    let picked_empty = workflow_panel_selected_row(view)
+    assert picked_empty.is_none()
+    assert view.dag.nodes.len() == 0u64
+    assert view.dag.edges.len() == 0u64
+    assert view.dag.edge_labels.len() == 0u64
+    assert view.dag.order.len() == 0u64
+    assert view.dag.order_label == "None"
+    assert !view.dag.has_cycle
+    assert view.dag.cycle_label == ""
+    assert view.dag.summary_label == "No workflow steps."
+}
+
+test "workflow panel selection and expand collapse transitions stay deterministic" {
+    let result = workflow_panel_test_printed_result()
+    let state = WorkflowPanelState.new()
+    assert state.selected_row == Option.None
+    assert !state.details_expanded
+    assert !state.dag_expanded
+
+    assert !WorkflowPanelState.select_row(mut state, 0u64, 0u64)
+    assert !WorkflowPanelState.select_row(mut state, 3u64, 3u64)
+    assert state.selected_row == Option.None
+
+    assert WorkflowPanelState.select_row(mut state, 1u64, 3u64)
+    assert state.selected_row == Option.Some(1u64)
+    let collapsed = workflow_panel_build(result, state)
+    assert collapsed.selected_index == Option.Some(1u64)
+    assert collapsed.selected_step_id == "layout"
+    assert collapsed.rows[0u64].selected == false
+    assert collapsed.rows[1u64].selected
+    assert collapsed.rows[2u64].selected == false
+    assert collapsed.rows[1u64].detail_expanded == false
+    assert collapsed.details_expanded == false
+    assert !collapsed.dag.expanded
+    match workflow_panel_selected_row(collapsed) {
+        .Some(row) => {
+            assert row.step_id == "layout"
+            assert row.index == 1u64
+        },
+        .None => assert false,
+    }
+
+    assert WorkflowPanelState.toggle_details(mut state)
+    assert state.details_expanded
+    let details = workflow_panel_build(result, state)
+    assert details.details_expanded
+    assert details.rows[1u64].detail_expanded
+    assert details.rows[0u64].detail_expanded == false
+    assert details.rows[2u64].detail_expanded == false
+    assert workflow_panel_details_toggle_label(details.details_expanded) == "Hide step details"
+    assert workflow_panel_details_toggle_label(false) == "Show step details"
+    assert !WorkflowPanelState.toggle_details(mut state)
+    assert !state.details_expanded
+    assert workflow_panel_details_toggle_label(false) == "Show step details"
+
+    assert WorkflowPanelState.toggle_dag(mut state)
+    assert state.dag_expanded
+    let dag_view = workflow_panel_build(result, state)
+    assert dag_view.dag.expanded
+    assert workflow_panel_dag_toggle_label(dag_view.dag.expanded) == "Hide dependency graph"
+    assert workflow_panel_dag_toggle_label(false) == "Show dependency graph"
+    assert !WorkflowPanelState.toggle_dag(mut state)
+    assert !state.dag_expanded
+    assert !workflow_panel_build(result, state).dag.expanded
+
+    let lookup_view = workflow_panel_build(result, WorkflowPanelState.new())
+    assert workflow_panel_row_index(lookup_view.rows, "layout") == Option.Some(1u64)
+    assert workflow_panel_row_index(lookup_view.rows, "write") == Option.Some(2u64)
+    assert workflow_panel_row_index(lookup_view.rows, "missing") == Option.None
+    assert WorkflowPanelState.select_step(mut state, lookup_view, "write")
+    assert state.selected_row == Option.Some(2u64)
+    assert !WorkflowPanelState.select_step(mut state, lookup_view, "missing")
+    assert !WorkflowPanelState.select_step(mut state, lookup_view, "   ")
+    assert state.selected_row == Option.Some(2u64)
+
+    WorkflowPanelState.set_details_expanded(mut state, true)
+    WorkflowPanelState.set_dag_expanded(mut state, true)
+    WorkflowPanelState.collapse_sections(mut state)
+    assert !state.details_expanded
+    assert !state.dag_expanded
+    assert state.selected_row == Option.Some(2u64)
+    assert WorkflowPanelState.sync_rows(mut state, 3u64)
+    assert state.selected_row == Option.Some(2u64)
+    assert !WorkflowPanelState.sync_rows(mut state, 2u64)
+    assert state.selected_row == Option.None
+    assert WorkflowPanelState.sync_rows(mut state, 0u64)
+
+    WorkflowPanelState.clear_selection(mut state)
+    assert state.selected_row == Option.None
+
+    let stale = WorkflowPanelState.new()
+    stale.selected_row = Option.Some(9u64)
+    let stale_view = workflow_panel_build(result, stale)
+    assert stale_view.selected_index == Option.None
+    assert stale_view.selected_step_id == ""
+    assert stale_view.rows[0u64].selected == false
+    assert stale_view.rows[1u64].selected == false
+    assert stale_view.rows[2u64].selected == false
+    let picked_stale = workflow_panel_selected_row(stale_view)
+    assert picked_stale.is_none()
+}
+
+test "workflow panel labels provenance statuses and display text deterministically" {
+    assert workflow_panel_probe_status_label(.Succeeded) == "Succeeded"
+    assert workflow_panel_probe_status_label(.MalformedOutput) == "Malformed printed output"
+    assert workflow_panel_probe_status_label(.ExitFailure) == "Probe failed"
+    assert workflow_panel_probe_status_label(.TimedOut) == "Probe timed out"
+    assert workflow_panel_probe_status_label(.Unavailable) == "Probe unavailable"
+
+    assert workflow_panel_source_label(.Printed) == "Printed by Bouze"
+    assert workflow_panel_source_label(.SourceFallback) == "Source fallback"
+    assert workflow_panel_source_label(.InferredFallback) == "Inferred default"
+
+    assert workflow_panel_config_label(.BouzeYml) == "bouze.yml"
+    assert workflow_panel_config_label(.DouzeYml) == "douze.yml"
+    assert workflow_panel_config_label(.InferredDefault) == "Inferred default"
+    assert workflow_panel_config_label(.ExplicitWorkflow) == "Explicit workflow"
+
+    assert workflow_panel_workflow_label(true) == "Explicit workflow"
+    assert workflow_panel_workflow_label(false) == "Inferred default workflow"
+
+    assert workflow_panel_readiness_label(.Ready) == "Ready"
+    assert workflow_panel_readiness_label(.Warnings) == "Ready with warnings"
+    assert workflow_panel_readiness_label(.Errors) == "Needs attention"
+
+    assert workflow_panel_step_status_label(.Ready) == "Ready"
+    assert workflow_panel_step_status_label(.Disabled) == "Disabled"
+    assert workflow_panel_step_status_label(.Warning) == "Warning"
+    assert workflow_panel_step_status_label(.Error) == "Error"
+
+    assert workflow_panel_banner_title(.Succeeded, false) == ""
+    assert workflow_panel_banner_title(.Succeeded, true) == "Fallback workflow"
+    assert workflow_panel_banner_title(.MalformedOutput, true) == "Malformed workflow output"
+    assert workflow_panel_banner_title(.ExitFailure, true) == "Workflow probe failed"
+    assert workflow_panel_banner_title(.TimedOut, true) == "Workflow probe timed out"
+    assert workflow_panel_banner_title(.Unavailable, true) == "Workflow probe unavailable"
+
+    assert workflow_panel_command_value("frontmatter", "") == "frontmatter"
+    assert workflow_panel_command_value("layout", "  echo hi  ") == "echo hi"
+    assert workflow_panel_command_value("  ", "  ") == ""
+    assert workflow_panel_command_label("frontmatter", "") == "uses: frontmatter"
+    assert workflow_panel_command_label("layout", "  echo hi  ") == "run: echo hi"
+    assert workflow_panel_command_label("  ", "  ") == "No command"
+    assert workflow_panel_command_value("", "") == ""
+    assert workflow_panel_command_label("  frontmatter ", "") == "uses: frontmatter"
+
+    let empty: Vec<str> = []
+    assert workflow_panel_list_label(empty) == "None"
+    assert workflow_panel_list_label(["a"]) == "a"
+    assert workflow_panel_list_label(["a", "b"]) == "a, b"
+    let empty_arrow: Vec<str> = []
+    assert workflow_panel_arrow_label(empty_arrow) == "None"
+    assert workflow_panel_arrow_label(["a", "b", "c"]) == "a -> b -> c"
+
+    assert workflow_panel_row_title(0u64, "pages") == "pages"
+    assert workflow_panel_row_title(1u64, "  ") == "Step 2"
+    assert workflow_panel_row_title(2u64, "") == "Step 3"
+    assert workflow_panel_details_toggle_label(true) == "Hide step details"
+    assert workflow_panel_details_toggle_label(false) == "Show step details"
+    assert workflow_panel_dag_toggle_label(true) == "Hide dependency graph"
+    assert workflow_panel_dag_toggle_label(false) == "Show dependency graph"
+
+    let clean: Vec<WorkflowModelIssue> = []
+    assert workflow_panel_readiness(clean) is .Ready
+    let warnings: Vec<WorkflowModelIssue> = [workflow_panel_test_issue(.Warning, "pages", "warn")]
+    assert workflow_panel_readiness(warnings) is .Warnings
+    let mixed: Vec<WorkflowModelIssue> = [
+        workflow_panel_test_issue(.Warning, "pages", "warn"),
+        workflow_panel_test_issue(.Error, "write", "bad"),
+    ]
+    assert workflow_panel_readiness(mixed) is .Errors
+}
+
+test "workflow panel step rows expose status precedence command and detail labels" {
+    let ok = workflow_panel_test_step("ok", "write", "", true)
+    let off = workflow_panel_test_step("off", "layout", "", false)
+    let disabled_warn = workflow_panel_test_step("disabled-warn", "layout", "", false)
+    let warn = workflow_panel_test_step("warn", "layout", "", true)
+    let bad = workflow_panel_test_step("bad", "layout", "", true)
+    let shell = workflow_panel_test_step("shell", "", "echo hi", true)
+    let bare = workflow_panel_test_step("", "", "", true)
+    let inputs_step = workflow_panel_test_step("inputs-step", "frontmatter", "", true)
+    inputs_step.inputs = ["a", "b"]
+    inputs_step.needs = ["ok", "off"]
+    inputs_step.match_globs = ["*.md", "*.html"]
+    let steps: Vec<WorkflowModelStep> = [ok, off, disabled_warn, warn, bad, shell, bare, inputs_step]
+    let model = WorkflowModel {
+        steps: steps,
+        explicit: true,
+        parse_issues: [],
+    }
+    let issues: Vec<WorkflowModelIssue> = [
+        workflow_panel_test_issue(.Warning, "disabled-warn", "disabled step warning"),
+        workflow_panel_test_issue(.Warning, "warn", "warning only"),
+        workflow_panel_test_issue(.Error, "bad", "error only"),
+        workflow_panel_test_issue(.Warning, "bad", "warning under error"),
+        workflow_panel_test_issue(.Error, "", "global error"),
+    ]
+    let rows = workflow_panel_build_rows(model, issues, WorkflowPanelState.new())
+    assert rows.len() == 8u64
+    assert rows[0u64].status is .Ready
+    assert rows[0u64].status_label == "Ready"
+    assert rows[0u64].source_label == "printed"
+    assert rows[1u64].status is .Disabled
+    assert rows[1u64].status_label == "Disabled"
+    assert !rows[1u64].enabled
+    assert rows[1u64].enabled_label == "disabled"
+    assert rows[2u64].status is .Warning
+    assert rows[2u64].status_label == "Warning"
+    assert rows[3u64].status is .Warning
+    assert rows[4u64].status is .Error
+    assert rows[4u64].status_label == "Error"
+    assert rows[5u64].command == "echo hi"
+    assert rows[5u64].command_label == "run: echo hi"
+    assert rows[6u64].step_id == ""
+    assert rows[6u64].title == "Step 7"
+    assert rows[6u64].command == ""
+    assert rows[6u64].command_label == "No command"
+    assert rows[7u64].index == 7u64
+    assert rows[7u64].inputs == ["a", "b"]
+    assert rows[7u64].inputs_label == "a, b"
+    assert rows[7u64].dependencies == ["ok", "off"]
+    assert rows[7u64].dependency_label == "ok, off"
+    assert rows[7u64].match_globs == ["*.md", "*.html"]
+    assert rows[7u64].match_label == "*.md, *.html"
+    assert rows[7u64].title == "inputs-step"
+    assert rows[7u64].source_line == 0u64
+
+    let inferred_model = WorkflowModel {
+        steps: [workflow_panel_test_step("pages", "frontmatter", "", true)],
+        explicit: false,
+        parse_issues: [],
+    }
+    let no_issues: Vec<WorkflowModelIssue> = []
+    let inferred_rows = workflow_panel_build_rows(inferred_model, no_issues, WorkflowPanelState.new())
+    assert inferred_rows.len() == 1u64
+    assert inferred_rows[0u64].source_label == "inferred"
+}
+
+test "workflow panel dag view reports order edges and cycles" {
+    let ready = workflow_panel_build(workflow_panel_test_printed_result(), WorkflowPanelState.new())
+    assert ready.rows[1u64].dependencies == ["pages"]
+    assert ready.dag.edge_labels == ["pages -> layout", "layout -> write"]
+    assert !ready.dag.has_cycle
+
+    let a_step = workflow_panel_test_step("a", "frontmatter", "", true)
+    a_step.needs = ["b"]
+    let b_step = workflow_panel_test_step("b", "layout", "", true)
+    b_step.needs = ["a"]
+    let write_step = workflow_panel_test_step("write", "write", "", true)
+    write_step.needs = ["a"]
+    let cyclic_steps: Vec<WorkflowModelStep> = [a_step, b_step, write_step]
+    let cyclic_model = WorkflowModel {
+        steps: cyclic_steps,
+        explicit: true,
+        parse_issues: [],
+    }
+    let state = WorkflowPanelState.new()
+    state.dag_expanded = true
+    let result = workflow_panel_test_result(cyclic_model, .Printed, .Succeeded, "")
+    let view = workflow_panel_build(result, state)
+    assert view.dag.expanded
+    assert view.dag.nodes == ["a", "b", "write"]
+    assert view.dag.edge_labels == ["b -> a", "a -> b", "a -> write"]
+    assert view.dag.order.len() == 0u64
+    assert view.dag.order_label == "None"
+    assert view.dag.has_cycle
+    assert view.dag.cycle == ["a", "b", "a"]
+    assert view.dag.cycle_label == "a -> b -> a"
+    assert view.dag.summary_label == "3 steps, 3 dependencies, cycle: a -> b -> a"
+    assert view.header.readiness is .Errors
+    assert view.header.error_count == 1u64
+    assert view.header.warning_count == 0u64
+    assert view.banner.visible
+    assert view.banner.kind is .Error
+    assert view.banner.title == "Workflow has errors"
+    assert view.banner.message.contains("dependency cycle")
+    assert view.rows[0u64].status is .Error
+    assert view.rows[0u64].status_label == "Error"
+    assert view.rows[1u64].status is .Ready
+    assert view.rows[2u64].status is .Ready
+}

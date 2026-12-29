@@ -1,0 +1,213 @@
+namespace sitecrafter.desktop
+
+// The Sections view: the building blocks of a page that its template describes, such as a
+// landing page's hero and features. It fills the editor area like History does.
+
+/// True when the project's template describes the sections of this page.
+fn shell_sections_bound(root: str, page: str) -> bool needs { std.sys.Fs } {
+    if page.is_empty() { return false }
+    let text = sitecrafter.app.read_text_file(shell_template_disk_path(root, sitecrafter.app.template_manifest_file_path())) ?? ""
+    if text.is_empty() { return false }
+    match sitecrafter.app.template_manifest_parse(text) {
+        .Valid(manifest) => {
+            for binding in manifest.pages {
+                if shell_template_same_path(binding.page_path, page) { return !binding.section_ids.is_empty() }
+            }
+            false
+        },
+        .Invalid { .. } => false,
+    }
+}
+
+/// Show the open page's sections. Edits left behind on any page are still there.
+fn shell_sections_open(mut s: ShellState) needs { std.sys.Fs } {
+    shell_show_page(mut s, .Sections)
+    let rel = shell_auth_host_relative_page(s)
+    if s.sections.sections_dirty {
+        if shell_template_same_path(s.sections.form.page_path, rel) { return }
+        s.sections_kept.push(s.sections.clone())
+    }
+    let all = move s.sections_kept
+    s.sections_kept = []
+    let found = false
+    for kept in move all {
+        if shell_template_same_path(kept.form.page_path, rel) {
+            s.sections = move kept
+            found = true
+        } else {
+            s.sections_kept.push(move kept)
+        }
+    }
+    if found { return }
+    s.sections = shell_template_load_page(s.project_root, rel)
+    shell_template_clamp_section_selection(mut s.sections, 0u64)
+}
+
+/// Name of a changed file that also has unsaved edits in a tab, or "".
+fn shell_template_blocked(s: ShellState, plan: ShellTemplatePlan) -> str {
+    let changed = shell_template_plan_changed_paths(plan)
+    let ids = sitecrafter.app.TabSession.tab_ids(s.session)
+    for i in 0..ids.len() {
+        if !(sitecrafter.app.TabSession.tab_is_dirty(s.session, ids[i]) ?? false) { continue }
+        let rel = shell_project_relative(s.project_root, sitecrafter.app.TabSession.tab_path(s.session, ids[i]) ?? "")
+        for path in changed {
+            if shell_template_same_path(path, rel) { return rel }
+        }
+    }
+    ""
+}
+
+/// Stays under the fields, so saving never depends on where the page is scrolled to.
+fn shell_template_save_bar(mut v: ui.View<Msg>, state: ShellTemplateState, changed: bool, move discard: ShellTemplateMsg, move apply: ShellTemplateMsg) needs { serum.Appearance } {
+    let bar = v.style(ui.Style { bg: .Some(serum.palette().surface), pad: ui.Insets.xy(SHELL_PAGE_PAD, 10.0) })
+    shell_rule("template_bar_rule", mut v)
+    v.col("template_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: bar }) { mut v =>
+        shell_page_error(mut v, "template_error", "Not saved", state.error)
+        v.row("template_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            serum.components.hint(mut v, "template_status",
+                if changed { "Unsaved changes" } else if state.status.is_empty() { "No unsaved changes" } else { state.status.clone() })
+            v.describe_live_polite()
+            if changed {
+                serum.components.action(mut v, "template_discard", "Discard", .Secondary, Msg.Template(move discard))
+                serum.components.action(mut v, "template_apply", "Save", .Primary, Msg.Template(move apply))
+            } else {
+                blood_ui.components.button.button(mut v, "template_apply", "Save",
+                    blood_ui.components.button.ButtonProps { size: .Sm, disabled: true }, shell_ui_theme(), Msg.Template(move apply))
+            }
+        }
+    }
+}
+
+priv fn shell_template_field(mut v: ui.View<Msg>, key: str, label: str, help: str, value: str, send: |move str| -> ShellTemplateMsg) needs { serum.Appearance } {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        serum.components.labeled_field(mut v, "field", label, value, .Fill, |move next| Msg.Template(send(move next)))
+        if !help.is_empty() { serum.components.hint(mut v, "help", help) }
+    }
+}
+
+/// The template's own settings, such as the site's name, logo and colours.
+fn shell_template_look_draw(mut v: ui.View<Msg>, state: ShellTemplateState) needs { serum.Appearance } {
+    shell_page_heading(mut v, "template_look_heading", "Name and look")
+    if !shell_template_settings_available(state) {
+        shell_page_text(mut v, "template_unavailable", shell_template_settings_unavailable_message(state))
+        return
+    }
+    v.col("template_settings", ui.Box { w: .Fill, h: .Hug, gap: 14.0, max_w: 560.0 }) { mut v =>
+        for i in 0..state.form.settings.len() {
+            let setting = state.form.settings[i]
+            let (label, help) = shell_template_setting_label(state, setting.id)
+            shell_template_field(mut v, "template_setting_${setting.id}", label, help, setting.value,
+                |move next| ShellTemplateMsg.Setting { id: setting.id.clone(), value: move next })
+        }
+    }
+}
+
+fn shell_template_nav_draw(mut v: ui.View<Msg>, state: ShellTemplateState) needs { serum.Appearance } {
+    shell_page_heading(mut v, "template_nav_heading", "Navigation")
+    let count = state.nav_entries.len()
+    if count == 0u64 { serum.components.hint(mut v, "template_nav_empty", "The menu has no links yet.") }
+    v.col("template_nav", ui.Box { w: .Fill, h: .Hug, gap: 14.0, max_w: 640.0 }) { mut v =>
+        for i in 0..count {
+            let entry = state.nav_entries[i]
+            v.row("template_nav_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End }) { mut v =>
+                shell_template_field(mut v, "label", "Label", "", entry.label, |move next| ShellTemplateMsg.NavLabel { index: i, value: move next })
+                shell_template_field(mut v, "url", "Address", "", entry.url, |move next| ShellTemplateMsg.NavUrl { index: i, value: move next })
+                // One width for every row, so the fields line up.
+                v.row("order", ui.Box { w: .Fixed { pt: serum.scaled(170.0) }, h: .Hug, gap: 2.0, justify: .End }) { mut v =>
+                    shell_order_actions(mut v, i, count, Msg.Template(.NavMoveUp { index: i }), Msg.Template(.NavMoveDown { index: i }),
+                        Msg.Template(.NavRemove { index: i }))
+                }
+            }
+        }
+    }
+    serum.components.action(mut v, "template_nav_add", "Add link", .Secondary, Msg.Template(.NavAdd))
+}
+
+/// Move and remove one entry of a list of `count`. A move that is not possible is not offered.
+priv fn shell_order_actions(mut v: ui.View<Msg>, index: u64, count: u64, move up: Msg, move down: Msg, move remove: Msg) needs { serum.Appearance } {
+    if index > 0u64 { serum.components.action(mut v, "up", "Up", .Ghost, move up) }
+    if index + 1u64 < count { serum.components.action(mut v, "down", "Down", .Ghost, move down) }
+    serum.components.action(mut v, "remove", "Remove", .Ghost, move remove)
+}
+
+fn shell_sections_draw(mut v: ui.View<Msg>, state: ShellTemplateState) needs { serum.Appearance } {
+    let page = state.form.page_path.clone()
+    shell_page_frame(mut v, "Sections", "The parts of ${page}, in the order they appear.",
+        |mut _v| (),
+        |mut v| {
+            if !shell_template_sections_available(state) {
+                shell_page_scroll(mut v, "sections_none", 10.0) { mut v =>
+                    shell_page_text(mut v, "sections_unavailable", shell_template_sections_unavailable_message(state))
+                }
+                return
+            }
+            shell_page_split(mut v,
+                |mut v| shell_sections_list(mut v, state),
+                |mut v| {
+                    shell_page_scroll(mut v, "sections_scroll", 14.0) { mut v =>
+                        match state.selected_section {
+                            .Some(index) => if index < state.form.section_drafts.len() { shell_sections_editor(mut v, state, index) },
+                            .None => serum.components.hint(mut v, "sections_pick", "Pick a section on the left, or add one."),
+                        }
+                    }
+                    shell_template_save_bar(mut v, state, state.sections_dirty, .ResetSections, .ApplySections)
+                })
+        })
+}
+
+priv fn shell_sections_list(mut v: ui.View<Msg>, state: ShellTemplateState) needs { serum.Appearance } {
+    for i in 0..state.form.section_drafts.len() {
+        let label = shell_template_section_label(state, state.form.section_drafts[i].schema_id)
+        serum.components.nav_item(mut v, "section_${i}", "${i + 1u64}. ${label}", state.selected_section == .Some(i),
+            Msg.Template(.SectionSelect { index: i }))
+    }
+    let schemas = shell_template_available_section_schemas(state)
+    if schemas.is_empty() { return }
+    shell_page_caption(mut v, "sections_add", "Add a section")
+    for schema in schemas {
+        serum.components.nav_item(mut v, "section_add_${schema.id}", "+  ${schema.label}", false,
+            Msg.Template(.SectionAdd { schema_id: schema.id.clone() }))
+    }
+}
+
+priv fn shell_sections_editor(mut v: ui.View<Msg>, state: ShellTemplateState, index: u64) needs { serum.Appearance } {
+    let draft = state.form.section_drafts[index]
+    let heading = v.style(ui.Style { font: serum.font(15.0, ui.FACE_SEMIBOLD), color: .Some(serum.palette().text) })
+    v.row("section_head", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        v.text_box("section_title", shell_template_section_label(state, draft.schema_id), .Fill, .Hug, heading)
+        v.describe_heading()
+        shell_order_actions(mut v, index, state.form.section_drafts.len(), Msg.Template(.SectionMoveUp { index }),
+            Msg.Template(.SectionMoveDown { index }), Msg.Template(.SectionRemove { index }))
+    }
+    // Keyed by section, so moving to another one never reuses a field that holds the focus.
+    v.col("section_${index}_${draft.schema_id}", ui.Box { w: .Fill, h: .Hug, gap: 14.0, max_w: 640.0 }) { mut v =>
+        for field in draft.fields {
+            let (label, help) = shell_template_section_field_info(state, draft.schema_id, field.id)
+            shell_template_field(mut v, "field_${field.id}", label, help, field.value,
+                |move next| ShellTemplateMsg.SectionField { section: index, field_id: field.id.clone(), value: move next })
+        }
+        for list in draft.lists { shell_sections_items(mut v, state, index, list) }
+    }
+}
+
+/// A repeated part of a section, such as the features in a feature grid.
+priv fn shell_sections_items(mut v: ui.View<Msg>, state: ShellTemplateState, section: u64, list: sitecrafter.app.TemplateFormListDraft) needs { serum.Appearance } {
+    let (label, schema) = shell_template_repeater_info(state, state.form.section_drafts[section].schema_id, list.id)
+    let card = v.style(ui.Style { border_w: 1.0, border: .Some(serum.palette().border), radius: 8.0, pad: ui.Insets.all(12.0) })
+    v.col("list_${list.id}", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        shell_page_heading(mut v, "list_heading", label)
+        for j in 0..list.items.len() {
+            v.col("item_${j}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card }) { mut v =>
+                for field in list.items[j].fields {
+                    shell_template_field(mut v, "field_${field.id}", shell_template_item_field_label(schema, field.id), "", field.value,
+                        |move next| ShellTemplateMsg.ListItemField {
+                            section, list_id: list.id.clone(), item: j, field_id: field.id.clone(), value: move next,
+                        })
+                }
+                serum.components.action(mut v, "remove", "Remove this item", .Ghost,
+                    Msg.Template(.ListItemRemove { section, list_id: list.id.clone(), item: j }))
+            }
+        }
+        serum.components.action(mut v, "add", "Add an item", .Secondary, Msg.Template(.ListItemAdd { section, list_id: list.id.clone() }))
+    }
+}

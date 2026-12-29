@@ -1,0 +1,193 @@
+namespace sitecrafter.editor
+
+/// Base language selected by the editor's filename/extension registry.
+@derive(Copy, Eq, Show)
+pub enum Language {
+    Markdown,
+    Html,
+    Css,
+    JavaScript,
+    Yaml,
+    Toml,
+    Json,
+    Xml,
+    Csv,
+    Tsv,
+    PlainText,
+}
+
+/// Classify a path using its basename and extension. Unknown text files are plain text.
+/// A `.liquid` template takes its base language from the extension before `.liquid`;
+/// bare `.liquid` defaults to HTML. ASCII extension matching is case-insensitive.
+pub fn language_for_path(path: str) -> Language {
+    let name = ascii_lower(base_name(path))
+    if name.ends_with(".liquid") {
+        let stem = name[0u64..name.len() - 7u64]
+        return language_after_liquid(stem)
+    }
+    language_for_extension(name)
+}
+
+/// Default Liquid overlay for the file types Bouze commonly evaluates as templates.
+/// Projects with custom workflows may adjust this through the host's LanguageSpec.
+pub fn liquid_overlay_for_path(path: str) -> bool {
+    let name = ascii_lower(base_name(path))
+    if name.ends_with(".liquid") { return true }
+    name.ends_with(".md") || name.ends_with(".markdown") || name.ends_with(".mdown") || name.ends_with(".mkd")
+        || name.ends_with(".html") || name.ends_with(".htm")
+        || name.ends_with(".json") || name.ends_with(".xml") || name.ends_with(".txt")
+}
+
+/// Whether the language uses the Markdown block/Visual editor.
+pub fn supports_visual_mode(lang: Language) -> bool {
+    lang is .Markdown
+}
+
+priv fn base_name(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        let c = path.byte(i - 1u64)
+        if c == 47u8 || c == 92u8 {
+            return path[i..path.len()].clone()
+        }
+        i -= 1u64
+    }
+    path.clone()
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn language_after_liquid(stem: str) -> Language {
+    if stem.ends_with(".md") || stem.ends_with(".markdown") || stem.ends_with(".mdown") || stem.ends_with(".mkd") {
+        .Markdown
+    } else if stem.ends_with(".html") || stem.ends_with(".htm") {
+        .Html
+    } else if stem.ends_with(".css") {
+        .Css
+    } else if stem.ends_with(".js") || stem.ends_with(".mjs") {
+        .JavaScript
+    } else if stem.ends_with(".yml") || stem.ends_with(".yaml") {
+        .Yaml
+    } else if stem.ends_with(".toml") {
+        .Toml
+    } else if stem.ends_with(".json") {
+        .Json
+    } else if stem.ends_with(".xml") || stem.ends_with(".rss") || stem.ends_with(".atom") || stem.ends_with(".svg") {
+        .Xml
+    } else if stem.ends_with(".csv") {
+        .Csv
+    } else if stem.ends_with(".tsv") {
+        .Tsv
+    } else if stem.ends_with(".txt") {
+        .PlainText
+    } else {
+        // A .liquid file without a recognized base extension is an HTML template.
+        .Html
+    }
+}
+
+priv fn language_for_extension(name: str) -> Language {
+    if name.ends_with(".md") || name.ends_with(".markdown") || name.ends_with(".mdown") || name.ends_with(".mkd") {
+        .Markdown
+    } else if name.ends_with(".html") || name.ends_with(".htm") {
+        .Html
+    } else if name.ends_with(".css") {
+        .Css
+    } else if name.ends_with(".js") || name.ends_with(".mjs") {
+        .JavaScript
+    } else if name.ends_with(".yml") || name.ends_with(".yaml") {
+        .Yaml
+    } else if name.ends_with(".toml") {
+        .Toml
+    } else if name.ends_with(".json") {
+        .Json
+    } else if name.ends_with(".xml") || name.ends_with(".rss") || name.ends_with(".atom") || name.ends_with(".svg") {
+        .Xml
+    } else if name.ends_with(".csv") {
+        .Csv
+    } else if name.ends_with(".tsv") {
+        .Tsv
+    } else {
+        .PlainText
+    }
+}
+/// Fold-range strategy for a language.
+@derive(Copy, Eq, Show)
+pub enum FoldStyle {
+    None
+    Markdown
+    Markup
+    Braces
+    Indent
+}
+
+/// One bracket pair used for matching and auto-indent metadata.
+@derive(Eq, Show)
+pub struct BracketPair {
+    pub open: str
+    pub close: str
+}
+
+/// Full language metadata used by editor commands, highlighting, brackets, and folding.
+@derive(Eq, Show)
+pub struct LanguageSpec {
+    pub language: Language
+    pub line_comment: str
+    pub block_comment_open: str
+    pub block_comment_close: str
+    pub liquid_overlay: bool
+    pub visual_mode: bool
+    pub brackets: Vec<BracketPair>
+    pub fold_style: FoldStyle
+}
+
+/// Base language metadata for a language, independent of file path overlay rules.
+pub fn language_spec(lang: Language) -> LanguageSpec {
+    match lang {
+        .Markdown => LanguageSpec { language: lang, line_comment: "", block_comment_open: "<!--", block_comment_close: "-->", liquid_overlay: false, visual_mode: true, brackets: lang_brackets(lang), fold_style: .Markdown },
+        .Html => LanguageSpec { language: lang, line_comment: "", block_comment_open: "<!--", block_comment_close: "-->", liquid_overlay: false, visual_mode: false, brackets: lang_brackets(lang), fold_style: .Markup },
+        .Xml => LanguageSpec { language: lang, line_comment: "", block_comment_open: "<!--", block_comment_close: "-->", liquid_overlay: false, visual_mode: false, brackets: lang_brackets(lang), fold_style: .Markup },
+        .Css => LanguageSpec { language: lang, line_comment: "", block_comment_open: "/*", block_comment_close: "*/", liquid_overlay: false, visual_mode: false, brackets: lang_brackets(lang), fold_style: .Braces },
+        .JavaScript => LanguageSpec { language: lang, line_comment: "//", block_comment_open: "/*", block_comment_close: "*/", liquid_overlay: false, visual_mode: false, brackets: lang_brackets(lang), fold_style: .Braces },
+        .Yaml => LanguageSpec { language: lang, line_comment: "#", block_comment_open: "", block_comment_close: "", liquid_overlay: false, visual_mode: false, brackets: lang_brackets(lang), fold_style: .Indent },
+        .Toml => LanguageSpec { language: lang, line_comment: "#", block_comment_open: "", block_comment_close: "", liquid_overlay: false, visual_mode: false, brackets: lang_brackets(lang), fold_style: .Braces },
+        .Json => LanguageSpec { language: lang, line_comment: "", block_comment_open: "", block_comment_close: "", liquid_overlay: false, visual_mode: false, brackets: lang_brackets(lang), fold_style: .Braces },
+        _ => LanguageSpec { language: lang, line_comment: "", block_comment_open: "", block_comment_close: "", liquid_overlay: false, visual_mode: false, brackets: lang_brackets(lang), fold_style: .None },
+    }
+}
+
+/// Language metadata for a path, including whether Liquid overlay applies to that file.
+pub fn language_spec_for_path(path: str) -> LanguageSpec {
+    let lang = language_for_path(path)
+    let base = language_spec(lang)
+    LanguageSpec {
+        language: base.language,
+        line_comment: base.line_comment.clone(),
+        block_comment_open: base.block_comment_open.clone(),
+        block_comment_close: base.block_comment_close.clone(),
+        liquid_overlay: liquid_overlay_for_path(path),
+        visual_mode: base.visual_mode,
+        brackets: base.brackets.clone(),
+        fold_style: base.fold_style,
+    }
+}
+
+priv fn lang_brackets(lang: Language) -> Vec<BracketPair> {
+    match lang {
+        .Markdown => [BracketPair { open: "[", close: "]" }, BracketPair { open: "(", close: ")" }],
+        .Html | .Xml | .Css | .JavaScript | .Json | .Toml => [
+            BracketPair { open: "{", close: "}" },
+            BracketPair { open: "(", close: ")" },
+            BracketPair { open: "[", close: "]" },
+        ],
+        .Yaml => [BracketPair { open: "[", close: "]" }, BracketPair { open: "{", close: "}" }],
+        _ => [],
+    }
+}

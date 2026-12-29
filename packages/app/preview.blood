@@ -1,0 +1,106 @@
+namespace sitecrafter.app
+
+@derive(Eq, Show)
+pub struct PreviewOptions {
+    pub include_drafts: bool = true
+    pub parallelism: u64 = 0u64
+    pub workflow_path: str = ""
+    pub build_date: str = ""
+}
+
+/// Build Bouze preview arguments. Preview always pins -s and -o to project/staging roots.
+pub fn preview_args(project_root: str, staging_root: str, options: PreviewOptions) -> Vec<str> {
+    let args: Vec<str> = ["-s", project_root.clone(), "-o", staging_root.clone()]
+    if !options.include_drafts { args.push("--no-drafts") }
+    if !options.build_date.trim().is_empty() {
+        args.push("--date")
+        args.push(options.build_date.trim().clone())
+    }
+    if options.parallelism > 0u64 {
+        args.push("--parallelism")
+        args.push("${options.parallelism}")
+    }
+    if !options.workflow_path.is_empty() {
+        args.push("-w")
+        args.push(options.workflow_path.clone())
+    }
+    args
+}
+
+/// Build production arguments: drafts are excluded by default.
+pub fn production_args(project_root: str, staging_root: str, options: PreviewOptions) -> Vec<str> {
+    preview_args(project_root, staging_root, PreviewOptions {
+        include_drafts: false
+        parallelism: options.parallelism
+        workflow_path: options.workflow_path.clone()
+        build_date: ""
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewStatus {
+    Idle
+    Building { generation: u64 }
+    Ready { generation: u64 }
+    Failed { generation: u64, last_good: Option<u64> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BuildFinish {
+    Published { generation: u64 }
+    Failed { generation: u64, last_good: Option<u64> }
+    Stale
+}
+
+/// Single-flight preview build tracker preserving the last good generation across failures.
+@derive(Copy, Eq)
+pub struct PreviewTracker {
+    priv next_generation: u64 = 1u64
+    priv in_flight: Option<u64> = .None
+    priv last_good: Option<u64> = .None
+    priv last_failed: Option<u64> = .None
+    priv needs_build: bool = false
+}
+
+pub fn PreviewTracker.new() -> PreviewTracker {
+    PreviewTracker { next_generation: 1u64, in_flight: .None, last_good: .None, last_failed: .None, needs_build: false }
+}
+
+pub fn PreviewTracker.mark_dirty(mut tracker: PreviewTracker) {
+    tracker.needs_build = true
+}
+
+/// Start at most one build at a time. Returns None while a build is in flight or clean.
+pub fn PreviewTracker.request_build(mut tracker: PreviewTracker) -> Option<u64> {
+    if tracker.in_flight is .Some(_) || !tracker.needs_build { return .None }
+    let generation = tracker.next_generation
+    tracker.next_generation += 1u64
+    tracker.in_flight = .Some(generation)
+    tracker.needs_build = false
+    .Some(generation)
+}
+
+pub fn PreviewTracker.finish_build(mut tracker: PreviewTracker, generation: u64, ok: bool) -> BuildFinish {
+    if tracker.in_flight != .Some(generation) { return .Stale }
+    tracker.in_flight = .None
+    if ok {
+        tracker.last_good = .Some(generation)
+        tracker.last_failed = .None
+        .Published { generation }
+    } else {
+        tracker.last_failed = .Some(generation)
+        .Failed { generation, last_good: tracker.last_good }
+    }
+}
+
+pub fn PreviewTracker.status(tracker: PreviewTracker) -> PreviewStatus {
+    if tracker.in_flight is .Some(generation) { return .Building { generation } }
+    if tracker.last_failed is .Some(generation) { return .Failed { generation, last_good: tracker.last_good } }
+    if tracker.last_good is .Some(generation) { return .Ready { generation } }
+    .Idle
+}
+
+pub fn PreviewTracker.last_good(tracker: PreviewTracker) -> Option<u64> { tracker.last_good }
+
+/// Reload generation exposed to preview clients; failures preserve the last published value.
+pub fn PreviewTracker.reload_generation(tracker: PreviewTracker) -> u64 { tracker.last_good ?? 0u64 }

@@ -1,0 +1,57 @@
+namespace sitecrafter.editor
+
+priv fn lf_apply(text: str, move plan: Option<EditPlan>) -> str {
+    match move plan {
+        .Some(found) => {
+            let after = apply_edits(text, found.edits) ?? "rejected"
+            "${after}|${found.selection.start},${found.selection.end}"
+        },
+        .None => "none",
+    }
+}
+
+test "the heading button steps through two levels and back to text" {
+    assert lf_apply("Title", cycle_heading("Title", Span.new(2u64, 2u64))) == "## Title|5,5"
+    assert lf_apply("## Title", cycle_heading("## Title", Span.new(5u64, 5u64))) == "### Title|6,6"
+    assert lf_apply("### Title", cycle_heading("### Title", Span.new(6u64, 6u64))) == "Title|2,2"
+    assert lf_apply("# Title", cycle_heading("# Title", Span.new(0u64, 0u64))) == "## Title|3,3"
+    assert lf_apply("#tag", cycle_heading("#tag", Span.new(1u64, 1u64))) == "## #tag|4,4"
+    assert lf_apply("", cycle_heading("", Span.new(0u64, 0u64))) == "## |3,3"
+}
+
+test "bullets go on every selected line and come off again" {
+    let text = "one\n\ntwo\nthree"
+    let on = "- one\n\n- two\nthree"
+    assert lf_apply(text, toggle_bullets(text, Span.new(0u64, 8u64))) == "${on}|2,12"
+    assert lf_apply(on, toggle_bullets(on, Span.new(2u64, 12u64))) == "${text}|0,8"
+    assert lf_apply("1. one\n- two", toggle_bullets("1. one\n- two", Span.new(0u64, 12u64))) == "- one\n- two|2,11"
+    assert lf_apply("  in", toggle_bullets("  in", Span.new(4u64, 4u64))) == "  - in|6,6"
+    assert lf_apply("a\n", toggle_bullets("a\n", Span.new(2u64, 2u64))) == "a\n- |4,4"
+}
+
+test "quoting covers blank lines and leaves the next line alone" {
+    let text = "one\r\n\r\ntwo\r\nthree"
+    let on = "> one\r\n>\r\n> two\r\nthree"
+    assert lf_apply(text, toggle_quote(text, Span.new(0u64, 12u64))) == "${on}|2,17"
+    assert lf_apply(on, toggle_quote(on, Span.new(0u64, 17u64))) == "${text}|0,12"
+    assert lf_apply(">> deep", toggle_quote(">> deep", Span.new(3u64, 3u64))) == "> deep|2,2"
+}
+
+test "line commands stay out of front matter and code" {
+    let text = "---\ntitle: A\n---\n\n```js\nx\n```\n\nword\n"
+    assert cycle_heading(text, Span.new(6u64, 6u64)) is .None
+    assert toggle_bullets(text, Span.new(24u64, 24u64)) is .None
+    assert toggle_quote(text, Span.new(text.len() - 3u64, text.len() - 3u64)) is .Some(_)
+}
+
+test "word count skips markers, front matter and code" {
+    let text = "---\ntitle: A B C\n---\n## Two words\n\n- it's — “fine” 42\n\n```js\nlet x\n```\n"
+    assert visual_word_count(text, parse_visual(text).blocks) == 5u64
+    assert count_words("") == 0u64
+}
+
+test "line and column count characters" {
+    assert line_and_column("ab\né!x", 0u64) == (1u64, 1u64)
+    assert line_and_column("ab\né!x", 6u64) == (2u64, 3u64)
+    assert line_and_column("ab\n", 99u64) == (2u64, 1u64)
+}

@@ -1,0 +1,210 @@
+namespace sitecrafter.app
+
+/// Current published preview generation served by the loopback adapter.
+@derive(Eq, Show)
+pub struct PreviewSiteSnapshot {
+    pub staging_root: str
+    pub files: Vec<str>
+    pub base_path: str
+    pub generation: u64
+}
+
+/// Shared snapshot store so a successful build can publish a new generation for a running server.
+pub linear struct PreviewSiteStore {
+    priv inner: std.sync.Shared<std.sync.Mutex<PreviewSiteSnapshot>>
+}
+
+pub fn PreviewSiteStore.new(move snapshot: PreviewSiteSnapshot) -> PreviewSiteStore {
+    PreviewSiteStore { inner: std.sync.Shared.new_mutex<PreviewSiteSnapshot>(move snapshot) }
+}
+
+pub fn PreviewSiteStore.publish(store: view PreviewSiteStore, snapshot: PreviewSiteSnapshot) {
+    std.sync.Shared.with_mutex<PreviewSiteSnapshot, ()>(store.inner, |mut current: PreviewSiteSnapshot| {
+        current = PreviewSiteSnapshot {
+            staging_root: snapshot.staging_root.clone(),
+            files: snapshot.files.clone(),
+            base_path: snapshot.base_path.clone(),
+            generation: snapshot.generation,
+        }
+    })
+}
+
+pub fn PreviewSiteStore.snapshot(store: view PreviewSiteStore) -> PreviewSiteSnapshot {
+    std.sync.Shared.with_mutex<PreviewSiteSnapshot, PreviewSiteSnapshot>(store.inner, |mut current: PreviewSiteSnapshot| -> PreviewSiteSnapshot {
+        PreviewSiteSnapshot {
+            staging_root: current.staging_root.clone(),
+            files: current.files.clone(),
+            base_path: current.base_path.clone(),
+            generation: current.generation,
+        }
+    })
+}
+
+pub fn PreviewSiteStore.close(move store: PreviewSiteStore) {
+    let PreviewSiteStore { inner } = move store
+    std.sync.Shared.release_mutex<PreviewSiteSnapshot>(move inner)
+}
+
+/// Loopback-only HTTP listener for preview output. Binding is always 127.0.0.1.
+pub linear struct PreviewServer {
+    priv listener: std.os.Fd
+    pub port: u16
+}
+
+pub fn preview_listen(port: u16 = 0u16) -> Option<PreviewServer> needs { std.sys.Net } {
+    let listen_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 32 }) ?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let listener = match listen_opt {
+        Option.Some(fd) => fd,
+        Option.None => return Option.None,
+    }
+    let bound_opt: Option<u16> = try {
+        Option.Some(std.sys.Net.local_port(listener)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let bound = match bound_opt {
+        Option.Some(bound) => bound,
+        Option.None => {
+            std.sys.Net.close_quiet(move listener)
+            return Option.None
+        },
+    }
+    Option.Some(PreviewServer { listener, port: bound })
+}
+
+pub fn PreviewServer.close(move server: PreviewServer) needs { std.sys.Net } {
+    let PreviewServer { listener, port: _ } = move server
+    std.sys.Net.close_quiet(move listener)
+}
+
+@derive(Eq, Show)
+pub struct PreviewRequest {
+    pub method: str
+    pub target: str
+}
+
+/// Parse the request line from an HTTP/1.x request head.
+pub fn parse_preview_request_head(head: str) -> Option<PreviewRequest> {
+    let line_end = preview_crlf(head, 0u64) ?? head.len()
+    if line_end == 0u64 { return .None }
+    let method_end = preview_byte_between(head, 32u8, 0u64, line_end) ?? line_end
+    if method_end == 0u64 || method_end >= line_end { return .None }
+    let target_start = method_end + 1u64
+    let target_end = preview_byte_between(head, 32u8, target_start, line_end) ?? line_end
+    if target_end <= target_start { return .None }
+    Option.Some(PreviewRequest {
+        method: head[0u64..method_end].clone(),
+        target: head[target_start..target_end].clone(),
+    })
+}
+
+/// Read one request head and serve it. Always closes the connection.
+pub fn preview_serve_connection(
+    move conn: std.os.Fd,
+    snapshot: PreviewSiteSnapshot,
+    viewport: Option<PreviewViewportPreset> = Option.None,
+) -> bool needs { std.sys.Net, std.sys.Fs } {
+    defer { std.sys.Net.close_quiet(move conn) }
+    let request_opt = preview_read_request(conn)
+    if request_opt is .None { return false }
+    let request = request_opt ?? PreviewRequest { method: "", target: "" }
+    let response = handle_preview_request(
+        snapshot.staging_root,
+        snapshot.files,
+        snapshot.base_path,
+        request.method,
+        request.target,
+        snapshot.generation,
+        viewport,
+    )
+    let head = request.method == "HEAD"
+    let wire = preview_response_bytes(response, head)
+    let sent_opt: Option<()> = try {
+        std.sys.Net.send(conn, wire.view_of())?
+        Option.Some(())
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    sent_opt is .Some(_)
+}
+
+/// Accept loopback connections until the surrounding task scope is cancelled or accept fails.
+/// The server reads the latest published snapshot for each connection.
+pub fn preview_serve_loop(move server: PreviewServer, store: view PreviewSiteStore) needs { std.sys.Net, std.sys.Fs } {
+    let PreviewServer { listener, port: _ } = move server
+    defer { std.sys.Net.close_quiet(move listener) }
+    while !std.tasks.scope_cancelled() {
+        let accepted: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.accept(listener)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let conn = match accepted {
+            Option.Some(fd) => fd,
+            Option.None => return (),
+        }
+        let _ = preview_serve_connection(move conn, PreviewSiteStore.snapshot(store))
+    }
+}
+
+priv fn preview_read_request(conn: std.os.Fd) -> Option<PreviewRequest> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    while buf.len() < 32768u64 {
+        let read_opt: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(conn, mut buf, 4096u64)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        if read_opt is .None { return .None }
+        let n = read_opt ?? 0u64
+        if n == 0u64 { return .None }
+        let head_end = preview_head_end(buf.view_of())
+        if head_end >= 0i64 {
+            let span_end = head_end.to_u64()
+            let head_bytes = std.bytes.Bytes.with_capacity(span_end)
+            head_bytes.push_bytes(buf.view_range(0u64, span_end))
+            let head_opt: Option<str> = try {
+                Option.Some(head_bytes.to_str()?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            if head_opt is .None { return .None }
+            return parse_preview_request_head(head_opt ?? "")
+        }
+    }
+    .None
+}
+
+priv fn preview_head_end(data: [u8]) -> i64 {
+    if data.len() < 4u64 { return -1i64 }
+    let i = 0u64
+    while i + 4u64 <= data.len() {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8 && data[i + 2u64] == 13u8 && data[i + 3u64] == 10u8 {
+            return (i + 4u64).to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn preview_crlf(text: str, from: u64) -> Option<u64> {
+    let i = from
+    while i + 1u64 < text.len() {
+        if text.byte(i) == 13u8 && text.byte(i + 1u64) == 10u8 { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn preview_byte_between(text: str, needle: u8, from: u64, to: u64) -> Option<u64> {
+    let i = from
+    while i < to && i < text.len() {
+        if text.byte(i) == needle { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}

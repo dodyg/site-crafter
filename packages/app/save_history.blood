@@ -1,0 +1,465 @@
+namespace sitecrafter.app
+
+// Local save history model (PRJ-06).
+//
+// Pure, headless-testable history of recent saves for files edited inside the
+// app. Entries live only in machine-local OS app data under a per-project key;
+// nothing here is required to build a project and clearing history never
+// touches project files. Restoring is expressed as a whole-document EditPlan
+// that preserves the saved text byte-for-byte.
+
+pub const SAVE_HISTORY_HEADER: str = "sitecrafter-save-history-v1\n"
+pub const SAVE_HISTORY_DIR: str = "save-history"
+pub const SAVE_HISTORY_SUFFIX: str = ".history"
+pub const SAVE_HISTORY_MAX_PER_PATH: u64 = 20u64
+pub const SAVE_HISTORY_MAX_TOTAL: u64 = 200u64
+
+/// One saved revision of a source file. `path` is the normalized project file
+/// path, `saved_ms` is the caller-supplied save time, `size` is the UTF-8 byte
+/// length of `text`, and `text` is the exact saved source.
+@derive(Eq, Show)
+pub struct SaveHistoryEntry {
+    pub path: str
+    pub saved_ms: u64
+    pub size: u64
+    pub text: str
+}
+
+/// Bounded history of recent saves, ordered newest first across all paths.
+@derive(Eq, Show)
+pub struct SaveHistory {
+    pub entries: Vec<SaveHistoryEntry> = []
+}
+
+pub fn SaveHistory.new() -> SaveHistory {
+    SaveHistory { entries: [] }
+}
+
+/// Record a save for `path`. Newest entries come first; identical consecutive
+/// text for the same path replaces that path's newest entry instead of adding
+/// a duplicate. Per-path and global caps drop the oldest entries.
+pub fn SaveHistory.record(history: SaveHistory, path: str, saved_ms: u64, text: str) -> SaveHistory {
+    let normalized = preferences_normalize_path(path)
+    if normalized.is_empty() { return history.clone() }
+    let entry = SaveHistoryEntry {
+        path: normalized.clone(),
+        saved_ms,
+        size: text.len(),
+        text: text.clone(),
+    }
+    let candidates: Vec<SaveHistoryEntry> = [entry]
+    let seen_path = false
+    for existing in history.entries {
+        if existing.path == normalized {
+            if !seen_path {
+                seen_path = true
+                if existing.text == text { continue }
+            }
+        }
+        candidates.push(existing.clone())
+    }
+    let kept: Vec<SaveHistoryEntry> = []
+    let keys: Vec<str> = []
+    let counts: Vec<u64> = []
+    for candidate in candidates {
+        if kept.len() >= SAVE_HISTORY_MAX_TOTAL { break }
+        match save_history_str_index(keys, candidate.path) {
+            .Some(index) => {
+                if counts[index] >= SAVE_HISTORY_MAX_PER_PATH { continue }
+                counts[index] = counts[index] + 1u64
+            },
+            .None => {
+                keys.push(candidate.path.clone())
+                counts.push(1u64)
+            },
+        }
+        kept.push(candidate.clone())
+    }
+    SaveHistory { entries: kept }
+}
+
+/// Remove every saved entry for one path, preserving the order of others.
+pub fn SaveHistory.clear_path(history: SaveHistory, path: str) -> SaveHistory {
+    let normalized = preferences_normalize_path(path)
+    if normalized.is_empty() { return history.clone() }
+    let kept: Vec<SaveHistoryEntry> = []
+    for entry in history.entries {
+        if entry.path != normalized { kept.push(entry.clone()) }
+    }
+    SaveHistory { entries: kept }
+}
+
+/// Remove every saved entry for every path.
+pub fn SaveHistory.clear_all(history: SaveHistory) -> SaveHistory {
+    let _ = history
+    SaveHistory.new()
+}
+
+/// List saved entries for one path, newest first.
+pub fn SaveHistory.entries_for(history: SaveHistory, path: str) -> Vec<SaveHistoryEntry> {
+    let normalized = preferences_normalize_path(path)
+    let out: Vec<SaveHistoryEntry> = []
+    if normalized.is_empty() { return out }
+    for entry in history.entries {
+        if entry.path == normalized { out.push(entry.clone()) }
+    }
+    out
+}
+
+/// Encode a save history as a length-prefixed lossless payload. Arbitrary
+/// UTF-8 text, newlines, CRLF, and BOM bytes round-trip exactly.
+pub fn encode_save_history(history: SaveHistory) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str(SAVE_HISTORY_HEADER)
+    out.push_u64(history.entries.len())
+    out.push_byte(10u8)
+    for i in 0..history.entries.len() {
+        let entry = history.entries[i]
+        out.push_u64(entry.path.len())
+        out.push_byte(10u8)
+        out.push_str(entry.path)
+        out.push_u64(entry.saved_ms)
+        out.push_byte(10u8)
+        out.push_u64(entry.size)
+        out.push_byte(10u8)
+        out.push_u64(entry.text.len())
+        out.push_byte(10u8)
+        out.push_str(entry.text)
+    }
+    out.to_str() ?? ""
+}
+
+/// Decode and validate a save history payload. Returns None for a wrong
+/// header, malformed numbers, truncated or split UTF-8 slices, or trailing data.
+pub fn decode_save_history(encoded: str) -> Option<SaveHistory> {
+    if !save_history_starts_with(encoded, SAVE_HISTORY_HEADER) { return .None }
+    let pos = SAVE_HISTORY_HEADER.len()
+    let count_opt = save_history_parse_u64(encoded, pos, encoded.len())
+    if count_opt is .None { return .None }
+    let (count, after_count) = count_opt ?? (0u64, 0u64)
+    if count > 10000u64 { return .None }
+    pos = after_count
+    let entries: Vec<SaveHistoryEntry> = []
+    for _ in 0..count {
+        let path_len_opt = save_history_parse_u64(encoded, pos, encoded.len())
+        if path_len_opt is .None { return .None }
+        let (path_len, after_path_len) = path_len_opt ?? (0u64, 0u64)
+        pos = after_path_len
+        if pos > encoded.len() || path_len > encoded.len() - pos { return .None }
+        if !sitecrafter.editor.is_utf8_boundary(encoded, pos)
+            || !sitecrafter.editor.is_utf8_boundary(encoded, pos + path_len) { return .None }
+        let path = encoded[pos..pos + path_len].clone()
+        pos += path_len
+
+        let saved_ms_opt = save_history_parse_u64(encoded, pos, encoded.len())
+        if saved_ms_opt is .None { return .None }
+        let (saved_ms, after_saved_ms) = saved_ms_opt ?? (0u64, 0u64)
+        pos = after_saved_ms
+
+        let size_opt = save_history_parse_u64(encoded, pos, encoded.len())
+        if size_opt is .None { return .None }
+        let (size, after_size) = size_opt ?? (0u64, 0u64)
+        pos = after_size
+
+        let text_len_opt = save_history_parse_u64(encoded, pos, encoded.len())
+        if text_len_opt is .None { return .None }
+        let (text_len, after_text_len) = text_len_opt ?? (0u64, 0u64)
+        pos = after_text_len
+
+        if pos > encoded.len() || text_len > encoded.len() - pos { return .None }
+        if !sitecrafter.editor.is_utf8_boundary(encoded, pos)
+            || !sitecrafter.editor.is_utf8_boundary(encoded, pos + text_len) { return .None }
+        let text = encoded[pos..pos + text_len].clone()
+        pos += text_len
+        entries.push(SaveHistoryEntry { path, saved_ms, size, text })
+    }
+    if pos != encoded.len() { return .None }
+    .Some(SaveHistory { entries })
+}
+
+/// Machine-local app-data file for a project's save history. Uses the same
+/// normalized project key as other per-project app state; empty when the app
+/// data directory or project root is empty.
+pub fn save_history_file(data_dir: str, project_root: str) -> str {
+    let base = preferences_normalize_path(data_dir)
+    let key = startup_state_project_key(project_root)
+    if base.is_empty() || key.is_empty() { return "" }
+    preferences_join_path(base, "${SAVE_HISTORY_DIR}/p-${key}${SAVE_HISTORY_SUFFIX}")
+}
+
+/// Atomically persist a project's save history under app data. Refuses paths
+/// inside the project source so history can never write project files.
+pub fn save_history_save(data_dir: str, project_root: str, history: SaveHistory) -> bool needs { std.sys.Fs } {
+    let path = save_history_file(data_dir, project_root)
+    if path.is_empty() { return false }
+    if save_history_path_within(project_root, path) { return false }
+    if !save_history_ensure_parent_dir(path) { return false }
+    write_text_atomic(path, encode_save_history(history))
+}
+
+/// Load a project's save history. Missing or malformed history yields empty.
+pub fn save_history_load(data_dir: str, project_root: str) -> SaveHistory needs { std.sys.Fs } {
+    let path = save_history_file(data_dir, project_root)
+    if path.is_empty() { return SaveHistory.new() }
+    let text_opt = read_text_file(path)
+    if text_opt is .None { return SaveHistory.new() }
+    match decode_save_history(text_opt ?? "") {
+        .Some(history) => history,
+        .None => SaveHistory.new(),
+    }
+}
+
+/// User-clear-all: persist an empty history for the project.
+pub fn save_history_clear_project(data_dir: str, project_root: str) -> bool needs { std.sys.Fs } {
+    save_history_save(data_dir, project_root, SaveHistory.new())
+}
+
+/// User-clear-one-path: drop one path from the persisted project history.
+pub fn save_history_clear_path(data_dir: str, project_root: str, path: str) -> bool needs { std.sys.Fs } {
+    let history = save_history_load(data_dir, project_root)
+    let updated = SaveHistory.clear_path(history, path)
+    save_history_save(data_dir, project_root, updated)
+}
+
+/// Kinds of lines in a save-history diff, in display order.
+@derive(Copy, Eq, Show)
+pub enum SaveHistoryDiffKind {
+    Same
+    Added
+    Removed
+}
+
+/// One structured diff line for the history UI. `text` is the logical line
+/// content without its line ending.
+@derive(Eq, Show)
+pub struct SaveHistoryDiffLine {
+    pub kind: SaveHistoryDiffKind
+    pub text: str
+}
+
+/// Line diff transforming `saved_text` into `current_text`: `Same` lines are
+/// common, `Removed` lines exist only in the saved text, and `Added` lines
+/// exist only in the current text. Lines are compared as `std.text.lines`
+/// reads them (LF and CRLF endings are treated alike).
+pub fn save_history_diff(saved_text: str, current_text: str) -> Vec<SaveHistoryDiffLine> {
+    let old = saved_text.lines()
+    let new = current_text.lines()
+    let old_len = old.len()
+    let new_len = new.len()
+    let out: Vec<SaveHistoryDiffLine> = []
+
+    let prefix = 0u64
+    while prefix < old_len && prefix < new_len && old[prefix] == new[prefix] {
+        prefix += 1u64
+    }
+    let suffix = 0u64
+    while suffix < old_len - prefix
+        && suffix < new_len - prefix
+        && old[old_len - 1u64 - suffix] == new[new_len - 1u64 - suffix] {
+        suffix += 1u64
+    }
+    for i in 0..prefix {
+        out.push(SaveHistoryDiffLine { kind: .Same, text: old[i].clone() })
+    }
+
+    let old_mid = old_len - prefix - suffix
+    let new_mid = new_len - prefix - suffix
+    if old_mid > 0u64 || new_mid > 0u64 {
+        let use_lcs = old_mid > 0u64
+            && new_mid > 0u64
+            && old_mid <= SAVE_HISTORY_DIFF_MAX_LINES
+            && new_mid <= SAVE_HISTORY_DIFF_MAX_LINES
+        if use_lcs {
+            save_history_diff_lcs(old, new, prefix, old_mid, new_mid, mut out)
+        } else {
+            for i in 0..old_mid {
+                out.push(SaveHistoryDiffLine { kind: .Removed, text: old[prefix + i].clone() })
+            }
+            for j in 0..new_mid {
+                out.push(SaveHistoryDiffLine { kind: .Added, text: new[prefix + j].clone() })
+            }
+        }
+    }
+
+    for i in 0..suffix {
+        let index = old_len - suffix + i
+        out.push(SaveHistoryDiffLine { kind: .Same, text: old[index].clone() })
+    }
+    out
+}
+
+/// Whole-document restore plan for a saved entry. Applying the plan replaces
+/// the current buffer with the entry's exact saved text.
+pub fn save_history_restore_plan(current_text: str, entry: SaveHistoryEntry) -> sitecrafter.editor.EditPlan {
+    save_history_replace_plan(current_text, entry.text)
+}
+
+/// Whole-document replace plan: one edit spanning `current_text` whose
+/// replacement is `saved_text`. The resulting selection covers the restored text.
+pub fn save_history_replace_plan(current_text: str, saved_text: str) -> sitecrafter.editor.EditPlan {
+    let span = sitecrafter.editor.Span.new(0u64, current_text.len())
+    let edits: Vec<sitecrafter.editor.Edit> = [
+        sitecrafter.editor.Edit.replace(span, saved_text),
+    ]
+    sitecrafter.editor.EditPlan {
+        edits,
+        selection: sitecrafter.editor.Span.new(0u64, saved_text.len()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Private implementation (save_history_ prefix for the shared namespace)
+// ---------------------------------------------------------------------------
+
+priv const SAVE_HISTORY_DIFF_MAX_LINES: u64 = 2000u64
+
+priv fn save_history_diff_lcs(
+    old: Vec<str>,
+    new: Vec<str>,
+    offset: u64,
+    old_len: u64,
+    new_len: u64,
+    mut out: Vec<SaveHistoryDiffLine>,
+) {
+    let cols = new_len + 1u64
+    let dp = Vec.filled((old_len + 1u64) * cols, 0u64)
+    let i = old_len
+    while i > 0u64 {
+        i -= 1u64
+        let j = new_len
+        while j > 0u64 {
+            j -= 1u64
+            if old[offset + i] == new[offset + j] {
+                dp[i * cols + j] = dp[(i + 1u64) * cols + (j + 1u64)] + 1u64
+            } else {
+                let down = dp[(i + 1u64) * cols + j]
+                let right = dp[i * cols + (j + 1u64)]
+                if down >= right {
+                    dp[i * cols + j] = down
+                } else {
+                    dp[i * cols + j] = right
+                }
+            }
+        }
+    }
+    let a = 0u64
+    let b = 0u64
+    while a < old_len && b < new_len {
+        if old[offset + a] == new[offset + b] {
+            out.push(SaveHistoryDiffLine { kind: .Same, text: old[offset + a].clone() })
+            a += 1u64
+            b += 1u64
+        } else if dp[(a + 1u64) * cols + b] >= dp[a * cols + (b + 1u64)] {
+            out.push(SaveHistoryDiffLine { kind: .Removed, text: old[offset + a].clone() })
+            a += 1u64
+        } else {
+            out.push(SaveHistoryDiffLine { kind: .Added, text: new[offset + b].clone() })
+            b += 1u64
+        }
+    }
+    while a < old_len {
+        out.push(SaveHistoryDiffLine { kind: .Removed, text: old[offset + a].clone() })
+        a += 1u64
+    }
+    while b < new_len {
+        out.push(SaveHistoryDiffLine { kind: .Added, text: new[offset + b].clone() })
+        b += 1u64
+    }
+}
+
+priv fn save_history_parse_u64(text: str, at: u64, limit: u64) -> Option<(u64, u64)> {
+    let i = at
+    let digits = 0u64
+    let value = 0u64
+    while i < limit && save_history_digit(text.byte(i)) {
+        if digits >= 19u64 { return .None }
+        value = value * 10u64 + (text.byte(i) - 48u8).to_u64()
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 || i >= limit || text.byte(i) != 10u8 { return .None }
+    .Some((value, i + 1u64))
+}
+
+priv fn save_history_starts_with(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if text.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn save_history_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn save_history_str_index(items: Vec<str>, value: str) -> Option<u64> {
+    let i = 0u64
+    while i < items.len() {
+        if items[i] == value { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn save_history_path_within(base: str, path: str) -> bool {
+    let base_norm = preferences_normalize_path(base)
+    let path_norm = preferences_normalize_path(path)
+    if base_norm.is_empty() || path_norm.is_empty() { return false }
+    let base_key = startup_state_path_key(base_norm)
+    let path_key = startup_state_path_key(path_norm)
+    if base_key == path_key { return true }
+    let prefix = if base_key.ends_with("/") { base_key } else { "${base_key}/" }
+    path_key.starts_with(prefix)
+}
+
+priv fn save_history_parent_dir(path: str) -> str {
+    let normalized = preferences_normalize_path(path)
+    if normalized.is_empty() { return "" }
+    let i = normalized.len()
+    while i > 0u64 {
+        if normalized.byte(i - 1u64) == 47u8 {
+            let cut = i - 1u64
+            if cut == 0u64 { return "/" }
+            let parent = normalized[0..cut].clone()
+            if parent.len() == 2u64 && parent.byte(1u64) == 58u8 { return "${parent}/" }
+            return parent
+        }
+        i -= 1u64
+    }
+    ""
+}
+
+priv fn save_history_ensure_parent_dir(path: str) -> bool needs { std.sys.Fs } {
+    let parent = save_history_parent_dir(path)
+    if parent.is_empty() { return true }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Saves from before this moment (2020-01-01 UTC) carry a counter, not a date.
+priv const SAVE_HISTORY_FIRST_DATE_MS: u64 = 1577836800000u64
+priv const SAVE_HISTORY_MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// When a save happened, in words: how long ago for a week, then the date.
+/// Both times are milliseconds since 1970 UTC.
+pub fn save_history_time_label(saved_ms: u64, now_ms: u64) -> str {
+    if saved_ms < SAVE_HISTORY_FIRST_DATE_MS { return "Earlier save" }
+    let minutes = now_ms.saturating_sub(saved_ms) / 60_000u64
+    if minutes == 0u64 { return "Just now" }
+    if minutes < 60u64 { return save_history_ago(minutes, "minute") }
+    if minutes < 1440u64 { return save_history_ago(minutes / 60u64, "hour") }
+    if minutes < 10080u64 { return save_history_ago(minutes / 1440u64, "day") }
+    let date = std.time.format_rfc3339(std.time.Timestamp { ns: saved_ms.to_i64() * 1_000_000i64 })
+    let month = std.num.clamp((date.byte(5u64) - 48u8).to_u64() * 10u64 + (date.byte(6u64) - 48u8).to_u64(), 1u64, 12u64)
+    let day = if date.byte(8u64) == 48u8 { date[9u64..10u64] } else { date[8u64..10u64] }
+    "${day} ${SAVE_HISTORY_MONTHS[month - 1u64]} ${date[0u64..4u64]}"
+}
+
+priv fn save_history_ago(count: u64, unit: str) -> str {
+    if count == 1u64 { "1 ${unit} ago" } else { "${count} ${unit}s ago" }
+}

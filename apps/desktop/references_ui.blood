@@ -1,0 +1,107 @@
+namespace sitecrafter.desktop
+
+// DEV-05 reference navigation: the side panel's list of what the open file links to.
+
+@derive(Copy, Eq, Show)
+pub enum ShellReferencesMsg {
+    OpenReference { index: u64 }
+}
+
+pub struct ShellReferencesState {
+    pub source_path: str = ""
+    pub result: Option<sitecrafter.app.ReferenceNavResult> = Option.None
+    /// The entry opened last, so stepping through the list keeps its place.
+    pub opened: Option<u64> = Option.None
+    pub note: str = ""
+}
+
+fn shell_references_build(mut s: ShellState, move files: Vec<sitecrafter.editor.ContentFileInput>) {
+    s.references.note = ""
+    s.references.result = Option.None
+    s.references.source_path = shell_project_relative(s.project_root, s.path)
+    if s.references.source_path.is_empty() {
+        s.references.note = "This file is outside the site."
+        return
+    }
+    s.references.result = Option.Some(sitecrafter.app.reference_nav_build(sitecrafter.app.ReferenceNavInput {
+        source_path: s.references.source_path.clone()
+        source_text: sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+        files: move files
+        roots: sitecrafter.editor.ContentRoots.duplicate(s.content_roots)
+    }))
+}
+
+pub fn shell_references_draw(mut v: ui.View<Msg>, s: ShellReferencesState, held: bool) needs { serum.Appearance } {
+    shell_panel_head(mut v, "References", if s.source_path.is_empty() { "" } else { "In ${s.source_path}" }, held)
+    shell_panel_scroll(mut v, "references_body", 6.0) { mut v =>
+        if !s.note.is_empty() { serum.components.hint(mut v, "references_note", s.note) }
+        if s.result is .Some(result) {
+            if result.references.is_empty() {
+                serum.components.hint(mut v, "references_empty", "This file links to no layouts, includes, pages, images or data.")
+            }
+            for i in 0..result.references.len() {
+                let item = result.references[i]
+                let detail = shell_reference_detail(item)
+                if item.status is .Found && !item.target_path.is_empty() {
+                    serum.components.choice_row(mut v, "reference_item_${i}", item.raw, detail, s.opened == .Some(i),
+                        Msg.References(ShellReferencesMsg.OpenReference { index: i }))
+                } else {
+                    shell_panel_problem(mut v, "reference_item_${i}", item.raw, detail, item.status is .Missing)
+                }
+            }
+        }
+    }
+}
+
+pub fn shell_references_handle(
+    mut s: ShellState,
+    message: ShellReferencesMsg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs } {
+    match message {
+        ShellReferencesMsg.OpenReference { index } => shell_references_open_target(mut s, index, mut cmds),
+    }
+}
+
+priv fn shell_references_open_target(
+    mut s: ShellState,
+    index: u64,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs } {
+    let target_path = match s.references.result {
+        Option.Some(result) => if index < result.references.len() { result.references[index].target_path.clone() } else { "" },
+        Option.None => "",
+    }
+    if target_path.is_empty() { return }
+    match sitecrafter.app.open_file_tab(mut s.session, shell_project_disk_path(s.project_root, target_path)) {
+        .Opened { id } | .Existing { id } => {
+            s.references.opened = Option.Some(index)
+            shell_side_hold(mut s, id)
+            shell_activate_content_tab(mut s, id, target_path, Option.None, mut cmds)
+        },
+        .ReadFailed => s.references.note = "${target_path} cannot be opened as text.",
+    }
+}
+
+/// Kind and line, then where the reference leads or why it leads nowhere.
+priv fn shell_reference_detail(item: sitecrafter.app.ReferenceNavLink) -> str {
+    let place = "${shell_reference_kind_label(item.kind)} on line ${item.line}"
+    let outcome = match item.status {
+        .Found => item.target_path.clone(),
+        .Missing => if item.target_path.is_empty() { "Not found" } else { "Not found: ${item.target_path}" },
+        .Unresolved => if item.note.is_empty() { "Known only during the build" } else { item.note.clone() },
+    }
+    if outcome.is_empty() { place } else { "${place}\n${outcome}" }
+}
+
+priv fn shell_reference_kind_label(kind: sitecrafter.app.ReferenceNavKind) -> str {
+    match kind {
+        .Layout => "Layout",
+        .Include => "Include",
+        .MarkdownLink => "Link",
+        .MarkdownImage => "Image",
+        .HtmlLink => "HTML link",
+        .HtmlAsset => "HTML asset",
+        .Data => "Data",
+    }
+}

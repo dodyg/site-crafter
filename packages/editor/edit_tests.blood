@@ -1,0 +1,63 @@
+namespace sitecrafter.editor
+
+priv fn applied_document(move outcome: EditOutcome) -> TextDocument {
+    match move outcome {
+        .Applied(doc) => doc,
+        .Rejected(_) => { assert false; TextDocument.new("") },
+    }
+}
+
+priv fn rejection(move outcome: EditOutcome) -> Option<EditError> {
+    match move outcome {
+        .Applied(_) => .None,
+        .Rejected(err) => .Some(err),
+    }
+}
+
+test "apply_edits changes only declared spans and preserves CRLF and unicode bytes" {
+    let text = "Café 😀\r\nline two\r\nline three\r\n"
+    let line_start = 12u64
+    let edits: Vec<Edit> = [Edit.replace(Span.new(line_start, line_start + 8u64), "LINE TWO")]
+    let updated = apply_edits(text, edits) ?? "missing"
+    assert updated == "Café 😀\r\nLINE TWO\r\nline three\r\n"
+
+    let crlf = "a\r\nb\r\nc\r\n"
+    let group: Vec<Edit> = [
+        Edit.replace(Span.new(3u64, 4u64), "B"),
+        Edit.insert(6u64, "!"),
+    ]
+    let grouped = apply_edits(crlf, group) ?? "missing"
+    assert grouped == "a\r\nB\r\n!c\r\n"
+}
+
+test "apply_edits rejects invalid spans ordering and split utf8 code points" {
+    let doc = TextDocument.new("abc")
+    assert rejection(TextDocument.apply(doc, 0u64, [Edit.replace(Span.new(0u64, 4u64), "x")])) == .Some(.SpanOutOfBounds)
+    assert rejection(TextDocument.apply(doc, 0u64, [Edit.replace(Span.new(2u64, 1u64), "x")])) == .Some(.ReversedSpan)
+    let overlap: Vec<Edit> = [Edit.replace(Span.new(1u64, 3u64), "X"), Edit.insert(1u64, "Y")]
+    assert rejection(TextDocument.apply(doc, 0u64, overlap)) == .Some(.OutOfOrder)
+
+    let emoji = TextDocument.new("😀x")
+    let split = Edit.delete(Span.new(1u64, 2u64))
+    assert rejection(TextDocument.apply(emoji, 0u64, [split])) == .Some(.NotUtf8Boundary)
+    let whole = Edit.replace(Span.new(0u64, 4u64), "ok")
+    assert TextDocument.text(applied_document(TextDocument.apply(emoji, 0u64, [whole]))) == "okx"
+}
+
+test "text document bumps revision only for an applied change and rejects stale revisions" {
+    let doc = TextDocument.new("one")
+    assert TextDocument.revision(doc) == 0u64
+    assert TextDocument.text(doc) == "one"
+
+    let unchanged = applied_document(TextDocument.apply(doc, 0u64, []))
+    assert TextDocument.revision(unchanged) == 0u64
+    assert TextDocument.text(unchanged) == "one"
+
+    let next = applied_document(TextDocument.apply(doc, 0u64, [Edit.insert(3u64, "!")]))
+    assert TextDocument.revision(next) == 1u64
+    assert TextDocument.text(next) == "one!"
+
+    let stale = TextDocument.apply(next, 0u64, [Edit.insert(0u64, "?")])
+    assert rejection(stale) == .Some(.StaleRevision)
+    assert TextDocument.text(next) == "one!"
+}

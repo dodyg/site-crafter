@@ -1,0 +1,56 @@
+namespace serum.components
+
+pub struct TableRow {
+    pub cells: Vec<str>
+    pub action: str = ""
+    pub selected: bool = false
+    pub detail: str = ""
+}
+
+/// `widths` fixes columns in points; `0.0` or a missing entry shares the space that is left.
+/// The host owns paging and scrolling. Read-only rows never emit a pick.
+pub fn data_table<Msg>(
+    mut v: ui.View<Msg>, key: str, headers: [str], widths: [f32], rows: [TableRow],
+    p: serum.Palette, pick: |u64| -> Msg,
+) needs { serum.Appearance } {
+    if rows.len() == 0u64 { return }
+    let head = v.style(ui.Style {
+        bg: .Some(p.raised)
+        pad: ui.Insets.xy(8.0, 5.0)
+        radius: 5.0
+    })
+    let caption = v.style(ui.Style {
+        font: serum.font(11.0, ui.FACE_SEMIBOLD)
+        color: .Some(p.muted)
+    })
+    let table = v.open_col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 })
+    defer { v.end(move table) }
+    v.row("header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: head }) { mut v =>
+        for c in 0..headers.len() { v.text_box("h${c}", headers[c], column_width(widths, c), .Hug, caption) }
+        v.spacer("action", .Fixed { pt: serum.scaled(68.0) }, .Hug)
+    }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let style = v.style(ui.Style {
+            bg: .Some(if row.selected { p.selected } else { p.surface })
+            pad: ui.Insets.xy(8.0, 3.0)
+            radius: 5.0
+        })
+        let group = v.open_row("row_${i}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, style })
+        for c in 0..row.cells.len() {
+            v.text_box("c${c}", row.cells[c], column_width(widths, c), .Hug, serum.body(mut v))
+        }
+        if row.action.is_empty() {
+            v.spacer("action", .Fixed { pt: serum.scaled(68.0) }, .Hug)
+        } else {
+            v.button_box("action", row.action, .Fixed { pt: serum.scaled(68.0) }, .Fixed { pt: serum.scaled(26.0) }, head, pick(i))
+            v.describe(if row.selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, row.action)
+        }
+        v.end(move group)
+        if !row.detail.is_empty() { v.text_box("detail_${i}", row.detail, .Fill, .Hug, caption) }
+    }
+}
+
+priv fn column_width(widths: [f32], column: u64) -> ui.Sizing {
+    if column < widths.len() && widths[column] > 0.0 { .Fixed { pt: widths[column] } } else { .Fill }
+}

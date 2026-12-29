@@ -1,0 +1,184 @@
+namespace sitecrafter.desktop
+
+// DEV-05 deterministic source completion: Ctrl+Space lists suggestions beside the caret.
+
+@derive(Copy, Eq, Show)
+pub enum ShellCompletionMsg {
+    Open
+    Close
+    Next
+    Previous
+    Accept { index: u64 }
+    AcceptSelected
+}
+
+pub struct ShellCompletionState {
+    pub open: bool = false
+    pub plan: Option<sitecrafter.app.EditorCompletionPlan> = Option.None
+    pub selected: u64 = 0u64
+    pub note: str = ""
+    /// The site's files, read when the list opens and kept while it narrows.
+    pub files: Vec<sitecrafter.editor.ContentFileInput> = []
+}
+
+/// What a message does to an open list: typing narrows it, moving away closes it.
+@derive(Copy, Eq, Show)
+enum ShellCompletionEffect {
+    Keep
+    Narrow
+    Close
+}
+
+fn shell_completion_effect(msg: Msg) -> ShellCompletionEffect {
+    match msg {
+        // The pointer sends Drag while it only passes over the text.
+        .Tick | .Completion(_) | .SourceScroll | .SourceFocus | .Blur | .Release | .Drag { .. } | .Composing { .. } | .DismissToast => .Keep,
+        .Text { .. } | .Key(.Backspace) => .Narrow,
+        _ => .Close,
+    }
+}
+
+/// Keys that steer the open list instead of the text.
+fn shell_completion_key(input: sitecrafter.editor.ui.SourceInput) -> Option<ShellCompletionMsg> {
+    let .Event(event) = input else { return Option.None }
+    let .Key { key, .. } = event.kind else { return Option.None }
+    if event.mods.ctrl || event.mods.cmd || event.mods.opt || event.mods.shift { return Option.None }
+    match key {
+        .Down => Option.Some(.Next),
+        .Up => Option.Some(.Previous),
+        .Enter | .Tab => Option.Some(.AcceptSelected),
+        .Escape => Option.Some(.Close),
+        _ => Option.None,
+    }
+}
+
+pub fn shell_completion_open(mut s: ShellState) needs { std.sys.Fs } {
+    if s.mode != .Source || shell_project_relative(s.project_root, s.path).is_empty() { return }
+    let files: Vec<sitecrafter.editor.ContentFileInput> = []
+    shell_collect_content_files(s.project_root, "", s.content_roots, s.content_rules, mut files)
+    s.completion = ShellCompletionState { open: true, files: move files }
+    shell_completion_plan(mut s)
+    if s.completion.plan is .None { s.completion.note = "No suggestions here" }
+}
+
+/// Look the text before the caret up again.
+priv fn shell_completion_plan(mut s: ShellState) {
+    s.completion.selected = 0u64
+    let plan_opt = sitecrafter.app.editor_completions(sitecrafter.app.EditorCompletionInput {
+        source_path: shell_project_relative(s.project_root, s.path)
+        source_text: sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+        caret: s.selection_caret
+        files: s.completion.files.clone()
+        roots: sitecrafter.editor.ContentRoots.duplicate(s.content_roots)
+    })
+    s.completion.plan = match plan_opt {
+        Option.Some(plan) => if plan.items.is_empty() { Option.None } else { Option.Some(plan) },
+        Option.None => Option.None,
+    }
+}
+
+/// Narrow the list to what was typed. It closes once nothing fits.
+fn shell_completion_narrow(mut s: ShellState) {
+    shell_completion_plan(mut s)
+    if s.completion.plan is .None { s.completion = ShellCompletionState {} }
+}
+
+/// The list for the Source view to draw, when it is open.
+fn shell_completion_popup(s: ShellCompletionState) -> Option<sitecrafter.editor.ui.SourcePopup> {
+    if !s.open { return Option.None }
+    let popup = sitecrafter.editor.ui.SourcePopup { selected: s.selected, note: s.note.clone() }
+    if s.plan is .Some(plan) {
+        for item in plan.items {
+            popup.items.push(sitecrafter.editor.ui.SourcePopupItem {
+                label: item.label.clone()
+                detail: if item.detail.is_empty() { shell_completion_kind_label(plan.kind) } else { item.detail.clone() }
+            })
+        }
+    }
+    Option.Some(popup)
+}
+
+pub fn shell_completion_handle(
+    mut s: ShellState,
+    message: ShellCompletionMsg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs } {
+    match message {
+        ShellCompletionMsg.Open => shell_completion_open(mut s),
+        ShellCompletionMsg.Close => s.completion = ShellCompletionState {},
+        ShellCompletionMsg.Next => shell_completion_move(mut s.completion, 1i64),
+        ShellCompletionMsg.Previous => shell_completion_move(mut s.completion, -1i64),
+        ShellCompletionMsg.Accept { index } => shell_completion_accept(mut s, index, mut cmds),
+        ShellCompletionMsg.AcceptSelected => shell_completion_accept(mut s, s.completion.selected, mut cmds),
+    }
+}
+
+priv fn shell_completion_move(mut state: ShellCompletionState, delta: i64) {
+    let plan = match state.plan.clone() {
+        Option.Some(value) => value,
+        Option.None => return,
+    }
+    let n = plan.items.len()
+    if n == 0u64 { return }
+    let current = if state.selected >= n { n - 1u64 } else { state.selected }
+    if delta > 0i64 {
+        state.selected = if current + 1u64 < n { current + 1u64 } else { 0u64 }
+    } else {
+        state.selected = if current == 0u64 { n - 1u64 } else { current - 1u64 }
+    }
+}
+
+priv fn shell_completion_accept(
+    mut s: ShellState,
+    index: u64,
+    mut cmds: ui.Cmds<Msg>,
+) {
+    let plan = match s.completion.plan.clone() {
+        Option.Some(value) => value,
+        Option.None => {
+            s.completion = ShellCompletionState {}
+            return
+        },
+    }
+    if index >= plan.items.len() { return }
+    let item = plan.items[index].clone()
+    let label = if item.insert.is_empty() { item.label.clone() } else { item.insert.clone() }
+    let files = s.completion.files.clone()
+    let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+    s.completion = ShellCompletionState {}
+    let edit = sitecrafter.editor.Edit.replace(
+        sitecrafter.editor.Span.new(plan.start, plan.end),
+        label,
+    )
+    match sitecrafter.app.TabSession.apply_edits(mut s.session, s.active_id, revision, [edit]) {
+        .Applied { .. } => {
+            s.selection_anchor = plan.start + label.len()
+            s.selection_caret = plan.start + label.len()
+            s.inline_state.active = Option.None
+            if shell_reload_editor(mut s, s.editor_generation + 1u64) {
+                cmds.focus(shell_editor_field_key())
+                s.editor_note = "Inserted '${item.label}'."
+                // A new key goes straight on to its values, when there are any to offer.
+                if label.ends_with(": ") {
+                    s.completion = ShellCompletionState { open: true, files: move files }
+                    shell_completion_narrow(mut s)
+                }
+            } else {
+                s.editor_note = "Completion applied, but the editor could not refresh."
+            }
+        },
+        .Rejected(_) | .MissingTab => s.editor_note = "The text changed at the same moment. Try again.",
+    }
+}
+
+priv fn shell_completion_kind_label(kind: sitecrafter.app.EditorCompletionKind) -> str {
+    match kind {
+        .FrontMatterKey => "Front matter key",
+        .Layout => "Layout",
+        .Include => "Include",
+        .DataRoot => "Data root",
+        .Collection => "Collection",
+        .Tag => "Tag",
+        .ConfigKey => "Config key",
+    }
+}

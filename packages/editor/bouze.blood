@@ -1,0 +1,463 @@
+namespace sitecrafter.editor
+
+/// Role of a fenced code block in Bouze's Markdown pipeline.
+@derive(Copy, Eq, Show)
+pub enum FenceRole {
+    Code
+    Mermaid
+    Graphviz
+    Chart
+    Math
+}
+
+/// Classify the first info-string token of a fenced code block.
+pub fn fence_role(info: str) -> FenceRole {
+    let bytes: [u8] = info
+    fence_role_bytes(bytes)
+}
+
+/// Classify a raw fence info string from pkg/md bytes.
+pub fn fence_role_bytes(info: [u8]) -> FenceRole {
+    let i = 0u64
+    while i < info.len && bouze_space(info[i]) { i += 1u64 }
+    let start = i
+    while i < info.len && !bouze_space(info[i]) { i += 1u64 }
+    if i == start { return .Code }
+    if bouze_token_eq(info, start, i, "mermaid") { return .Mermaid }
+    if bouze_token_eq(info, start, i, "dot") || bouze_token_eq(info, start, i, "graphviz") { return .Graphviz }
+    if bouze_token_eq(info, start, i, "chart") { return .Chart }
+    if bouze_token_eq(info, start, i, "math") { return .Math }
+    .Code
+}
+
+/// GitHub alert kinds.
+@derive(Copy, Eq, Show)
+pub enum AlertKind {
+    Note
+    Tip
+    Important
+    Warning
+    Caution
+}
+
+/// A GitHub alert blockquote: marker_span covers [!TYPE], span covers the quote block.
+@derive(Copy, Eq, Show)
+pub struct BouzeAlert {
+    pub kind: AlertKind
+    pub marker_span: Span
+    pub span: Span
+}
+
+/// Custom container kinds recognized in Bouze Markdown.
+@derive(Copy, Eq, Show)
+pub enum ContainerKind {
+    Note
+    Tip
+    Caution
+    Danger
+    Tabs
+    Tab
+    Unknown
+}
+
+/// A custom container region, including its opening/closing colon lines.
+@derive(Copy, Eq, Show)
+pub struct BouzeContainer {
+    pub kind: ContainerKind
+    pub span: Span
+    pub title_span: Span
+    pub colons: u64
+    pub closed: bool
+}
+
+/// A footnote definition block and its label span.
+@derive(Copy, Eq, Show)
+pub struct FootnoteDefinition {
+    pub label_span: Span
+    pub span: Span
+}
+
+/// A footnote reference and its label span.
+@derive(Copy, Eq, Show)
+pub struct FootnoteReference {
+    pub label_span: Span
+    pub span: Span
+}
+
+/// Bouze-specific Markdown extensions that layer over pkg/md.
+pub struct BouzeExtensions {
+    pub alerts: Vec<BouzeAlert>
+    pub containers: Vec<BouzeContainer>
+    pub footnotes: Vec<FootnoteDefinition>
+    pub footnote_refs: Vec<FootnoteReference>
+    pub unsupported: Vec<Span>
+}
+
+/// Scan Bouze alerts, containers, footnotes, and unknown/ambiguous syntax.
+/// Protected ranges from the base scanner (fences, Liquid, raw HTML) are skipped.
+pub fn scan_bouze_extensions(text: str, protection: MarkdownProtection) -> BouzeExtensions {
+    let alerts: Vec<BouzeAlert> = []
+    let containers: Vec<BouzeContainer> = []
+    let footnotes: Vec<FootnoteDefinition> = []
+    let unsupported: Vec<Span> = []
+    let stack: Vec<BouzeOpenContainer> = []
+    let body_start = if protection.front_matter is .Some(fm) { fm.span.end } else { 0u64 }
+    let line = body_start
+    while line < text.len() {
+        let hit = protected_at(protection, line)
+        if hit is .Some(range) {
+            if range.span.end > line {
+                line = range.span.end
+                continue
+            }
+        }
+        let alert = bouze_parse_alert(text, line)
+        if alert is .Some(found) { alerts.push(found) }
+        let container_line = bouze_parse_container_line(text, line)
+        if container_line is .Some(parsed) {
+            let line_end = bouze_next_line_start(text, line)
+            if parsed.is_close {
+                if stack.len() > 0u64 {
+                    let top = stack[stack.len() - 1u64]
+                    if top.colons <= parsed.colons {
+                        let _ = stack.pop() ?? top
+                        let span = Span.new(top.start, line_end)
+                        containers.push(BouzeContainer {
+                            kind: top.kind,
+                            span,
+                            title_span: top.title_span,
+                            colons: top.colons,
+                            closed: true,
+                        })
+                        if top.malformed || top.kind == .Unknown { unsupported.push(span) }
+                    } else {
+                        unsupported.push(Span.new(line, line_end))
+                    }
+                } else {
+                    unsupported.push(Span.new(line, line_end))
+                }
+            } else {
+                stack.push(BouzeOpenContainer {
+                    start: line,
+                    colons: parsed.colons,
+                    kind: parsed.kind,
+                    title_span: parsed.title_span,
+                    malformed: parsed.malformed,
+                })
+            }
+        }
+        let definition = bouze_parse_footnote_definition(text, line)
+        if definition is .Some(found) { footnotes.push(found) }
+        let next = bouze_next_line_start(text, line)
+        if next <= line { break }
+        line = next
+    }
+    while stack.len() > 0u64 {
+        let open = stack.pop() ?? BouzeOpenContainer { start: 0u64, colons: 0u64, kind: .Unknown, title_span: Span.new(0u64, 0u64), malformed: false }
+        let span = Span.new(open.start, text.len())
+        containers.push(BouzeContainer {
+            kind: open.kind,
+            span,
+            title_span: open.title_span,
+            colons: open.colons,
+            closed: false,
+        })
+        unsupported.push(span)
+    }
+    let i = 1u64
+    while i < containers.len() {
+        let current = containers[i]
+        let j = i
+        while j > 0u64 && containers[j - 1u64].span.start > current.span.start {
+            containers[j] = containers[j - 1u64]
+            j -= 1u64
+        }
+        containers[j] = current
+        i += 1u64
+    }
+    let refs = bouze_scan_footnote_refs(text, protection, footnotes)
+    BouzeExtensions {
+        alerts,
+        containers,
+        footnotes,
+        footnote_refs: refs,
+        unsupported,
+    }
+}
+
+@derive(Copy)
+priv struct BouzeOpenContainer {
+    start: u64
+    colons: u64
+    kind: ContainerKind
+    title_span: Span
+    malformed: bool
+}
+
+@derive(Copy)
+priv struct BouzeContainerLine {
+    is_close: bool
+    colons: u64
+    kind: ContainerKind
+    title_span: Span
+    malformed: bool
+}
+
+priv fn bouze_parse_alert(text: str, line_start: u64) -> Option<BouzeAlert> {
+    let i = line_start
+    let mut_skip = 0u64
+    while i < text.len() && mut_skip < 3u64 && text.byte(i) == 32u8 {
+        i += 1u64
+        mut_skip += 1u64
+    }
+    if i >= text.len() || text.byte(i) != 62u8 { return .None }
+    i += 1u64
+    while i < text.len() && bouze_hspace(text.byte(i)) { i += 1u64 }
+    if i + 2u64 >= text.len() || text.byte(i) != 91u8 || text.byte(i + 1u64) != 33u8 { return .None }
+    let marker_start = i
+    i += 2u64
+    let kind_start = i
+    let line_end = bouze_line_content_end(text, line_start)
+    while i < line_end && bouze_letter(text.byte(i)) { i += 1u64 }
+    let kind = bouze_alert_kind(text, kind_start, i)
+    if kind is .None { return .None }
+    if i >= line_end || text.byte(i) != 93u8 { return .None }
+    let marker_end = i + 1u64
+    i += 1u64
+    while i < line_end && bouze_hspace(text.byte(i)) { i += 1u64 }
+    if i < line_end { return .None }
+    let block_end = bouze_quote_block_end(text, line_start)
+    .Some(BouzeAlert {
+        kind: kind ?? .Note,
+        marker_span: Span.new(marker_start, marker_end),
+        span: Span.new(line_start, block_end),
+    })
+}
+
+priv fn bouze_quote_block_end(text: str, line_start: u64) -> u64 {
+    let end = bouze_next_line_start(text, line_start)
+    let line = end
+    while line < text.len() {
+        let j = line
+        let spaces = 0u64
+        while j < text.len() && spaces < 3u64 && text.byte(j) == 32u8 {
+            j += 1u64
+            spaces += 1u64
+        }
+        if j >= text.len() || text.byte(j) != 62u8 { break }
+        let next = bouze_next_line_start(text, line)
+        if next <= line { break }
+        line = next
+    }
+    if line == end { end } else { line }
+}
+
+priv fn bouze_alert_kind(text: str, start: u64, end: u64) -> Option<AlertKind> {
+    if bouze_token_range_eq(text, start, end, "note") { return .Some(.Note) }
+    if bouze_token_range_eq(text, start, end, "tip") { return .Some(.Tip) }
+    if bouze_token_range_eq(text, start, end, "important") { return .Some(.Important) }
+    if bouze_token_range_eq(text, start, end, "warning") { return .Some(.Warning) }
+    if bouze_token_range_eq(text, start, end, "caution") { return .Some(.Caution) }
+    .None
+}
+
+priv fn bouze_parse_container_line(text: str, line_start: u64) -> Option<BouzeContainerLine> {
+    let i = line_start
+    let spaces = 0u64
+    while i < text.len() && spaces < 3u64 && text.byte(i) == 32u8 {
+        i += 1u64
+        spaces += 1u64
+    }
+    let colon_start = i
+    while i < text.len() && text.byte(i) == 58u8 { i += 1u64 }
+    let colons = i - colon_start
+    if colons < 3u64 { return .None }
+    let line_end = bouze_line_content_end(text, line_start)
+    let j = i
+    while j < line_end && bouze_hspace(text.byte(j)) { j += 1u64 }
+    if j == line_end {
+        return .Some(BouzeContainerLine {
+            is_close: true,
+            colons,
+            kind: .Unknown,
+            title_span: Span.new(0u64, 0u64),
+            malformed: false,
+        })
+    }
+    let kind_start = j
+    while j < line_end && !bouze_space(text.byte(j)) && text.byte(j) != 91u8 { j += 1u64 }
+    if j == kind_start {
+        return .Some(BouzeContainerLine {
+            is_close: false,
+            colons,
+            kind: .Unknown,
+            title_span: Span.new(0u64, 0u64),
+            malformed: true,
+        })
+    }
+    let kind = bouze_container_kind(text, kind_start, j)
+    let title_span = Span.new(0u64, 0u64)
+    let malformed = false
+    while j < line_end && bouze_hspace(text.byte(j)) { j += 1u64 }
+    if j < line_end && text.byte(j) == 91u8 {
+        j += 1u64
+        let title_start = j
+        while j < line_end && text.byte(j) != 93u8 { j += 1u64 }
+        if j < line_end && text.byte(j) == 93u8 {
+            if j > title_start { title_span = Span.new(title_start, j) }
+            j += 1u64
+        } else {
+            malformed = true
+        }
+    }
+    while j < line_end && bouze_hspace(text.byte(j)) { j += 1u64 }
+    if j < line_end { malformed = true }
+    .Some(BouzeContainerLine { is_close: false, colons, kind, title_span, malformed })
+}
+
+priv fn bouze_container_kind(text: str, start: u64, end: u64) -> ContainerKind {
+    if bouze_token_range_eq(text, start, end, "note") { return .Note }
+    if bouze_token_range_eq(text, start, end, "tip") { return .Tip }
+    if bouze_token_range_eq(text, start, end, "caution") { return .Caution }
+    if bouze_token_range_eq(text, start, end, "danger") { return .Danger }
+    if bouze_token_range_eq(text, start, end, "tabs") { return .Tabs }
+    if bouze_token_range_eq(text, start, end, "tab") { return .Tab }
+    .Unknown
+}
+
+priv fn bouze_parse_footnote_definition(text: str, line_start: u64) -> Option<FootnoteDefinition> {
+    let i = line_start
+    let spaces = 0u64
+    while i < text.len() && spaces < 3u64 && text.byte(i) == 32u8 {
+        i += 1u64
+        spaces += 1u64
+    }
+    if i + 2u64 >= text.len() || text.byte(i) != 91u8 || text.byte(i + 1u64) != 94u8 { return .None }
+    let label_start = i + 2u64
+    let line_end = bouze_line_content_end(text, line_start)
+    let j = label_start
+    while j < line_end && text.byte(j) != 93u8 {
+        if bouze_space(text.byte(j)) { return .None }
+        j += 1u64
+    }
+    if j >= line_end || j == label_start || text.byte(j) != 93u8 { return .None }
+    if j + 1u64 >= line_end || text.byte(j + 1u64) != 58u8 { return .None }
+    let def_end = bouze_next_line_start(text, line_start)
+    let cursor = def_end
+    while cursor < text.len() {
+        let cursor_end = bouze_line_content_end(text, cursor)
+        if cursor_end == cursor { break }
+        let b = text.byte(cursor)
+        let continuation = b == 9u8
+            || (b == 32u8 && cursor + 3u64 < text.len()
+                && text.byte(cursor + 1u64) == 32u8
+                && text.byte(cursor + 2u64) == 32u8
+                && text.byte(cursor + 3u64) == 32u8)
+        if !continuation { break }
+        let next = bouze_next_line_start(text, cursor)
+        if next <= cursor { break }
+        cursor = next
+        def_end = cursor
+    }
+    .Some(FootnoteDefinition { label_span: Span.new(label_start, j), span: Span.new(line_start, def_end) })
+}
+
+priv fn bouze_scan_footnote_refs(text: str, protection: MarkdownProtection, definitions: Vec<FootnoteDefinition>) -> Vec<FootnoteReference> {
+    let refs: Vec<FootnoteReference> = []
+    let body_start = if protection.front_matter is .Some(fm) { fm.span.end } else { 0u64 }
+    let i = body_start
+    while i < text.len() {
+        let hit = protected_at(protection, i)
+        if hit is .Some(range) {
+            i = if range.span.end > i { range.span.end } else { i + 1u64 }
+            continue
+        }
+        let in_def = bouze_in_definition(definitions, i)
+        if in_def is .Some(def) {
+            i = if def.span.end > i { def.span.end } else { i + 1u64 }
+            continue
+        }
+        if text.byte(i) == 91u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 94u8 {
+            let label_start = i + 2u64
+            let j = label_start
+            let valid = true
+            while j < text.len() && text.byte(j) != 93u8 && text.byte(j) != 10u8 && text.byte(j) != 13u8 {
+                if bouze_space(text.byte(j)) {
+                    valid = false
+                    break
+                }
+                j += 1u64
+            }
+            if valid && j > label_start && j < text.len() && text.byte(j) == 93u8 {
+                let after = j + 1u64
+                if after >= text.len() || text.byte(after) != 58u8 {
+                    refs.push(FootnoteReference {
+                        label_span: Span.new(label_start, j),
+                        span: Span.new(i, j + 1u64),
+                    })
+                    i = j + 1u64
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    refs
+}
+
+priv fn bouze_in_definition(definitions: Vec<FootnoteDefinition>, offset: u64) -> Option<FootnoteDefinition> {
+    for i in 0..definitions.len() {
+        if definitions[i].span.contains(offset) { return .Some(definitions[i]) }
+    }
+    .None
+}
+
+
+priv fn bouze_token_eq(bytes: [u8], start: u64, end: u64, expected: str) -> bool {
+    if end - start != expected.len() { return false }
+    for i in 0..expected.len() {
+        if bouze_lower(bytes[start + i]) != expected.byte(i) { return false }
+    }
+    true
+}
+
+priv fn bouze_token_range_eq(text: str, start: u64, end: u64, expected: str) -> bool {
+    if end - start != expected.len() { return false }
+    for i in 0..expected.len() {
+        if bouze_lower(text.byte(start + i)) != expected.byte(i) { return false }
+    }
+    true
+}
+
+priv fn bouze_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn bouze_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn bouze_hspace(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn bouze_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn bouze_line_content_end(text: str, line_start: u64) -> u64 {
+    let i = line_start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return i }
+        i += 1u64
+    }
+    i
+}
+
+priv fn bouze_next_line_start(text: str, line_start: u64) -> u64 {
+    let end = bouze_line_content_end(text, line_start)
+    if end >= text.len() { return end }
+    if text.byte(end) == 10u8 { return end + 1u64 }
+    if end + 1u64 < text.len() && text.byte(end + 1u64) == 10u8 { end + 2u64 } else { end + 1u64 }
+}

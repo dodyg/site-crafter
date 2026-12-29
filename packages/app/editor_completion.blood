@@ -1,0 +1,620 @@
+namespace sitecrafter.app
+
+// DEV-05 deterministic source completion. No template evaluation is performed;
+// all candidates come from project files, content metadata, documented config
+// keys, or fixed front-matter keys.
+
+@derive(Copy, Eq, Show)
+pub enum EditorCompletionKind {
+    FrontMatterKey
+    Layout
+    Include
+    DataRoot
+    Collection
+    Tag
+    ConfigKey
+}
+
+@derive(Eq, Show)
+pub struct EditorCompletionItem {
+    pub label: str
+    pub detail: str = ""
+    pub kind: EditorCompletionKind
+    /// What to write when it is not the label itself, such as a key with its colon.
+    pub insert: str = ""
+}
+
+@derive(Eq, Show)
+pub struct EditorCompletionPlan {
+    pub kind: EditorCompletionKind
+    pub start: u64
+    pub end: u64
+    pub query: str
+    pub items: Vec<EditorCompletionItem> = []
+}
+
+@derive(Eq, Show)
+pub struct EditorCompletionInput {
+    pub source_path: str
+    pub source_text: str
+    pub caret: u64
+    pub files: Vec<sitecrafter.editor.ContentFileInput> = []
+    pub roots: sitecrafter.editor.ContentRoots = sitecrafter.editor.ContentRoots.new()
+}
+
+pub fn editor_completions(input: EditorCompletionInput) -> Option<EditorCompletionPlan> {
+    if input.caret > input.source_text.len() { return .None }
+    if !sitecrafter.editor.is_utf8_boundary(input.source_text, input.caret) { return .None }
+    if ec_is_config_path(input.source_path) {
+        return ec_config_plan(input)
+    }
+    if ec_frontmatter_context(input.source_text, input.caret) {
+        let plan_opt = ec_frontmatter_plan(input)
+        if plan_opt is .Some(_) { return plan_opt }
+    }
+    let include_opt = ec_include_plan(input)
+    if include_opt is .Some(_) { return include_opt }
+    let data_opt = ec_data_plan(input)
+    if data_opt is .Some(_) { return data_opt }
+    .None
+}
+
+priv fn ec_frontmatter_context(text: str, caret: u64) -> bool {
+    let fm_opt = sitecrafter.editor.detect_front_matter(text)
+    match fm_opt {
+        .Some(fm) => {
+            if caret >= fm.content.start && caret <= fm.content.end { return true }
+            return false
+        },
+        .None => (),
+    }
+    let start = if text.len() >= 3u64 && text.byte(0u64) == 0xEFu8 && text.byte(1u64) == 0xBBu8 && text.byte(2u64) == 0xBFu8 { 3u64 } else { 0u64 }
+    let delim = if start + 3u64 <= text.len() && text[start..start + 3u64] == "---" {
+        "---"
+    } else if start + 3u64 <= text.len() && text[start..start + 3u64] == "+++" {
+        "+++"
+    } else {
+        return false
+    }
+    let open_end = ec_line_content_end(text, start)
+    if caret < open_end + 1u64 { return false }
+    let pos = open_end + 1u64
+    let line = pos
+    while line <= text.len() {
+        let end = ec_line_content_end(text, line)
+        if text[line..end].trim() == delim {
+            return caret < line
+        }
+        if end >= text.len() { break }
+        if text.byte(end) == 13u8 && end + 1u64 < text.len() && text.byte(end + 1u64) == 10u8 {
+            line = end + 2u64
+        } else {
+            line = end + 1u64
+        }
+    }
+    true
+}
+
+priv fn ec_frontmatter_plan(input: EditorCompletionInput) -> Option<EditorCompletionPlan> {
+    let text = input.source_text
+    let line_start = ec_line_start(text, input.caret)
+    let indent = ec_indent(text, line_start, input.caret)
+    let content_start = line_start + indent
+    let prefix = text[content_start..input.caret].clone()
+    let colon_opt = ec_find_char(prefix, 58u8)
+    if colon_opt is .Some(colon) {
+        let key_raw = prefix[0u64..colon].trim()
+        let key = ec_lower(key_raw)
+        let value_line_start = content_start + colon + 1u64
+        let (start, query) = ec_value_context(text, value_line_start, input.caret)
+        let kind: EditorCompletionKind = if key == "layout" {
+            .Layout
+        } else if key == "collection" || key == "collections" {
+            .Collection
+        } else if key == "tags" || key == "tag" {
+            .Tag
+        } else {
+            return .None
+        }
+        let items = ec_items_for_kind(kind, input)
+        return ec_make_plan(kind, start, input.caret, query, items)
+    }
+    if prefix.contains(" ") || prefix.contains("-") { return .None }
+    let start = content_start
+    let query = prefix.trim().clone()
+    let items: Vec<EditorCompletionItem> = []
+    for key in sitecrafter.editor.metadata_form_known_keys() {
+        items.push(EditorCompletionItem { label: key.clone(), detail: "front matter", kind: .FrontMatterKey, insert: ec_key_insert(text, input.caret, key, false) })
+    }
+    ec_make_plan(.FrontMatterKey, start, input.caret, query, items)
+}
+
+priv fn ec_include_plan(input: EditorCompletionInput) -> Option<EditorCompletionPlan> {
+    let text = input.source_text
+    let open_opt = ec_last_token_before(text, "{%", input.caret)
+    if open_opt is .None { return .None }
+    let open = open_opt ?? 0u64
+    let close_opt = ec_last_token_before(text, "%}", input.caret)
+    if close_opt is .Some(closed) && closed > open { return .None }
+    let tag_start = open + 2u64
+    let tag = text[tag_start..input.caret].clone()
+    let trimmed = ec_trim_start(tag)
+    let kw_offset = tag_start + (tag.len() - trimmed.len())
+    let keyword = if trimmed.starts_with("include") {
+        "include"
+    } else if trimmed.starts_with("render") {
+        "render"
+    } else {
+        return .None
+    }
+    let rest = trimmed[keyword.len()..].clone()
+    if rest.is_empty() { return .None }
+    let first = rest.byte(0u64)
+    if first != 32u8 && first != 9u8 && first != 10u8 && first != 13u8 { return .None }
+    let rest_start = kw_offset + keyword.len()
+    let quote_opt = ec_first_quote(text, rest_start, input.caret)
+    if quote_opt is .None { return .None }
+    let (quote_at, quote) = quote_opt ?? (0u64, 34u8)
+    let after_quote = quote_at + 1u64
+    let closed = ec_has_byte_between(text, after_quote, input.caret, quote)
+    if closed { return .None }
+    let query = text[after_quote..input.caret].clone()
+    let items = ec_items_for_kind(.Include, input)
+    ec_make_plan(.Include, after_quote, input.caret, query, items)
+}
+
+priv fn ec_data_plan(input: EditorCompletionInput) -> Option<EditorCompletionPlan> {
+    let text = input.source_text
+    let marker = "site.data."
+    let pos_opt = ec_last_token_before(text, marker, input.caret)
+    if pos_opt is .None { return .None }
+    let pos = pos_opt ?? 0u64
+    let start = pos + marker.len()
+    if start > input.caret { return .None }
+    let query = text[start..input.caret].clone()
+    for i in 0..query.len() {
+        let b = query.byte(i)
+        if !ec_ident_byte(b) && b != 45u8 { return .None }
+    }
+    let items = ec_items_for_kind(.DataRoot, input)
+    ec_make_plan(.DataRoot, start, input.caret, query, items)
+}
+
+priv fn ec_config_plan(input: EditorCompletionInput) -> Option<EditorCompletionPlan> {
+    let text = input.source_text
+    let line_start = ec_line_start(text, input.caret)
+    let indent = ec_indent(text, line_start, input.caret)
+    let prefix_start = line_start + indent
+    let prefix = text[prefix_start..input.caret].clone()
+    if prefix.contains("#") { return .None }
+    if ec_find_char(prefix, 58u8) is .Some(colon) {
+        return ec_config_value_plan(input, ec_config_parent(text, line_start, indent), prefix[0u64..colon].trim(), prefix_start + colon + 1u64)
+    }
+    for i in 0..prefix.len() {
+        let b = prefix.byte(i)
+        if !ec_ident_byte(b) && b != 45u8 { return .None }
+    }
+    let parent = ec_config_parent(text, line_start, indent)
+    let section = ec_first_segment(parent)
+    let items: Vec<EditorCompletionItem> = []
+    if parent.is_empty() {
+        for (name, detail) in [("site", "Folders, address and sitemap"), ("markdown", "Markdown features"), ("steps", "Build steps")] {
+            items.push(EditorCompletionItem { label: name.clone(), detail: detail.clone(), kind: .ConfigKey, insert: ec_key_insert(text, input.caret, name, true) })
+        }
+    } else if section == "steps" {
+        if parent.starts_with("steps.") && !parent["steps.".len()..].contains(".") {
+            for (name, detail) in [
+                ("uses", "What the step does"), ("inputs", "Files it reads"), ("needs", "Steps that run first"),
+                ("match", "Files it changes"), ("with", "Its options"),
+            ] {
+                items.push(EditorCompletionItem { label: name.clone(), detail: detail.clone(), kind: .ConfigKey, insert: ec_key_insert(text, input.caret, name, name == "with") })
+            }
+        }
+    } else if section == "site" || section == "markdown" {
+        for info in site_config_key_catalog() {
+            if info.status != .Working { continue }
+            if info.section != section { continue }
+            let full = "${info.section}.${info.path}"
+            let leaf_opt = ec_child_key(full, parent)
+            match leaf_opt {
+                .Some(leaf) => items.push(EditorCompletionItem {
+                    insert: ec_key_insert(text, input.caret, leaf, info.kind == .Mapping || info.kind == .StringMapping)
+                    label: leaf
+                    detail: full
+                    kind: .ConfigKey
+                }),
+                .None => (),
+            }
+        }
+    }
+    if items.len() == 0u64 { return .None }
+    ec_make_plan(.ConfigKey, prefix_start, input.caret, prefix.trim().clone(), items)
+}
+
+/// A key with its colon, unless the line already has one.
+priv fn ec_key_insert(text: str, caret: u64, key: str, group: bool) -> str {
+    let rest = text[caret..ec_line_content_end(text, caret)]
+    if rest.contains(":") { return key.clone() }
+    if group { "${key}:" } else { "${key}: " }
+}
+
+/// Values Bouze documents for a key of its settings file.
+priv fn ec_config_value_plan(input: EditorCompletionInput, parent: str, key: str, value_start: u64) -> Option<EditorCompletionPlan> {
+    let text = input.source_text
+    let (start, query) = ec_value_context(text, value_start, input.caret)
+    // Past a finished value there is nothing to suggest.
+    if query.contains(" ") || query.contains("]") { return .None }
+    let labels: Vec<str> = []
+    let detail = "value"
+    let fallback = ""
+    if parent.starts_with("steps.") && key == "uses" {
+        labels = workflow_model_documented_uses()
+        detail = "build step"
+    } else if parent.starts_with("steps.") && key == "needs" {
+        detail = "step above or below"
+        let own = parent["steps.".len()..]
+        for step in ec_step_names(text) { if step != own { labels.push(step.clone()) } }
+    } else if parent == "markdown" && key == "extensions" {
+        labels = ["pipetables", "footnotes", "tasklists", "autolinks", "alerts", "customcontainers"]
+        detail = "Markdown extension"
+    } else if site_config_key_info("${parent}.${key}") is .Some(info) && (info.kind == .Bool || info.kind == .BoolOrMapping) {
+        labels = ["true", "false"]
+        fallback = info.default_text.clone()
+    }
+    if labels.is_empty() { return .None }
+    let items: Vec<EditorCompletionItem> = []
+    for label in labels { items.push(EditorCompletionItem { label: label.clone(), detail: if label == fallback { "default" } else { detail.clone() }, kind: .ConfigKey }) }
+    ec_make_plan(.ConfigKey, start, input.caret, query, items)
+}
+
+/// Names under `steps:`.
+priv fn ec_step_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let outline = sitecrafter.editor.outline_for(text, .Yaml)
+    let inside = false
+    for item in outline {
+        let name = sitecrafter.editor.slice_text(text, item.title_span) ?? ""
+        if item.level == 1u64 { inside = name == "steps" }
+        if inside && item.level == 2u64 { ec_push_unique(mut out, ec_unquote(name)) }
+    }
+    out
+}
+
+priv fn ec_items_for_kind(kind: EditorCompletionKind, input: EditorCompletionInput) -> Vec<EditorCompletionItem> {
+    let labels: Vec<str> = []
+    if kind == .Layout || kind == .Include {
+        let root = input.roots.includes
+        let clean = ec_clean_root(root)
+        for i in 0..input.files.len() {
+            let path = ec_normalize(input.files[i].path)
+            let rel_opt = ec_under_folder(path, clean)
+            match rel_opt {
+                .Some(rel) => {
+                    if !rel.is_empty() { ec_push_unique(mut labels, rel) }
+                },
+                .None => (),
+            }
+        }
+    } else if kind == .DataRoot {
+        let clean = ec_clean_root(input.roots.data)
+        for i in 0..input.files.len() {
+            let path = ec_normalize(input.files[i].path)
+            let rel_opt = ec_under_folder(path, clean)
+            match rel_opt {
+                .Some(rel) => {
+                    if rel.is_empty() { continue }
+                    let slash = ec_find_char(rel, 47u8)
+                    let root = if slash is .Some(pos) {
+                        rel[0u64..pos].clone()
+                    } else {
+                        ec_strip_extension(rel)
+                    }
+                    if !root.is_empty() { ec_push_unique(mut labels, root) }
+                },
+                .None => (),
+            }
+        }
+    } else if kind == .Collection || kind == .Tag {
+        let tree = sitecrafter.editor.content_tree_build_with_roots(
+            "",
+            input.files,
+            "9999-12-31",
+            input.roots,
+        )
+        for i in 0..tree.entries.len() {
+            let meta = tree.entries[i].metadata
+            if kind == .Collection {
+                for name in meta.collections {
+                    if !name.is_empty() { ec_push_unique(mut labels, name) }
+                }
+                match meta.collection {
+                    .Some(name) => {
+                        if !name.is_empty() { ec_push_unique(mut labels, name) }
+                    },
+                    .None => (),
+                }
+            } else {
+                for tag in meta.tags {
+                    if !tag.is_empty() { ec_push_unique(mut labels, tag) }
+                }
+            }
+        }
+    }
+    let items: Vec<EditorCompletionItem> = []
+    let detail = ec_kind_detail(kind)
+    for label in labels {
+        items.push(EditorCompletionItem { label: label.clone(), detail: detail.clone(), kind })
+    }
+    items
+}
+
+priv fn ec_make_plan(
+    kind: EditorCompletionKind,
+    start: u64,
+    end: u64,
+    query: str,
+    candidates: Vec<EditorCompletionItem>,
+) -> Option<EditorCompletionPlan> {
+    if start > end { return .None }
+    let q = ec_lower(query.trim())
+    let items: Vec<EditorCompletionItem> = []
+    for candidate in candidates {
+        let label_lower = ec_lower(candidate.label)
+        if q.is_empty() || label_lower.contains(q) {
+            items.push(candidate.clone())
+        }
+    }
+    items.sort_by(|a: EditorCompletionItem, b: EditorCompletionItem| -> std.Ordering {
+        ec_item_order(a, b)
+    })
+    .Some(EditorCompletionPlan {
+        kind
+        start
+        end
+        query: query.trim().clone()
+        items
+    })
+}
+
+priv fn ec_value_context(text: str, value_start: u64, caret: u64) -> (u64, str) {
+    let start = value_start
+    while start < caret && ec_hspace(text.byte(start)) { start += 1u64 }
+    let mut_after = start
+    let scan = start
+    while scan < caret {
+        let b = text.byte(scan)
+        if b == 91u8 || b == 44u8 { mut_after = scan + 1u64 }
+        scan += 1u64
+    }
+    let trimmed_start = mut_after
+    while trimmed_start < caret && ec_hspace(text.byte(trimmed_start)) { trimmed_start += 1u64 }
+    let quoted = trimmed_start < caret && (text.byte(trimmed_start) == 34u8 || text.byte(trimmed_start) == 39u8)
+    let final_start = if quoted { trimmed_start + 1u64 } else { trimmed_start }
+    let query = if final_start <= caret { text[final_start..caret].clone() } else { "" }
+    (final_start, query)
+}
+
+priv fn ec_config_parent(text: str, line_start: u64, indent: u64) -> str {
+    let stack_indent: Vec<u64> = []
+    let stack_key: Vec<str> = []
+    let pos = 0u64
+    while pos < line_start {
+        let end = ec_line_content_end(text, pos)
+        let line = text[pos..end].clone()
+        let trimmed = line.trim()
+        if !trimmed.is_empty() && !trimmed.starts_with("#") {
+            let ind = ec_line_indent(line)
+            while stack_indent.len() > 0u64 && stack_indent[stack_indent.len() - 1u64] >= ind {
+                let _ = stack_indent.try_remove(stack_indent.len() - 1u64)
+                let _ = stack_key.try_remove(stack_key.len() - 1u64)
+            }
+            if trimmed.ends_with(":") {
+                let key_raw = trimmed[0u64..trimmed.len() - 1u64].trim()
+                let cleaned = ec_unquote(key_raw)
+                if !cleaned.is_empty() && ind < indent {
+                    stack_indent.push(ind)
+                    stack_key.push(cleaned)
+                }
+            }
+        }
+        let next = end
+        if next >= text.len() { break }
+        if text.byte(next) == 13u8 && next + 1u64 < text.len() && text.byte(next + 1u64) == 10u8 {
+            pos = next + 2u64
+        } else {
+            pos = next + 1u64
+        }
+    }
+    if stack_key.len() == 0u64 { return "" }
+    std.text.join(stack_key, ".")
+}
+
+priv fn ec_child_key(full: str, parent: str) -> Option<str> {
+    let prefix = "${parent}."
+    if !full.starts_with(prefix) { return .None }
+    let rest = full[prefix.len()..full.len()].clone()
+    if rest.is_empty() || rest.contains(".") { return .None }
+    .Some(rest)
+}
+
+priv fn ec_first_segment(path: str) -> str {
+    match ec_find_char(path, 46u8) {
+        .Some(dot) => path[0u64..dot].clone(),
+        .None => path.clone(),
+    }
+}
+
+priv fn ec_kind_detail(kind: EditorCompletionKind) -> str {
+    match kind {
+        .FrontMatterKey => "front matter",
+        .Layout => "layout",
+        .Include => "include",
+        .DataRoot => "data root",
+        .Collection => "collection",
+        .Tag => "tag",
+        .ConfigKey => "config key",
+    }
+}
+
+priv fn ec_is_config_path(path: str) -> bool {
+    let name = ec_basename(ec_lower(path.replace("\\", "/")))
+    name == "bouze.yml" || name == "douze.yml"
+}
+
+priv fn ec_first_quote(text: str, start: u64, limit: u64) -> Option<(u64, u8)> {
+    let i = start
+    while i < limit {
+        let b = text.byte(i)
+        if b == 34u8 || b == 39u8 { return .Some((i, b)) }
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 && b != 44u8 { return .None }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ec_has_byte_between(text: str, start: u64, end: u64, needle: u8) -> bool {
+    let i = start
+    while i < end {
+        if text.byte(i) == needle { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ec_last_token_before(text: str, needle: str, limit: u64) -> Option<u64> {
+    let n = needle.len()
+    if n == 0u64 || limit < n { return .None }
+    let end = if limit > text.len() { text.len() } else { limit }
+    let mut_found: Option<u64> = .None
+    let last_start = end - n
+    for i in 0..(last_start + 1u64) {
+        let mut_matches = for j in 0..n {
+            if text.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if mut_matches { mut_found = .Some(i) }
+    }
+    mut_found
+}
+
+priv fn ec_item_order(a: EditorCompletionItem, b: EditorCompletionItem) -> std.Ordering {
+    let al = ec_lower(a.label)
+    let bl = ec_lower(b.label)
+    if al < bl { .Less } else if al > bl { .Greater } else { .Equal }
+}
+
+priv fn ec_trim_start(s: str) -> str {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { i += 1u64 } else { break }
+    }
+    if i >= s.len() { "" } else { s[i..s.len()].clone() }
+}
+
+priv fn ec_push_unique(mut labels: Vec<str>, value: str) {
+    for i in 0..labels.len() {
+        if labels[i] == value { return }
+    }
+    labels.push(value.clone())
+}
+
+priv fn ec_strip_extension(name: str) -> str {
+    let i = name.len()
+    while i > 0u64 {
+        i -= 1u64
+        if name.byte(i) == 46u8 { return name[0u64..i].clone() }
+    }
+    name.clone()
+}
+
+priv fn ec_unquote(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2u64 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        return t[1u64..t.len() - 1u64].trim().clone()
+    }
+    t.clone()
+}
+
+priv fn ec_normalize(path: str) -> str {
+    path.trim().replace("\\", "/")
+}
+
+priv fn ec_clean_root(folder: str) -> str {
+    let normalized = ec_normalize(folder)
+    let start = if normalized.starts_with("/") { 1u64 } else { 0u64 }
+    let end_raw = normalized.len()
+    let end = if end_raw > start && normalized.byte(end_raw - 1u64) == 47u8 { end_raw - 1u64 } else { end_raw }
+    if start >= end { "" } else { normalized[start..end].clone() }
+}
+
+priv fn ec_under_folder(path: str, folder: str) -> Option<str> {
+    if folder.is_empty() { return .Some(path.clone()) }
+    if path == folder { return .Some("") }
+    let prefix = "${folder}/"
+    if path.starts_with(prefix) { return .Some(path[prefix.len()..path.len()].clone()) }
+    .None
+}
+
+priv fn ec_basename(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 || path.byte(i) == 92u8 { return path[i + 1u64..path.len()].clone() }
+    }
+    path.clone()
+}
+
+priv fn ec_line_start(text: str, offset: u64) -> u64 {
+    let i = if offset > text.len() { text.len() } else { offset }
+    while i > 0u64 && text.byte(i - 1u64) != 10u8 { i -= 1u64 }
+    i
+}
+
+priv fn ec_line_content_end(text: str, line_start: u64) -> u64 {
+    let i = line_start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return i }
+        i += 1u64
+    }
+    i
+}
+
+priv fn ec_line_indent(line: str) -> u64 {
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 32u8 { i += 1u64 } else if b == 9u8 { i += 2u64 } else { break }
+    }
+    i
+}
+
+priv fn ec_indent(text: str, line_start: u64, caret: u64) -> u64 {
+    let i = line_start
+    while i < caret && ec_hspace(text.byte(i)) { i += 1u64 }
+    i - line_start
+}
+
+priv fn ec_find_char(text: str, needle: u8) -> Option<u64> {
+    for i in 0..text.len() {
+        if text.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ec_ident_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn ec_hspace(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn ec_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}

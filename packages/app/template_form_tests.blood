@@ -1,0 +1,596 @@
+namespace sitecrafter.app
+
+priv fn template_form_test_serialized(manifest: TemplateManifest) -> str {
+    match template_manifest_serialize(manifest) {
+        .Serialized { text } => text,
+        .Invalid { errors: _ } => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn template_form_test_managed_detection(manifest: TemplateManifest) -> TemplateManifestProjectDetection {
+    let serialized = template_form_test_serialized(manifest)
+    let sources: Vec<str> = ["_data/site.yml", "_data/nav.yml", "_content/assets/styles.css"]
+    template_manifest_detect_project(.Some(serialized), sources)
+}
+
+priv fn template_form_test_page_manifest() -> TemplateManifest {
+    let base = template_manifest_default(.Landing)
+    let ids: Vec<str> = ["hero", "features", "gallery", "testimonial", "cta", "contact", "rich_text"]
+    template_manifest_with_page_binding(base, TemplateManifestPageBinding {
+        page_path: "_content/index.md",
+        layout: "home.html",
+        section_slot: "sections",
+        section_ids: ids,
+    })
+}
+
+priv fn template_form_test_page_text() -> str {
+    "---\ntitle: Home\nlayout: home.html\ncustom_key: keep\nsections:\n  - type: hero\n    title: Existing hero\n    lede: Old intro\n  - type: gallery\n    items:\n      - image: /assets/photo.png\n        alt: Old alt\n---\n# Body heading\n\nBody stays.\n"
+}
+
+priv fn template_form_test_current_settings() -> Vec<TemplateManifestSettingValue> {
+    [
+        TemplateManifestSettingValue { id: "site_title", value: "Old Name" },
+        TemplateManifestSettingValue { id: "accent_color", value: "#111111" },
+        TemplateManifestSettingValue { id: "background_color", value: "#ffffff" },
+    ]
+}
+
+priv fn template_form_test_site_text() -> str {
+    "# Header\ntitle: Old Name\ndescription: Keep\ncustom_key: untouched\n"
+}
+
+priv fn template_form_test_css_text() -> str {
+    ":root {\n  --accent: #111111;\n  --bg: #ffffff;\n}\n@media (prefers-color-scheme: dark) {\n  :root {\n    --accent: #222222;\n    --bg: #000000;\n  }\n}\n"
+}
+
+priv fn template_form_test_files() -> Vec<TemplateManifestSourceFile> {
+    [
+        TemplateManifestSourceFile {
+            relative_path: "_data/site.yml",
+            text: template_form_test_site_text(),
+        },
+        TemplateManifestSourceFile {
+            relative_path: "_content/assets/styles.css",
+            text: template_form_test_css_text(),
+        },
+    ]
+}
+
+priv fn template_form_test_find_file(
+    files: Vec<TemplateManifestFilePlan>,
+    path: str,
+) -> TemplateManifestFilePlan {
+    for file in files {
+        if file.relative_path == path {
+            return file.clone()
+        }
+    }
+    assert false
+    TemplateManifestFilePlan {
+        relative_path: "",
+        original_text: "",
+        planned_text: "",
+        changed: false,
+    }
+}
+
+test "template form loads settings edits one draft and plans only dirty settings" {
+    let manifest = template_form_test_page_manifest()
+    let detection = template_form_test_managed_detection(manifest)
+    let page = template_form_test_page_text()
+    let state = template_form_load(
+        detection,
+        "_content/index.md",
+        page,
+        template_form_test_current_settings(),
+    )
+    assert template_form_available(state)
+    assert state.status == .Managed
+    assert state.edit_source_available
+    assert state.active_tab == .Settings
+    assert state.settings.len() == manifest.settings.len()
+    assert state.settings_baseline.len() == manifest.settings.len()
+    assert !template_form_is_dirty(state)
+    assert template_form_validate_settings(state).is_empty()
+
+    match template_form_setting_draft(state, "site_title") {
+        .Some(draft) => assert draft.value == "Old Name",
+        .None => assert false,
+    }
+    assert template_form_setting_draft(state, "missing").is_none()
+
+    assert TemplateFormState.set_setting(mut state, "site_title", "New Studio")
+    assert !TemplateFormState.set_setting(mut state, "missing_setting", "ignored")
+    assert template_form_setting_is_dirty(state, "site_title")
+    assert template_form_settings_dirty(state)
+    assert template_form_is_dirty(state)
+    assert !template_form_sections_dirty(state)
+    let dirty = template_form_dirty_setting_values(state)
+    assert dirty.len() == 1u64
+    assert dirty[0u64].id == "site_title"
+    assert dirty[0u64].value == "New Studio"
+    assert template_form_setting_values(state).len() == manifest.settings.len()
+    assert template_form_validate_settings(state).is_empty()
+
+    let files = template_form_test_files()
+    let plan = template_form_plan_settings(state, files)
+    assert plan is .Planned
+    match plan {
+        .Planned { files: planned } => {
+            let site_file = template_form_test_find_file(planned, "_data/site.yml")
+            assert site_file.changed
+            assert site_file.planned_text.contains("# Header\n")
+            assert site_file.planned_text.contains("title: New Studio\n")
+            assert site_file.planned_text.contains("custom_key: untouched\n")
+            let css_file = template_form_test_find_file(planned, "_content/assets/styles.css")
+            assert !css_file.changed
+            assert css_file.planned_text == template_form_test_css_text()
+        },
+        .Fallback { reason: _, files: _ } => assert false,
+    }
+}
+
+test "template form tracks dirty reset and required or invalid setting failures" {
+    let manifest = template_form_test_page_manifest()
+    let detection = template_form_test_managed_detection(manifest)
+    let page = template_form_test_page_text()
+    let state = template_form_load(
+        detection,
+        "_content/index.md",
+        page,
+        template_form_test_current_settings(),
+    )
+    let files = template_form_test_files()
+
+    // Editing back to the baseline clears dirty without a reset call.
+    assert TemplateFormState.set_setting(mut state, "site_title", "Changed Name")
+    assert template_form_setting_is_dirty(state, "site_title")
+    assert TemplateFormState.set_setting(mut state, "site_title", "Old Name")
+    assert !template_form_setting_is_dirty(state, "site_title")
+    assert !template_form_is_dirty(state)
+
+    let no_op = template_form_plan_settings(state, files)
+    match no_op {
+        .Planned { files: planned } => {
+            let site_file = template_form_test_find_file(planned, "_data/site.yml")
+            assert !site_file.changed
+            assert site_file.planned_text == template_form_test_site_text()
+            let css_file = template_form_test_find_file(planned, "_content/assets/styles.css")
+            assert !css_file.changed
+            assert css_file.planned_text == template_form_test_css_text()
+        },
+        .Fallback { reason: _, files: _ } => assert false,
+    }
+
+    // Per-setting and bulk resets restore baselines and clear dirty state.
+    assert TemplateFormState.set_setting(mut state, "site_title", "Changed Name")
+    assert TemplateFormState.set_setting(mut state, "accent_color", "#b42318")
+    assert TemplateFormState.reset_setting(mut state, "site_title")
+    assert !template_form_setting_is_dirty(state, "site_title")
+    assert template_form_setting_is_dirty(state, "accent_color")
+    assert !TemplateFormState.reset_setting(mut state, "unknown_setting")
+    TemplateFormState.reset_settings(mut state)
+    assert !template_form_is_dirty(state)
+    assert TemplateFormState.reset_setting(mut state, "site_title")
+
+    // Invalid CSS color reports a validation error and falls back untouched.
+    assert TemplateFormState.set_setting(mut state, "accent_color", "#zzzzzz")
+    let bad_color_errors = template_form_validate_settings(state)
+    assert bad_color_errors.contains(.InvalidValue { field: "accent_color", detail: "invalid CSS color" })
+    let bad_color_plan = template_form_plan_settings(state, files)
+    assert bad_color_plan is .Fallback
+    match bad_color_plan {
+        .Fallback { reason, files: originals } => {
+            match reason {
+                .InvalidValue { errors } => {
+                    assert errors.contains(.InvalidValue { field: "accent_color", detail: "invalid CSS color" })
+                },
+                _ => assert false,
+            }
+            for file in originals {
+                assert !file.changed
+                assert file.planned_text == file.original_text
+            }
+        },
+        .Planned { files: _ } => assert false,
+    }
+
+    // Required settings cannot be blank even though plain text kind allows it.
+    TemplateFormState.reset_settings(mut state)
+    assert TemplateFormState.set_setting(mut state, "site_title", "")
+    let required_errors = template_form_validate_settings(state)
+    assert required_errors.contains(.InvalidValue { field: "site_title", detail: "value is required" })
+    let required_plan = template_form_plan_settings(state, files)
+    assert required_plan is .Fallback
+    match required_plan {
+        .Fallback { reason, files: originals } => {
+            match reason {
+                .InvalidValue { errors } => {
+                    assert errors.contains(.InvalidValue { field: "site_title", detail: "value is required" })
+                },
+                _ => assert false,
+            }
+            for file in originals {
+                assert !file.changed
+                assert file.planned_text == file.original_text
+            }
+        },
+        .Planned { files: _ } => assert false,
+    }
+}
+
+test "template form selects sections updates fields validates and plans front matter" {
+    let manifest = template_form_test_page_manifest()
+    let detection = template_form_test_managed_detection(manifest)
+    let page = template_form_test_page_text()
+    let state = template_form_load(
+        detection,
+        "_content/index.md",
+        page,
+        template_form_test_current_settings(),
+    )
+    assert template_form_sections_available(state)
+    match state.sections.clone() {
+        .Structured => {},
+        _ => assert false,
+    }
+    assert state.section_drafts.len() == 2u64
+    match state.selected_section {
+        .Some(index) => assert index == 0u64,
+        .None => assert false,
+    }
+    assert state.section_drafts[0u64].schema_id == "hero"
+    assert state.section_drafts[1u64].schema_id == "gallery"
+    assert state.section_drafts[1u64].lists[0u64].present
+    assert state.section_drafts[1u64].lists[0u64].items.len() == 1u64
+    match template_form_selected_section(state) {
+        .Some(section) => assert section.schema_id == "hero",
+        .None => assert false,
+    }
+
+    TemplateFormState.select_tab(mut state, .Settings)
+    assert state.active_tab == .Settings
+    assert TemplateFormState.select_section(mut state, 1u64)
+    assert state.active_tab == .Sections
+    match state.selected_section {
+        .Some(index) => assert index == 1u64,
+        .None => assert false,
+    }
+    assert !TemplateFormState.select_section(mut state, 2u64)
+    assert TemplateFormState.select_section(mut state, 0u64)
+
+    assert TemplateFormState.set_section_field(mut state, 0u64, "title", "Updated hero")
+    assert TemplateFormState.set_section_field(mut state, 0u64, "lede", "New intro")
+    assert !TemplateFormState.set_section_field(mut state, 0u64, "missing", "ignored")
+    assert !TemplateFormState.set_section_field(mut state, 9u64, "title", "ignored")
+    assert TemplateFormState.set_list_item_field(mut state, 1u64, "items", 0u64, "alt", "New alt")
+    assert !TemplateFormState.set_list_item_field(mut state, 1u64, "items", 1u64, "alt", "ignored")
+    assert !TemplateFormState.set_list_item_field(mut state, 1u64, "missing_list", 0u64, "alt", "ignored")
+    assert !TemplateFormState.set_list_item_field(mut state, 1u64, "items", 0u64, "missing", "ignored")
+    assert template_form_sections_dirty(state)
+    assert !template_form_settings_dirty(state)
+    assert template_form_is_dirty(state)
+    assert template_form_validate_sections(state).is_empty()
+
+    let plan = template_form_plan_sections(state)
+    assert plan is .Updated
+    match plan {
+        .Updated { text, changed } => {
+            assert changed
+            assert text.contains("title: Updated hero\n")
+            assert text.contains("lede: New intro\n")
+            assert text.contains("alt: New alt\n")
+            assert text.contains("image: /assets/photo.png\n")
+            assert text.contains("custom_key: keep\n")
+            assert text.ends_with("---\n# Body heading\n\nBody stays.\n")
+        },
+        .Fallback { reason: _, text: _ } => assert false,
+    }
+
+    // Required top-level section fields fail validation and preserve the page.
+    assert TemplateFormState.set_section_field(mut state, 0u64, "title", "")
+    let missing_title_errors = template_form_validate_sections(state)
+    assert missing_title_errors.contains(.MissingRequiredField { section: "hero", field: "title" })
+    let bad_section_plan = template_form_plan_sections(state)
+    assert bad_section_plan is .Fallback
+    match bad_section_plan {
+        .Fallback { reason, text } => {
+            assert text == page
+            match reason {
+                .PageSectionsInvalid { page_path, errors } => {
+                    assert page_path == "_content/index.md"
+                    assert errors.contains(.MissingRequiredField { section: "hero", field: "title" })
+                },
+                _ => assert false,
+            }
+        },
+        .Updated { text: _, changed: _ } => assert false,
+    }
+
+    // Required repeater item fields fail validation too.
+    assert TemplateFormState.set_section_field(mut state, 0u64, "title", "Updated hero")
+    assert TemplateFormState.set_list_item_field(mut state, 1u64, "items", 0u64, "alt", "")
+    let missing_alt_errors = template_form_validate_sections(state)
+    assert missing_alt_errors.contains(.MissingRequiredListItemField {
+        section: "gallery",
+        list: "items",
+        field: "alt",
+    })
+    assert template_form_plan_sections(state) is .Fallback
+
+    // Reset restores the structured baseline and returns a lossless no-op.
+    TemplateFormState.reset_sections(mut state)
+    assert !template_form_sections_dirty(state)
+    assert !template_form_is_dirty(state)
+    assert state.section_drafts[0u64].fields[1u64].value == "Existing hero"
+    assert state.section_drafts[1u64].lists[0u64].items[0u64].fields[1u64].value == "Old alt"
+    let reset_plan = template_form_plan_sections(state)
+    match reset_plan {
+        .Updated { text, changed } => {
+            assert !changed
+            assert text == page
+        },
+        .Fallback { reason: _, text: _ } => assert false,
+    }
+}
+
+test "template form keeps settings usable when a page is code-only" {
+    let manifest = template_form_test_page_manifest()
+    let detection = template_form_test_managed_detection(manifest)
+    let page = "---\ntitle: Home\nlayout: page.html\n---\nBody.\n"
+    let state = template_form_load_defaults(detection, "_content/index.md", page)
+    assert template_form_available(state)
+    assert !template_form_sections_available(state)
+    assert state.section_drafts.is_empty()
+    match state.selected_section {
+        .None => {},
+        .Some(index) => {
+            assert index == 0u64
+            assert false
+        }
+    }
+    match state.sections.clone() {
+        .CodeOnly { reason } => {
+            assert reason == (.PageLayoutMismatch {
+                page_path: "_content/index.md",
+                expected: "home.html",
+                found: "page.html",
+            })
+        },
+        _ => assert false,
+    }
+    assert !TemplateFormState.select_section(mut state, 0u64)
+    assert !TemplateFormState.set_section_field(mut state, 0u64, "title", "x")
+    assert !TemplateFormState.set_list_item_field(mut state, 0u64, "items", 0u64, "alt", "x")
+    assert template_form_validate_sections(state).is_empty()
+    let section_plan = template_form_plan_sections(state)
+    assert section_plan is .Fallback
+    match section_plan {
+        .Fallback { reason, text } => {
+            assert text == page
+            assert reason == (.PageLayoutMismatch {
+                page_path: "_content/index.md",
+                expected: "home.html",
+                found: "page.html",
+            })
+        },
+        .Updated { text: _, changed: _ } => assert false,
+    }
+
+    assert TemplateFormState.set_setting(mut state, "site_title", "Observed settings still edit")
+    assert template_form_settings_dirty(state)
+    let settings_plan = template_form_plan_settings(state, template_form_test_files())
+    assert settings_plan is .Planned
+    match settings_plan {
+        .Planned { files: planned } => {
+            let site_file = template_form_test_find_file(planned, "_data/site.yml")
+            assert site_file.changed
+            assert site_file.planned_text.contains("title: Observed settings still edit\n")
+        },
+        .Fallback { reason: _, files: _ } => assert false,
+    }
+}
+
+test "template form handles observed and incompatible projects without drafts or writes" {
+    let manifest = template_form_test_page_manifest()
+    let serialized = template_form_test_serialized(manifest)
+    let sources: Vec<str> = ["_data/site.yml", "_data/nav.yml", "_content/assets/styles.css"]
+    let page = template_form_test_page_text()
+    let files: Vec<TemplateManifestSourceFile> = [
+        TemplateManifestSourceFile {
+            relative_path: "_data/site.yml",
+            text: "title: Old Name\n",
+        },
+    ]
+
+    // Observed project: no manifest means source-editing fallback only.
+    let observed = template_manifest_detect_project(.None, sources)
+    let observed_state = template_form_load_defaults(observed, "_content/index.md", page)
+    assert observed_state.status == .Observed
+    assert !template_form_available(observed_state)
+    assert observed_state.edit_source_available
+    assert observed_state.manifest is .None
+    assert observed_state.settings.is_empty()
+    assert observed_state.settings_baseline.is_empty()
+    assert observed_state.section_drafts.is_empty()
+    match observed_state.sections.clone() {
+        .Unavailable => {},
+        _ => assert false,
+    }
+    assert !TemplateFormState.set_setting(mut observed_state, "site_title", "Ignored")
+    assert !TemplateFormState.select_section(mut observed_state, 0u64)
+    assert template_form_validate_settings(observed_state).is_empty()
+    assert template_form_validate_sections(observed_state).is_empty()
+    let observed_plan = template_form_plan_settings(observed_state, files)
+    assert observed_plan is .Fallback
+    match observed_plan {
+        .Fallback { reason, files: originals } => {
+            assert reason == .NoManifest
+            assert originals.len() == 1u64
+            assert !originals[0u64].changed
+            assert originals[0u64].planned_text == "title: Old Name\n"
+        },
+        .Planned { files: _ } => assert false,
+    }
+    let observed_sections = template_form_plan_sections(observed_state)
+    assert observed_sections is .Fallback
+    match observed_sections {
+        .Fallback { reason, text } => {
+            assert reason == .NoManifest
+            assert text == page
+        },
+        .Updated { text: _, changed: _ } => assert false,
+    }
+
+    // Invalid manifest: incompatible state, original files and page untouched.
+    let invalid = template_manifest_detect_project(.Some("{bad"), sources)
+    let invalid_state = template_form_load(invalid, "_content/index.md", page, template_form_test_current_settings())
+    assert invalid_state.status == .Incompatible
+    assert !template_form_available(invalid_state)
+    assert invalid_state.manifest is .None
+    assert invalid_state.settings.is_empty()
+    assert !template_form_sections_available(invalid_state)
+    let invalid_plan = template_form_plan_settings(invalid_state, files)
+    assert invalid_plan is .Fallback
+    match invalid_plan {
+        .Fallback { reason, files: originals } => {
+            match reason {
+                .InvalidManifest { errors } => assert !errors.is_empty(),
+                _ => assert false,
+            }
+            assert !originals[0u64].changed
+            assert originals[0u64].planned_text == "title: Old Name\n"
+        },
+        .Planned { files: _ } => assert false,
+    }
+    let invalid_sections = template_form_plan_sections(invalid_state)
+    assert invalid_sections is .Fallback
+    match invalid_sections {
+        .Fallback { reason, text } => {
+            match reason {
+                .InvalidManifest { errors } => assert !errors.is_empty(),
+                _ => assert false,
+            }
+            assert text == page
+        },
+        .Updated { text: _, changed: _ } => assert false,
+    }
+
+    // Missing managed source file: incompatible, no structured drafts.
+    let missing_css: Vec<str> = ["_data/site.yml", "_data/nav.yml"]
+    let incompatible = template_manifest_detect_project(.Some(serialized), missing_css)
+    let incompatible_state = template_form_load(
+        incompatible,
+        "_content/index.md",
+        page,
+        Vec.new<TemplateManifestSettingValue>(),
+    )
+    assert incompatible_state.status == .Incompatible
+    assert !template_form_available(incompatible_state)
+    assert incompatible_state.manifest is .Some
+    assert incompatible_state.settings.is_empty()
+    assert !template_form_sections_available(incompatible_state)
+    let incompatible_plan = template_form_plan_settings(incompatible_state, files)
+    assert incompatible_plan is .Fallback
+    match incompatible_plan {
+        .Fallback { reason, files: originals } => {
+            assert reason == (.MissingSourceFile { path: "_content/assets/styles.css" })
+            assert !originals[0u64].changed
+        },
+        .Planned { files: _ } => assert false,
+    }
+    let incompatible_sections = template_form_plan_sections(incompatible_state)
+    assert incompatible_sections is .Fallback
+    match incompatible_sections {
+        .Fallback { reason, text } => {
+            assert reason == (.MissingSourceFile { path: "_content/assets/styles.css" })
+            assert text == page
+        },
+        .Updated { text: _, changed: _ } => assert false,
+    }
+}
+
+test "template form returns lossless no-op plans for unchanged drafts" {
+    let manifest = template_form_test_page_manifest()
+    let detection = template_form_test_managed_detection(manifest)
+    let page = template_form_test_page_text()
+    let state = template_form_load(
+        detection,
+        "_content/index.md",
+        page,
+        template_form_test_current_settings(),
+    )
+    assert !template_form_is_dirty(state)
+    assert template_form_dirty_setting_values(state).is_empty()
+    let files = template_form_test_files()
+    let settings_plan = template_form_plan_settings(state, files)
+    match settings_plan {
+        .Planned { files: planned } => {
+            for file in planned {
+                assert !file.changed
+                assert file.planned_text == file.original_text
+            }
+            let css_file = template_form_test_find_file(planned, "_content/assets/styles.css")
+            assert css_file.planned_text == template_form_test_css_text()
+        },
+        .Fallback { reason: _, files: _ } => assert false,
+    }
+    let sections_plan = template_form_plan_sections(state)
+    match sections_plan {
+        .Updated { text, changed } => {
+            assert !changed
+            assert text == page
+        },
+        .Fallback { reason: _, text: _ } => assert false,
+    }
+
+    // A page without a sections key stays byte-identical when left unedited.
+    let bare_page = "---\ntitle: Home\nlayout: home.html\n---\nBody.\n"
+    let bare_state = template_form_load(
+        template_form_test_managed_detection(template_form_test_page_manifest()),
+        "_content/index.md",
+        bare_page,
+        template_form_test_current_settings(),
+    )
+    assert template_form_sections_available(bare_state)
+    assert bare_state.section_drafts.is_empty()
+    assert !template_form_is_dirty(bare_state)
+    let bare_plan = template_form_plan_sections(bare_state)
+    match bare_plan {
+        .Updated { text, changed } => {
+            assert !changed
+            assert text == bare_page
+        },
+        .Fallback { reason: _, text: _ } => assert false,
+    }
+
+    // Edits that return to baseline or are reset are no-ops again.
+    assert TemplateFormState.set_setting(mut state, "site_title", "Temporary")
+    assert TemplateFormState.set_setting(mut state, "site_title", "Old Name")
+    assert TemplateFormState.set_section_field(mut state, 0u64, "title", "Temporary hero")
+    assert template_form_is_dirty(state)
+    TemplateFormState.reset_all(mut state)
+    assert !template_form_is_dirty(state)
+    let reset_settings_plan = template_form_plan_settings(state, files)
+    match reset_settings_plan {
+        .Planned { files: planned } => {
+            for file in planned {
+                assert !file.changed
+                assert file.planned_text == file.original_text
+            }
+        },
+        .Fallback { reason: _, files: _ } => assert false,
+    }
+    let reset_sections_plan = template_form_plan_sections(state)
+    match reset_sections_plan {
+        .Updated { text, changed } => {
+            assert !changed
+            assert text == page
+        },
+        .Fallback { reason: _, text: _ } => assert false,
+    }
+}

@@ -1,0 +1,481 @@
+namespace sitecrafter.editor.ui
+
+priv const SOURCE_PAD_X: f32 = 8.0
+priv const SOURCE_PAD_Y: f32 = 6.0
+
+/// Messages emitted by the Source view toolbar and editor shell.
+@derive(Copy, Eq)
+pub enum SourceMsg {
+    Command(sitecrafter.editor.EditorCommand)
+    Navigate { offset: u64 }
+    ToggleFold { start: u64 }
+    ToggleInsert
+    /// Show or hide the outline.
+    ToggleOutline
+    /// Something was pressed in the page beside the source.
+    Page(VisualMsg)
+    /// A suggestion in the popup was clicked.
+    Pick { index: u64 }
+}
+
+/// Input surfaced from the Source view editor to a host-owned document projection.
+pub enum SourceInput {
+    Event(ui.InputEvent)
+    Caret { offset: u64, extend: bool }
+    Drag { offset: u64 }
+    Release
+    /// Move the caret by keyboard, following the wrapped rows on screen.
+    MoveTo { offset: u64, extend: bool }
+    /// The view scrolled; the new position is in the viewport sent alongside.
+    Scroll
+}
+
+/// State supplied by the host to the plain v.editor source baseline.
+pub struct SourceState {
+    pub book: ui.SharedDocument
+    pub pane: ui.authority.Owner
+    pub path: str
+    pub outline: Vec<sitecrafter.editor.OutlineItem>
+}
+
+/// Draw the language-aware toolbar, outline pane, and plain SharedDocument editor.
+pub fn draw_source(s: SourceState, mut v: ui.View<SourceMsg>) needs { serum.Appearance } {
+    draw_source_mapped(s.book, s.pane, s.path, s.outline, |msg: SourceMsg| -> SourceMsg { msg }, mut v)
+}
+
+/// Draw the Source view into a host message type, mapping toolbar commands through wrap.
+pub fn draw_source_mapped<Msg>(
+    book: ui.SharedDocument,
+    pane: ui.authority.Owner,
+    path: str,
+    outline: Vec<sitecrafter.editor.OutlineItem>,
+    wrap: |SourceMsg| -> Msg from { wrap },
+    mut v: ui.View<Msg>,
+) needs { serum.Appearance } {
+    draw_source_core(
+        book,
+        pane,
+        path,
+        outline,
+        [],
+        "",
+        "",
+        false,
+        true,
+        false,
+        true,
+        v.width(),
+        SourceViewport {},
+        .None,
+        .None,
+        |_show: bool| -> Option<Msg> { .None },
+        wrap,
+        |move _input: SourceInput, _view: SourceViewport| -> ui.Reply<Msg> { .Pass },
+        mut v,
+    )
+}
+
+/// Draw the Source view with host-projected input, pointer selection, and inline IME preedit.
+pub fn draw_source_editable<Msg>(
+    book: ui.SharedDocument,
+    pane: ui.authority.Owner,
+    path: str,
+    outline: Vec<sitecrafter.editor.OutlineItem>,
+    text: str,
+    composition: str,
+    wrap: |SourceMsg| -> Msg from { wrap },
+    on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
+    mut v: ui.View<Msg>,
+) needs { serum.Appearance } {
+    draw_source_core(book, pane, path, outline, [], text, composition, false, true, false, true, v.width(), SourceViewport {}, .None, .None,
+        |_show: bool| -> Option<Msg> { .None }, wrap,
+        |move input: SourceInput, _view: SourceViewport| -> ui.Reply<Msg> { on_input(move input) }, mut v)
+}
+
+/// Paint the interactive syntax surface and keep the native editable field mounted
+/// for focus, input, IME, and accessibility. The host owns highlighted and handles
+/// the requested next value from set_highlighted.
+pub fn draw_source_with_highlights<Msg>(
+    book: ui.SharedDocument,
+    pane: ui.authority.Owner,
+    path: str,
+    outline: Vec<sitecrafter.editor.OutlineItem>,
+    text: str,
+    composition: str,
+    highlighted: bool,
+    set_highlighted: |bool| -> Msg from { set_highlighted },
+    wrap: |SourceMsg| -> Msg from { wrap },
+    on_input: |move SourceInput| -> ui.Reply<Msg> from { on_input },
+    mut v: ui.View<Msg>,
+) needs { serum.Appearance } {
+    draw_source_core(book, pane, path, outline, [], text, composition, highlighted, true, false, true, v.width(), SourceViewport {}, .None, .None,
+        |show: bool| -> Option<Msg> { .Some(set_highlighted(show)) }, wrap,
+        |move input: SourceInput, _view: SourceViewport| -> ui.Reply<Msg> { on_input(move input) }, mut v)
+}
+
+/// Draw the Source view with structural fold state and clickable outline entries.
+/// While there is a `popup`, the arrow keys reach `on_input` as plain key events
+/// instead of moving the caret. `outlined` shows the outline where it fits. While there is a `page`, its blocks are drawn beside the source.
+pub fn draw_source_polished<Msg>(
+    book: ui.SharedDocument,
+    pane: ui.authority.Owner,
+    path: str,
+    outline: Vec<sitecrafter.editor.OutlineItem>,
+    folded: Vec<u64>,
+    text: str,
+    composition: str,
+    highlighted: bool,
+    focused: bool,
+    inserting: bool,
+    outlined: bool,
+    width: f32,
+    view: SourceViewport,
+    popup: Option<SourcePopup>,
+    page: Option<Vec<sitecrafter.editor.VisualBlock>>,
+    set_highlighted: |bool| -> Msg from { set_highlighted },
+    wrap: |SourceMsg| -> Msg from { wrap },
+    on_input: |move SourceInput, SourceViewport| -> ui.Reply<Msg> from { on_input },
+    mut v: ui.View<Msg>,
+) needs { serum.Appearance } {
+    draw_source_core(book, pane, path, outline, folded, text, composition, highlighted, focused, inserting, outlined, width, view, popup, page,
+        |show: bool| -> Option<Msg> { .Some(set_highlighted(show)) }, wrap, on_input, mut v)
+}
+
+priv fn draw_source_core<Msg>(
+    book: ui.SharedDocument,
+    pane: ui.authority.Owner,
+    path: str,
+    outline: Vec<sitecrafter.editor.OutlineItem>,
+    folded: Vec<u64>,
+    text: str,
+    composition: str,
+    highlighted: bool,
+    focused: bool,
+    inserting: bool,
+    outlined: bool,
+    width: f32,
+    view: SourceViewport,
+    popup: Option<SourcePopup>,
+    page: Option<Vec<sitecrafter.editor.VisualBlock>>,
+    toggle: |bool| -> Option<Msg> from { toggle },
+    wrap: |SourceMsg| -> Msg from { wrap },
+    on_input: |move SourceInput, SourceViewport| -> ui.Reply<Msg> from { on_input },
+    mut v: ui.View<Msg>,
+) needs { serum.Appearance } {
+    let t = serum.palette()
+    let line_height = serum.code_line_height()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(8.0) })
+    let commands = sitecrafter.editor.commands_for_path(path, false)
+    let selection = match book.session(pane) {
+        Option.Some(session) => session.selection,
+        Option.None => ui.doc.Selection {},
+    }
+    let rows = sitecrafter.editor.outline_rows(text, outline)
+    // A file with nothing to list gives the room to the editor.
+    let split = page is .Some(_) && width >= SPLIT_MIN_WIDTH
+    let can_outline = !rows.is_empty() && !(split && width < SPLIT_OUTLINE_WIDTH)
+    let outline_width: f32 = if !can_outline || !outlined { 0.0 } else if width < 720.0 { 150.0 } else { 210.0 }
+    v.col("source_root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
+        let widths: Vec<f32> = []
+        for _command in commands { widths.push(serum.scaled(serum.components.CONTROL_HEIGHT) + 2.0) }
+        let (shown, inserts) = source_toolbar_fit(commands, widths, width - 16.0 - serum.scaled(SOURCE_TOOLBAR_FIXED))
+        let line = v.style(ui.Style { bg: .Some(t.border) })
+        v.row("source_toolbar_scroll", ui.Box { h: .Hug, w: .Fill, gap: 2.0, align: .Center }) { mut v =>
+            if can_outline {
+                serum.components.icon_action(mut v, serum.components.IconAction {
+                    key: "toggle_outline", label: if outlined { "Hide outline" } else { "Show outline" }, icon: .Outline, on: outlined, tip: .Start
+                }, wrap(SourceMsg.ToggleOutline))
+                source_toolbar_line("outline_line", line, mut v)
+            }
+            for i in shown {
+                // Lines set undo, search and formatting apart.
+                if i != shown[0] && (commands[i] is .Find || commands[i] is .CycleHeading) { source_toolbar_line("line_${i}", line, mut v) }
+                serum.components.icon_action(mut v, serum.components.IconAction {
+                    key: "toolbar_${i}", label: source_command_label(commands[i]), icon: source_command_icon(commands[i]),
+                    detail: source_command_detail(commands[i])
+                }, wrap(SourceMsg.Command(commands[i])))
+            }
+            if inserts.len() > 0u64 {
+                serum.components.icon_action(mut v, serum.components.IconAction {
+                    key: "toolbar_insert", label: "Insert", icon: .Plus, text: true, opens: true, on: inserting
+                }, wrap(SourceMsg.ToggleInsert))
+            }
+            v.space()
+            if toggle(!highlighted) is .Some(msg) {
+                let label = if highlighted { "Plain text" } else { "Color syntax" }
+                serum.components.icon_action(mut v, serum.components.IconAction {
+                    key: "toggle_highlights", label, icon: if highlighted { .Type } else { .Palette }, tip: .End
+                }, move msg)
+            }
+        }
+        if inserting && inserts.len() > 0u64 {
+            draw_source_inserts(inserts, wrap, mut v)
+        }
+        if page is .Some(_) && !split {
+            let muted = v.style(ui.Style { font: serum.font(12.0, ui.FACE_REGULAR), color: .Some(t.muted), pad: ui.Insets.xy(8.0, 0.0) })
+            v.text("split_narrow", "Make the window wider to see the page beside the source.", muted)
+        }
+        v.row("source_body", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            if outline_width > 0.0 {
+                draw_source_outline(rows, folded, selection.caret, outline_width, wrap, mut v)
+            }
+            let font = serum.code_font()
+            // Layout runs after drawing, so the pane width follows from the fixed parts:
+            // the root padding on both sides, the outline, and the gaps between panes.
+            let body_width = (width - 16.0 - if outline_width > 0.0 { outline_width + 8.0 } else { 0.0 }).max(80.0)
+            let editor_width = if split { ((body_width - 8.0) / 2.0).floor() } else { body_width }
+            let measured = v.measure_text("M", font)
+            let cell_width = if measured > 0.0 && std.f32.is_finite(measured) { measured } else { 8.0 }
+            let surface = source_surface_new(
+                text,
+                editor_width,
+                cell_width,
+                line_height,
+                SOURCE_PAD_X,
+                SOURCE_PAD_Y,
+            )
+            let tokens: Vec<sitecrafter.editor.Token> = if highlighted { source_tokens(path, text) } else { [] }
+            let extent: Option<sitecrafter.editor.Span> = if highlighted { source_yaml_region(path, text) } else { .None }
+            let problems = if highlighted && focused { source_problems(path, text, selection.caret) } else if highlighted { source_problems(path, text, text.len() + 1u64) } else { [] }
+            let window_height = v.height()
+            let height = if view.height > 0.0 { view.height.min(window_height) } else { (window_height - 200.0).max(60.0) }
+            let top = source_scroll_top(surface, text, selection.caret, view, height)
+            v.col("editor_panel", ui.Box { h: .Fill, w: if split { .Fixed { pt: editor_width } } else { .Fill } }) { mut v =>
+                let rich_style = v.style(ui.Style { bg: .Some(t.surface), clip_children: true })
+                let editor_style = v.style(ui.Style {
+                    font: font
+                    color: .Some(ui.Color.clear())
+                    hover_color: .Some(ui.Color.clear())
+                    pressed_color: .Some(ui.Color.clear())
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(ui.Color.clear())
+                    pressed_bg: .Some(ui.Color.clear())
+                    border_w: 0.0
+                    border: .Some(ui.Color.clear())
+                })
+                v.stack("editor_stack", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+                    v.col("source_rich", ui.Box { h: .Fill, w: .Fill, style: rich_style }) { mut v =>
+                        draw_source_surface(text, surface, tokens, selection, focused, font, extent, problems, top, editor_width, height, mut v)
+                    }
+                    v.editor_in_styled("source_editor", path, .Fill, .Fill, editor_style, book, pane)
+                    v.on_input(|move event: ui.InputEvent| -> ui.Reply<Msg> {
+                        let pane_h = if event.rect.h > 0.0 { event.rect.h } else { height }
+                        let now = SourceViewport {
+                            top: source_clamp_top(surface, top, pane_h)
+                            height: pane_h
+                            seen_caret: .Some(selection.caret)
+                            seen_len: text.len()
+                        }
+                        match event.kind {
+                            .Down { button: .Left, .. } => {
+                                let offset = source_hit_offset(surface, text, event.x, event.y + top)
+                                return on_input(SourceInput.Caret { offset, extend: event.mods.shift }, now)
+                            },
+                            .Move => {
+                                let offset = source_hit_offset(surface, text, event.x, event.y + top)
+                                return on_input(SourceInput.Drag { offset }, now)
+                            },
+                            .Up { button: .Left } | .Cancel => return on_input(SourceInput.Release, now),
+                            .Wheel { dy, .. } => {
+                                let next = source_clamp_top(surface, now.top + dy, pane_h)
+                                if next == now.top { return .Pass }
+                                return on_input(SourceInput.Scroll, SourceViewport { top: next, ..now })
+                            },
+                            .Key { key, .. } => {
+                                let rows = source_key_rows(key, pane_h, line_height)
+                                if rows != 0i64 && popup is .None && !event.mods.ctrl && !event.mods.cmd && !event.mods.opt {
+                                    let goal_x = if view.goal_x >= 0.0 { view.goal_x } else { source_caret(surface, text, selection.caret).x }
+                                    let offset = source_move_rows(surface, text, selection.caret, goal_x, rows)
+                                    return on_input(SourceInput.MoveTo { offset, extend: event.mods.shift }, SourceViewport { goal_x, ..now })
+                                }
+                            },
+                            _ => (),
+                        }
+                        on_input(SourceInput.Event(event), now)
+                    })
+                    if !composition.is_empty() {
+                        let bounded = source_clamp_offset(text, selection.caret)
+                        let caret = source_caret(surface, text, bounded)
+                        let preedit_x = caret.x
+                        let preedit_y = (caret.y - top + 3.0).max(0.0)
+                        let preedit_style = v.style(ui.Style {
+                            font: font
+                            bg: .Some(t.surface)
+                            color: .Some(t.text)
+                            border_w: 1.0
+                            border: .Some(t.accent)
+                            radius: 3.0
+                            pad: ui.Insets.xy(3.0, 1.0)
+                        })
+                        v.col("preedit_overlay", ui.Box {
+                            w: .Fill
+                            h: .Fill
+                            pad: ui.Insets { left: preedit_x, top: preedit_y, right: 0.0, bottom: 0.0 }
+                        }) { mut v =>
+                            v.text_box("preedit_text", composition, .Hug, .Hug, preedit_style)
+                        }
+                    }
+                    if popup is .Some(found) {
+                        let caret = source_caret(surface, text, source_clamp_offset(text, selection.caret))
+                        let line_top = (caret.y - top).max(0.0).min(height)
+                        draw_source_popup(found, caret.x, line_top, line_top + caret.height, editor_width, height, wrap, mut v)
+                    }
+                }
+            }
+            if split && page is .Some(blocks) {
+                let caret_y = source_caret(surface, text, source_clamp_offset(text, selection.caret)).y
+                v.col("preview_panel", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+                    draw_source_preview(text, blocks, surface, top, caret_y, body_width - editor_width - 8.0, height, wrap, mut v)
+                }
+                // Both sides scroll as one, whichever the pointer is over.
+                v.on_input(|move event: ui.InputEvent| -> ui.Reply<Msg> {
+                    let .Wheel { dy, .. } = event.kind else { return .Pass }
+                    let next = source_clamp_top(surface, top + dy, height)
+                    if next == top { return .Pass }
+                    on_input(SourceInput.Scroll, SourceViewport { top: next, height, seen_caret: .Some(selection.caret), seen_len: text.len() })
+                })
+            }
+        }
+    }
+}
+
+/// The YAML to draw guides in: a whole file, or a page's front matter.
+priv fn source_yaml_region(path: str, text: str) -> Option<sitecrafter.editor.Span> {
+    let inside = if sitecrafter.editor.detect_front_matter(text) is .Some(fm) { fm.content.start } else { 0u64 }
+    sitecrafter.editor.yaml_region(path, text, inside)
+}
+
+/// Visual rows a navigation key moves by; zero for every other key.
+priv fn source_key_rows(key: ui.KeyIn, height: f32, line_height: f32) -> i64 {
+    let page = ((height / line_height) - 1.0).max(1.0).to_i64()
+    match key {
+        .Up => -1i64,
+        .Down => 1i64,
+        .PageUp => -page,
+        .PageDown => page,
+        _ => 0i64,
+    }
+}
+
+/// Room the outline, Insert and color buttons and the lines between groups need.
+priv const SOURCE_TOOLBAR_FIXED: f32 = 205.0
+
+/// Everyday commands, in the order the toolbar shows them.
+priv fn source_toolbar_order() -> Vec<sitecrafter.editor.EditorCommand> {
+    [
+        .Undo, .Redo, .Find, .Replace, .CycleHeading, .ToggleStrong, .ToggleEmphasis, .ToggleBullets,
+        .ToggleQuote, .WrapLink, .ToggleInlineCode, .ToggleComment,
+    ]
+}
+
+/// Indices of the commands that fit in `room`, and the commands for the Insert panel. Everyday
+/// commands without room go to the front of the panel. Save, the find options and the mode
+/// switch already have their own controls, so they are left out.
+priv fn source_toolbar_fit(
+    commands: Vec<sitecrafter.editor.EditorCommand>, widths: Vec<f32>, room: f32,
+) -> (Vec<u64>, Vec<sitecrafter.editor.EditorCommand>) {
+    let shown: Vec<u64> = []
+    let panel: Vec<sitecrafter.editor.EditorCommand> = []
+    let used: f32 = 0.0
+    let order = source_toolbar_order()
+    for wanted in order {
+        for i in 0..commands.len() {
+            if commands[i] != wanted { continue }
+            used += widths[i]
+            if used <= room { shown.push(i) } else { panel.push(wanted) }
+        }
+    }
+    for command in commands {
+        let everyday = for wanted in order { if wanted == command { break true } } else { false }
+        if everyday { continue }
+        match command {
+            .Save | .ToggleMatchCase | .ToggleRegex | .ToggleWholeWord | .ToggleVisualMode | .ToggleSourceMode => continue,
+            _ => panel.push(command),
+        }
+    }
+    (shown, panel)
+}
+
+priv fn source_command_label(command: sitecrafter.editor.EditorCommand) -> str {
+    match command {
+        .ToggleStrong => "Bold",
+        .ToggleEmphasis => "Italic",
+        .ToggleInlineCode => "Code",
+        .ToggleComment => "Comment",
+        _ => sitecrafter.editor.command_label(command),
+    }
+}
+
+/// Drawn for the everyday commands; the rest are named in the Insert panel.
+priv fn source_command_icon(command: sitecrafter.editor.EditorCommand) -> serum.icons.Icon {
+    match command {
+        .Undo => .Undo,
+        .Redo => .Redo,
+        .Find => .Search,
+        .Replace => .Replace,
+        .CycleHeading => .Heading,
+        .ToggleStrong => .Bold,
+        .ToggleEmphasis => .Italic,
+        .ToggleBullets => .List,
+        .ToggleQuote => .Quote,
+        .WrapLink => .Link,
+        .ToggleInlineCode => .Code,
+        .ToggleComment => .Comment,
+        _ => .More,
+    }
+}
+
+priv fn source_command_detail(command: sitecrafter.editor.EditorCommand) -> str {
+    match command {
+        .Undo => "Ctrl+Z",
+        .Redo => "Ctrl+Y",
+        .ToggleComment => "Ctrl+/",
+        .CycleHeading => "Heading 2, heading 3, then plain text",
+        _ => "",
+    }
+}
+
+priv fn source_toolbar_line<Msg>(key: str, style: ui.StyleId, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(5.0, 0.0) }) { mut v =>
+        v.decorative()
+        v.rect("line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style })
+    }
+}
+
+/// Lay the insert commands out in as many rows as the editor column needs.
+priv fn draw_source_inserts<Msg>(
+    inserts: Vec<sitecrafter.editor.EditorCommand>,
+    wrap: |SourceMsg| -> Msg from { wrap },
+    mut v: ui.View<Msg>,
+) needs { serum.Appearance } {
+    let p = serum.palette()
+    let panel = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 8.0
+        pad: ui.Insets.all(8.0)
+    })
+    let font = serum.font(12.5, ui.FACE_MEDIUM)
+    let room = std.num.max(v.width() - 320.0, 240.0)
+    v.col("source_inserts", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: panel }) { mut v =>
+        let first = 0u64
+        while first < inserts.len() {
+            let end = first
+            let used = 0.0f32
+            while end < inserts.len() {
+                let wide = v.measure_text(source_command_label(inserts[end]), font) + 30.0
+                if end > first && used + wide > room { break }
+                used += wide
+                end += 1u64
+            }
+            v.row("insert_row_${first}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                for i in first..end {
+                    let command = inserts[i]
+                    serum.components.action(mut v, "insert_${i}", source_command_label(command), .Secondary, wrap(SourceMsg.Command(command)))
+                }
+            }
+            first = end
+        }
+    }
+}

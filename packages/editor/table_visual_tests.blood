@@ -1,0 +1,55 @@
+namespace sitecrafter.editor
+
+test "table column plans preserve padding alignment and surrounding CRLF text" {
+    let text = "Before\r\n\r\n| A | B |\r\n|:---|---:|\r\n| café | a\\|b |\r\n\r\nAfter"
+    let block = parse_visual(text).blocks[1u64]
+    let inserted = tc_plan(visctl_table_column_plan(text, block, 1u64, false))
+    let next = apply_edits(text, inserted.edits) ?? ""
+    assert next == "Before\r\n\r\n| A |  | B |\r\n|:---| --- |---:|\r\n| café |  | a\\|b |\r\n\r\nAfter"
+    let removed = tc_plan(visctl_table_column_plan(next, parse_visual(next).blocks[1u64], 1u64, true))
+    assert apply_edits(next, removed.edits) == .Some(text.clone())
+    assert visctl_table_column_plan(text, block, 3u64, false) is .None
+    assert visctl_table_column_plan(text, block, 2u64, true) is .None
+    let append = tc_plan(visctl_table_column_plan(text, block, 2u64, false))
+    let appended = apply_edits(text, append.edits) ?? ""
+    assert appended.contains("| A | B |  |\r\n|:---|---:| --- |")
+    let first = tc_plan(visctl_table_column_plan(text, block, 0u64, true))
+    assert apply_edits(text, first.edits) == .Some("Before\r\n\r\n| B |\r\n|---:|\r\n| a\\|b |\r\n\r\nAfter")
+    let last = "| A |\n| --- |\n"
+    assert visctl_table_column_plan(last, parse_visual(last).blocks[0u64], 0u64, true) is .None
+}
+
+test "table fields round trip typing spaces pipes and trailing backslashes" {
+    let text = "| A | B |\n| --- | --- |\n| one | two |\n"
+    let block = parse_visual(text).blocks[0u64]
+    let values: Vec<str> = ["&#32;", "one ", "one word", "a|b", "é\\|b", "a\\\\|b", "end\\"]
+    for i in 0..values.len() {
+        let value = values[i]
+        let plan = tc_plan(visctl_table_cell_plan(text, block, 2u64, 0u64, value))
+        assert visual_table_field(plan.edits[0u64].text) == .Some(value.clone())
+        let next = apply_edits(text, plan.edits) ?? ""
+        let noop = tc_plan(visctl_table_cell_plan(next, parse_visual(next).blocks[0u64], 2u64, 0u64, value))
+        assert noop.edits.is_empty()
+    }
+}
+
+test "table complex cells stay source only and cannot be removed by column edits" {
+    let text = "| A | B |\n| --- | --- |\n| [link](url) | plain |\n"
+    let block = parse_visual(text).blocks[0u64]
+    assert visctl_table_cell_plan(text, block, 2u64, 0u64, "overwrite") is .None
+    assert visctl_table_column_plan(text, block, 0u64, true) is .None
+    assert visctl_table_column_plan(text, block, 1u64, true) is .Some
+    assert visual_table_field("some *emphasis* here") is .None
+    assert visual_table_field("{{ title }}") is .None
+    assert visual_table_field("<em>html</em>") is .None
+    assert visual_table_field("`code`") is .None
+}
+
+test "table fields keep edge cells when cleared without outer pipes" {
+    let text = "A|B\n---|---\nx|y\n"
+    let block = parse_visual(text).blocks[0u64]
+    let first = tc_plan(visctl_table_cell_plan(text, block, 2u64, 0u64, ""))
+    assert apply_edits(text, first.edits) == .Some("A|B\n---|---\n| |y\n")
+    let last = tc_plan(visctl_table_cell_plan(text, block, 2u64, 1u64, ""))
+    assert apply_edits(text, last.edits) == .Some("A|B\n---|---\nx| |\n")
+}

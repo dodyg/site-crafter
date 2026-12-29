@@ -1,0 +1,165 @@
+namespace sitecrafter.desktop
+
+priv struct PagesTestState {
+    workflow: ShellWorkflowState = ShellWorkflowState {}
+    settings: ShellSiteSettingsState = ShellSiteSettingsState {}
+    project: ShellProjectState = ShellProjectState {}
+    history: ShellHistoryState = ShellHistoryState {}
+    library: ShellLibraryState = ShellLibraryState {}
+    page: ShellPage = .Editor
+    target: str = ""
+    appearance: ShellAppearanceState = ShellAppearanceState { prefs: sitecrafter.app.Preferences.default() }
+}
+
+priv fn pages_test_draw(s: PagesTestState, mut v: ui.View<Msg>) needs { serum.Appearance } {
+    match s.page {
+        .Media => shell_library_draw(mut v, s.library, s.target, v.width()),
+        .Workflow => shell_workflow_draw(mut v, s.workflow),
+        .SiteSettings => shell_site_settings_draw(mut v, s.settings, ShellTemplateState {}, s.project, "Bouze 1.0"),
+        .History => shell_history_draw(mut v, s.history),
+        .Appearance => shell_appearance_draw(mut v, s.appearance, v.width()),
+        .Editor | .Sections => shell_sidebar_nav(s.page, mut v),
+    }
+}
+
+priv fn pages_test_rect(s: PagesTestState, ids: [str]) -> Option<ui.Rect> needs { serum.Appearance } {
+    let w = ui.Scene.open<Msg>(2048u64, 700.0, 560.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, pages_test_draw)
+    let id = ui.key(ids[0])
+    for i in 1..ids.len() { id = id.child(ids[i]) }
+    w.rect_of(id)
+}
+
+priv fn pages_test_settings() -> ShellSiteSettingsState {
+    let state = ShellSiteSettingsState { config_path: "bouze.yml", project_root: "C:/work/site" }
+    shell_site_settings_load_into(mut state, "site:\n  url: https://a.example\n")
+    state
+}
+
+priv fn pages_test_set(mut s: ShellSiteSettingsState, key: str, value: str) {
+    for i in 0..s.fields.len() {
+        if s.fields[i].key == key { s.fields[i].text = value.clone() }
+    }
+}
+
+priv fn pages_test_text(s: ShellSiteSettingsState, key: str) -> str {
+    for field in s.fields {
+        if field.key == key { return field.text.clone() }
+    }
+    ""
+}
+
+test "the save bar stays in view under long settings" {
+    provide { serum.Appearance.Standard } {
+    let s = PagesTestState { page: .SiteSettings, settings: pages_test_settings() }
+    pages_test_set(mut s.settings, "site.url", "https://b.example")
+    let .Some(save) = pages_test_rect(s, ["page", "page_split", "page_detail", "settings_bar", "site_settings_actions", "site_settings_apply"])
+        else { assert false; return }
+    assert save.y + save.h <= 560.0
+    assert save.x + save.w <= 700.0
+    }
+}
+
+test "settings keep unsaved edits when the file is read again" {
+    let state = pages_test_settings()
+    assert shell_site_settings_changes(state, "") == 0u64
+    pages_test_set(mut state, "site.url", "https://typed.example")
+    assert shell_site_settings_changes(state, "Site") == 1u64
+    assert shell_site_settings_changes(state, "Markdown") == 0u64
+    shell_site_settings_reload(mut state, "site:\n  url: https://other.example\n  output: public\n")
+    assert pages_test_text(state, "site.url") == "https://typed.example"
+    assert pages_test_text(state, "site.output") == "public"
+    assert shell_site_settings_changes(state, "") == 1u64
+}
+
+test "editing a setting drops a save that waits for confirmation" {
+    let state = pages_test_settings()
+    state.pending = true
+    state.pending_text = "old plan"
+    shell_site_settings_edited(mut state)
+    assert !state.pending
+    assert state.pending_text.is_empty()
+}
+
+test "a workflow change is reviewed at full height with its actions on top" {
+    provide { serum.Appearance.Standard } {
+    let result = sitecrafter.app.WorkflowHostResult {
+        model: sitecrafter.app.WorkflowModel { steps: [], explicit: true, parse_issues: [] }
+        source: .SourceFallback, status: .Unavailable, reason: "", command: "bouze", exit_code: .None
+        stdout: "", stderr: "", config_kind: .BouzeYml
+    }
+    let diff = ""
+    for i in 0..60 { diff = "${diff}+line ${i}\n" }
+    let s = PagesTestState { page: .Workflow, workflow: ShellWorkflowState {
+        result: .Some(move result), pane: .Review, pending_ok: true, pending_label: "Add step", pending_diff: diff
+    } }
+    let .Some(actions) = pages_test_rect(s, ["page", "page_split", "page_detail", "workflow_detail", "workflow_pending_actions"])
+        else { assert false; return }
+    let .Some(change) = pages_test_rect(s, ["page", "page_split", "page_detail", "workflow_detail", "workflow_pending_diff"])
+        else { assert false; return }
+    assert actions.y + actions.h <= change.y
+    assert change.h > 60.0 * 20.0
+    }
+}
+
+test "clearing a pending workflow change leaves the review" {
+    let state = ShellWorkflowState { pending_ok: true, pending_label: "x", pane: .Review }
+    shell_workflow_clear_pending(mut state)
+    assert !state.pending_ok
+    assert state.pane is .Overview
+}
+
+priv fn pages_test_library() -> ShellLibraryState {
+    ShellLibraryState { items: [
+        ShellLibraryItem { path: "_content/a/Logo.PNG", name: "Logo.PNG", kind: .Image, bytes: 2048u64 }
+        ShellLibraryItem { path: "_content/a/guide.pdf", name: "guide.pdf", kind: .Document, bytes: 10u64 }
+        ShellLibraryItem { path: "_content/b/photo.jpg", name: "photo.jpg", kind: .Image, bytes: 10u64 }
+    ] }
+}
+
+test "library filters by kind and by part of the path" {
+    let state = pages_test_library()
+    assert shell_library_matches(state).len() == 3u64
+    state.images_only = true
+    assert shell_library_matches(state).len() == 2u64
+    state.filter = "logo"
+    assert shell_library_matches(state).len() == 1u64
+    shell_library_select_path(mut state, "_content/a/guide.pdf")
+    assert shell_library_matches(state).len() == 3u64
+    assert shell_library_index(state) == .Some(1u64)
+}
+
+test "library offers insert only while a page can take it" {
+    provide { serum.Appearance.Standard } {
+    let s = PagesTestState { page: .Media, library: pages_test_library() }
+    s.library.selected = "_content/a/Logo.PNG"
+    let insert = ["page", "library_body", "library_detail", "library_insert"]
+    assert pages_test_rect(s, insert) is .None
+    s.target = "_content/index.md"
+    assert pages_test_rect(s, insert) is .Some(_)
+    }
+}
+
+test "thumbnails keep their shape and never grow" {
+    assert shell_library_fit(100u32, 50u32, 400u32, 400u32) == (100u32, 50u32)
+    assert shell_library_fit(4000u32, 1000u32, 400u32, 400u32) == (400u32, 100u32)
+    assert shell_library_fit(1000u32, 4000u32, 400u32, 400u32) == (100u32, 400u32)
+    assert shell_library_fit(9000u32, 1u32, 400u32, 400u32) == (400u32, 1u32)
+}
+
+test "history names each save by when it happened" {
+    provide { serum.Appearance.Standard } {
+    let s = PagesTestState { page: .History, history: ShellHistoryState {
+        now_ms: 1_798_545_600_000u64, selected: .Some(0u64), path: "a.md"
+        entries: [sitecrafter.app.SaveHistoryEntry { path: "a.md", saved_ms: 1_798_545_600_000u64, size: 3u64, text: "a\nb" }]
+        diff: shell_history_diff("a\nb", "a\nc")
+    } }
+    assert pages_test_rect(s, ["page", "page_split", "page_list", "history_entry_0"]) is .Some(_)
+    let head = ["page", "page_split", "page_detail", "history_detail", "history_head", "history_restore"]
+    assert pages_test_rect(s, head) is .Some(_)
+    s.history.diff = shell_history_diff("a\nb", "a\nb")
+    assert pages_test_rect(s, head) is .None
+    }
+}

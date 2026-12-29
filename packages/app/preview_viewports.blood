@@ -1,0 +1,319 @@
+namespace sitecrafter.app
+
+/// Number of named responsive preview presets, ordered smallest to largest.
+pub const PREVIEW_VIEWPORT_PRESET_COUNT: u64 = 4u64
+
+/// Named responsive preview presets, ordered smallest to largest by width.
+@derive(Copy, Eq, Show)
+pub enum PreviewViewportPreset {
+    Mobile
+    Tablet
+    Desktop
+    Wide
+}
+
+/// Orientation of a resolved preview viewport box.
+@derive(Copy, Eq, Show)
+pub enum PreviewViewportOrientation {
+    Portrait
+    Landscape
+    Square
+}
+
+/// A preview viewport box in CSS pixels.
+@derive(Copy, Eq, Show)
+pub struct PreviewViewportSize {
+    pub width: u64
+    pub height: u64
+}
+
+/// Selected responsive preview preset. The default is Desktop and depends only
+/// on the preset table, never on build output.
+@derive(Copy, Eq, Show)
+pub struct PreviewViewportState {
+    pub preset: PreviewViewportPreset = .Desktop
+}
+
+/// Resolved viewport box for the current pane: nominal preset size, fitted size,
+/// orientation, and whether clamping shrank it from the nominal size.
+@derive(Copy, Eq, Show)
+pub struct PreviewViewportResolution {
+    pub preset: PreviewViewportPreset
+    pub nominal: PreviewViewportSize
+    pub fitted: PreviewViewportSize
+    pub orientation: PreviewViewportOrientation
+    pub clamped: bool
+}
+
+pub fn PreviewViewportSize.new(width: u64, height: u64) -> PreviewViewportSize {
+    PreviewViewportSize { width, height }
+}
+
+/// Fresh viewport selection at the default Desktop preset.
+pub fn PreviewViewportState.new() -> PreviewViewportState {
+    PreviewViewportState { preset: preview_viewport_default() }
+}
+
+/// Default viewport preset when no persisted selection exists or a stored name is unknown.
+pub fn preview_viewport_default() -> PreviewViewportPreset {
+    .Desktop
+}
+
+/// All presets in picker order, from the narrowest to the widest.
+pub fn preview_viewport_presets() -> Vec<PreviewViewportPreset> {
+    [.Mobile, .Tablet, .Desktop, .Wide]
+}
+
+/// Stable zero-based position of a preset in picker order.
+pub fn preview_viewport_index(preset: PreviewViewportPreset) -> u64 {
+    match preset {
+        .Mobile => 0u64,
+        .Tablet => 1u64,
+        .Desktop => 2u64,
+        .Wide => 3u64,
+    }
+}
+
+/// Preset at a picker position, or none when the index is out of range.
+pub fn preview_viewport_at(index: u64) -> Option<PreviewViewportPreset> {
+    match index {
+        0u64 => Option.Some(.Mobile),
+        1u64 => Option.Some(.Tablet),
+        2u64 => Option.Some(.Desktop),
+        3u64 => Option.Some(.Wide),
+        _ => Option.None,
+    }
+}
+
+/// Next preset in picker order, wrapping from Wide back to Mobile.
+pub fn preview_viewport_next(preset: PreviewViewportPreset) -> PreviewViewportPreset {
+    let next = (preview_viewport_index(preset) + 1u64) % PREVIEW_VIEWPORT_PRESET_COUNT
+    preview_viewport_at(next) ?? preview_viewport_default()
+}
+
+/// Previous preset in picker order, wrapping from Mobile back to Wide.
+pub fn preview_viewport_previous(preset: PreviewViewportPreset) -> PreviewViewportPreset {
+    let previous = (preview_viewport_index(preset) + PREVIEW_VIEWPORT_PRESET_COUNT - 1u64) % PREVIEW_VIEWPORT_PRESET_COUNT
+    preview_viewport_at(previous) ?? preview_viewport_default()
+}
+
+/// Stable lowercase name used to persist a selected preset.
+pub fn preview_viewport_name(preset: PreviewViewportPreset) -> str {
+    match preset {
+        .Mobile => "mobile",
+        .Tablet => "tablet",
+        .Desktop => "desktop",
+        .Wide => "wide",
+    }
+}
+
+/// Display label for the preset picker.
+pub fn preview_viewport_label(preset: PreviewViewportPreset) -> str {
+    match preset {
+        .Mobile => "Mobile",
+        .Tablet => "Tablet",
+        .Desktop => "Desktop",
+        .Wide => "Wide",
+    }
+}
+
+/// Nominal preset viewport box in CSS pixels.
+pub fn preview_viewport_size(preset: PreviewViewportPreset) -> PreviewViewportSize {
+    match preset {
+        .Mobile => PreviewViewportSize.new(390u64, 844u64),
+        .Tablet => PreviewViewportSize.new(768u64, 1024u64),
+        .Desktop => PreviewViewportSize.new(1440u64, 900u64),
+        .Wide => PreviewViewportSize.new(1920u64, 1080u64),
+    }
+}
+
+pub fn preview_viewport_width(preset: PreviewViewportPreset) -> u64 {
+    preview_viewport_size(preset).width
+}
+
+pub fn preview_viewport_height(preset: PreviewViewportPreset) -> u64 {
+    preview_viewport_size(preset).height
+}
+
+/// Deterministic text for a viewport box, such as "390 x 844".
+pub fn preview_viewport_size_label(size: PreviewViewportSize) -> str {
+    "${size.width} x ${size.height}"
+}
+
+/// Deterministic picker text combining the preset label and nominal size.
+pub fn preview_viewport_option_label(preset: PreviewViewportPreset) -> str {
+    let size_label = preview_viewport_size_label(preview_viewport_size(preset))
+    "${preview_viewport_label(preset)} (${size_label})"
+}
+
+/// Parse a persisted preset name, ignoring surrounding whitespace and ASCII case.
+pub fn preview_viewport_from_name(name: str) -> Option<PreviewViewportPreset> {
+    let normalized = preview_viewport_ascii_lower(name.trim())
+    if normalized == "mobile" { return Option.Some(.Mobile) }
+    if normalized == "tablet" { return Option.Some(.Tablet) }
+    if normalized == "desktop" { return Option.Some(.Desktop) }
+    if normalized == "wide" { return Option.Some(.Wide) }
+    Option.None
+}
+
+/// Select a persisted preset name, falling back to the default preset when
+/// the name is empty, unknown, or from an older preset set.
+pub fn preview_viewport_select(name: str) -> PreviewViewportPreset {
+    match preview_viewport_from_name(name) {
+        Option.Some(preset) => preset,
+        Option.None => preview_viewport_default(),
+    }
+}
+
+/// Cap each axis of a viewport box to the available pane, never enlarging it.
+pub fn preview_viewport_clamp(size: PreviewViewportSize, available: PreviewViewportSize) -> PreviewViewportSize {
+    let width = if size.width < available.width { size.width } else { available.width }
+    let height = if size.height < available.height { size.height } else { available.height }
+    PreviewViewportSize { width, height }
+}
+
+/// Fit a preset box inside the available pane by scaling both axes down
+/// uniformly. Never scales up, and returns an empty box when the pane has a
+/// zero edge.
+pub fn preview_viewport_fit(preset: PreviewViewportPreset, available: PreviewViewportSize) -> PreviewViewportSize {
+    preview_viewport_fit_size(preview_viewport_size(preset), available)
+}
+
+/// Portrait, landscape, or square viewport box.
+pub fn preview_viewport_orientation(size: PreviewViewportSize) -> PreviewViewportOrientation {
+    if size.width > size.height {
+        .Landscape
+    } else if size.height > size.width {
+        .Portrait
+    } else {
+        .Square
+    }
+}
+
+pub fn preview_viewport_orientation_label(orientation: PreviewViewportOrientation) -> str {
+    match orientation {
+        .Portrait => "Portrait",
+        .Landscape => "Landscape",
+        .Square => "Square",
+    }
+}
+
+/// Width divided by height, or 0.0 for a box with zero height.
+pub fn preview_viewport_aspect_ratio(size: PreviewViewportSize) -> f64 {
+    if size.height == 0u64 { return 0.0 }
+    size.width.to_f64() / size.height.to_f64()
+}
+
+/// Swap width and height, for checking a preset in the opposite orientation.
+pub fn preview_viewport_rotate(size: PreviewViewportSize) -> PreviewViewportSize {
+    PreviewViewportSize { width: size.height, height: size.width }
+}
+
+/// Resolve a preset against the available pane in one step.
+pub fn preview_viewport_resolve(preset: PreviewViewportPreset, available: PreviewViewportSize) -> PreviewViewportResolution {
+    let nominal = preview_viewport_size(preset)
+    let fitted = preview_viewport_fit_size(nominal, available)
+    PreviewViewportResolution {
+        preset,
+        nominal,
+        fitted,
+        orientation: preview_viewport_orientation(fitted),
+        clamped: fitted != nominal,
+    }
+}
+
+/// Change the selected preset directly.
+pub fn PreviewViewportState.select(mut state: PreviewViewportState, preset: PreviewViewportPreset) {
+    state.preset = preset
+}
+
+/// Advance to the next preset, wrapping at the end of the picker order.
+pub fn PreviewViewportState.select_next(mut state: PreviewViewportState) {
+    state.preset = preview_viewport_next(state.preset)
+}
+
+/// Move to the previous preset, wrapping at the start of the picker order.
+pub fn PreviewViewportState.select_previous(mut state: PreviewViewportState) {
+    state.preset = preview_viewport_previous(state.preset)
+}
+
+/// Apply a persisted preset name. Unknown names leave the current selection
+/// unchanged and return false; load stored state with select_or_default instead.
+pub fn PreviewViewportState.select_name(mut state: PreviewViewportState, name: str) -> bool {
+    match preview_viewport_from_name(name) {
+        Option.Some(preset) => {
+            state.preset = preset
+            true
+        }
+        Option.None => false,
+    }
+}
+
+/// Apply a persisted preset name, falling back to the default preset when unknown.
+pub fn PreviewViewportState.select_or_default(mut state: PreviewViewportState, name: str) {
+    state.preset = preview_viewport_select(name)
+}
+
+pub fn PreviewViewportState.name(state: PreviewViewportState) -> str {
+    preview_viewport_name(state.preset)
+}
+
+pub fn PreviewViewportState.label(state: PreviewViewportState) -> str {
+    preview_viewport_label(state.preset)
+}
+
+/// Nominal viewport box for the selected preset.
+pub fn PreviewViewportState.size(state: PreviewViewportState) -> PreviewViewportSize {
+    preview_viewport_size(state.preset)
+}
+
+/// Selected preset fitted inside the available pane.
+pub fn PreviewViewportState.fit(state: PreviewViewportState, available: PreviewViewportSize) -> PreviewViewportSize {
+    preview_viewport_fit(state.preset, available)
+}
+
+pub fn PreviewViewportState.resolve(state: PreviewViewportState, available: PreviewViewportSize) -> PreviewViewportResolution {
+    preview_viewport_resolve(state.preset, available)
+}
+
+priv fn preview_viewport_fit_size(size: PreviewViewportSize, available: PreviewViewportSize) -> PreviewViewportSize {
+    if size.width == 0u64 || size.height == 0u64 {
+        return PreviewViewportSize { width: 0u64, height: 0u64 }
+    }
+    if available.width == 0u64 || available.height == 0u64 {
+        return PreviewViewportSize { width: 0u64, height: 0u64 }
+    }
+    if available.width >= size.width && available.height >= size.height {
+        return size
+    }
+    if available.width < size.width && available.height >= size.height {
+        return preview_viewport_fit_width(size, available.width)
+    }
+    if available.width >= size.width && available.height < size.height {
+        return preview_viewport_fit_height(size, available.height)
+    }
+    if available.width * size.height <= available.height * size.width {
+        preview_viewport_fit_width(size, available.width)
+    } else {
+        preview_viewport_fit_height(size, available.height)
+    }
+}
+
+priv fn preview_viewport_fit_width(size: PreviewViewportSize, width: u64) -> PreviewViewportSize {
+    let height = width * size.height / size.width
+    PreviewViewportSize { width, height: if height < 1u64 { 1u64 } else { height } }
+}
+
+priv fn preview_viewport_fit_height(size: PreviewViewportSize, height: u64) -> PreviewViewportSize {
+    let width = height * size.width / size.height
+    PreviewViewportSize { width: if width < 1u64 { 1u64 } else { width }, height }
+}
+
+priv fn preview_viewport_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}

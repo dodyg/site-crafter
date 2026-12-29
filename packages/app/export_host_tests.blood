@@ -1,0 +1,560 @@
+namespace sitecrafter.app
+
+priv fn export_host_test_config(
+    output_root: str,
+    destination_root: str,
+    published: Option<Vec<str>>,
+    stale: Vec<str>,
+    policy: ExportHostExistingPolicy,
+) -> ExportHostConfig {
+    ExportHostConfig {
+        project_root: "C:/work/site",
+        source_root: "C:/work/site",
+        output_root: output_root.clone(),
+        destination_root: destination_root.clone(),
+        published: published.clone(),
+        stale: stale.clone(),
+        existing_policy: policy,
+    }
+}
+
+priv fn export_host_test_has_issue(diagnostics: Vec<ExportHostDiagnostic>, kind: ExportHostIssueKind) -> bool {
+    for i in 0..diagnostics.len() {
+        if diagnostics[i].kind == kind { return true }
+    }
+    false
+}
+
+priv fn export_host_test_archive(move outcome: ExportHostZipOutcome) -> ExportZipArchive {
+    match move outcome.archive {
+        Option.Some(archive) => archive,
+        Option.None => {
+            assert false
+            ExportZipArchive {
+                bytes: Vec<u8>.new(),
+                manifest: Vec<ExportZipManifestEntry>.new(),
+                metadata: ExportZipMetadata {
+                    entry_count: 0u64,
+                    file_count: 0u64,
+                    directory_count: 0u64,
+                    raw_size: 0u64,
+                    encoded_size: 0u64,
+                    central_directory_offset: 0u64,
+                    central_directory_size: 0u64,
+                },
+            }
+        },
+    }
+}
+
+test "export host validates user-chosen export destination" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work/site/_site")?
+        std.sys.Fs.make_dir_all("C:/work/ready")?
+        assert write_text_atomic("C:/work/not-a-folder", "file")
+
+        let valid = export_host_validate_destination("C:/work/site", "C:/work/site", "C:/work/site/_site", "C:/work/ready")
+        assert valid.ok
+        assert valid.destination == "C:/work/ready"
+        assert valid.problem is .None
+
+        let empty = export_host_validate_destination("C:/work/site", "C:/work/site", "C:/work/site/_site", "   ")
+        assert !empty.ok
+        assert empty.problem == .Some(.Empty)
+        assert !empty.guidance.is_empty()
+
+        let relative = export_host_validate_destination("C:/work/site", "C:/work/site", "C:/work/site/_site", "export")
+        assert !relative.ok
+        assert relative.problem == .Some(.NotAbsolute)
+
+        let parent = export_host_validate_destination("C:/work/site", "C:/work/site", "C:/work/site/_site", "C:/work/../escape")
+        assert !parent.ok
+        assert parent.problem == .Some(.ParentEscape)
+
+        let drive_root = export_host_validate_destination("C:/work/site", "C:/work/site", "C:/work/site/_site", "C:/")
+        assert drive_root.problem == .Some(.FilesystemRoot)
+        let posix_root = export_host_validate_destination("C:/work/site", "C:/work/site", "C:/work/site/_site", "/")
+        assert posix_root.problem == .Some(.FilesystemRoot)
+
+        let project_root = export_host_validate_destination("C:/work/site", "C:/work/site", "C:/work/site/_site", "C:/work/site")
+        assert project_root.problem == .Some(.ProjectRoot)
+        let inside_project = export_host_validate_destination("C:/work/site", "C:/work/site", "C:/work/site/_site", "C:/work/site/export")
+        assert inside_project.problem == .Some(.InsideProject)
+        let ancestor_project = export_host_validate_destination("C:/work/site", "C:/work/site", "C:/work/site/_site", "C:/work")
+        assert ancestor_project.problem == .Some(.AncestorOfProject)
+
+        let source_root = export_host_validate_destination("D:/site", "C:/work/src", "D:/site/_site", "C:/work/src")
+        assert source_root.problem == .Some(.SourceRoot)
+        let inside_source = export_host_validate_destination("D:/site", "C:/work/src", "D:/site/_site", "C:/work/src/out")
+        assert inside_source.problem == .Some(.InsideSource)
+        let ancestor_source = export_host_validate_destination("D:/site", "C:/work/src", "D:/site/_site", "C:/work")
+        assert ancestor_source.problem == .Some(.AncestorOfSource)
+
+        let inside_output = export_host_validate_destination("D:/site", "D:/site", "C:/work/dist", "C:/work/dist/out")
+        assert inside_output.problem == .Some(.InsideOutput)
+        let output_itself = export_host_validate_destination("D:/site", "D:/site", "C:/work/dist", "C:/work/dist")
+        assert output_itself.problem == .Some(.InsideOutput)
+        let contains_output = export_host_validate_destination("D:/site", "D:/site", "C:/work/dist", "C:/work")
+        assert contains_output.problem == .Some(.OutputInsideDestination)
+
+        let not_dir = export_host_validate_destination("C:/work/site", "C:/work/site", "C:/work/site/_site", "C:/work/not-a-folder")
+        assert !not_dir.ok
+        assert not_dir.problem == .Some(.NotADirectory)
+        assert not_dir.message.contains("not a folder")
+    }
+}
+
+test "export host selects published files and excludes stale and artifact paths" {
+    let scanned: Vec<str> = [
+        "index.html",
+        "about/index.html",
+        "assets/site.css",
+        "old.html",
+        "draft/index.html",
+        ".DS_Store",
+        ".bouze/site-crafter/template-manifest.json",
+        "Thumbs.db",
+        "bouze.yml",
+        "café/index.html",
+    ]
+    let published: Option<Vec<str>> = Option.Some([
+        "index.html",
+        "about/index.html",
+        "assets\\site.css",
+        "old.html",
+        ".DS_Store",
+        ".bouze/site-crafter/template-manifest.json",
+        "café/index.html",
+    ])
+    let stale: Vec<str> = ["old.html"]
+    let selection = export_host_select_files(scanned, published, stale)
+    assert selection.files == ["about/index.html", "assets/site.css", "café/index.html", "index.html"]
+    assert selection.excluded == [
+        ".DS_Store",
+        ".bouze/site-crafter/template-manifest.json",
+        "Thumbs.db",
+        "bouze.yml",
+        "draft/index.html",
+        "old.html",
+    ]
+
+    let unscanned_selection = export_host_select_files(
+        ["index.html", "old.html", ".DS_Store", "draft/index.html", "about/index.html"],
+        Option.None,
+        ["old.html"],
+    )
+    assert unscanned_selection.files == ["about/index.html", "draft/index.html", "index.html"]
+    assert unscanned_selection.excluded == [".DS_Store", "old.html"]
+
+    assert export_host_is_artifact_path(".bouze/site-crafter/template-manifest.json")
+    assert export_host_is_artifact_path("about/.DS_Store")
+    assert export_host_is_artifact_path("node_modules/pkg/index.js")
+    assert export_host_is_artifact_path(".git/index.html")
+    assert export_host_is_artifact_path("bouze.yml")
+    assert !export_host_is_artifact_path("about/index.html")
+    assert !export_host_is_artifact_path(".well-known/security.txt")
+
+    assert export_host_is_safe_relative_path("about/index.html")
+    assert export_host_is_safe_relative_path("assets/site.css")
+    assert !export_host_is_safe_relative_path("")
+    assert !export_host_is_safe_relative_path("../escape.html")
+    assert !export_host_is_safe_relative_path("/absolute.html")
+    assert !export_host_is_safe_relative_path("C:/absolute.html")
+    assert !export_host_is_safe_relative_path("about/./index.html")
+    assert !export_host_is_safe_relative_path("about//index.html")
+    assert !export_host_is_safe_relative_path("about/index.html:stream")
+}
+
+test "export host copies published output reports counts and excludes stale and app files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work/site/_site/about")?
+        std.sys.Fs.make_dir_all("C:/work/site/_site/assets")?
+        std.sys.Fs.make_dir_all("C:/work/site/_site/draft")?
+        std.sys.Fs.make_dir_all("C:/work/site/_site/.bouze/site-crafter")?
+        assert write_text_atomic("C:/work/site/_site/index.html", "home")
+        assert write_text_atomic("C:/work/site/_site/about/index.html", "about page")
+        assert write_text_atomic("C:/work/site/_site/assets/site.css", "css")
+        assert write_text_atomic("C:/work/site/_site/old.html", "stale-old")
+        assert write_text_atomic("C:/work/site/_site/draft/index.html", "draft-page")
+        assert write_text_atomic("C:/work/site/_site/.DS_Store", "junk")
+        assert write_text_atomic("C:/work/site/_site/.bouze/site-crafter/template-manifest.json", "{}")
+
+        let published: Option<Vec<str>> = Option.Some(["index.html", "about/index.html", "assets/site.css"])
+        let stale: Vec<str> = ["old.html"]
+        let config = export_host_test_config("C:/work/site/_site", "C:/work/export", published, stale, .Merge)
+        let plan = export_host_plan(config)
+        assert plan.ok
+        assert !plan.destination_exists
+        assert plan.file_count == 3u64
+        assert plan.total_size == 17u64
+        assert plan.files.len() == 3u64
+        assert plan.files[0].path == "about/index.html"
+        assert plan.files[0].size == 10u64
+        assert plan.files[1].path == "assets/site.css"
+        assert plan.files[1].size == 3u64
+        assert plan.files[2].path == "index.html"
+        assert plan.files[2].size == 4u64
+        assert plan.collisions.len() == 0u64
+        assert plan.excluded == [
+            ".DS_Store",
+            ".bouze/site-crafter/template-manifest.json",
+            "draft/index.html",
+            "old.html",
+        ]
+
+        let result = export_host_export(config)
+        assert result.ok
+        assert result.output_root == "C:/work/site/_site"
+        assert result.destination_root == "C:/work/export"
+        assert result.file_count == 3u64
+        assert result.total_size == 17u64
+        assert result.exported == ["about/index.html", "assets/site.css", "index.html"]
+        assert result.overwritten.len() == 0u64
+        assert result.excluded == plan.excluded
+        assert read_text_file("C:/work/export/index.html") == .Some("home")
+        assert read_text_file("C:/work/export/about/index.html") == .Some("about page")
+        assert read_text_file("C:/work/export/assets/site.css") == .Some("css")
+        assert read_text_file("C:/work/export/old.html") is .None
+        assert read_text_file("C:/work/export/draft/index.html") is .None
+        assert read_text_file("C:/work/export/.DS_Store") is .None
+        assert read_text_file("C:/work/export/.bouze/site-crafter/template-manifest.json") is .None
+        assert read_text_file("C:/work/site/_site/old.html") == .Some("stale-old")
+
+        assert export_host_size_label(17u64) == "17 B"
+        let summary = export_host_result_summary(result)
+        assert summary.contains("3 files")
+        assert summary.contains("17 B")
+        assert summary.contains("C:/work/export")
+    }
+}
+
+test "export host enforces empty merge and overwrite collision policies without silent clobbering" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work/site/_site/assets")?
+        assert write_text_atomic("C:/work/site/_site/index.html", "new-home")
+        assert write_text_atomic("C:/work/site/_site/assets/site.css", "new-css")
+        let published: Option<Vec<str>> = Option.Some(["index.html", "assets/site.css"])
+
+        std.sys.Fs.make_dir_all("C:/work/export")?
+        assert write_text_atomic("C:/work/export/index.html", "old-home")
+        assert write_text_atomic("C:/work/export/keep.txt", "keep")
+
+        let merge_config = export_host_test_config("C:/work/site/_site", "C:/work/export", published, Vec<str>.new(), .Merge)
+        let merge_plan = export_host_plan(merge_config)
+        assert !merge_plan.ok
+        assert merge_plan.collisions == ["index.html"]
+        assert merge_plan.preserved_existing == ["keep.txt"]
+        assert merge_plan.requires_confirmation
+        assert export_host_test_has_issue(merge_plan.diagnostics, .Collision)
+        let blocked = export_host_export(merge_config)
+        assert !blocked.ok
+        assert blocked.file_count == 0u64
+        assert blocked.exported.len() == 0u64
+        assert export_host_test_has_issue(blocked.diagnostics, .Collision)
+        assert read_text_file("C:/work/export/index.html") == .Some("old-home")
+        assert read_text_file("C:/work/export/keep.txt") == .Some("keep")
+        assert read_text_file("C:/work/export/assets/site.css") is .None
+
+        let overwrite_config = export_host_test_config("C:/work/site/_site", "C:/work/export", published, Vec<str>.new(), .Overwrite)
+        let overwrite_plan = export_host_plan(overwrite_config)
+        assert overwrite_plan.ok
+        assert overwrite_plan.collisions == ["index.html"]
+        assert overwrite_plan.preserved_existing == ["keep.txt"]
+        assert !overwrite_plan.requires_confirmation
+        let overwritten = export_host_export(overwrite_config)
+        assert overwritten.ok
+        assert overwritten.exported == ["assets/site.css", "index.html"]
+        assert overwritten.overwritten == ["index.html"]
+        assert overwritten.preserved_existing == ["keep.txt"]
+        assert read_text_file("C:/work/export/index.html") == .Some("new-home")
+        assert read_text_file("C:/work/export/assets/site.css") == .Some("new-css")
+        assert read_text_file("C:/work/export/keep.txt") == .Some("keep")
+
+        let empty_config = export_host_test_config("C:/work/site/_site", "C:/work/export", published, Vec<str>.new(), .Empty)
+        let empty_plan = export_host_plan(empty_config)
+        assert !empty_plan.ok
+        assert export_host_test_has_issue(empty_plan.diagnostics, .DestinationNotEmpty)
+        let empty_result = export_host_export(empty_config)
+        assert !empty_result.ok
+        assert read_text_file("C:/work/export/keep.txt") == .Some("keep")
+        assert read_text_file("C:/work/export/index.html") == .Some("new-home")
+
+        let fresh_config = export_host_test_config("C:/work/site/_site", "C:/work/fresh", published, Vec<str>.new(), .Empty)
+        let fresh = export_host_export(fresh_config)
+        assert fresh.ok
+        assert fresh.file_count == 2u64
+        assert read_text_file("C:/work/fresh/index.html") == .Some("new-home")
+        assert read_text_file("C:/work/fresh/assets/site.css") == .Some("new-css")
+
+        std.sys.Fs.make_dir_all("C:/work/conflict")?
+        assert write_text_atomic("C:/work/conflict/assets", "not-a-folder")
+        let conflict_config = export_host_test_config("C:/work/site/_site", "C:/work/conflict", published, Vec<str>.new(), .Overwrite)
+        let conflict_plan = export_host_plan(conflict_config)
+        assert !conflict_plan.ok
+        assert export_host_test_has_issue(conflict_plan.diagnostics, .TypeConflict)
+        let conflict_result = export_host_export(conflict_config)
+        assert !conflict_result.ok
+        assert read_text_file("C:/work/conflict/assets") == .Some("not-a-folder")
+        assert read_text_file("C:/work/conflict/index.html") is .None
+
+        // Empty policy also rejects a destination containing only a folder.
+        std.sys.Fs.make_dir_all("C:/work/folder-only/sub")?
+        let folder_config = export_host_test_config("C:/work/site/_site", "C:/work/folder-only", published, Vec<str>.new(), .Empty)
+        let folder_plan = export_host_plan(folder_config)
+        assert !folder_plan.ok
+        assert export_host_test_has_issue(folder_plan.diagnostics, .DestinationNotEmpty)
+    }
+}
+
+test "export host preserves destination on missing unsafe or invalid source files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work/site/_site")?
+        assert write_text_atomic("C:/work/site/_site/index.html", "home")
+        std.sys.Fs.make_dir_all("C:/work/export")?
+        assert write_text_atomic("C:/work/export/index.html", "existing")
+        assert write_text_atomic("C:/work/export/keep.txt", "keep")
+
+        let missing_published: Option<Vec<str>> = Option.Some(["index.html", "missing.html"])
+        let missing_config = export_host_test_config("C:/work/site/_site", "C:/work/export", missing_published, Vec<str>.new(), .Overwrite)
+        let missing_plan = export_host_plan(missing_config)
+        assert !missing_plan.ok
+        assert export_host_test_has_issue(missing_plan.diagnostics, .SourceFileMissing)
+        let missing_result = export_host_export(missing_config)
+        assert !missing_result.ok
+        assert missing_result.file_count == 0u64
+        assert read_text_file("C:/work/export/index.html") == .Some("existing")
+        assert read_text_file("C:/work/export/keep.txt") == .Some("keep")
+
+        let unsafe_published: Option<Vec<str>> = Option.Some(["index.html", "../escape.html"])
+        let unsafe_config = export_host_test_config("C:/work/site/_site", "C:/work/export", unsafe_published, Vec<str>.new(), .Overwrite)
+        let unsafe_plan = export_host_plan(unsafe_config)
+        assert !unsafe_plan.ok
+        assert export_host_test_has_issue(unsafe_plan.diagnostics, .UnsafePath)
+        let unsafe_result = export_host_export(unsafe_config)
+        assert !unsafe_result.ok
+        assert read_text_file("C:/work/export/index.html") == .Some("existing")
+        assert read_text_file("C:/work/escape.html") is .None
+
+        let bad_output = export_host_test_config("C:/work/site", "C:/work/export", Option.Some(["index.html"]), Vec<str>.new(), .Overwrite)
+        let bad_plan = export_host_plan(bad_output)
+        assert !bad_plan.ok
+        assert export_host_test_has_issue(bad_plan.diagnostics, .OutputInvalid)
+
+        let bad_dest = export_host_test_config("C:/work/site/_site", "C:/work/site/export", Option.Some(["index.html"]), Vec<str>.new(), .Overwrite)
+        let bad_dest_plan = export_host_plan(bad_dest)
+        assert !bad_dest_plan.ok
+        assert export_host_test_has_issue(bad_dest_plan.diagnostics, .DestinationInvalid)
+        assert read_text_file("C:/work/site/export/index.html") is .None
+
+        std.sys.Fs.make_dir_all("C:/work/site/_site_empty")?
+        let empty_output_config = export_host_test_config("C:/work/site/_site_empty", "C:/work/new-export", Option.None, Vec<str>.new(), .Merge)
+        let empty_plan = export_host_plan(empty_output_config)
+        assert !empty_plan.ok
+        assert export_host_test_has_issue(empty_plan.diagnostics, .NothingToExport)
+        let empty_result = export_host_export(empty_output_config)
+        assert !empty_result.ok
+        let created = std.sys.Fs.exists("C:/work/new-export")?
+        assert !created
+    }
+}
+
+test "export host builds deterministic zip archive bytes and writes zip files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work/site/_site/about")?
+        std.sys.Fs.make_dir_all("C:/work/site/_site/assets")?
+        assert write_text_atomic("C:/work/site/_site/index.html", "home")
+        assert write_text_atomic("C:/work/site/_site/about/index.html", "about page")
+        assert write_text_atomic("C:/work/site/_site/assets/site.css", "css")
+        let published: Option<Vec<str>> = Option.Some(["index.html", "about/index.html", "assets/site.css"])
+        let config = export_host_test_config("C:/work/site/_site", "C:/work/export", published, Vec<str>.new(), .Merge)
+        let result = export_host_export(config)
+        assert result.ok
+
+        let outcome = export_host_build_zip(result.destination_root, result.exported, export_zip_default_limits())
+        assert outcome.ok
+        assert outcome.file_count == 3u64
+        assert outcome.total_size == 17u64
+        assert outcome.diagnostics.len() == 0u64
+        let archive = export_host_test_archive(outcome)
+        assert archive.metadata.entry_count == 3u64
+        assert archive.metadata.file_count == 3u64
+        assert archive.metadata.directory_count == 0u64
+        assert archive.metadata.raw_size == 17u64
+        assert archive.metadata.encoded_size == archive.bytes.len()
+        assert archive.manifest.len() == 3u64
+        assert archive.manifest[0].name == "about/index.html"
+        assert archive.manifest[0].size == 10u64
+        let about_bytes = std.bytes.of_str("about page")
+        assert archive.manifest[0].crc32 == export_zip_crc32(about_bytes.view_of())
+        assert archive.manifest[1].name == "assets/site.css"
+        assert archive.manifest[1].size == 3u64
+        let css_bytes = std.bytes.of_str("css")
+        assert archive.manifest[1].crc32 == export_zip_crc32(css_bytes.view_of())
+        assert archive.manifest[2].name == "index.html"
+        assert archive.manifest[2].size == 4u64
+        let home_bytes = std.bytes.of_str("home")
+        assert archive.manifest[2].crc32 == export_zip_crc32(home_bytes.view_of())
+        assert archive.manifest[2].modified == export_zip_timestamp_dos_epoch()
+        assert archive.bytes.byte(0u64) == 0x50u8
+        assert archive.bytes.byte(1u64) == 0x4Bu8
+        assert archive.bytes.byte(2u64) == 0x03u8
+        assert archive.bytes.byte(3u64) == 0x04u8
+
+        let again = export_host_build_zip_default(result.destination_root, result.exported)
+        let again_archive = export_host_test_archive(again)
+        assert std.bytes.eq(archive.bytes.view_of(), again_archive.bytes.view_of())
+        let from_result = export_host_build_zip_for_result(result, export_zip_default_limits())
+        let result_archive = export_host_test_archive(from_result)
+        assert std.bytes.eq(archive.bytes.view_of(), result_archive.bytes.view_of())
+
+        let zip_result = export_host_write_zip("C:/work/dist/site.zip", archive.bytes.view_of())
+        assert zip_result.ok
+        assert zip_result.path == "C:/work/dist/site.zip"
+        assert zip_result.size == archive.bytes.len()
+        let written_opt: Option<Vec<u8>> = try {
+            Option.Some(std.sys.Fs.read("C:/work/dist/site.zip")?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        assert written_opt is .Some(_)
+        let written = written_opt ?? Vec<u8>.new()
+        assert std.bytes.eq(written.view_of(), archive.bytes.view_of())
+        assert !export_host_write_zip("   ", archive.bytes.view_of()).ok
+
+        let missing = export_host_build_zip("C:/work/export", ["index.html", "gone.html"], export_zip_default_limits())
+        assert !missing.ok
+        assert export_host_test_has_issue(missing.diagnostics, .ZipReadFailed)
+        let unsafe_zip = export_host_build_zip("C:/work/export", ["../escape.html"], export_zip_default_limits())
+        assert !unsafe_zip.ok
+        assert export_host_test_has_issue(unsafe_zip.diagnostics, .UnsafePath)
+        let artifact_zip = export_host_build_zip("C:/work/export", [".DS_Store"], export_zip_default_limits())
+        assert !artifact_zip.ok
+        assert export_host_test_has_issue(artifact_zip.diagnostics, .UnsafePath)
+        let empty_zip = export_host_build_zip("C:/work/export", Vec<str>.new(), export_zip_default_limits())
+        assert !empty_zip.ok
+        assert export_host_test_has_issue(empty_zip.diagnostics, .NothingToExport)
+
+        let failed_result = export_host_export(export_host_test_config("C:/work/site/_site", "C:/work/export", Option.Some(["gone.html"]), Vec<str>.new(), .Merge))
+        assert !failed_result.ok
+        let failed_zip = export_host_build_zip_for_result(failed_result, export_zip_default_limits())
+        assert !failed_zip.ok
+        assert export_host_test_has_issue(failed_zip.diagnostics, .ExportNotComplete)
+    }
+}
+
+test "export host models reveal actions and previews exported site over http" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work/site/_site/about")?
+        std.sys.Fs.make_dir_all("C:/work/site/_site/assets")?
+        assert write_text_atomic("C:/work/site/_site/index.html", "<html><body>Home</body></html>")
+        assert write_text_atomic("C:/work/site/_site/about/index.html", "<html><body>About page</body></html>")
+        assert write_text_atomic("C:/work/site/_site/assets/site.css", "body{color:red}")
+        let published: Option<Vec<str>> = Option.Some(["index.html", "about/index.html", "assets/site.css"])
+        let config = export_host_test_config("C:/work/site/_site", "C:/work/export", published, Vec<str>.new(), .Merge)
+        let result = export_host_export(config)
+        assert result.ok
+
+        let reveal_output = export_host_reveal_output("C:/work/site/_site")
+        assert reveal_output.target == .Output
+        assert reveal_output.label == "Reveal output"
+        assert reveal_output.path == "C:/work/site/_site"
+        assert reveal_output.available
+        assert !export_host_reveal_output("  ").available
+
+        let reveal_export = export_host_reveal_export(result)
+        assert reveal_export.target == .ExportedSite
+        assert reveal_export.label == "Reveal exported site"
+        assert reveal_export.path == "C:/work/export"
+        assert reveal_export.available
+        let failed_result = ExportHostResult {
+            ok: false,
+            output_root: "",
+            destination_root: "C:/work/export",
+            file_count: 0u64,
+            total_size: 0u64,
+            exported: Vec<str>.new(),
+            overwritten: Vec<str>.new(),
+            preserved_existing: Vec<str>.new(),
+            excluded: Vec<str>.new(),
+            diagnostics: Vec<ExportHostDiagnostic>.new(),
+        }
+        assert !export_host_reveal_export(failed_result).available
+
+        let plan = export_host_preview_plan(result, "/docs/")
+        assert plan.ok
+        assert plan.destination_root == "C:/work/export"
+        assert plan.files == ["about/index.html", "assets/site.css", "index.html"]
+        assert plan.base_path == "/docs"
+        assert plan.entry_path == "/docs/"
+        assert export_host_preview_url(plan, 4567u16) == "http://127.0.0.1:4567/docs/"
+        assert export_host_preview_url(plan, 0u16) == ""
+
+        let snapshot = export_host_preview_snapshot(plan, 3u64)
+        assert snapshot.staging_root == "C:/work/export"
+        assert snapshot.files == ["about/index.html", "assets/site.css", "index.html"]
+        assert snapshot.base_path == "/docs"
+        assert snapshot.generation == 3u64
+
+        let home = handle_preview_request(snapshot.staging_root, snapshot.files, snapshot.base_path, "GET", "/docs/", 3u64)
+        assert home.status == 200u16
+        let home_text = std.bytes.Bytes.from_vec(home.body.clone()).into_str_lossy()
+        assert home_text.contains("Home")
+        let about = handle_preview_request(snapshot.staging_root, snapshot.files, snapshot.base_path, "GET", "/docs/about/", 3u64)
+        assert about.status == 200u16
+        let about_text = std.bytes.Bytes.from_vec(about.body.clone()).into_str_lossy()
+        assert about_text.contains("About page")
+        let missing = handle_preview_request(snapshot.staging_root, snapshot.files, snapshot.base_path, "GET", "/docs/missing", 3u64)
+        assert missing.status == 404u16
+        assert read_text_file("C:/work/export/index.html") == .Some("<html><body>Home</body></html>")
+
+        let plain_plan = export_host_preview_plan(result, "")
+        assert plain_plan.ok
+        assert plain_plan.base_path == ""
+        assert plain_plan.entry_path == "/"
+        assert export_host_preview_url(plain_plan, 8080u16) == "http://127.0.0.1:8080/"
+
+        let bad_base = export_host_preview_plan(result, "/docs/../x")
+        assert !bad_base.ok
+        assert export_host_test_has_issue(bad_base.diagnostics, .PreviewUnavailable)
+        assert export_host_preview_url(bad_base, 8080u16) == ""
+
+        let failed_preview = export_host_preview_plan(failed_result, "")
+        assert !failed_preview.ok
+        assert export_host_test_has_issue(failed_preview.diagnostics, .PreviewUnavailable)
+    }
+}
+
+test "export host size labels and summaries are readable" {
+    assert export_host_size_label(0u64) == "0 B"
+    assert export_host_size_label(512u64) == "512 B"
+    assert export_host_size_label(1023u64) == "1023 B"
+    assert export_host_size_label(1024u64) == "1.0 KB"
+    assert export_host_size_label(1536u64) == "1.5 KB"
+    assert export_host_size_label(1048576u64) == "1.0 MB"
+    assert export_host_size_label(1073741824u64) == "1.0 GB"
+    assert export_host_existing_policy_label(.Empty) == "Export only into an empty folder"
+    assert export_host_existing_policy_label(.Merge) == "Merge without overwriting existing files"
+    assert export_host_existing_policy_label(.Overwrite) == "Merge and overwrite existing files"
+
+    let diagnostics = Vec<ExportHostDiagnostic>.new()
+    diagnostics.push(ExportHostDiagnostic {
+        severity: .Error,
+        kind: .Collision,
+        path: "index.html",
+        message: "Export would overwrite existing file(s): index.html.",
+        guidance: "Choose overwrite.",
+    })
+    let failed = ExportHostResult {
+        ok: false,
+        output_root: "",
+        destination_root: "C:/work/export",
+        file_count: 0u64,
+        total_size: 0u64,
+        exported: Vec<str>.new(),
+        overwritten: Vec<str>.new(),
+        preserved_existing: Vec<str>.new(),
+        excluded: Vec<str>.new(),
+        diagnostics,
+    }
+    assert export_host_result_summary(failed).starts_with("Export failed: Export would overwrite")
+}

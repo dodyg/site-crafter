@@ -1,0 +1,79 @@
+namespace serum.components
+
+@derive(Copy)
+priv enum Action { Toggle, Pick(u64) }
+
+@derive(Copy)
+priv struct Panel {
+    expanded: bool = true
+    picked: Option<u64> = .None
+}
+
+priv fn draw_panel(state: Panel, mut v: ui.View<Action>) needs { serum.Appearance } {
+    let p = serum.palette()
+    v.row("work", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        action(mut v, "toggle", "Files", .Ghost, .Toggle)
+        collapsible_sidebar(mut v, "files", state.expanded, 260.0, p) { mut v =>
+            status_dot(mut v, "preview", "Ready", p.ok, p)
+        }
+        let rows: Vec<TableRow> = [
+            TableRow { cells: ["Warning", "Unsafe path"] },
+            TableRow { cells: ["Error", "index.md"], action: "Open", selected: true, detail: "Line 7" },
+        ]
+        data_table(mut v, "issues", ["Status", "File"], [], rows, p, |i| Action.Pick(i))
+    }
+}
+
+priv fn update_panel(mut state: Panel, move action: Action, move cmds: ui.Cmds<Action>) -> ui.Cmds<Action> {
+    match action {
+        .Toggle => state.expanded = !state.expanded,
+        .Pick(i) => state.picked = .Some(i),
+    }
+    cmds
+}
+
+priv fn draw_columns(_state: Panel, mut v: ui.View<Action>) needs { serum.Appearance } {
+    let rows: Vec<TableRow> = [TableRow { cells: ["Error", "index.md", "A long message"] }]
+    data_table(mut v, "issues", ["Severity", "File", "Message"], [72.0, 120.0], rows, serum.palette(), |i| Action.Pick(i))
+}
+
+test "table columns without a width share the remaining space" {
+    provide { serum.Appearance.Standard } {
+    let w = ui.Scene.open<Action>(128u64, 840.0, 440.0)
+    let sh = ui.Window.headless(.Dark)
+    w.prefer(.Instant)
+    let _ = w.step_with(Panel {}, mut sh, ui.OutlineText {}, draw_columns)
+    let row = ui.key("issues").child("row_0")
+    let .Some(fixed) = w.rect_of(row.child("c0")) else { assert false; return }
+    let .Some(rest) = w.rect_of(row.child("c2")) else { assert false; return }
+    assert fixed.w == 72.0
+    assert rest.w > 400.0
+    }
+}
+
+test "serum sidebar releases space and table actions keep their source index" {
+    provide { serum.Appearance.Standard } {
+    let w = ui.Scene.open<Action>(128u64, 840.0, 440.0)
+    let sh = ui.Window.headless(.Light)
+    w.prefer(.Instant)
+    let state = Panel {}
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw_panel)
+    let side = ui.key("work").child("files")
+    let table = ui.key("work").child("issues")
+    let .Some(before) = w.rect_of(table) else { assert false; return }
+    assert w.rect_of(side.child("preview").child("dot")) is .Some
+    assert w.rect_of(side.child("preview").child("label")) is .Some
+    assert w.rect_of(table.child("detail_1")) is .Some
+    w.input_with(mut state, .Activate { id: table.child("row_0").child("action") }, draw_panel, update_panel)
+    assert state.picked is .None
+    w.input_with(mut state, .Activate { id: table.child("row_1").child("action") }, draw_panel, update_panel)
+    assert state.picked == .Some(1u64)
+    w.input_with(mut state, .Activate { id: ui.key("work").child("toggle") }, draw_panel, update_panel)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw_panel)
+    let .Some(after) = w.rect_of(table) else { assert false; return }
+    assert !state.expanded && after.w > before.w
+    assert w.rect_of(side) is .None
+    w.input_with(mut state, .Activate { id: ui.key("work").child("toggle") }, draw_panel, update_panel)
+    assert state.expanded
+    }
+}

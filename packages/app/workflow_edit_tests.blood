@@ -1,0 +1,431 @@
+namespace sitecrafter.app
+
+priv fn wet_has_issue(issues: Vec<WorkflowModelIssue>, kind: WorkflowModelIssueKind) -> bool {
+    for issue in issues {
+        if issue.kind == kind { return true }
+    }
+    false
+}
+
+priv fn wet_issue_for_step(issues: Vec<WorkflowModelIssue>, kind: WorkflowModelIssueKind, step: str) -> bool {
+    for issue in issues {
+        if issue.kind == kind && issue.step == step { return true }
+    }
+    false
+}
+
+priv fn wet_step(name: str, uses: str) -> WorkflowModelStep {
+    WorkflowModelStep {
+        name: name.clone(),
+        uses: uses.clone(),
+        inputs: [],
+        needs: [],
+        match_globs: [],
+        with_raw: "",
+        run_command: "",
+        enabled: true,
+        enabled_explicit: false,
+        source_line: 0u64,
+        from_source: false,
+    }
+}
+
+priv fn wet_config() -> str {
+    "# Site configuration\nsite:\n  url: https://example.com\n  content: pages\n# Keep this site comment\nmarkdown:\n  mermaid: true\n# Steps section comment\nsteps:\n  pages:\n    inputs: [\"pages/**\", \"!pages/**/*.yml\"]\n    uses: frontmatter\n    custom-field: keep-me\n  render:\n    needs: pages\n    uses: liquid\n  layout:\n    needs: render\n    uses: layout\n  write:\n    needs: layout\n    uses: write # keep write comment\n    with:\n      mode: full\n# trailing comment\nvars:\n  brand: Acme\n"
+}
+
+priv fn wet_flow_steps_config() -> str {
+    "site:\n  url: https://example.com\nsteps:\n  pages:\n    uses: frontmatter\n  layout:\n    uses: layout\n    needs: pages\n  extra: { uses: liquid, needs: pages }\n  write:\n    uses: write\n    needs: layout\n"
+}
+
+test "workflow edit adds a documented step preserving site markdown comments and unknown keys" {
+    let config = wet_config()
+    let step = wet_step("check-markdown", "check-markdown")
+    step.needs = ["render"]
+    let plan = workflow_edit_add_step(config, step, "bouze.yml")
+    assert plan.ok
+    assert plan.changed
+    assert plan.kind is .AddStep
+    assert plan.file_path == "bouze.yml"
+    assert plan.reason == ""
+    assert plan.issues.len() == 0u64
+    assert plan.config_text.starts_with("# Site configuration\nsite:\n  url: https://example.com\n  content: pages\n# Keep this site comment\nmarkdown:\n  mermaid: true\n")
+    assert plan.config_text.contains("    custom-field: keep-me\n")
+    assert plan.config_text.contains("    uses: write # keep write comment\n")
+    assert plan.config_text.contains("    with:\n      mode: full\n")
+    assert plan.config_text.contains("# trailing comment\nvars:\n  brand: Acme\n")
+    assert plan.config_text.contains("  check-markdown:\n    uses: check-markdown\n    needs: render\n")
+    assert plan.config_text.contains("  layout:\n    needs: render\n    uses: layout\n  write:\n")
+    assert !plan.config_text.contains("run:")
+
+    let model = workflow_model_parse_source_steps(plan.config_text)
+    assert model.steps.len() == 5u64
+    assert workflow_model_validate(model).len() == 0u64
+    assert plan.diff_preview.contains(" # Site configuration\n")
+    assert plan.diff_preview.contains("+  check-markdown:\n")
+    assert plan.diff_preview.contains("+    uses: check-markdown\n")
+    assert plan.diff_preview.contains("+    needs: render\n")
+}
+
+test "workflow edit add refuses invalid names uses needs cycles duplicates and run commands" {
+    let config = wet_config()
+
+    let unknown = wet_step("cloud", "frobnicate")
+    let unknown_plan = workflow_edit_add_step(config, unknown, "bouze.yml")
+    assert !unknown_plan.ok
+    assert !unknown_plan.changed
+    assert unknown_plan.config_text == config
+    assert unknown_plan.diff_preview == ""
+    assert wet_has_issue(unknown_plan.issues, .UnknownUses)
+    assert unknown_plan.reason.contains("validation errors")
+
+    let duplicate = wet_step("layout", "layout")
+    duplicate.needs = ["render"]
+    let duplicate_plan = workflow_edit_add_step(config, duplicate, "bouze.yml")
+    assert !duplicate_plan.ok
+    assert wet_has_issue(duplicate_plan.issues, .DuplicateStep)
+    assert duplicate_plan.config_text == config
+
+    let bad_name = wet_step("Bad Name", "markdown")
+    let bad_name_plan = workflow_edit_add_step(config, bad_name, "bouze.yml")
+    assert !bad_name_plan.ok
+    assert wet_has_issue(bad_name_plan.issues, .InvalidStepName)
+    assert bad_name_plan.config_text == config
+
+    let unknown_need = wet_step("extra", "markdown")
+    unknown_need.needs = ["missing"]
+    let unknown_need_plan = workflow_edit_add_step(config, unknown_need, "bouze.yml")
+    assert !unknown_need_plan.ok
+    assert wet_has_issue(unknown_need_plan.issues, .UnknownNeeds)
+    assert wet_issue_for_step(unknown_need_plan.issues, .UnknownNeeds, "extra")
+    assert unknown_need_plan.config_text == config
+
+    let selfish = wet_step("selfish", "markdown")
+    selfish.needs = ["selfish"]
+    let selfish_plan = workflow_edit_add_step(config, selfish, "bouze.yml")
+    assert !selfish_plan.ok
+    assert wet_has_issue(selfish_plan.issues, .SelfDependency)
+    assert selfish_plan.config_text == config
+
+    let shell = wet_step("shell", "")
+    shell.run_command = "echo hi"
+    let shell_plan = workflow_edit_add_step(config, shell, "bouze.yml")
+    assert !shell_plan.ok
+    assert wet_has_issue(shell_plan.issues, .UnsupportedRunCommand)
+    assert shell_plan.config_text == config
+    assert !shell_plan.config_text.contains("run:")
+}
+
+test "workflow edit update changes only requested field and preserves step comments unknown keys" {
+    let config = wet_config()
+    let update = WorkflowEditStepUpdate.new("write")
+    update.needs = .Some(["layout", "render"])
+    let plan = workflow_edit_update_step(config, update, "bouze.yml")
+    assert plan.ok
+    assert plan.changed
+    assert plan.kind is .UpdateStep
+    assert plan.issues.len() == 0u64
+    assert plan.config_text.starts_with("# Site configuration\nsite:\n")
+    assert plan.config_text.contains("# Keep this site comment\nmarkdown:\n  mermaid: true\n")
+    assert plan.config_text.contains("# Steps section comment\nsteps:\n")
+    assert plan.config_text.contains("    custom-field: keep-me\n")
+    assert plan.config_text.contains("  write:\n    needs: [layout, render]\n    uses: write # keep write comment\n    with:\n      mode: full\n")
+    assert plan.config_text.contains("# trailing comment\nvars:\n  brand: Acme\n")
+    assert plan.diff_preview.contains(" # Site configuration\n")
+    assert plan.diff_preview.contains("-    needs: layout\n")
+    assert plan.diff_preview.contains("+    needs: [layout, render]\n")
+    assert plan.diff_preview.contains("     uses: write # keep write comment\n")
+
+    let model = workflow_model_parse_source_steps(plan.config_text)
+    for step in model.steps {
+        if step.name == "write" {
+            assert step.needs == ["layout", "render"]
+            assert step.with_raw == ""
+        }
+    }
+    assert workflow_model_validate(model).len() == 0u64
+
+    let again = WorkflowEditStepUpdate.new("write")
+    again.needs = .Some(["layout", "render"])
+    let again_plan = workflow_edit_update_step(plan.config_text, again, "bouze.yml")
+    assert again_plan.ok
+    assert !again_plan.changed
+    assert again_plan.config_text == plan.config_text
+    assert again_plan.diff_preview == ""
+}
+
+test "workflow edit update refuses invalid uses needs self dependency and cycles with issues" {
+    let config = wet_config()
+
+    let unknown_uses = WorkflowEditStepUpdate.new("write")
+    unknown_uses.uses = .Some("frobnicate")
+    let uses_plan = workflow_edit_update_step(config, unknown_uses, "bouze.yml")
+    assert !uses_plan.ok
+    assert !uses_plan.changed
+    assert uses_plan.config_text == config
+    assert wet_has_issue(uses_plan.issues, .UnknownUses)
+
+    let unknown_need = WorkflowEditStepUpdate.new("write")
+    unknown_need.needs = .Some(["missing"])
+    let need_plan = workflow_edit_update_step(config, unknown_need, "bouze.yml")
+    assert !need_plan.ok
+    assert wet_has_issue(need_plan.issues, .UnknownNeeds)
+    assert need_plan.config_text == config
+
+    let selfish = WorkflowEditStepUpdate.new("render")
+    selfish.needs = .Some(["render"])
+    let self_plan = workflow_edit_update_step(config, selfish, "bouze.yml")
+    assert !self_plan.ok
+    assert wet_has_issue(self_plan.issues, .SelfDependency)
+    assert self_plan.config_text == config
+
+    let cycle = WorkflowEditStepUpdate.new("render")
+    cycle.needs = .Some(["layout"])
+    let cycle_plan = workflow_edit_update_step(config, cycle, "bouze.yml")
+    assert !cycle_plan.ok
+    assert wet_has_issue(cycle_plan.issues, .DependencyCycle)
+    assert cycle_plan.config_text == config
+    assert cycle_plan.diff_preview == ""
+
+    let missing = WorkflowEditStepUpdate.new("nope")
+    missing.enabled = .Some(false)
+    let missing_plan = workflow_edit_update_step(config, missing, "bouze.yml")
+    assert !missing_plan.ok
+    assert missing_plan.reason.contains("does not exist")
+    assert missing_plan.config_text == config
+}
+
+test "workflow edit update handles block lists removed fields inserted fields and custom indentation" {
+    let block_config = "# block list\nsteps:\n  pages:\n    inputs: [\"_content/**\"]\n    uses: frontmatter\n  extra:\n    needs: pages\n    uses: liquid\n  layout:\n    needs:\n      - pages\n      - extra\n    uses: layout\n  write:\n    uses: write\n    needs: layout\n"
+    let layout_update = WorkflowEditStepUpdate.new("layout")
+    layout_update.needs = .Some(["extra"])
+    layout_update.match_globs = .Some(["**/*.html"])
+    let layout_plan = workflow_edit_update_step(block_config, layout_update, "bouze.yml")
+    assert layout_plan.ok
+    assert layout_plan.changed
+    assert layout_plan.config_text.contains("  layout:\n    needs: extra\n    uses: layout\n    match: \"**/*.html\"\n")
+    assert !layout_plan.config_text.contains("      - pages\n")
+    assert !layout_plan.config_text.contains("      - extra\n")
+    assert layout_plan.config_text.contains("# block list\nsteps:\n")
+    assert layout_plan.config_text.contains("  write:\n    uses: write\n    needs: layout\n")
+    let model = workflow_model_parse_source_steps(layout_plan.config_text)
+    let found_layout = false
+    for step in model.steps {
+        if step.name == "layout" {
+            found_layout = true
+            assert step.needs == ["extra"]
+            assert step.match_globs == ["**/*.html"]
+            assert step.uses == "layout"
+        }
+    }
+    assert found_layout
+    assert workflow_model_validate(model).len() == 0u64
+
+    let pages_update = WorkflowEditStepUpdate.new("pages")
+    pages_update.inputs = .Some([])
+    let pages_plan = workflow_edit_update_step(block_config, pages_update, "bouze.yml")
+    assert pages_plan.ok
+    assert pages_plan.changed
+    assert !pages_plan.config_text.contains("  pages:\n    inputs: [\"_content/**\"]\n")
+    assert pages_plan.config_text.contains("  pages:\n    uses: frontmatter\n")
+    let pages_model = workflow_model_parse_source_steps(pages_plan.config_text)
+    for step in pages_model.steps {
+        if step.name == "pages" { assert step.inputs.len() == 0u64 }
+    }
+    assert workflow_model_validate(pages_model).len() == 0u64
+
+    let with_config = wet_config()
+    let with_update = WorkflowEditStepUpdate.new("write")
+    with_update.with_raw = .Some("{\"mode\":\"fast\"}")
+    let with_plan = workflow_edit_update_step(with_config, with_update, "bouze.yml")
+    assert with_plan.ok
+    assert with_plan.changed
+    assert with_plan.config_text.contains("  write:\n    needs: layout\n    uses: write # keep write comment\n    with: {\"mode\":\"fast\"}\n")
+    assert !with_plan.config_text.contains("      mode: full\n")
+    assert workflow_model_validate(workflow_model_parse_source_steps(with_plan.config_text)).len() == 0u64
+
+    let clear_update = WorkflowEditStepUpdate.new("write")
+    clear_update.with_raw = .Some("")
+    let clear_plan = workflow_edit_update_step(with_config, clear_update, "bouze.yml")
+    assert clear_plan.ok
+    assert clear_plan.changed
+    assert !clear_plan.config_text.contains("    with:\n      mode: full\n")
+    assert workflow_model_validate(workflow_model_parse_source_steps(clear_plan.config_text)).len() == 0u64
+
+    let indented = "steps:\n    pages:\n        uses: frontmatter\n        inputs: [\"_content/**\"]\n    layout:\n        uses: layout\n        needs: pages\n    write:\n        uses: write\n        needs: layout\n"
+    let indented_update = WorkflowEditStepUpdate.new("write")
+    indented_update.needs = .Some(["layout", "pages"])
+    let indented_plan = workflow_edit_update_step(indented, indented_update, "bouze.yml")
+    assert indented_plan.ok
+    assert indented_plan.changed
+    assert indented_plan.config_text.contains("    write:\n        uses: write\n        needs: [layout, pages]\n")
+    assert !indented_plan.config_text.contains("    needs: [layout, pages]\n    ")
+    assert workflow_model_validate(workflow_model_parse_source_steps(indented_plan.config_text)).len() == 0u64
+}
+
+test "workflow edit remove deletes only its step and refuses removing needed or write steps" {
+    let config = wet_config()
+    let step = wet_step("check-markdown", "check-markdown")
+    step.needs = ["render"]
+    let added = workflow_edit_add_step(config, step, "bouze.yml")
+    assert added.ok
+    let removed = workflow_edit_remove_step(added.config_text, "check-markdown", "bouze.yml")
+    assert removed.ok
+    assert removed.changed
+    assert removed.kind is .RemoveStep
+    assert removed.config_text == config
+    assert removed.issues.len() == 0u64
+    assert removed.diff_preview.contains("-  check-markdown:\n")
+    assert removed.diff_preview.contains(" # Site configuration\n")
+
+    let needed = workflow_edit_remove_step(config, "render", "bouze.yml")
+    assert !needed.ok
+    assert !needed.changed
+    assert needed.config_text == config
+    assert wet_has_issue(needed.issues, .UnknownNeeds)
+    assert needed.reason.contains("validation errors")
+
+    let write = workflow_edit_remove_step(config, "write", "bouze.yml")
+    assert !write.ok
+    assert wet_has_issue(write.issues, .MissingWrite)
+    assert write.config_text == config
+
+    let missing = workflow_edit_remove_step(config, "missing", "bouze.yml")
+    assert !missing.ok
+    assert missing.reason.contains("does not exist")
+    assert missing.config_text == config
+}
+
+test "workflow edit materializes inferred workflow with reviewable diff and preserves existing config" {
+    let config = "# Site config\nsite:\n  url: https://example.com\n  content: pages\n# keep comment\nmarkdown:\n  mermaid: true\n"
+    let site = BouzeSitePaths {
+        content: "pages",
+        data: "_data",
+        includes: "_includes",
+        output: "_site",
+    }
+    let inferred = workflow_model_inferred_default(site, "https://example.com", true)
+    let plan = workflow_edit_materialize(config, inferred, "bouze.yml")
+    assert plan.ok
+    assert plan.changed
+    assert plan.kind is .Materialize
+    assert plan.file_path == "bouze.yml"
+    assert plan.config_text.starts_with(config)
+    assert plan.config_text.contains("# keep comment\nmarkdown:\n  mermaid: true\n\nsteps:\n  site-data:\n")
+    assert plan.config_text.contains("  sitemap:\n    uses: sitemap\n    needs: layout\n")
+    assert plan.config_text.contains("  write:\n    uses: write\n    needs: [layout, sitemap]\n")
+    assert plan.diff_preview.contains(" # Site config\n")
+    assert plan.diff_preview.contains("+steps:\n")
+    assert plan.diff_preview.contains("+  write:\n")
+    assert plan.issues.len() == 0u64
+    assert workflow_model_validate(workflow_model_parse_source_steps(plan.config_text)).len() == 0u64
+
+    let empty_plan = workflow_edit_materialize("", inferred, "bouze.yml")
+    assert empty_plan.ok
+    assert empty_plan.changed
+    assert empty_plan.config_text.starts_with("steps:\n")
+    assert empty_plan.diff_preview.starts_with("+steps:\n")
+
+    let existing = wet_config()
+    let refused = workflow_edit_materialize(existing, inferred, "bouze.yml")
+    assert !refused.ok
+    assert !refused.changed
+    assert refused.config_text == existing
+    assert refused.diff_preview == ""
+    assert refused.reason.contains("already defines a 'steps:' section")
+
+    let unknown_model = workflow_model_parse_printed("steps:\n  cloud: { uses: frobnicate }\n  write: { needs: cloud, uses: write }\n", false)
+    let invalid = workflow_edit_materialize(config, unknown_model, "bouze.yml")
+    assert !invalid.ok
+    assert !invalid.changed
+    assert invalid.config_text == config
+    assert wet_has_issue(invalid.issues, .UnknownUses)
+    assert invalid.reason.contains("validation errors")
+
+    let crlf = "# comment\r\nsite:\r\n  content: pages\r\n"
+    let crlf_plan = workflow_edit_materialize(crlf, workflow_model_inferred_default(site, "", true), "bouze.yml")
+    assert crlf_plan.ok
+    assert crlf_plan.config_text.starts_with(crlf)
+    assert crlf_plan.config_text.contains("\r\n\r\nsteps:\r\n")
+    assert !crlf_plan.config_text.replace("\r\n", "").contains("\n")
+}
+
+test "workflow edit handles no steps empty steps flow steps CRLF and inline flow definitions" {
+    let inferred_config = "# inferred\nsite:\n  url: https://example.com\n"
+    let step = wet_step("write", "write")
+    let add_inferred = workflow_edit_add_step(inferred_config, step, "bouze.yml")
+    assert !add_inferred.ok
+    assert add_inferred.config_text == inferred_config
+    assert add_inferred.reason.contains("no explicit 'steps:' section")
+    assert add_inferred.issues.len() == 0u64
+    let update_inferred = WorkflowEditStepUpdate.new("write")
+    update_inferred.enabled = .Some(false)
+    let update_plan = workflow_edit_update_step(inferred_config, update_inferred, "bouze.yml")
+    assert !update_plan.ok
+    assert update_plan.reason.contains("no explicit 'steps:' section")
+    let remove_inferred = workflow_edit_remove_step(inferred_config, "write", "bouze.yml")
+    assert !remove_inferred.ok
+    assert remove_inferred.reason.contains("no explicit 'steps:' section")
+
+    let empty_steps = "site:\n  url: https://example.com\nsteps:\n"
+    let write_step = wet_step("write", "write")
+    let empty_add = workflow_edit_add_step(empty_steps, write_step, "bouze.yml")
+    assert empty_add.ok
+    assert empty_add.changed
+    assert empty_add.config_text.contains("steps:\n  write:\n    uses: write\n")
+    assert workflow_model_validate(workflow_model_parse_source_steps(empty_add.config_text)).len() == 0u64
+
+    let flow_empty = "site:\n  url: https://example.com\nsteps: {} # keep comment\n"
+    let flow_step = wet_step("write", "write")
+    let flow_empty_add = workflow_edit_add_step(flow_empty, flow_step, "bouze.yml")
+    assert flow_empty_add.ok
+    assert flow_empty_add.changed
+    assert flow_empty_add.config_text.contains("# keep comment\n  write:\n    uses: write\n")
+    assert workflow_model_validate(workflow_model_parse_source_steps(flow_empty_add.config_text)).len() == 0u64
+
+    let flow_map = "steps: { write: { uses: write } }\n"
+    let flow_step_two = wet_step("check-markdown", "check-markdown")
+    let flow_add = workflow_edit_add_step(flow_map, flow_step_two, "bouze.yml")
+    assert !flow_add.ok
+    assert flow_add.reason.contains("flow mapping")
+    assert flow_add.config_text == flow_map
+    let flow_update = WorkflowEditStepUpdate.new("write")
+    flow_update.needs = .Some(["layout"])
+    let flow_update_plan = workflow_edit_update_step(flow_map, flow_update, "bouze.yml")
+    assert !flow_update_plan.ok
+    assert flow_update_plan.reason.contains("flow mapping")
+    let flow_remove = workflow_edit_remove_step(flow_map, "write", "bouze.yml")
+    assert !flow_remove.ok
+    assert flow_remove.reason.contains("flow mapping")
+
+    let inline_config = wet_flow_steps_config()
+    let inline_update = WorkflowEditStepUpdate.new("extra")
+    inline_update.uses = .Some("markdown")
+    let inline_update_plan = workflow_edit_update_step(inline_config, inline_update, "bouze.yml")
+    assert !inline_update_plan.ok
+    assert inline_update_plan.reason.contains("flow-style definition")
+    assert inline_update_plan.config_text == inline_config
+    let inline_remove = workflow_edit_remove_step(inline_config, "extra", "bouze.yml")
+    assert inline_remove.ok
+    assert inline_remove.changed
+    assert !inline_remove.config_text.contains("  extra:")
+    assert inline_remove.config_text.contains("  layout:\n    uses: layout\n    needs: pages\n  write:\n")
+    assert workflow_model_validate(workflow_model_parse_source_steps(inline_remove.config_text)).len() == 0u64
+
+    let crlf = "# CRLF\r\nsite:\r\n  url: https://example.com\r\nsteps:\r\n  pages:\r\n    uses: frontmatter\r\n  layout:\r\n    uses: layout\r\n    needs: pages\r\n  write:\r\n    uses: write\r\n    needs: layout\r\n"
+    let crlf_step = wet_step("check-markdown", "check-markdown")
+    crlf_step.needs = ["layout"]
+    let crlf_add = workflow_edit_add_step(crlf, crlf_step, "bouze.yml")
+    assert crlf_add.ok
+    assert crlf_add.config_text.contains("\r\n  check-markdown:\r\n    uses: check-markdown\r\n    needs: layout\r\n")
+    assert !crlf_add.config_text.replace("\r\n", "").contains("\n")
+    let crlf_update = WorkflowEditStepUpdate.new("write")
+    crlf_update.needs = .Some(["layout", "pages"])
+    let crlf_update_plan = workflow_edit_update_step(crlf_add.config_text, crlf_update, "bouze.yml")
+    assert crlf_update_plan.ok
+    assert crlf_update_plan.config_text.contains("    needs: [layout, pages]\r\n")
+    assert !crlf_update_plan.config_text.replace("\r\n", "").contains("\n")
+    let crlf_remove = workflow_edit_remove_step(crlf_add.config_text, "check-markdown", "bouze.yml")
+    assert crlf_remove.ok
+    assert crlf_remove.config_text == crlf
+}

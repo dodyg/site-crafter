@@ -1,0 +1,96 @@
+namespace sitecrafter.editor.ui
+
+// The list of suggestions beside the caret.
+
+const SOURCE_POPUP_WIDTH: f32 = 340.0
+const SOURCE_POPUP_ROW: f32 = 26.0
+const SOURCE_POPUP_ROWS: u64 = 8u64
+const SOURCE_POPUP_NOTE: f32 = 24.0
+const SOURCE_POPUP_PAD: f32 = 4.0
+
+pub struct SourcePopupItem {
+    pub label: str
+    pub detail: str = ""
+}
+
+pub struct SourcePopup {
+    pub items: Vec<SourcePopupItem> = []
+    pub selected: u64 = 0u64
+    /// Shown instead of the list when there is nothing to offer.
+    pub note: str = ""
+}
+
+/// First row on screen, so that the selected one is always among the visible rows.
+fn source_popup_first(selected: u64, count: u64) -> u64 {
+    if count <= SOURCE_POPUP_ROWS || selected < SOURCE_POPUP_ROWS { return 0u64 }
+    std.num.min(selected + 1u64 - SOURCE_POPUP_ROWS, count - SOURCE_POPUP_ROWS)
+}
+
+/// Top of a popup of `height` beside the line from `top` to `bottom`: below it, or above when
+/// only that side has the room. It never leaves a pane of `pane_h`.
+fn source_popup_top(top: f32, bottom: f32, height: f32, pane_h: f32) -> f32 {
+    if bottom + 2.0 + height <= pane_h { return bottom + 2.0 }
+    if top - 2.0 - height >= 0.0 { return top - 2.0 - height }
+    (pane_h - height).max(0.0)
+}
+
+fn draw_source_popup<Msg>(
+    popup: SourcePopup, x: f32, top: f32, bottom: f32, width: f32, pane_h: f32,
+    wrap: |SourceMsg| -> Msg from { wrap },
+    mut v: ui.View<Msg>,
+) needs { serum.Appearance } {
+    let p = serum.palette()
+    let count = popup.items.len()
+    let shown = std.num.min(count, SOURCE_POPUP_ROWS)
+    let height = shown.to_f32() * SOURCE_POPUP_ROW + SOURCE_POPUP_NOTE + SOURCE_POPUP_PAD * 2.0
+    let box_w = SOURCE_POPUP_WIDTH.min((width - 8.0).max(80.0))
+    let left = x.min((width - box_w - 4.0).max(0.0))
+    let frame = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(p.raised)
+        border_w: 1.0
+        border: .Some(p.field_border)
+        radius: 6.0
+        pad: ui.Insets.all(SOURCE_POPUP_PAD)
+    })
+    let note = v.style(ui.Style {
+        font: serum.font(11.5, ui.FACE_REGULAR)
+        color: .Some(p.muted)
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    let place = ui.Insets { left, top: source_popup_top(top, bottom, height, pane_h), right: 0.0, bottom: 0.0 }
+    v.col("popup_place", ui.Box { w: .Fill, h: .Fill, pad: place }) { mut v =>
+        v.col("source_popup", ui.Box { w: .Fixed { pt: box_w }, h: .Fixed { pt: height }, style: frame }) { mut v =>
+            let first = source_popup_first(popup.selected, count)
+            for i in first..first + shown {
+                let item = popup.items[i]
+                draw_source_popup_row(i, item.label, item.detail, i == popup.selected, box_w, wrap(SourceMsg.Pick { index: i }), mut v)
+            }
+            let hint = if count == 0u64 { popup.note.clone() } else { "${popup.selected + 1u64} of ${count}  ·  Enter to insert, Esc to close" }
+            v.text("note", hint, note)
+            v.describe_live_polite()
+        }
+    }
+}
+
+priv fn draw_source_popup_row<Msg>(
+    index: u64, label: str, detail: str, selected: bool, width: f32, move pick: Msg, mut v: ui.View<Msg>,
+) needs { serum.Appearance } {
+    let p = serum.palette()
+    let row = v.style(ui.Style {
+        bg: .Some(if selected { p.selected } else { ui.Color.clear() })
+        hover_bg: .Some(if selected { p.selected } else { ui.Color.over_srgb(p.raised, p.text, 0.06) })
+        radius: 4.0
+        pad: ui.Insets.xy(8.0, 0.0)
+    })
+    let name = v.style(ui.Style { font: serum.font(12.5, ui.FACE_MONO), color: .Some(p.text) })
+    let muted = v.style(ui.Style { font: serum.font(11.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    v.row("item_${index}", ui.Box { w: .Fill, h: .Fixed { pt: SOURCE_POPUP_ROW }, gap: 10.0, align: .Center, style: row }) { mut v =>
+        v.on_click(move pick)
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, detail)
+        v.text("label", serum.components.one_line(label, width * 0.55, 7.6), name)
+        v.space()
+        if !detail.is_empty() { v.text("detail", serum.components.one_line(detail, width * 0.36, 6.4), muted) }
+    }
+}

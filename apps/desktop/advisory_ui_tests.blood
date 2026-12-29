@@ -1,0 +1,66 @@
+namespace sitecrafter.desktop
+
+priv struct AdvisoryTestState {
+    checks: ShellAdvisoryState
+    missing: ShellMissingPageState = ShellMissingPageState {}
+    page: str = ""
+}
+
+priv fn advisory_test_draw(s: AdvisoryTestState, mut v: ui.View<Msg>) needs { serum.Appearance } {
+    v.col("panel", ui.Box { w: .Fill, h: .Fill }) { mut v => shell_advisory_draw(mut v, s.checks, s.missing, s.page, false) }
+}
+
+priv fn advisory_test_rect(s: AdvisoryTestState, name: str) -> Option<ui.Rect> needs { serum.Appearance } {
+    let w = ui.Scene.open<Msg>(512u64, 340.0, 700.0)
+    let sh = ui.Window.headless(.Dark)
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, advisory_test_draw)
+    w.rect_of(ui.key("panel").child("advisory_body").child(name))
+}
+
+test "the checks panel lists warnings and offers the missing-page answer on pages only" {
+    provide { serum.Appearance.Standard } {
+    let s = AdvisoryTestState {
+        checks: ShellAdvisoryState {
+            source_path: "_content/page.md"
+            warnings: [
+                sitecrafter.app.AdvisoryWarning {
+                    kind: .Config
+                    path: "bouze.yml"
+                    line: 2u64
+                    message: "Unknown key 'nav'."
+                    detail: "Remove or rename it."
+                },
+                sitecrafter.app.AdvisoryWarning {
+                    kind: .MissingLayout
+                    path: "_content/page.md"
+                    line: 2u64
+                    message: "Missing layout 'missing.html' (expected _includes/missing.html)."
+                },
+            ]
+        }
+    }
+    let .Some(first) = advisory_test_rect(s, "advisory_item_0") else { assert false; return }
+    assert first.x >= 0.0 && first.x + first.w <= 340.0
+    assert advisory_test_rect(s, "advisory_item_1") is .Some
+    assert advisory_test_rect(s, "missing_page_explain") is .None
+    s.page = "_content/page.md"
+    assert advisory_test_rect(s, "missing_page_explain") is .Some
+    s.missing.report = Option.Some(sitecrafter.app.missing_page_explain_snapshot(sitecrafter.app.MissingPageSnapshot {
+        metadata: sitecrafter.app.MissingPageMetadata { path: "_content/page.md" }
+        built_output: "page/index.html"
+    }))
+    assert advisory_test_rect(s, "missing_page_answer_0") is .Some
+    }
+}
+
+test "a page is looked up in the last good preview build" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/p/gen-4/about")?
+        assert sitecrafter.app.write_text_atomic("C:/p/gen-4/about/index.html", "x")
+        assert shell_missing_page_built("C:/p", .Ready { generation: 4u64 }, ["about/index.html"]) == "about/index.html"
+        assert shell_missing_page_built("C:/p", .Building { generation: 5u64 }, ["about/index.html"]) == "about/index.html"
+        assert shell_missing_page_built("C:/p", .Ready { generation: 5u64 }, ["about/index.html"]).is_empty()
+        assert shell_missing_page_built("C:/p", .Idle, ["about/index.html"]).is_empty()
+    }
+}

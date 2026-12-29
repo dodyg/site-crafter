@@ -1,0 +1,47 @@
+namespace sitecrafter.app
+
+test "recovery tabs include only dirty buffers" {
+    let session = TabSession.new()
+    let first = TabSession.open(mut session, "a.md", "A")
+    let second = TabSession.open(mut session, "b.md", "B")
+    let a_id = match first { .Opened { id } => id, _ => 0u64 }
+    let _ = TabSession.apply_edits(mut session, a_id, 0u64, [sitecrafter.editor.Edit.insert(0u64, "!")])
+    let tabs = TabSession.recovery_tabs(session)
+    assert tabs.len() == 1u64
+    assert tabs[0u64].path == "a.md"
+    assert tabs[0u64].text == "!A"
+    assert tabs[0u64].revision == 1u64
+    let _ = second
+}
+
+test "recovery codec round trips unicode CRLF and empty buffers" {
+    let tabs: Vec<RecoveryTab> = [
+        RecoveryTab { path: "_content/a.md", text: "Café 😀\r\nline\n", revision: 3u64 },
+        RecoveryTab { path: "data/b.json", text: "", revision: 0u64 },
+    ]
+    let encoded = encode_recovery(tabs)
+    let decoded = decode_recovery(encoded) ?? []
+    assert decoded.len() == 2u64
+    assert decoded[0u64].path == "_content/a.md"
+    assert decoded[0u64].text == "Café 😀\r\nline\n"
+    assert decoded[0u64].revision == 3u64
+    assert decoded[1u64].path == "data/b.json"
+    assert decoded[1u64].text == ""
+    assert decode_recovery("bad") is .None
+    assert decode_recovery("sitecrafter-recovery-v1\n1\n999\n") is .None
+    assert decode_recovery("${encoded}x") is .None
+}
+
+test "recovery files persist atomically in the host filesystem" {
+    provide { std.sys.MemFs } {
+        let tabs: Vec<RecoveryTab> = [
+            RecoveryTab { path: "a.md", text: "unsaved", revision: 2u64 },
+        ]
+        assert save_recovery("recovery.dat", tabs)
+        let loaded = load_recovery("recovery.dat") ?? []
+        assert loaded.len() == 1u64
+        assert loaded[0u64].path == "a.md"
+        assert loaded[0u64].text == "unsaved"
+        assert load_recovery("missing.dat") is .None
+    }
+}

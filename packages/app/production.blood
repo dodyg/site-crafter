@@ -1,0 +1,624 @@
+namespace sitecrafter.app
+
+/// Why a production output or staging target was rejected.
+@derive(Copy, Eq, Show)
+pub enum ProductionTargetProblem {
+    Empty
+    ProjectRoot
+    SourceRoot
+    AncestorOfProject
+    AncestorOfSource
+    InsideSource
+    ParentEscape
+}
+
+/// Validation result for a production output or staging target.
+@derive(Eq, Show)
+pub enum ProductionTarget {
+    Valid { path: str }
+    Invalid { path: str, problem: ProductionTargetProblem }
+}
+
+/// Result of checking workflow inputs against an output directory inside the source tree.
+@derive(Eq, Show)
+pub enum ProductionOverlapVerdict {
+    Clear
+    Blocked { path: str, pattern: str, guidance: str }
+}
+
+/// Classification of current, tracked, and existing production output paths.
+@derive(Eq, Show)
+pub struct ProductionClassification {
+    pub current: Vec<str>
+    pub stale_generated: Vec<str>
+    pub missing_generated: Vec<str>
+    pub unmanaged: Vec<str>
+}
+
+/// Publish plan separating safe writes, collisions with unmanaged files, and preserved paths.
+@derive(Eq, Show)
+pub struct ProductionPublishPlan {
+    pub current: Vec<str>
+    pub create: Vec<str>
+    pub overwrite_generated: Vec<str>
+    pub unmanaged_collisions: Vec<str>
+    pub preserved_unmanaged: Vec<str>
+    pub preserved_stale_generated: Vec<str>
+    pub requires_confirmation: bool
+}
+
+/// Cleanup plan that removes only previously tracked generated paths absent from the current build.
+@derive(Eq, Show)
+pub struct ProductionCleanupPlan {
+    pub removable: Vec<str>
+    pub missing_tracked: Vec<str>
+    pub kept_current: Vec<str>
+    pub preserved_unmanaged: Vec<str>
+    pub has_record: bool
+    pub requires_confirmation: bool
+}
+
+/// Normalize separators, collapse duplicate separators, and resolve `.` and `..`
+/// using `/` separators while preserving a Windows drive or UNC root.
+pub fn production_normalize_path(path: str) -> str {
+    if path.is_empty() { return "" }
+    let first_sep = path.byte(0u64) == 47u8 || path.byte(0u64) == 92u8
+    let unc = first_sep && path.len() >= 2u64 && (path.byte(1u64) == 47u8 || path.byte(1u64) == 92u8)
+    let drive = !first_sep && path.len() >= 2u64 && path.byte(1u64) == 58u8 && prod_is_drive_letter(path.byte(0u64))
+    let posix = first_sep && !unc
+    let has_root = unc || drive || posix
+    let locked = if unc { 2u64 } else { 0u64 }
+    let start_at = if drive { 2u64 } else { 0u64 }
+    let segments = Vec<str>.new()
+    let segment_start = start_at
+    let index = start_at
+    while index <= path.len() {
+        let separator = index == path.len() || path.byte(index) == 47u8 || path.byte(index) == 92u8
+        if separator {
+            let segment = path[segment_start..index]
+            let is_dot = segment.len() == 1u64 && segment.byte(0u64) == 46u8
+            let is_parent = segment.len() == 2u64 && segment.byte(0u64) == 46u8 && segment.byte(1u64) == 46u8
+            if segment.len() > 0u64 && !is_dot {
+                if is_parent {
+                    if !has_root {
+                        if segments.len() > 0u64 && !prod_last_segment_is_parent(segments) {
+                            segments.truncate(segments.len() - 1u64)
+                        } else {
+                            segments.push("..")
+                        }
+                    } else if segments.len() > locked {
+                        segments.truncate(segments.len() - 1u64)
+                    }
+                } else {
+                    segments.push(segment.clone())
+                }
+            }
+            segment_start = index + 1u64
+        }
+        index += 1u64
+    }
+    let joined = std.text.join(segments, "/")
+    if unc { return "//${joined}" }
+    if drive {
+        let prefix = std.bytes.Bytes.with_capacity(4u64)
+        let b = path.byte(0u64)
+        let upper = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+        prefix.push_byte(upper)
+        prefix.push_byte(58u8)
+        prefix.push_byte(47u8)
+        let head = prefix.to_str() ?? ""
+        return "${head}${joined}"
+    }
+    if posix { return "/${joined}" }
+    joined
+}
+
+/// Resolve a target against the project root unless it is already absolute.
+pub fn production_resolve_path(project_root: str, path: str) -> str {
+    if path.is_empty() { return "" }
+    let root = production_normalize_path(project_root)
+    if path.byte(0u64) == 92u8 && (path.len() < 2u64 || path.byte(1u64) != 92u8)
+        && root.len() >= 2u64 && root.byte(1u64) == 58u8 && prod_is_drive_letter(root.byte(0u64)) {
+        let drive = root[0u64..2u64].clone()
+        return production_normalize_path("${drive}${path}")
+    }
+    if prod_raw_is_absolute(path) { return production_normalize_path(path) }
+    if root.is_empty() { return production_normalize_path(path) }
+    if root.ends_with("/") {
+        return production_normalize_path("${root}${path}")
+    }
+    production_normalize_path("${root}/${path}")
+}
+
+/// True when a normalized path starts with `/`, a Windows drive, or a UNC root.
+pub fn production_path_is_absolute(path: str) -> bool {
+    if path.is_empty() { return false }
+    let first = path.byte(0u64)
+    if first == 47u8 { return true }
+    path.len() >= 2u64 && path.byte(1u64) == 58u8 && prod_is_drive_letter(first)
+}
+
+/// True when path equals root or lies beneath it, comparing Windows paths case-insensitively.
+pub fn production_path_is_within(path: str, root: str) -> bool {
+    let p = production_normalize_path(path)
+    let r = production_normalize_path(root)
+    if p.is_empty() || r.is_empty() { return false }
+    if prod_path_eq(p, r) { return true }
+    if p.len() <= r.len() { return false }
+    let ignore_case = prod_is_windows_style(p) || prod_is_windows_style(r)
+    if r.ends_with("/") {
+        return prod_starts_with(p, r, ignore_case)
+    }
+    if !prod_starts_with(p, r, ignore_case) { return false }
+    p.byte(r.len()) == 47u8
+}
+
+/// True when two resolved targets are equal or one contains the other.
+pub fn production_targets_overlap(a: str, b: str, project_root: str) -> bool {
+    let pa = production_resolve_path(project_root, a)
+    let pb = production_resolve_path(project_root, b)
+    if pa.is_empty() || pb.is_empty() { return false }
+    if production_path_is_within(pa, pb) { return true }
+    production_path_is_within(pb, pa)
+}
+
+/// Validate a production output target without rejecting an output inside the source tree;
+/// workflow input overlap is checked separately.
+pub fn production_validate_output_target(output: str, project_root: str, source_root: str) -> ProductionTarget {
+    prod_validate_target(output, project_root, source_root, false)
+}
+
+/// Validate a production staging target, which must stay outside the project and source tree.
+pub fn production_validate_staging_target(staging: str, project_root: str, source_root: str) -> ProductionTarget {
+    prod_validate_target(staging, project_root, source_root, true)
+}
+
+/// True when an output directory lies within the source root.
+pub fn production_output_inside_source(output: str, project_root: str, source_root: str) -> bool {
+    let source = prod_source_path(project_root, source_root)
+    let out = production_resolve_path(project_root, output)
+    if source.is_empty() || out.is_empty() { return false }
+    production_path_is_within(out, source)
+}
+
+/// True when staging is an absolute path outside both the project root and source root.
+pub fn production_staging_outside_source(staging: str, project_root: str, source_root: str) -> bool {
+    let st = production_resolve_path(project_root, staging)
+    if st.is_empty() || !production_path_is_absolute(st) { return false }
+    let project = production_normalize_path(project_root)
+    let source = prod_source_path(project_root, source_root)
+    if !project.is_empty() && production_path_is_within(st, project) { return false }
+    if !source.is_empty() && production_path_is_within(st, source) { return false }
+    true
+}
+
+/// Match a glob pattern with `**`, `*`, and `?` segments against a relative output path.
+pub fn production_glob_match(pattern: str, relative_path: str) -> bool {
+    let psegs = prod_pattern_segments(pattern)
+    let rsegs = prod_relative_segments(relative_path)
+    let width = rsegs.len() + 1u64
+    let matrix = prod_glob_matrix(psegs, rsegs)
+    matrix[psegs.len() * width + rsegs.len()] == 1u8
+}
+
+/// True when workflow inputs would ingest a path beneath an output directory.
+pub fn production_input_pattern_covers(inputs: Vec<str>, relative_path: str) -> bool {
+    let matched = prod_overlap_pattern(inputs, relative_path)
+    matched is .Some(_)
+}
+
+/// Actionable guidance for an output directory scanned by workflow inputs.
+pub fn production_overlap_guidance(relative_path: str, pattern: str) -> str {
+    if relative_path.is_empty() || relative_path == "." {
+        return "Output directory is the source root and workflow input pattern '${pattern}' scans it. Choose an output directory outside the source tree."
+    }
+    "Output directory '${relative_path}' is inside the source tree and workflow input pattern '${pattern}' scans it. Exclude '${relative_path}/**' from the workflow inputs or choose an output directory outside the source tree."
+}
+
+/// Detect a workflow input overlap for an output directory inside the source tree.
+pub fn production_check_output_overlap(output: str, project_root: str, source_root: str, inputs: Vec<str>) -> ProductionOverlapVerdict {
+    let source = prod_source_path(project_root, source_root)
+    let out = production_resolve_path(project_root, output)
+    if source.is_empty() || out.is_empty() { return .Clear }
+    if !production_path_is_within(out, source) { return .Clear }
+    let relative_opt = prod_relative_between(source, out)
+    if relative_opt is .None { return .Clear }
+    let relative = relative_opt ?? ""
+    let pattern_opt = prod_overlap_pattern(inputs, relative)
+    if pattern_opt is .None { return .Clear }
+    let pattern = pattern_opt ?? ""
+    let label = if relative.is_empty() { "." } else { relative.clone() }
+    let guidance = production_overlap_guidance(label, pattern)
+    .Blocked { path: label, pattern, guidance }
+}
+
+/// Classify current build paths, tracked prior generated paths, and existing output paths.
+pub fn production_classify_output(current: Vec<str>, tracked: Option<Vec<str>>, existing: Vec<str>) -> ProductionClassification {
+    let cur = prod_normalize_list(current)
+    let ex = prod_normalize_list(existing)
+    let stale = Vec<str>.new()
+    let missing = Vec<str>.new()
+    let unmanaged = Vec<str>.new()
+    if tracked is .None {
+        for i in 0..ex.len() {
+            let path = ex[i].clone()
+            if !cur.contains(path) { unmanaged.push(path) }
+        }
+    } else {
+        let prior = prod_tracked_list(tracked)
+        for i in 0..prior.len() {
+            let path = prior[i].clone()
+            if cur.contains(path) { continue }
+            if ex.contains(path) { stale.push(path) } else { missing.push(path) }
+        }
+        for i in 0..ex.len() {
+            let path = ex[i].clone()
+            if !cur.contains(path) && !prior.contains(path) { unmanaged.push(path) }
+        }
+    }
+    ProductionClassification {
+        current: cur,
+        stale_generated: stale,
+        missing_generated: missing,
+        unmanaged,
+    }
+}
+
+/// Classify existing files when no prior build record exists: none are inferred stale.
+pub fn production_classify_existing_without_record(existing: Vec<str>) -> ProductionClassification {
+    production_classify_output(Vec<str>.new(), Option.None, existing)
+}
+
+/// Plan a publish, flagging unmanaged collisions for confirmation instead of overwriting silently.
+pub fn production_publish_plan(current: Vec<str>, tracked: Option<Vec<str>>, existing: Vec<str>) -> ProductionPublishPlan {
+    let cur = prod_normalize_list(current)
+    let ex = prod_normalize_list(existing)
+    let prior = prod_tracked_list(tracked)
+    let classification = production_classify_output(cur, tracked, ex)
+    let create = Vec<str>.new()
+    let overwrite = Vec<str>.new()
+    let collisions = Vec<str>.new()
+    for i in 0..cur.len() {
+        let path = cur[i].clone()
+        if !ex.contains(path) {
+            create.push(path)
+        } else if prior.contains(path) {
+            overwrite.push(path)
+        } else {
+            collisions.push(path)
+        }
+    }
+    let requires_confirmation = !collisions.is_empty()
+    ProductionPublishPlan {
+        current: cur,
+        create,
+        overwrite_generated: overwrite,
+        unmanaged_collisions: collisions,
+        preserved_unmanaged: classification.unmanaged,
+        preserved_stale_generated: classification.stale_generated,
+        requires_confirmation,
+    }
+}
+
+/// Plan cleanup, removing only tracked generated stale paths and never unmanaged files.
+pub fn production_cleanup_plan(current: Vec<str>, tracked: Option<Vec<str>>, existing: Vec<str>) -> ProductionCleanupPlan {
+    let cur = prod_normalize_list(current)
+    let ex = prod_normalize_list(existing)
+    let has_record = tracked is .Some(_)
+    let prior = prod_tracked_list(tracked)
+    let removable = Vec<str>.new()
+    let missing = Vec<str>.new()
+    let kept = Vec<str>.new()
+    let preserved = Vec<str>.new()
+    for i in 0..ex.len() {
+        let path = ex[i].clone()
+        if cur.contains(path) {
+            kept.push(path)
+        } else if has_record && prior.contains(path) {
+            removable.push(path)
+        } else {
+            preserved.push(path)
+        }
+    }
+    if has_record {
+        for i in 0..prior.len() {
+            let path = prior[i].clone()
+            if !cur.contains(path) && !ex.contains(path) { missing.push(path) }
+        }
+    }
+    let requires_confirmation = !removable.is_empty()
+    ProductionCleanupPlan {
+        removable,
+        missing_tracked: missing,
+        kept_current: kept,
+        preserved_unmanaged: preserved,
+        has_record,
+        requires_confirmation,
+    }
+}
+
+priv fn prod_validate_target(target: str, project_root: str, source_root: str, staging: bool) -> ProductionTarget {
+    if target.trim().is_empty() {
+        return .Invalid { path: "", problem: .Empty }
+    }
+    let project = production_normalize_path(project_root)
+    let source = prod_source_path(project_root, source_root)
+    let path = production_resolve_path(project, target)
+    if path.is_empty() {
+        return .Invalid { path, problem: .Empty }
+    }
+    if prod_has_parent_segment(path) {
+        return .Invalid { path, problem: .ParentEscape }
+    }
+    if prod_is_filesystem_root(path) {
+        return .Invalid { path, problem: .AncestorOfProject }
+    }
+    if !project.is_empty() && prod_path_eq(path, project) {
+        return .Invalid { path, problem: .ProjectRoot }
+    }
+    if !source.is_empty() && prod_path_eq(path, source) {
+        return .Invalid { path, problem: .SourceRoot }
+    }
+    if !project.is_empty() && prod_is_ancestor(path, project) {
+        return .Invalid { path, problem: .AncestorOfProject }
+    }
+    if !source.is_empty() && prod_is_ancestor(path, source) {
+        return .Invalid { path, problem: .AncestorOfSource }
+    }
+    if staging {
+        if !project.is_empty() && production_path_is_within(path, project) {
+            return .Invalid { path, problem: .InsideSource }
+        }
+        if !source.is_empty() && production_path_is_within(path, source) {
+            return .Invalid { path, problem: .InsideSource }
+        }
+    }
+    .Valid { path }
+}
+
+priv fn prod_source_path(project_root: str, source_root: str) -> str {
+    let project = production_normalize_path(project_root)
+    if source_root.trim().is_empty() { return project }
+    production_resolve_path(project, source_root)
+}
+
+priv fn prod_is_drive_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn prod_raw_is_absolute(path: str) -> bool {
+    if path.is_empty() { return false }
+    let first = path.byte(0u64)
+    if first == 47u8 || first == 92u8 { return true }
+    path.len() >= 2u64 && path.byte(1u64) == 58u8 && prod_is_drive_letter(first)
+}
+
+priv fn prod_is_windows_style(path: str) -> bool {
+    if path.starts_with("//") { return true }
+    path.len() >= 2u64 && path.byte(1u64) == 58u8 && prod_is_drive_letter(path.byte(0u64))
+}
+
+priv fn prod_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn prod_starts_with(text: str, prefix: str, ignore_case: bool) -> bool {
+    if text.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        let a = text.byte(i)
+        let b = prefix.byte(i)
+        if ignore_case {
+            if prod_lower(a) != prod_lower(b) { return false }
+        } else if a != b {
+            return false
+        }
+    }
+    true
+}
+
+priv fn prod_path_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let ignore_case = prod_is_windows_style(a) || prod_is_windows_style(b)
+    prod_starts_with(a, b, ignore_case)
+}
+
+priv fn prod_is_ancestor(ancestor: str, path: str) -> bool {
+    let a = production_normalize_path(ancestor)
+    let p = production_normalize_path(path)
+    if a.is_empty() || p.is_empty() { return false }
+    if prod_path_eq(a, p) { return false }
+    production_path_is_within(p, a)
+}
+
+priv fn prod_last_segment_is_parent(segments: Vec<str>) -> bool {
+    let n = segments.len()
+    if n == 0u64 { return false }
+    let last = segments[n - 1u64].clone()
+    last.len() == 2u64 && last.byte(0u64) == 46u8 && last.byte(1u64) == 46u8
+}
+
+priv fn prod_has_parent_segment(path: str) -> bool {
+    let start = 0u64
+    let index = 0u64
+    while index <= path.len() {
+        if index == path.len() || path.byte(index) == 47u8 {
+            let segment = path[start..index]
+            if segment.len() == 2u64 && segment.byte(0u64) == 46u8 && segment.byte(1u64) == 46u8 {
+                return true
+            }
+            start = index + 1u64
+        }
+        index += 1u64
+    }
+    false
+}
+
+priv fn prod_is_filesystem_root(path: str) -> bool {
+    if path == "/" { return true }
+    if path.len() == 3u64 && path.byte(1u64) == 58u8 && path.byte(2u64) == 47u8
+        && prod_is_drive_letter(path.byte(0u64)) {
+        return true
+    }
+    if path.starts_with("//") {
+        let count = 0u64
+        let start = 0u64
+        let index = 0u64
+        while index <= path.len() {
+            if index == path.len() || path.byte(index) == 47u8 {
+                if index > start { count += 1u64 }
+                start = index + 1u64
+            }
+            index += 1u64
+        }
+        if count <= 2u64 { return true }
+    }
+    false
+}
+
+priv fn prod_split_slash(text: str) -> Vec<str> {
+    let out = Vec<str>.new()
+    let start = 0u64
+    let index = 0u64
+    while index <= text.len() {
+        if index == text.len() || text.byte(index) == 47u8 {
+            let segment = text[start..index]
+            let is_dot = segment.len() == 1u64 && segment.byte(0u64) == 46u8
+            if segment.len() > 0u64 && !is_dot {
+                out.push(segment.clone())
+            }
+            start = index + 1u64
+        }
+        index += 1u64
+    }
+    out
+}
+
+priv fn prod_pattern_segments(pattern: str) -> Vec<str> {
+    let cleaned = pattern.trim().replace("\\", "/")
+    prod_split_slash(cleaned)
+}
+
+priv fn prod_relative_segments(relative: str) -> Vec<str> {
+    let normalized = production_normalize_path(relative)
+    if normalized.is_empty() { return Vec<str>.new() }
+    prod_split_slash(normalized)
+}
+
+priv fn prod_segment_glob_match(pattern: str, text: str) -> bool {
+    let p = 0u64
+    let t = 0u64
+    let has_star = false
+    let star_pos = 0u64
+    let mark = 0u64
+    while t < text.len() {
+        if p < pattern.len() && (pattern.byte(p) == 63u8 || pattern.byte(p) == text.byte(t)) {
+            p += 1u64
+            t += 1u64
+        } else if p < pattern.len() && pattern.byte(p) == 42u8 {
+            has_star = true
+            star_pos = p
+            p += 1u64
+            mark = t
+        } else if has_star {
+            p = star_pos + 1u64
+            mark += 1u64
+            t = mark
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == 42u8 { p += 1u64 }
+    p == pattern.len()
+}
+
+priv fn prod_glob_matrix(psegs: Vec<str>, rsegs: Vec<str>) -> Vec<u8> {
+    let m = psegs.len()
+    let n = rsegs.len()
+    let width = n + 1u64
+    let dp = Vec.filled((m + 1u64) * width, 0u8)
+    dp[0u64] = 1u8
+    for i in 1..m + 1u64 {
+        let seg = psegs[i - 1u64].clone()
+        let starstar = seg.len() == 2u64 && seg.byte(0u64) == 42u8 && seg.byte(1u64) == 42u8
+        if starstar && dp[(i - 1u64) * width] == 1u8 {
+            dp[i * width] = 1u8
+        }
+        for j in 1..n + 1u64 {
+            let idx = i * width + j
+            if starstar {
+                if dp[(i - 1u64) * width + j] == 1u8 || dp[i * width + (j - 1u64)] == 1u8 {
+                    dp[idx] = 1u8
+                }
+            } else if dp[(i - 1u64) * width + (j - 1u64)] == 1u8 {
+                let text = rsegs[j - 1u64].clone()
+                if prod_segment_glob_match(seg, text) { dp[idx] = 1u8 }
+            }
+        }
+    }
+    dp
+}
+
+priv fn prod_glob_covers_relative(pattern: str, relative: str) -> bool {
+    let psegs = prod_pattern_segments(pattern)
+    let m = psegs.len()
+    if m == 0u64 { return false }
+    let rsegs = prod_relative_segments(relative)
+    let n = rsegs.len()
+    let width = n + 1u64
+    let matrix = prod_glob_matrix(psegs, rsegs)
+    if matrix[m * width + n] == 1u8 { return true }
+    for i in 0..m {
+        if matrix[i * width + n] == 1u8 { return true }
+    }
+    false
+}
+
+priv fn prod_overlap_pattern(inputs: Vec<str>, relative: str) -> Option<str> {
+    let covered = false
+    let matched = ""
+    for i in 0..inputs.len() {
+        let trimmed = inputs[i].trim()
+        if trimmed.is_empty() { continue }
+        let negative = trimmed.starts_with("!")
+        let pattern = if negative { trimmed[1..trimmed.len()].clone() } else { trimmed.clone() }
+        if prod_glob_covers_relative(pattern, relative) {
+            if negative {
+                covered = false
+                matched = ""
+            } else {
+                covered = true
+                matched = trimmed.clone()
+            }
+        }
+    }
+    if covered { Option.Some(matched) } else { Option.None }
+}
+
+priv fn prod_relative_between(base: str, path: str) -> Option<str> {
+    let b = production_normalize_path(base)
+    let p = production_normalize_path(path)
+    if b.is_empty() || p.is_empty() { return .None }
+    if prod_path_eq(b, p) { return .Some("") }
+    if !production_path_is_within(p, b) { return .None }
+    let prefix_len = if b.ends_with("/") { b.len() } else { b.len() + 1u64 }
+    if p.len() <= prefix_len { return .Some("") }
+    .Some(p[prefix_len..p.len()].clone())
+}
+
+priv fn prod_normalize_list(paths: Vec<str>) -> Vec<str> {
+    let out = Vec<str>.new()
+    for i in 0..paths.len() {
+        let normalized = production_normalize_path(paths[i])
+        if normalized.is_empty() { continue }
+        if !out.contains(normalized) { out.push(normalized) }
+    }
+    out.sort()
+    out
+}
+
+priv fn prod_tracked_list(tracked: Option<Vec<str>>) -> Vec<str> {
+    match tracked {
+        .None => Vec<str>.new(),
+        .Some(paths) => prod_normalize_list(paths),
+    }
+}

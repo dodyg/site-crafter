@@ -1,0 +1,74 @@
+namespace sitecrafter.editor
+
+priv fn mdc_plan(move option: Option<EditPlan>) -> EditPlan {
+    match move option {
+        .Some(plan) => plan,
+        .None => {
+            assert false
+            EditPlan { edits: [], selection: Span.new(0u64, 0u64) }
+        },
+    }
+}
+
+test "toggle inline formats wrap once and unwrap on the second toggle" {
+    let source = "word"
+    let bold = mdc_plan(toggle_strong(source, Span.new(0u64, 4u64)))
+    let bold_text = apply_edits(source, bold.edits) ?? ""
+    assert bold_text == "**word**"
+    assert bold.selection == Span.new(2u64, 6u64)
+
+    let plain = mdc_plan(toggle_strong(bold_text, bold.selection))
+    let plain_text = apply_edits(bold_text, plain.edits) ?? ""
+    assert plain_text == "word"
+    assert plain.selection == Span.new(0u64, 4u64)
+
+    let emphasis = mdc_plan(toggle_emphasis("x", Span.new(0u64, 1u64)))
+    assert apply_edits("x", emphasis.edits) == .Some("*x*")
+    let strike = mdc_plan(toggle_strike("x", Span.new(0u64, 1u64)))
+    assert apply_edits("x", strike.edits) == .Some("~~x~~")
+    let highlight = mdc_plan(toggle_highlight("x", Span.new(0u64, 1u64)))
+    assert apply_edits("x", highlight.edits) == .Some("==x==")
+    let code = mdc_plan(toggle_inline_code("x", Span.new(0u64, 1u64)))
+    assert apply_edits("x", code.edits) == .Some("`x`")
+}
+
+test "continue_list continues bullets ordered items tasks and CRLF" {
+    let bullet = mdc_plan(continue_list("- item\r\nnext", 6u64))
+    let bullet_text = apply_edits("- item\r\nnext", bullet.edits) ?? ""
+    assert bullet_text == "- item\r\n- \r\nnext"
+    assert bullet.selection == Span.new(10u64, 10u64)
+
+    let ordered = mdc_plan(continue_list("  3. three\nrest", 10u64))
+    let ordered_text = apply_edits("  3. three\nrest", ordered.edits) ?? ""
+    assert ordered_text == "  3. three\n  4. \nrest"
+
+    let task = mdc_plan(continue_list("- [x] done\n", 10u64))
+    let task_text = apply_edits("- [x] done\n", task.edits) ?? ""
+    assert task_text == "- [x] done\n- [ ] \n"
+
+    let ordered_task = mdc_plan(continue_list("1) [X] done", 11u64))
+    let ordered_task_text = apply_edits("1) [X] done", ordered_task.edits) ?? ""
+    assert ordered_task_text == "1) [X] done\n2) [ ] "
+}
+
+test "continue_list exits an empty item and splits non-empty lines at the caret" {
+    let empty = mdc_plan(continue_list("- \nnext", 2u64))
+    let empty_text = apply_edits("- \nnext", empty.edits) ?? ""
+    assert empty_text == "\nnext"
+    assert empty.selection == Span.new(0u64, 0u64)
+
+    let empty_task = mdc_plan(continue_list("- [ ] ", 6u64))
+    assert apply_edits("- [ ] ", empty_task.edits) == .Some("")
+
+    let split = mdc_plan(continue_list("  - item\n", 6u64))
+    let split_text = apply_edits("  - item\n", split.edits) ?? ""
+    assert split_text == "  - it\n  - em\n"
+    assert slice_text(split_text, Span.new(split.selection.start, split_text.len())) == .Some("em\n")
+}
+
+test "continue_list ignores non-list lines and invalid offsets" {
+    assert continue_list("paragraph", 3u64) is .None
+    assert continue_list("😀 text", 1u64) is .None
+    assert continue_list("-", 1u64) is .None
+    assert continue_list("* item", 6u64) is .Some
+}

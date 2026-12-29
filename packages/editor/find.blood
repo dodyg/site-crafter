@@ -1,0 +1,123 @@
+namespace sitecrafter.editor
+
+/// Search behavior for find/replace.
+@derive(Copy, Eq, Show)
+pub struct SearchOptions {
+    pub match_case: bool = false
+    pub regex: bool = false
+    pub whole_word: bool = false
+}
+
+/// Result of replacing every match as one edit transaction.
+pub struct ReplaceResult {
+    pub edits: Vec<Edit>
+    pub count: u64
+}
+
+/// Find all non-overlapping matches of query in text. Returns None for an invalid regex.
+pub fn find_matches(text: str, query: str, options: SearchOptions) -> Option<Vec<Span>> {
+    let out: Vec<Span> = []
+    if query.is_empty() { return .Some(out) }
+    if !options.regex && options.match_case && !options.whole_word {
+        let i = 0u64
+        while i + query.len() <= text.len() {
+            if search_matches_at(text, i, query) {
+                out.push(Span.new(i, i + query.len()))
+                i += query.len()
+            } else {
+                i += 1u64
+            }
+        }
+        return .Some(out)
+    }
+    let matcher = search_compile(query, options) ?? return .None
+    let spans = matcher.captures_all(text)
+    for i in 0..spans.len() {
+        let group = spans[i].get(0u64)
+        if group is .Some(span) {
+            out.push(Span.new(span.lo, span.hi))
+        }
+    }
+    .Some(out)
+}
+
+/// Find the first match starting at or after from.
+pub fn find_next(text: str, query: str, from: u64, options: SearchOptions) -> Option<Span> {
+    let matches = find_matches(text, query, options) ?? []
+    for i in 0..matches.len() {
+        if matches[i].start >= from { return .Some(matches[i]) }
+    }
+    .None
+}
+
+/// Replace every match with replacement, preserving all bytes outside match spans.
+/// Regex mode expands capture templates such as $1 and $name.
+pub fn replace_all(text: str, query: str, replacement: str, options: SearchOptions) -> Option<ReplaceResult> {
+    let edits: Vec<Edit> = []
+    if query.is_empty() { return .Some(ReplaceResult { edits, count: 0u64 }) }
+    if !options.regex && options.match_case && !options.whole_word {
+        let i = 0u64
+        let count = 0u64
+        while i + query.len() <= text.len() {
+            if search_matches_at(text, i, query) {
+                edits.push(Edit.replace(Span.new(i, i + query.len()), replacement))
+                count += 1u64
+                i += query.len()
+            } else {
+                i += 1u64
+            }
+        }
+        return .Some(ReplaceResult { edits, count })
+    }
+    let matcher = search_compile(query, options) ?? return .None
+    let caps = matcher.captures_all(text)
+    let bytes: [u8] = text
+    let count = 0u64
+    for i in 0..caps.len() {
+        let group = caps[i].get(0u64)
+        if group is .Some(span) {
+            if options.regex {
+                let expanded = regex.expand_template(replacement, bytes, caps[i]).to_str() ?? ""
+                edits.push(Edit.replace(Span.new(span.lo, span.hi), expanded))
+            } else {
+                edits.push(Edit.replace(Span.new(span.lo, span.hi), replacement))
+            }
+            count += 1u64
+        }
+    }
+    .Some(ReplaceResult { edits, count })
+}
+
+priv fn search_compile(query: str, options: SearchOptions) -> Option<regex.Matcher> {
+    let base = if options.regex { query.clone() } else { search_escape(query) }
+    let pattern = if options.match_case { base } else { "(?i:${base})" }
+    let compiled = try regex.Matcher.compile(pattern, regex.CompileOptions { word: options.whole_word, budget: .Runtime })
+    match compiled {
+        .Ok(matcher) => .Some(matcher),
+        .Err(_) => .None,
+    }
+}
+
+priv fn search_escape(query: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(query.len() + 8u64)
+    for i in 0..query.len() {
+        let b = query.byte(i)
+        if search_is_meta(b) { out.push_byte(92u8) }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn search_is_meta(b: u8) -> bool {
+    b == 46u8 || b == 43u8 || b == 42u8 || b == 63u8 || b == 40u8 || b == 41u8
+        || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 || b == 124u8
+        || b == 94u8 || b == 36u8 || b == 92u8
+}
+
+priv fn search_matches_at(text: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > text.len() { return false }
+    for i in 0..needle.len() {
+        if text.byte(at + i) != needle.byte(i) { return false }
+    }
+    true
+}

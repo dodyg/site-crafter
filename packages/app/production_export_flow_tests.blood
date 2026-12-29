@@ -1,0 +1,967 @@
+namespace sitecrafter.app
+
+priv fn production_export_flow_test_config(
+    output_root: str,
+    staging_root: str,
+    tracked: Option<Vec<str>>,
+    confirm_unmanaged: bool,
+) -> ProductionHostConfig {
+    ProductionHostConfig {
+        project_root: "C:/work/site",
+        source_root: "C:/work/site",
+        output_root: output_root.clone(),
+        staging_root: staging_root.clone(),
+        inputs: Vec<str>.new(),
+        tracked: tracked.clone(),
+        record_path: "C:/appdata/sitecrafter/production-record",
+        confirm_unmanaged_overwrite: confirm_unmanaged,
+    }
+}
+
+priv fn production_export_flow_test_parent(path: str) -> str {
+    let index = path.len()
+    while index > 0u64 {
+        let b = path.byte(index - 1u64)
+        if b == 47u8 || b == 92u8 {
+            let slash = index - 1u64
+            if slash == 0u64 { return "/" }
+            return path[0u64..slash].clone()
+        }
+        index -= 1u64
+    }
+    ""
+}
+
+priv fn production_export_flow_test_write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let parent = production_export_flow_test_parent(path)
+    if !parent.is_empty() {
+        let ok = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !ok { return false }
+    }
+    write_text_atomic(path, text)
+}
+
+priv fn production_export_flow_test_publish(
+    config: ProductionHostConfig,
+    staged: Vec<str>,
+    contents: Vec<str>,
+) -> ProductionHostResult needs { std.sys.Fs } {
+    let root = production_normalize_path(config.staging_root)
+    for i in 0..staged.len() {
+        let relative = production_normalize_path(staged[i])
+        let full = "${root}/${relative}"
+        let body = if i < contents.len() { contents[i].clone() } else { "content" }
+        assert production_export_flow_test_write(full, body)
+    }
+    production_host_publish(config, staged)
+}
+
+priv fn production_export_flow_test_exported_state(
+    output_root: str,
+    staging_root: str,
+    destination_root: str,
+    policy: ExportHostExistingPolicy,
+) -> ProductionExportFlowState needs { std.sys.Fs } {
+    let config = production_export_flow_test_config(output_root, staging_root, Option.None, false)
+    let build = production_export_flow_test_publish(
+        config,
+        ["index.html", "assets/site.css"],
+        ["home", "css"],
+    )
+    assert build.ok
+    let state = ProductionExportFlowState.new(config)
+    ProductionExportFlowState.apply_build_result(mut state, build)
+    ProductionExportFlowState.set_destination(mut state, destination_root)
+    ProductionExportFlowState.set_policy(mut state, policy)
+    let plan = ProductionExportFlowState.plan_export(mut state)
+    assert plan.ok
+    let exported = export_host_export(production_export_flow_export_config(state))
+    assert exported.ok
+    ProductionExportFlowState.apply_export_result(mut state, exported)
+    state
+}
+
+priv fn production_export_flow_test_archive(outcome: ExportHostZipOutcome) -> ExportZipArchive {
+    match outcome.archive {
+        Option.Some(archive) => archive.clone(),
+        Option.None => {
+            assert false
+            ExportZipArchive {
+                bytes: Vec<u8>.new(),
+                manifest: Vec<ExportZipManifestEntry>.new(),
+                metadata: ExportZipMetadata {
+                    entry_count: 0u64,
+                    file_count: 0u64,
+                    directory_count: 0u64,
+                    raw_size: 0u64,
+                    encoded_size: 0u64,
+                    central_directory_offset: 0u64,
+                    central_directory_size: 0u64,
+                },
+            }
+        },
+    }
+}
+
+priv fn production_export_flow_test_has_blocking(
+    blocking: Vec<ProductionExportFlowBlocking>,
+    kind: ProductionExportFlowBlockingKind,
+) -> bool {
+    for i in 0..blocking.len() {
+        if blocking[i].kind == kind { return true }
+    }
+    false
+}
+
+test "production export flow advances phases through build export zip preview and reveal" {
+    provide { std.sys.MemFs } {
+        let config = production_export_flow_test_config(
+            "C:/work/site/_site",
+            "C:/work/staging",
+            Option.None,
+            false,
+        )
+        let state = ProductionExportFlowState.new(config)
+        assert production_export_flow_validate_config(state).len() == 0u64
+        assert production_export_flow_phase(state) == .ProductionBuild
+        assert production_export_flow_phase_label(.ProductionBuild) == "Production build"
+        let initial = production_export_flow_view(state)
+        assert initial.next_action.kind == .RunProductionBuild
+        assert initial.next_action.label == "Run production build"
+        assert initial.next_action.enabled
+        assert initial.blocking.len() == 0u64
+        assert initial.steps.len() == 9u64
+        assert initial.steps[0u64].step == .ProductionBuild
+        assert initial.steps[0u64].status == .Current
+        assert initial.steps[1u64].step == .BuildSummary
+        assert initial.steps[1u64].status == .Pending
+        assert initial.cleanup.status == .Pending
+        assert !initial.destination.checked
+        assert !initial.destination.valid
+        assert initial.policies.len() == 3u64
+        assert initial.policies[1u64].policy == .Merge
+        assert initial.policies[1u64].selected
+        assert initial.export_plan_summary == "No export plan yet."
+        assert initial.export_result_summary == "No export result yet."
+        assert initial.zip.status == .Unavailable
+        assert !initial.zip.available
+        assert initial.reveal_output.available
+        assert initial.reveal_output.path == "C:/work/site/_site"
+        assert !initial.reveal_exported.available
+        assert !initial.preview.available
+        assert initial.build_summary == "No production build has run yet."
+
+        let build = production_export_flow_test_publish(
+            config,
+            ["index.html", "assets/site.css"],
+            ["home", "css"],
+        )
+        assert build.ok
+        assert build.published == ["assets/site.css", "index.html"]
+        assert ProductionExportFlowState.apply_build_result(mut state, build)
+        assert production_export_flow_phase(state) == .ExportSetup
+        let built = production_export_flow_view(state)
+        assert built.build_summary == "Published 2 files to 'C:/work/site/_site' (2 new, 0 generated overwritten, 0 unmanaged overwritten; 0 unmanaged and 0 stale preserved). Build record saved."
+        assert built.record_summary == "Production build record for 'C:/work/site/_site' tracks 2 files and 2 paths."
+        assert built.cleanup.status == .NoRecord
+        assert built.steps[2u64].step == .Cleanup
+        assert built.steps[2u64].status == .Skipped
+        assert built.next_action.kind == .ChooseExportDestination
+        assert built.status_summary == "Export setup: Choose export folder"
+        assert built.reveal_exported.available == false
+        assert built.reveal_output.available
+
+        assert ProductionExportFlowState.set_destination(mut state, "C:/work/export")
+        let check = ProductionExportFlowState.validate_destination(mut state)
+        assert check.ok
+        let destination = production_export_flow_destination_state(state)
+        assert destination.checked
+        assert destination.valid
+        assert destination.destination == "C:/work/export"
+        assert destination.problem is .None
+        assert destination.problem_label.is_empty()
+        assert destination.blocking_reason.is_empty()
+        assert production_export_flow_steps(state)[3u64].status == .Complete
+        assert production_export_flow_next_action(state).kind == .PlanExport
+
+        let plan = ProductionExportFlowState.plan_export(mut state)
+        assert plan.ok
+        assert plan.file_count == 2u64
+        assert plan.total_size == 7u64
+        assert production_export_flow_phase(state) == .ExportPlan
+        assert production_export_flow_export_plan_summary(plan) == "Export plan: 2 files (7 B) to 'C:/work/export'."
+        let planned = production_export_flow_view(state)
+        assert planned.next_action.kind == .RunExport
+        assert planned.next_action.label == "Export site"
+        assert planned.steps[4u64].step == .ExportPolicy
+        assert planned.steps[4u64].status == .Complete
+        assert planned.steps[5u64].step == .ExportPlan
+        assert planned.steps[5u64].status == .Current
+        assert planned.export_plan_summary == "Export plan: 2 files (7 B) to 'C:/work/export'."
+        assert planned.blocking.len() == 0u64
+
+        let exported = export_host_export(production_export_flow_export_config(state))
+        assert exported.ok
+        assert ProductionExportFlowState.apply_export_result(mut state, exported)
+        assert production_export_flow_phase(state) == .ExportResult
+        let result_view = production_export_flow_view(state)
+        assert result_view.next_action.kind == .BuildZip
+        assert result_view.next_action.label == "Create ZIP archive"
+        assert result_view.export_result_summary == "Exported 2 files (7 B) to 'C:/work/export'."
+        assert result_view.zip.status == .Available
+        assert result_view.zip.available
+        assert !result_view.zip.ready
+        assert result_view.zip.action_label == "Create ZIP archive"
+        assert result_view.reveal_exported.available
+        assert result_view.reveal_exported.path == "C:/work/export"
+        assert result_view.preview.available
+        assert result_view.preview.url.is_empty()
+        assert result_view.steps[6u64].step == .ExportResult
+        assert result_view.steps[6u64].status == .Complete
+        assert result_view.steps[7u64].step == .ZipArchive
+        assert result_view.steps[7u64].status == .Current
+        assert result_view.steps[8u64].step == .ExportedActions
+        assert result_view.steps[8u64].status == .Complete
+
+        assert ProductionExportFlowState.set_preview_base_path(mut state, "/docs")
+        assert ProductionExportFlowState.set_preview_port(mut state, 4567u16)
+        let preview_opt = ProductionExportFlowState.prepare_preview(mut state)
+        assert preview_opt is .Some(_)
+        let preview_plan = preview_opt ?? ExportHostPreviewPlan {
+            ok: false,
+            destination_root: "",
+            files: Vec<str>.new(),
+            base_path: "",
+            entry_path: "",
+            diagnostics: Vec<ExportHostDiagnostic>.new(),
+        }
+        assert preview_plan.ok
+        let preview = production_export_flow_preview_action(state)
+        assert preview.available
+        assert preview.url == "http://127.0.0.1:4567/docs/"
+        assert preview.entry_path == "/docs/"
+        assert preview.base_path == "/docs"
+        assert preview.blocking_reason.is_empty()
+
+        let zip_opt = ProductionExportFlowState.generate_zip(mut state)
+        assert zip_opt is .Some(_)
+        let zip_outcome = zip_opt ?? ExportHostZipOutcome {
+            ok: false,
+            archive: Option.None,
+            file_count: 0u64,
+            total_size: 0u64,
+            diagnostics: Vec<ExportHostDiagnostic>.new(),
+        }
+        assert zip_outcome.ok
+        assert zip_outcome.file_count == 2u64
+        assert zip_outcome.total_size == 7u64
+        let archive = production_export_flow_test_archive(zip_outcome)
+        assert archive.bytes.len() > 0u64
+        let zipped = production_export_flow_zip_state(state)
+        assert zipped.status == .SavePathRequired
+        assert zipped.available
+        assert zipped.ready
+        assert !zipped.saved
+        assert zipped.action_label == "Save ZIP archive"
+        assert zipped.archive_size == archive.metadata.encoded_size
+        assert zipped.file_count == 2u64
+        assert zipped.blocking_reason == "Choose a ZIP file path before saving the archive."
+        let zipped_action = production_export_flow_next_action(state)
+        assert zipped_action.kind == .SaveZip
+        assert !zipped_action.enabled
+        assert zipped_action.blocking_reason == "Choose a ZIP file path before saving the archive."
+        assert production_export_flow_test_has_blocking(production_export_flow_blocking(state), .ZipSave)
+
+        assert ProductionExportFlowState.set_zip_path(mut state, "C:/work/dist/site.zip")
+        let ready = production_export_flow_zip_state(state)
+        assert ready.status == .Ready
+        assert ready.ready
+        assert ready.blocking_reason.is_empty()
+        assert ready.summary == "ZIP archive ready (2 files, ${export_host_size_label(archive.metadata.encoded_size)}) for 'C:/work/dist/site.zip'."
+        let ready_action = production_export_flow_next_action(state)
+        assert ready_action.kind == .SaveZip
+        assert ready_action.enabled
+        assert production_export_flow_blocking(state).len() == 0u64
+
+        let saved = export_host_write_zip("C:/work/dist/site.zip", archive.bytes.view_of())
+        assert saved.ok
+        assert saved.path == "C:/work/dist/site.zip"
+        assert ProductionExportFlowState.apply_zip_file_result(mut state, saved)
+        let saved_zip = production_export_flow_zip_state(state)
+        assert saved_zip.status == .Saved
+        assert saved_zip.available
+        assert saved_zip.ready
+        assert saved_zip.saved
+        assert saved_zip.saved_path == "C:/work/dist/site.zip"
+        assert saved_zip.action_label == "ZIP archive saved"
+        assert saved_zip.summary == "Saved ZIP archive 'C:/work/dist/site.zip' (${export_host_size_label(saved.size)})."
+        assert production_export_flow_phase(state) == .ZipArchive
+        let finished = production_export_flow_view(state)
+        assert finished.next_action.kind == .PreviewExportedSite
+        assert finished.next_action.label == "Preview exported site"
+        assert finished.next_action.enabled
+        assert finished.blocking.len() == 0u64
+        assert finished.steps[7u64].status == .Complete
+        assert finished.steps[8u64].status == .Complete
+        assert finished.reveal_exported.available
+        assert finished.reveal_output.available
+        assert finished.preview.available
+        assert finished.preview.url == "http://127.0.0.1:4567/docs/"
+    }
+}
+
+test "production export flow gates cleanup confirmation and reports no-op cleanup states" {
+    provide { std.sys.MemFs } {
+        assert production_export_flow_test_write("C:/work/site/_site/old.html", "stale-old")
+        let config = production_export_flow_test_config(
+            "C:/work/site/_site",
+            "C:/work/staging",
+            Option.Some(["index.html", "assets/site.css", "old.html"]),
+            false,
+        )
+        let build = production_export_flow_test_publish(
+            config,
+            ["index.html", "assets/site.css"],
+            ["home", "css"],
+        )
+        assert build.ok
+        let state = ProductionExportFlowState.new(config)
+        assert ProductionExportFlowState.apply_build_result(mut state, build)
+        assert production_export_flow_phase(state) == .Cleanup
+        let cleanup = production_export_flow_cleanup_state(state)
+        assert cleanup.status == .ConfirmationRequired
+        assert cleanup.has_record
+        assert cleanup.requires_confirmation
+        assert !cleanup.confirmed
+        assert cleanup.removable == ["old.html"]
+        assert cleanup.summary == "Removing 1 stale generated file requires confirmation: old.html."
+        assert cleanup.blocking_reason == "Confirm removing 1 stale generated file before cleanup."
+        let gated = production_export_flow_view(state)
+        assert gated.next_action.kind == .ConfirmCleanup
+        assert gated.next_action.label == "Confirm cleanup of 1 stale generated file"
+        assert gated.next_action.enabled
+        assert gated.steps[2u64].step == .Cleanup
+        assert gated.steps[2u64].status == .Blocked
+        assert production_export_flow_test_has_blocking(gated.blocking, .CleanupConfirmation)
+        assert gated.status_summary == "Clean up stale output: Confirm cleanup of 1 stale generated file"
+
+        assert !ProductionExportFlowState.set_cleanup_confirmed(mut state, false)
+        let unchanged = production_export_flow_view(state)
+        assert unchanged == gated
+        assert ProductionExportFlowState.set_cleanup_confirmed(mut state, true)
+        let ready = production_export_flow_view(state)
+        assert ready.cleanup.status == .ReadyToClean
+        assert ready.cleanup.confirmed
+        assert ready.next_action.kind == .RunCleanup
+        assert ready.next_action.label == "Remove 1 stale generated file"
+        assert ready.next_action.enabled
+        assert ready.blocking.len() == 0u64
+        assert ready.steps[2u64].status == .Current
+
+        let cleanup_result = production_host_cleanup_record(config, true)
+        assert cleanup_result.ok
+        assert cleanup_result.removed == ["old.html"]
+        assert ProductionExportFlowState.apply_cleanup_result(mut state, cleanup_result)
+        assert production_export_flow_phase(state) == .ExportSetup
+        let cleaned = production_export_flow_view(state)
+        assert cleaned.cleanup.status == .Complete
+        assert cleaned.cleanup.summary == "Removed 1 stale generated file from 'C:/work/site/_site'."
+        assert cleaned.steps[2u64].status == .Complete
+        assert cleaned.next_action.kind == .ChooseExportDestination
+        assert cleaned.blocking.len() == 0u64
+
+        let fresh_config = production_export_flow_test_config(
+            "C:/work/site/_fresh",
+            "C:/work/staging_fresh",
+            Option.None,
+            false,
+        )
+        let fresh_build = production_export_flow_test_publish(
+            fresh_config,
+            ["index.html"],
+            ["fresh"],
+        )
+        assert fresh_build.ok
+        let fresh_state = ProductionExportFlowState.new(fresh_config)
+        assert ProductionExportFlowState.apply_build_result(mut fresh_state, fresh_build)
+        let fresh_view = production_export_flow_view(fresh_state)
+        assert fresh_view.cleanup.status == .NoRecord
+        assert fresh_view.cleanup.summary == "No production build record exists for 'C:/work/site/_fresh'; existing files are treated as unmanaged and left unchanged."
+        assert fresh_view.steps[2u64].status == .Skipped
+        assert fresh_view.blocking.len() == 0u64
+        assert production_export_flow_phase(fresh_state) == .ExportSetup
+
+        let clean_config = production_export_flow_test_config(
+            "C:/work/site/_clean",
+            "C:/work/staging_clean",
+            Option.Some(["index.html"]),
+            false,
+        )
+        let clean_build = production_export_flow_test_publish(
+            clean_config,
+            ["index.html"],
+            ["clean"],
+        )
+        assert clean_build.ok
+        let clean_state = ProductionExportFlowState.new(clean_config)
+        assert ProductionExportFlowState.apply_build_result(mut clean_state, clean_build)
+        let clean_view = production_export_flow_view(clean_state)
+        assert clean_view.cleanup.status == .NothingToRemove
+        assert clean_view.cleanup.summary == "No stale generated files need cleanup."
+        assert clean_view.steps[2u64].status == .Skipped
+        assert clean_view.blocking.len() == 0u64
+        assert production_export_flow_phase(clean_state) == .ExportSetup
+    }
+}
+
+test "production export flow gates unmanaged publish overwrite confirmation" {
+    provide { std.sys.MemFs } {
+        assert production_export_flow_test_write("C:/work/site/_site/index.html", "user-edited")
+        let config = production_export_flow_test_config(
+            "C:/work/site/_site",
+            "C:/work/staging",
+            Option.None,
+            false,
+        )
+        let blocked = production_export_flow_test_publish(
+            config,
+            ["index.html"],
+            ["new-home"],
+        )
+        assert !blocked.ok
+        let state = ProductionExportFlowState.new(config)
+        assert ProductionExportFlowState.apply_build_result(mut state, blocked)
+        assert production_export_flow_phase(state) == .ProductionBuild
+        let gated = production_export_flow_view(state)
+        assert gated.build_summary == "Production build failed: Publishing would overwrite unmanaged output file(s): index.html."
+        assert production_export_flow_test_has_blocking(gated.blocking, .PublishConfirmation)
+        assert gated.next_action.kind == .ConfirmUnmanagedOverwrite
+        assert gated.next_action.label == "Confirm overwriting unmanaged output files"
+        assert gated.next_action.enabled
+        assert gated.steps[0u64].status == .Blocked
+
+        assert !ProductionExportFlowState.set_unmanaged_overwrite_confirmed(mut state, false)
+        let unchanged = production_export_flow_view(state)
+        assert unchanged == gated
+        assert ProductionExportFlowState.set_unmanaged_overwrite_confirmed(mut state, true)
+        let confirmed = production_export_flow_view(state)
+        assert confirmed.blocking.len() == 0u64
+        assert confirmed.next_action.kind == .RunProductionBuild
+        assert confirmed.next_action.label == "Run production build again"
+        assert confirmed.next_action.enabled
+        assert confirmed.steps[0u64].status == .Current
+        assert confirmed.status_summary == "Production build: Run production build again"
+
+        let confirmed_config = production_export_flow_test_config(
+            "C:/work/site/_site",
+            "C:/work/staging",
+            Option.None,
+            true,
+        )
+        let retried = production_host_publish(confirmed_config, ["index.html"])
+        assert retried.ok
+        assert retried.overwritten_unmanaged == ["index.html"]
+        assert ProductionExportFlowState.apply_build_result(mut state, retried)
+        assert production_export_flow_phase(state) == .ExportSetup
+        let published = production_export_flow_view(state)
+        assert published.build_summary.contains("1 unmanaged overwritten")
+        assert published.blocking.len() == 0u64
+    }
+}
+
+test "production export flow rejects invalid destinations and blocked policies" {
+    provide { std.sys.MemFs } {
+        let config = production_export_flow_test_config(
+            "C:/work/site/_site",
+            "C:/work/staging",
+            Option.None,
+            false,
+        )
+        let build = production_export_flow_test_publish(
+            config,
+            ["index.html"],
+            ["home"],
+        )
+        assert build.ok
+        let state = ProductionExportFlowState.new(config)
+        assert ProductionExportFlowState.apply_build_result(mut state, build)
+
+        assert ProductionExportFlowState.set_destination(mut state, "C:/work/site/export")
+        let inside = ProductionExportFlowState.validate_destination(mut state)
+        assert !inside.ok
+        assert inside.problem == .Some(.InsideProject)
+        let inside_state = production_export_flow_destination_state(state)
+        assert inside_state.checked
+        assert !inside_state.valid
+        assert inside_state.problem == .Some(.InsideProject)
+        assert inside_state.problem_label == "is inside the project folder"
+        assert inside_state.blocking_reason.contains("is inside the project folder")
+        assert inside_state.guidance.contains("Choose a folder outside the project and source tree.")
+        assert production_export_flow_test_has_blocking(production_export_flow_blocking(state), .ExportDestination)
+        assert production_export_flow_steps(state)[3u64].status == .Blocked
+        assert production_export_flow_next_action(state).kind == .ChooseExportDestination
+
+        assert ProductionExportFlowState.set_destination(mut state, "export")
+        let relative = ProductionExportFlowState.validate_destination(mut state)
+        assert relative.problem == .Some(.NotAbsolute)
+        assert production_export_flow_destination_state(state).problem_label == "must be an absolute path"
+
+        assert ProductionExportFlowState.set_destination(mut state, "   ")
+        let empty = ProductionExportFlowState.validate_destination(mut state)
+        assert empty.problem == .Some(.Empty)
+        assert production_export_flow_destination_state(state).problem_label == "is empty"
+        assert production_export_flow_destination_problem_label(.FilesystemRoot) == "is a filesystem root"
+        assert production_export_flow_destination_problem_label(.ProjectRoot) == "is the project root"
+        assert production_export_flow_destination_problem_label(.SourceRoot) == "is the source root"
+        assert production_export_flow_destination_problem_label(.ParentEscape) == "contains a parent-directory ('..') segment"
+        assert production_export_flow_destination_problem_label(.InsideOutput) == "is inside the configured output folder"
+        assert production_export_flow_destination_problem_label(.OutputInsideDestination) == "contains the configured output folder"
+        assert production_export_flow_destination_problem_label(.NotADirectory) == "is not a folder"
+
+        assert ProductionExportFlowState.set_destination(mut state, "C:/work/export")
+        let valid = ProductionExportFlowState.validate_destination(mut state)
+        assert valid.ok
+        assert production_export_flow_destination_state(state).valid
+        assert production_export_flow_steps(state)[3u64].status == .Complete
+        assert ProductionExportFlowState.set_policy(mut state, .Merge) == false
+
+        assert production_export_flow_test_write("C:/work/export/index.html", "old-home")
+        assert production_export_flow_test_write("C:/work/export/keep.txt", "keep")
+
+        let merge_plan = ProductionExportFlowState.plan_export(mut state)
+        assert !merge_plan.ok
+        assert merge_plan.collisions == ["index.html"]
+        assert merge_plan.preserved_existing == ["keep.txt"]
+        assert merge_plan.requires_confirmation
+        assert production_export_flow_phase(state) == .ExportPlan
+        let merge_view = production_export_flow_view(state)
+        assert merge_view.steps[4u64].status == .Blocked
+        assert merge_view.steps[4u64].detail.contains("Merge without overwriting existing files")
+        assert merge_view.next_action.kind == .ChooseExportPolicy
+        assert merge_view.next_action.label == "Change the existing-file policy or choose another folder"
+        assert merge_view.next_action.enabled
+        assert production_export_flow_test_has_blocking(merge_view.blocking, .ExportPolicy)
+        assert merge_view.export_plan_summary == "Export plan blocked: Export would overwrite existing file(s): index.html."
+        assert merge_view.policies[1u64].selected
+        assert !merge_view.policies[0u64].selected
+        assert !merge_view.policies[2u64].selected
+
+        assert ProductionExportFlowState.set_policy(mut state, .Empty)
+        let empty_plan = ProductionExportFlowState.plan_export(mut state)
+        assert !empty_plan.ok
+        assert production_export_flow_has_export_kind_test(empty_plan.diagnostics, .DestinationNotEmpty)
+        let empty_view = production_export_flow_view(state)
+        assert empty_view.steps[4u64].status == .Blocked
+        assert empty_view.next_action.kind == .ChooseExportPolicy
+        assert production_export_flow_test_has_blocking(empty_view.blocking, .ExportPolicy)
+        assert empty_view.policies[0u64].selected
+
+        assert ProductionExportFlowState.set_policy(mut state, .Overwrite)
+        let overwrite_plan = ProductionExportFlowState.plan_export(mut state)
+        assert overwrite_plan.ok
+        assert overwrite_plan.collisions == ["index.html"]
+        assert overwrite_plan.preserved_existing == ["keep.txt"]
+        assert !overwrite_plan.requires_confirmation
+        assert production_export_flow_export_plan_summary(overwrite_plan) == "Export plan: 1 file (4 B) to 'C:/work/export'. 1 file will be overwritten, 1 file preserved."
+        let overwrite_view = production_export_flow_view(state)
+        assert overwrite_view.steps[4u64].status == .Complete
+        assert overwrite_view.next_action.kind == .RunExport
+        assert overwrite_view.policies[2u64].selected
+
+        let exported = export_host_export(production_export_flow_export_config(state))
+        assert exported.ok
+        assert exported.overwritten == ["index.html"]
+        assert exported.preserved_existing == ["keep.txt"]
+        assert ProductionExportFlowState.apply_export_result(mut state, exported)
+        assert production_export_flow_export_result_summary(exported) == "Exported 1 file (4 B) to 'C:/work/export'. 1 file overwritten, 1 file preserved."
+        let done = production_export_flow_view(state)
+        assert done.steps[4u64].status == .Complete
+        assert done.export_result_summary == "Exported 1 file (4 B) to 'C:/work/export'. 1 file overwritten, 1 file preserved."
+        assert done.blocking.len() == 0u64
+    }
+}
+
+priv fn production_export_flow_has_export_kind_test(
+    diagnostics: Vec<ExportHostDiagnostic>,
+    kind: ExportHostIssueKind,
+) -> bool {
+    for i in 0..diagnostics.len() {
+        if diagnostics[i].kind == kind { return true }
+    }
+    false
+}
+
+test "production export flow models ZIP availability retry and save states" {
+    provide { std.sys.MemFs } {
+        let state = production_export_flow_test_exported_state(
+            "C:/work/site/_site",
+            "C:/work/staging",
+            "C:/work/export",
+            .Merge,
+        )
+        assert production_export_flow_phase(state) == .ExportResult
+        assert production_export_flow_zip_state(state).status == .Available
+
+        let bytes = std.bytes.of_str("not-a-zip")
+        let early_save = export_host_write_zip("C:/work/dist/early.zip", bytes.view_of())
+        assert early_save.ok
+        let before = production_export_flow_view(state)
+        assert !ProductionExportFlowState.apply_zip_file_result(mut state, early_save)
+        assert production_export_flow_view(state) == before
+
+        let zip_opt = ProductionExportFlowState.generate_zip(mut state)
+        assert zip_opt is .Some(_)
+        let outcome = zip_opt ?? ExportHostZipOutcome {
+            ok: false,
+            archive: Option.None,
+            file_count: 0u64,
+            total_size: 0u64,
+            diagnostics: Vec<ExportHostDiagnostic>.new(),
+        }
+        assert outcome.ok
+        let archive = production_export_flow_test_archive(outcome)
+        let ready = production_export_flow_zip_state(state)
+        assert ready.status == .SavePathRequired
+        assert ready.action_label == "Save ZIP archive"
+        assert production_export_flow_next_action(state).enabled == false
+        assert !ProductionExportFlowState.set_zip_path(mut state, "")
+        assert ProductionExportFlowState.set_zip_path(mut state, "C:/work/dist/site.zip")
+        assert !ProductionExportFlowState.set_zip_path(mut state, "C:/work/dist/site.zip")
+        assert production_export_flow_zip_state(state).status == .Ready
+        assert production_export_flow_next_action(state).enabled
+
+        let bad_save = export_host_write_zip("   ", archive.bytes.view_of())
+        assert !bad_save.ok
+        assert ProductionExportFlowState.apply_zip_file_result(mut state, bad_save)
+        let failed_save = production_export_flow_zip_state(state)
+        assert failed_save.status == .Blocked
+        assert failed_save.ready
+        assert !failed_save.saved
+        assert failed_save.action_label == "Retry saving ZIP archive"
+        assert failed_save.summary.starts_with("Saving ZIP archive failed:")
+        assert production_export_flow_next_action(state).kind == .SaveZip
+        assert production_export_flow_next_action(state).label == "Retry saving ZIP archive"
+        assert production_export_flow_next_action(state).enabled
+        assert production_export_flow_test_has_blocking(production_export_flow_blocking(state), .ZipSave)
+
+        let saved = export_host_write_zip("C:/work/dist/site.zip", archive.bytes.view_of())
+        assert saved.ok
+        assert ProductionExportFlowState.apply_zip_file_result(mut state, saved)
+        let final_zip = production_export_flow_zip_state(state)
+        assert final_zip.status == .Saved
+        assert final_zip.saved
+        assert final_zip.saved_path == "C:/work/dist/site.zip"
+        assert production_export_flow_blocking(state).len() == 0u64
+        assert production_export_flow_phase(state) == .ZipArchive
+
+        let failed_state = production_export_flow_test_exported_state(
+            "C:/work/site/_site_b",
+            "C:/work/staging_b",
+            "C:/work/export_b",
+            .Merge,
+        )
+        let failed_outcome = export_host_build_zip(
+            "C:/work/export_b",
+            ["index.html", "gone.html"],
+            export_zip_default_limits(),
+        )
+        assert !failed_outcome.ok
+        assert ProductionExportFlowState.apply_zip_outcome(mut failed_state, failed_outcome)
+        let blocked_zip = production_export_flow_zip_state(failed_state)
+        assert blocked_zip.status == .Blocked
+        assert blocked_zip.available
+        assert !blocked_zip.ready
+        assert blocked_zip.action_label == "Retry ZIP archive"
+        assert blocked_zip.summary.starts_with("ZIP archive failed:")
+        assert blocked_zip.blocking_reason.contains("Could not read exported file")
+        let retry_action = production_export_flow_next_action(failed_state)
+        assert retry_action.kind == .BuildZip
+        assert retry_action.label == "Retry ZIP archive"
+        assert retry_action.enabled
+        assert production_export_flow_test_has_blocking(production_export_flow_blocking(failed_state), .ZipArchive)
+        assert production_export_flow_phase(failed_state) == .ZipArchive
+    }
+}
+
+test "production export flow keeps unchanged no-op states stable" {
+    provide { std.sys.MemFs } {
+        let config = production_export_flow_test_config(
+            "C:/work/site/_site",
+            "C:/work/staging",
+            Option.None,
+            false,
+        )
+        let state = ProductionExportFlowState.new(config)
+        let initial = production_export_flow_view(state)
+        assert !ProductionExportFlowState.set_destination(mut state, "")
+        assert !ProductionExportFlowState.set_policy(mut state, .Merge)
+        assert !ProductionExportFlowState.set_cleanup_confirmed(mut state, false)
+        assert !ProductionExportFlowState.set_unmanaged_overwrite_confirmed(mut state, false)
+        assert !ProductionExportFlowState.set_zip_path(mut state, "")
+        assert !ProductionExportFlowState.set_preview_base_path(mut state, "")
+        assert !ProductionExportFlowState.set_preview_port(mut state, 0u16)
+        assert !ProductionExportFlowState.set_output_root(mut state, "C:/work/site/_site")
+        assert !ProductionExportFlowState.set_staging_root(mut state, "C:/work/staging")
+        assert production_export_flow_view(state) == initial
+
+        let cleanup_result = production_host_cleanup_apply(
+            "C:/work/site",
+            "C:/work/site",
+            "C:/work/site/_site",
+            Vec<str>.new(),
+            Option.None,
+            true,
+        )
+        assert cleanup_result.ok
+        assert !ProductionExportFlowState.apply_cleanup_result(mut state, cleanup_result)
+        assert production_export_flow_view(state) == initial
+
+        let export_config = ExportHostConfig {
+            project_root: "C:/work/site",
+            source_root: "C:/work/site",
+            output_root: "C:/work/site/_site",
+            destination_root: "C:/work/export",
+            published: Option.None,
+            stale: Vec<str>.new(),
+            existing_policy: .Merge,
+        }
+        let unbuilt_plan = export_host_plan(export_config)
+        let unchanged_plan = production_export_flow_view(state)
+        assert !ProductionExportFlowState.apply_export_plan(mut state, unbuilt_plan)
+        assert production_export_flow_view(state) == unchanged_plan
+        let unbuilt_result = export_host_export(export_config)
+        assert !unbuilt_result.ok
+        assert !ProductionExportFlowState.apply_export_result(mut state, unbuilt_result)
+        assert production_export_flow_view(state) == unchanged_plan
+        let unbuilt_zip = export_host_build_zip("C:/work/export", Vec<str>.new(), export_zip_default_limits())
+        assert !unbuilt_zip.ok
+        assert !ProductionExportFlowState.apply_zip_outcome(mut state, unbuilt_zip)
+        assert production_export_flow_view(state) == unchanged_plan
+        let unbuilt_preview = export_host_preview_plan(unbuilt_result, "")
+        assert !ProductionExportFlowState.apply_preview_plan(mut state, unbuilt_preview)
+        assert production_export_flow_view(state) == unchanged_plan
+
+        let check = ProductionExportFlowState.validate_destination(mut state)
+        assert !check.ok
+        let checked_view = production_export_flow_view(state)
+        assert !ProductionExportFlowState.apply_destination_check(mut state, check)
+        assert production_export_flow_view(state) == checked_view
+
+        let exported = production_export_flow_test_exported_state(
+            "C:/work/site/_site2",
+            "C:/work/staging2",
+            "C:/work/export2",
+            .Merge,
+        )
+        let exported_view = production_export_flow_view(exported)
+        assert !ProductionExportFlowState.set_destination(mut exported, "C:/work/export2")
+        assert !ProductionExportFlowState.set_policy(mut exported, .Merge)
+        assert !ProductionExportFlowState.set_cleanup_confirmed(mut exported, false)
+        assert !ProductionExportFlowState.set_unmanaged_overwrite_confirmed(mut exported, false)
+        assert !ProductionExportFlowState.set_zip_path(mut exported, "")
+        assert !ProductionExportFlowState.set_preview_base_path(mut exported, "")
+        assert !ProductionExportFlowState.set_preview_port(mut exported, 0u16)
+        assert production_export_flow_view(exported) == exported_view
+        assert ProductionExportFlowState.set_destination(mut exported, "C:/work/export3")
+        assert production_export_flow_phase(exported) == .ExportSetup
+        assert production_export_flow_zip_state(exported).status == .Unavailable
+    }
+}
+
+test "production export flow presents errors and blocking guidance" {
+    provide { std.sys.MemFs } {
+        let bad_config = production_export_flow_test_config(
+            "C:/work/site",
+            "C:/work/staging",
+            Option.None,
+            false,
+        )
+        let state = ProductionExportFlowState.new(bad_config)
+        let diagnostics = production_export_flow_validate_config(state)
+        assert diagnostics.len() == 1u64
+        assert diagnostics[0u64].kind == .OutputTargetInvalid
+        let invalid = production_export_flow_view(state)
+        assert invalid.phase == .ProductionBuild
+        assert invalid.next_action.kind == .FixProductionConfig
+        assert invalid.next_action.label == "Fix production settings"
+        assert !invalid.next_action.enabled
+        assert invalid.next_action.blocking_reason == diagnostics[0u64].message
+        assert production_export_flow_test_has_blocking(invalid.blocking, .ProductionConfig)
+        assert invalid.steps[0u64].status == .Blocked
+        assert invalid.steps[0u64].detail == diagnostics[0u64].message
+        assert invalid.status_summary == "Production build: ${diagnostics[0u64].message}"
+
+        let config = production_export_flow_test_config(
+            "C:/work/site/_site",
+            "C:/work/staging",
+            Option.None,
+            false,
+        )
+        let failed_build = production_host_publish(config, ["missing.html"])
+        assert !failed_build.ok
+        let failed_state = ProductionExportFlowState.new(config)
+        assert ProductionExportFlowState.apply_build_result(mut failed_state, failed_build)
+        let build_failed = production_export_flow_view(failed_state)
+        assert build_failed.build_summary == "Production build failed: Staged file 'missing.html' is missing or is not a regular file."
+        assert production_export_flow_test_has_blocking(build_failed.blocking, .ProductionBuild)
+        assert build_failed.next_action.kind == .RunProductionBuild
+        assert build_failed.next_action.label == "Run production build again"
+        assert build_failed.next_action.enabled
+        assert build_failed.steps[0u64].status == .Blocked
+        assert build_failed.cleanup.status == .Pending
+
+        assert production_export_flow_test_write("C:/work/site/_site/old.html", "stale-old")
+        let stale_config = production_export_flow_test_config(
+            "C:/work/site/_site",
+            "C:/work/staging",
+            Option.Some(["index.html", "old.html"]),
+            false,
+        )
+        let built = production_export_flow_test_publish(stale_config, ["index.html"], ["home"])
+        assert built.ok
+        let cleanup_state = ProductionExportFlowState.new(stale_config)
+        assert ProductionExportFlowState.apply_build_result(mut cleanup_state, built)
+        let failed_cleanup = production_host_cleanup_apply(
+            "C:/work/site",
+            "C:/work/site",
+            "C:/work/site/_site",
+            ["index.html"],
+            Option.Some(["index.html", "old.html"]),
+            false,
+        )
+        assert !failed_cleanup.ok
+        assert ProductionExportFlowState.apply_cleanup_result(mut cleanup_state, failed_cleanup)
+        assert production_export_flow_phase(cleanup_state) == .Cleanup
+        let cleanup_view = production_export_flow_view(cleanup_state)
+        assert cleanup_view.cleanup.status == .Blocked
+        assert cleanup_view.cleanup.summary.starts_with("Cleanup failed: Cleaning stale generated file(s) requires confirmation:")
+        assert cleanup_view.next_action.kind == .RunCleanup
+        assert cleanup_view.next_action.label == "Retry cleanup"
+        assert cleanup_view.next_action.enabled
+        assert production_export_flow_test_has_blocking(cleanup_view.blocking, .Cleanup)
+        assert cleanup_view.steps[2u64].status == .Blocked
+
+        let export_config = production_export_flow_test_config(
+            "C:/work/site/_site_export",
+            "C:/work/staging_export",
+            Option.None,
+            false,
+        )
+        let export_build = production_export_flow_test_publish(
+            export_config,
+            ["index.html"],
+            ["home"],
+        )
+        assert export_build.ok
+        let export_state = ProductionExportFlowState.new(export_config)
+        assert ProductionExportFlowState.apply_build_result(mut export_state, export_build)
+        assert ProductionExportFlowState.set_destination(mut export_state, "C:/work/export_fail")
+        assert production_export_flow_test_write("C:/work/export_fail/index.html", "old")
+        let merge_plan = ProductionExportFlowState.plan_export(mut export_state)
+        assert !merge_plan.ok
+        let failed_export = export_host_export(production_export_flow_export_config(export_state))
+        assert !failed_export.ok
+        assert ProductionExportFlowState.apply_export_result(mut export_state, failed_export)
+        assert production_export_flow_phase(export_state) == .ExportResult
+        let export_failed = production_export_flow_view(export_state)
+        assert export_failed.export_result_summary.starts_with("Export failed: Export would overwrite existing file(s): index.html.")
+        assert production_export_flow_test_has_blocking(export_failed.blocking, .ExportPolicy)
+        assert export_failed.next_action.kind == .ChooseExportPolicy
+        assert export_failed.next_action.enabled
+        assert export_failed.steps[6u64].status == .Blocked
+        assert export_failed.steps[8u64].status == .Pending
+        assert export_failed.zip.status == .Unavailable
+        assert export_failed.zip.blocking_reason == "The export did not complete successfully, so no ZIP archive is available."
+        assert !export_failed.reveal_exported.available
+        assert export_failed.reveal_exported.blocking_reason == "Reveal is available only after a successful export."
+        assert !export_failed.preview.available
+        assert export_failed.preview.blocking_reason == "Preview is available only after a successful export."
+
+        let preview_state = production_export_flow_test_exported_state(
+            "C:/work/site/_site_preview",
+            "C:/work/staging_preview",
+            "C:/work/export_preview",
+            .Merge,
+        )
+        assert ProductionExportFlowState.set_preview_base_path(mut preview_state, "/docs/../x")
+        let bad_preview_opt = ProductionExportFlowState.prepare_preview(mut preview_state)
+        assert bad_preview_opt is .Some(_)
+        let bad_preview = bad_preview_opt ?? ExportHostPreviewPlan {
+            ok: false,
+            destination_root: "",
+            files: Vec<str>.new(),
+            base_path: "",
+            entry_path: "",
+            diagnostics: Vec<ExportHostDiagnostic>.new(),
+        }
+        assert !bad_preview.ok
+        let preview_action = production_export_flow_preview_action(preview_state)
+        assert !preview_action.available
+        assert preview_action.blocking_reason.contains("Preview base path '/docs/../x' is not a safe URL path.")
+        assert preview_action.url.is_empty()
+        assert production_export_flow_blocking(preview_state).len() == 0u64
+        assert production_export_flow_steps(preview_state)[8u64].status == .Complete
+    }
+}
+
+test "production export flow labels policies and record summaries" {
+    let config = production_export_flow_test_config(
+        "C:/work/site/_site",
+        "C:/work/staging",
+        Option.None,
+        false,
+    )
+    let state = ProductionExportFlowState.new(config)
+    let options = production_export_flow_policy_options(state)
+    assert options.len() == 3u64
+    assert options[0u64].policy == .Empty
+    assert options[0u64].label == "Export only into an empty folder"
+    assert options[0u64].description == "Requires an empty export folder; any existing file or folder stops the export."
+    assert !options[0u64].selected
+    assert options[1u64].policy == .Merge
+    assert options[1u64].label == "Merge without overwriting existing files"
+    assert options[1u64].description == "Keeps existing files; stops when an exported file would replace an existing one."
+    assert options[1u64].selected
+    assert options[2u64].policy == .Overwrite
+    assert options[2u64].label == "Merge and overwrite existing files"
+    assert options[2u64].description == "Keeps unrelated existing files; replaces exported files that already exist."
+    assert !options[2u64].selected
+    assert production_export_flow_policy_description(.Empty) == "Requires an empty export folder; any existing file or folder stops the export."
+    assert production_export_flow_policy_description(.Merge) == "Keeps existing files; stops when an exported file would replace an existing one."
+    assert production_export_flow_policy_description(.Overwrite) == "Keeps unrelated existing files; replaces exported files that already exist."
+
+    let record = ProductionHostBuildRecord {
+        output_root: "C:/work/site/_site",
+        current: ["index.html"],
+        generated: ["index.html", "old.html"],
+    }
+    assert production_export_flow_record_summary(Option.Some(record), "C:/work/site/_site") == "Production build record for 'C:/work/site/_site' tracks 1 file and 2 paths."
+    assert production_export_flow_record_summary(Option.None, "C:/work/site/_site") == "No production build record exists for 'C:/work/site/_site'."
+    assert production_export_flow_record_summary(Option.None, "   ") == "No production output folder is configured."
+    let other_record = ProductionHostBuildRecord {
+        output_root: "C:/work/other",
+        current: Vec<str>.new(),
+        generated: Vec<str>.new(),
+    }
+    assert production_export_flow_record_summary(Option.Some(other_record), "C:/work/site/_site") == "The production build record belongs to 'C:/work/other' and does not match 'C:/work/site/_site'."
+    assert production_export_flow_phase_label(.ProductionBuild) == "Production build"
+    assert production_export_flow_phase_label(.Cleanup) == "Clean up stale output"
+    assert production_export_flow_phase_label(.ExportSetup) == "Export setup"
+    assert production_export_flow_phase_label(.ExportPlan) == "Review export plan"
+    assert production_export_flow_phase_label(.ExportResult) == "Export result"
+    assert production_export_flow_phase_label(.ZipArchive) == "ZIP archive"
+    assert production_export_flow_step_label(.ProductionBuild) == "Production build"
+    assert production_export_flow_step_label(.BuildSummary) == "Build result"
+    assert production_export_flow_step_label(.Cleanup) == "Clean up stale files"
+    assert production_export_flow_step_label(.ExportDestination) == "Export folder"
+    assert production_export_flow_step_label(.ExportPolicy) == "Existing-file policy"
+    assert production_export_flow_step_label(.ExportPlan) == "Export plan"
+    assert production_export_flow_step_label(.ExportResult) == "Export result"
+    assert production_export_flow_step_label(.ZipArchive) == "ZIP archive"
+    assert production_export_flow_step_label(.ExportedActions) == "Reveal and preview"
+}

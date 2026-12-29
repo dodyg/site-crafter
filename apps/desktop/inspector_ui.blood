@@ -1,0 +1,121 @@
+namespace sitecrafter.desktop
+
+// DEV-04 page and scope inspector: where the open page's values and layouts come from.
+// Drawn under the page's own fields in the Page details panel.
+
+@derive(Eq, Show)
+pub enum ShellInspectorMsg {
+    OpenSource { path: str }
+}
+
+pub struct ShellInspectorState {
+    pub inspection: Option<sitecrafter.app.PageInspection> = Option.None
+}
+
+fn shell_inspector_refresh(mut s: ShellState) needs { std.sys.Fs } {
+    s.inspector.inspection = Option.None
+    let rel = shell_auth_host_relative_page(s)
+    if rel.is_empty() { return }
+    let page_text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+    let search_files: Vec<sitecrafter.app.ProjectSearchFile> = []
+    shell_search_walk(s.project_root, "", 0u64, mut search_files)
+    let files: Vec<sitecrafter.editor.ContentFileInput> = []
+    for i in 0..search_files.len() {
+        files.push(sitecrafter.editor.ContentFileInput {
+            path: search_files[i].path.clone()
+            text: search_files[i].text.clone()
+        })
+    }
+    let config_path = shell_workflow_config_path(s)
+    let config_text = if config_path.is_empty() {
+        ""
+    } else {
+        sitecrafter.app.read_text_file(config_path) ?? ""
+    }
+    let config_rel = shell_project_relative(s.project_root, config_path)
+    let display_config = if config_rel.is_empty() { config_path.clone() } else { config_rel.clone() }
+    let input = sitecrafter.app.PageInspectorInput {
+        page_path: rel
+        page_text
+        config_path: display_config
+        config_text
+        files
+        roots: sitecrafter.editor.ContentRoots.duplicate(s.content_roots)
+    }
+    s.inspector.inspection = Option.Some(sitecrafter.app.page_inspector_build(input))
+}
+
+pub fn shell_inspector_draw(mut v: ui.View<Msg>, info: sitecrafter.app.PageInspection) needs { serum.Appearance } {
+    shell_page_heading(mut v, "inspector_heading", "Where values come from")
+    serum.components.hint(mut v, "inspector_layouts_heading", "Layouts, from the page outward")
+    if info.layouts.is_empty() {
+        shell_page_text(mut v, "inspector_layouts_empty", "No layout. The page is published as it is.")
+    }
+    for i in 0..info.layouts.len() {
+        let step = info.layouts[i]
+        if step.present && !step.unresolved && !step.path.is_empty() {
+            serum.components.choice_row(mut v, "inspector_layout_${i}", step.name, step.path, false,
+                Msg.Inspector(ShellInspectorMsg.OpenSource { path: step.path.clone() }))
+        } else {
+            shell_panel_problem(mut v, "inspector_layout_${i}", step.name,
+                if step.unresolved { "Known only during the build" } else { "Not found" }, !step.unresolved)
+        }
+    }
+    v.spacer("inspector_gap", .Fill, .Fixed { pt: 4.0 })
+    serum.components.hint(mut v, "inspector_merged_heading",
+        if info.merged.is_empty() { "No values are set for this page." } else { "Values in effect" })
+    for i in 0..info.merged.len() {
+        let item = info.merged[i]
+        let from = if item.source_path.is_empty() { item.source.clone() } else { "${item.source}, ${item.source_path}" }
+        shell_inspector_value(mut v, i, item.key, item.value, if item.resolved { from } else { "${from}. ${item.note}" })
+    }
+    v.spacer("inspector_layers_gap", .Fill, .Fixed { pt: 4.0 })
+    serum.components.hint(mut v, "inspector_layers_heading", "Sources, strongest first")
+    for i in 0..info.layers.len() {
+        let layer = info.layers[i]
+        let keys: Vec<str> = []
+        for entry in layer.entries { keys.push(entry.key.clone()) }
+        let sets = if keys.is_empty() { layer.note.clone() } else { "Sets ${std.text.join(keys, ", ")}" }
+        if layer.source_path.is_empty() || layer.source_path == info.page_path {
+            shell_panel_problem(mut v, "inspector_layer_${i}", layer.label, sets, false)
+        } else {
+            serum.components.choice_row(mut v, "inspector_layer_${i}", layer.label,
+                if sets.is_empty() { layer.source_path.clone() } else { "${layer.source_path}\n${sets}" }, false,
+                Msg.Inspector(ShellInspectorMsg.OpenSource { path: layer.source_path.clone() }))
+        }
+    }
+    for i in 0..info.notes.len() { serum.components.hint(mut v, "inspector_note_${i}", info.notes[i]) }
+}
+
+priv fn shell_inspector_value(mut v: ui.View<Msg>, index: u64, key: str, value: str, from: str) needs { serum.Appearance } {
+    v.col("inspector_key_${index}", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+        shell_page_text(mut v, "value", "${key}: ${value}")
+        serum.components.hint(mut v, "from", from)
+    }
+}
+
+pub fn shell_inspector_handle(
+    mut s: ShellState,
+    move message: ShellInspectorMsg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs } {
+    match move message {
+        ShellInspectorMsg.OpenSource { path } => shell_inspector_open_source(mut s, path, mut cmds),
+    }
+}
+
+priv fn shell_inspector_open_source(
+    mut s: ShellState,
+    path: str,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let rel = shell_project_relative(s.project_root, path)
+    let label = if rel.is_empty() { path.clone() } else { rel }
+    let absolute = label.contains(":") || label.starts_with("/")
+    let disk = if absolute { label.clone() } else { shell_project_disk_path(s.project_root, label) }
+    match sitecrafter.app.open_file_tab(mut s.session, disk) {
+        .Opened { id } | .Existing { id } => shell_activate_content_tab(mut s, id, label, Option.None, mut cmds),
+        .ReadFailed => s.editor_note = "Could not open ${label}.",
+    }
+}

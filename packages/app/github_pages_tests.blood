@@ -1,0 +1,286 @@
+namespace sitecrafter.app
+
+priv fn ghp_test_has_kind(plan: GitHubPagesPlan, kind: GitHubPagesDiagnosticKind) -> bool {
+    for diagnostic in plan.diagnostics {
+        if diagnostic.kind == kind { return true }
+    }
+    false
+}
+
+test "github pages plan generates the documented Bouze Pages workflow" {
+    let plan = github_pages_plan(GitHubPagesRequest {
+        repo: "octo/site",
+        branch: "main",
+        site_url: "https://octo.github.io/site",
+        base_path: "/site",
+        bouze_version: "v0.2.0",
+        needs_git_history: true,
+    })
+    assert plan.valid
+    assert plan.repo == "octo/site"
+    assert plan.branch == "main"
+    assert plan.site_url == "https://octo.github.io/site"
+    assert plan.base_path == "/site"
+    assert plan.bouze_version == "0.2.0"
+    assert plan.workflow_path == ".github/workflows/bouze-pages.yml"
+    assert plan.output_dir == "_site"
+    assert plan.artifact_path == "_site"
+    assert plan.changed
+    assert plan.diagnostics.is_empty()
+    assert !plan.diff_text.is_empty()
+
+    let text = plan.workflow_text
+    assert text.contains("# Repository: octo/site")
+    assert text.contains("# Branch: main")
+    assert text.contains("# Site URL: https://octo.github.io/site")
+    assert text.contains("# Base path: /site")
+    assert text.contains("branches: [main]")
+    assert text.contains("actions/checkout@v7")
+    assert text.contains("fetch-depth: 0")
+    assert text.contains("https://github.com/sebastienros/bouze/releases/download/v0.2.0/install.sh")
+    assert text.contains("sh -s -- --version 0.2.0 --no-modify-path")
+    assert text.contains("echo \"$$HOME/.bouze/bin\" >> \"$$GITHUB_PATH\"")
+    assert text.contains("bouze -s . -o _site --plain")
+    assert text.contains("actions/configure-pages@v6")
+    assert text.contains("actions/upload-pages-artifact@v5")
+    assert text.contains("path: _site")
+    assert text.contains("actions/deploy-pages@v5")
+    assert text.contains("url: $${{ steps.deployment.outputs.page_url }}")
+    assert text.contains("id-token: write")
+
+    assert !text.contains("secrets.")
+    assert !text.contains("ghp_")
+    assert !text.contains("GITHUB_TOKEN")
+    assert !text.contains("Authorization")
+}
+
+test "github pages plan handles a subpath base URL and explicit artifact path" {
+    let derived = github_pages_plan(GitHubPagesRequest {
+        repo: "octo/my-docs",
+        site_url: "https://octo.github.io/my-docs",
+        base_path: "",
+        artifact_path: "_site/my-docs",
+    })
+    assert derived.valid
+    assert derived.base_path == "/my-docs"
+    assert derived.artifact_path == "_site/my-docs"
+    assert derived.workflow_text.contains("# Base path: /my-docs")
+    assert derived.workflow_text.contains("# Site URL: https://octo.github.io/my-docs")
+    assert derived.workflow_text.contains("path: _site/my-docs")
+    assert derived.workflow_text.contains("bouze -s . -o _site --plain")
+
+    let trimmed = github_pages_plan(GitHubPagesRequest {
+        repo: "octo/my-docs",
+        branch: "docs",
+        site_url: "https://octo.github.io/my-docs/",
+        base_path: "/my-docs/",
+    })
+    assert trimmed.valid
+    assert trimmed.base_path == "/my-docs"
+    assert trimmed.workflow_text.contains("branches: [docs]")
+
+    let mismatch = github_pages_plan(GitHubPagesRequest {
+        repo: "octo/my-docs",
+        site_url: "https://octo.github.io/my-docs",
+        base_path: "/other",
+    })
+    assert !mismatch.valid
+    assert !mismatch.changed
+    assert mismatch.workflow_text.is_empty()
+    assert ghp_test_has_kind(mismatch, .BasePathMismatch)
+
+    let no_url = github_pages_plan(GitHubPagesRequest {
+        repo: "octo/site",
+        site_url: "",
+        base_path: "",
+    })
+    assert no_url.valid
+    assert no_url.base_path == ""
+    assert no_url.workflow_text.contains("# Site URL: (not configured)")
+    assert no_url.workflow_text.contains("# Base path: /")
+}
+
+test "github pages plan validates repo branch version and base path inputs" {
+    let missing_repo = github_pages_plan(GitHubPagesRequest { repo: "" })
+    assert !missing_repo.valid
+    assert ghp_test_has_kind(missing_repo, .MissingRepo)
+
+    let invalid_repo = github_pages_plan(GitHubPagesRequest { repo: "owner" })
+    assert !invalid_repo.valid
+    assert ghp_test_has_kind(invalid_repo, .InvalidRepo)
+
+    let extra_repo = github_pages_plan(GitHubPagesRequest { repo: "owner/repo/extra" })
+    assert !extra_repo.valid
+    assert ghp_test_has_kind(extra_repo, .InvalidRepo)
+
+    let space_repo = github_pages_plan(GitHubPagesRequest { repo: "owner/repo name" })
+    assert !space_repo.valid
+    assert ghp_test_has_kind(space_repo, .InvalidRepo)
+
+    let missing_branch = github_pages_plan(GitHubPagesRequest { repo: "octo/site", branch: "" })
+    assert !missing_branch.valid
+    assert ghp_test_has_kind(missing_branch, .MissingBranch)
+
+    let space_branch = github_pages_plan(GitHubPagesRequest { repo: "octo/site", branch: "feature branch" })
+    assert !space_branch.valid
+    assert ghp_test_has_kind(space_branch, .InvalidBranch)
+
+    let dots_branch = github_pages_plan(GitHubPagesRequest { repo: "octo/site", branch: "bad..branch" })
+    assert !dots_branch.valid
+    assert ghp_test_has_kind(dots_branch, .InvalidBranch)
+
+    let missing_version = github_pages_plan(GitHubPagesRequest { repo: "octo/site", bouze_version: "" })
+    assert !missing_version.valid
+    assert ghp_test_has_kind(missing_version, .MissingVersion)
+
+    let latest_version = github_pages_plan(GitHubPagesRequest { repo: "octo/site", bouze_version: "latest" })
+    assert !latest_version.valid
+    assert ghp_test_has_kind(latest_version, .InvalidVersion)
+
+    let short_version = github_pages_plan(GitHubPagesRequest { repo: "octo/site", bouze_version: "0.2" })
+    assert !short_version.valid
+    assert ghp_test_has_kind(short_version, .InvalidVersion)
+
+    let prerelease = github_pages_plan(GitHubPagesRequest { repo: "octo/site", bouze_version: "0.2.0-rc.1" })
+    assert prerelease.valid
+    assert prerelease.workflow_text.contains("download/v0.2.0-rc.1/install.sh")
+
+    let bad_base = github_pages_plan(GitHubPagesRequest { repo: "octo/site", base_path: "docs" })
+    assert !bad_base.valid
+    assert ghp_test_has_kind(bad_base, .InvalidBasePath)
+
+    let parent_base = github_pages_plan(GitHubPagesRequest { repo: "octo/site", base_path: "/../docs" })
+    assert !parent_base.valid
+    assert ghp_test_has_kind(parent_base, .InvalidBasePath)
+
+    let query_base = github_pages_plan(GitHubPagesRequest { repo: "octo/site", base_path: "/docs?x=1" })
+    assert !query_base.valid
+    assert ghp_test_has_kind(query_base, .InvalidBasePath)
+
+    let bad_url = github_pages_plan(GitHubPagesRequest { repo: "octo/site", site_url: "ftp://octo.github.io/site" })
+    assert !bad_url.valid
+    assert ghp_test_has_kind(bad_url, .InvalidSiteUrl)
+
+    let credential_url = github_pages_plan(GitHubPagesRequest { repo: "octo/site", site_url: "https://user:pass@octo.github.io/site" })
+    assert !credential_url.valid
+    assert ghp_test_has_kind(credential_url, .InvalidSiteUrl)
+
+    let bad_workflow = github_pages_plan(GitHubPagesRequest { repo: "octo/site", workflow_path: "../escape.yml" })
+    assert !bad_workflow.valid
+    assert ghp_test_has_kind(bad_workflow, .InvalidWorkflowPath)
+
+    let bad_output = github_pages_plan(GitHubPagesRequest { repo: "octo/site", output_dir: "../out" })
+    assert !bad_output.valid
+    assert ghp_test_has_kind(bad_output, .InvalidOutputDir)
+
+    let invalid_change = GitHubPagesPlan.file_change(missing_repo)
+    assert invalid_change.path == ".github/workflows/bouze-pages.yml"
+    assert invalid_change.before == ""
+    assert invalid_change.after == ""
+    assert !invalid_change.changed
+    assert invalid_change.diff_text == ""
+}
+
+test "github pages plan omits full history when the git step is not needed and supports custom output" {
+    let plan = github_pages_plan(GitHubPagesRequest {
+        repo: "octo/site",
+        site_url: "https://octo.github.io/site",
+        output_dir: "public",
+        needs_git_history: false,
+    })
+    assert plan.valid
+    assert plan.output_dir == "public"
+    assert plan.artifact_path == "public"
+    assert !plan.workflow_text.contains("fetch-depth")
+    assert plan.workflow_text.contains("bouze -s . -o public --plain")
+    assert plan.workflow_text.contains("path: public")
+}
+
+test "github pages plan produces an exact reviewable change and is idempotent" {
+    let request = GitHubPagesRequest {
+        repo: "octo/site",
+        branch: "main",
+        site_url: "https://octo.github.io/site",
+        base_path: "/site",
+    }
+    let first = github_pages_plan(request)
+    assert first.valid
+    assert first.changed
+    let change = GitHubPagesPlan.file_change(first)
+    assert change.path == ".github/workflows/bouze-pages.yml"
+    assert change.before == ""
+    assert change.after == first.workflow_text
+    assert change.changed
+    assert change.diff_text.contains("--- a/.github/workflows/bouze-pages.yml")
+    assert change.diff_text.contains("+++ b/.github/workflows/bouze-pages.yml")
+    assert change.diff_text.contains("+name: Deploy Bouze site to GitHub Pages")
+
+    let existing = first.workflow_text.clone()
+    let second = github_pages_plan(GitHubPagesRequest {
+        repo: "octo/site",
+        branch: "main",
+        site_url: "https://octo.github.io/site",
+        base_path: "/site",
+        existing_text: existing,
+    })
+    assert second.valid
+    assert !second.changed
+    assert second.diff_text.is_empty()
+    assert second.workflow_text == first.workflow_text
+    let same_change = GitHubPagesPlan.file_change(second)
+    assert !same_change.changed
+    assert same_change.before == same_change.after
+    assert same_change.diff_text.is_empty()
+
+    let drifted = github_pages_plan(GitHubPagesRequest {
+        repo: "octo/site",
+        branch: "main",
+        site_url: "https://octo.github.io/site",
+        base_path: "/site",
+        existing_text: "name: Old workflow\n",
+    })
+    assert drifted.valid
+    assert drifted.changed
+    assert drifted.diff_text.contains("-name: Old workflow")
+    assert drifted.diff_text.contains("+name: Deploy Bouze site to GitHub Pages")
+}
+
+test "github pages save writes only the workflow file under MemFs and does not deploy" {
+    provide { std.sys.MemFs } {
+        let plan = github_pages_plan(GitHubPagesRequest {
+            repo: "octo/site",
+            branch: "main",
+            site_url: "https://octo.github.io/site",
+            base_path: "/site",
+        })
+        assert plan.valid
+        let result = github_pages_save(plan, "C:/site")
+        assert result.status is .Saved
+        assert result.path == "C:/site/.github/workflows/bouze-pages.yml"
+        let saved = std.sys.Fs.read_text("C:/site/.github/workflows/bouze-pages.yml")?
+        assert saved == plan.workflow_text
+        assert !std.sys.Fs.exists("C:/site/_site")?
+        assert !std.sys.Fs.exists("C:/site/.git")?
+
+        let second = github_pages_plan(GitHubPagesRequest {
+            repo: "octo/site",
+            branch: "main",
+            site_url: "https://octo.github.io/site",
+            base_path: "/site",
+            existing_text: saved,
+        })
+        assert !second.changed
+        let again = github_pages_save(second, "C:/site")
+        assert again.status is .Unchanged
+
+        let invalid = github_pages_plan(GitHubPagesRequest { repo: "" })
+        let rejected = github_pages_save(invalid, "C:/site")
+        assert rejected.status is .Invalid
+        assert std.sys.Fs.read_text("C:/site/.github/workflows/bouze-pages.yml")? == plan.workflow_text
+
+        let fresh_invalid = github_pages_plan(GitHubPagesRequest { repo: "" })
+        let rejected_fresh = github_pages_save(fresh_invalid, "C:/other")
+        assert rejected_fresh.status is .Invalid
+        assert !std.sys.Fs.exists("C:/other/.github/workflows/bouze-pages.yml")?
+    }
+}

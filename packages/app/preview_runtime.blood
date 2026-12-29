@@ -1,0 +1,387 @@
+namespace sitecrafter.app
+
+/// Configuration for a host-owned loopback preview runtime.
+pub struct PreviewRuntimeConfig {
+    pub project_root: str
+    pub source_root: str
+    pub staging_root: str
+    pub output_root: str
+    pub workflow_path: str
+    pub base_path: str
+    pub port: u16 = 0u16
+    pub debounce_ms: u64 = 300u64
+    pub watch_interval_ms: u64 = 500u64
+}
+
+/// Host-loop preview service: pumps loopback HTTP requests, tracks debounced edits,
+/// and publishes staged output snapshots after successful Bouze builds.
+pub linear struct PreviewRuntime {
+    pub viewport: PreviewViewportPreset
+    priv server: PreviewServer
+    priv poller: std.sys.Poller
+    priv store: PreviewSiteStore
+    priv host: PreviewHostState
+    priv watcher: PreviewFileWatcher
+    priv watch_interval_ms: u64
+    priv last_watch_ms: Option<u64>
+    priv staging_base: str
+    priv base_path: str
+    priv events: Vec<std.sys.PollEvent>
+}
+
+pub fn PreviewRuntime.start(move config: PreviewRuntimeConfig) -> Option<PreviewRuntime> needs { std.sys.Net, std.sys.Poll } {
+    let server = match preview_listen(config.port) {
+        Option.Some(server) => server,
+        Option.None => return Option.None,
+    }
+    let poller_opt: Option<std.sys.Poller> = try {
+        Option.Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let poller = match poller_opt {
+        Option.Some(poller) => poller,
+        Option.None => {
+            PreviewServer.close(move server)
+            return Option.None
+        },
+    }
+    let registered = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            server.listener.borrow(),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poller) ?? ()
+        PreviewServer.close(move server)
+        return Option.None
+    }
+
+    let rules = preview_watch_rules(PreviewWatchPaths {
+        project_root: config.project_root,
+        source_root: config.source_root,
+        staging_root: config.staging_root.clone(),
+        output_root: config.output_root,
+        workflow_path: config.workflow_path,
+    })
+    let watcher = PreviewFileWatcher.new(PreviewWatchRules.duplicate(rules))
+    let host = PreviewHostState.new(rules, config.debounce_ms)
+    let staging_base = config.staging_root.clone()
+    let store = PreviewSiteStore.new(PreviewSiteSnapshot {
+        staging_root: config.staging_root.clone(),
+        files: Vec<str>.new(),
+        base_path: config.base_path.clone(),
+        generation: 0u64,
+    })
+    Option.Some(PreviewRuntime {
+        viewport: preview_viewport_default(),
+        server,
+        poller,
+        store,
+        host,
+        watcher,
+        watch_interval_ms: config.watch_interval_ms,
+        last_watch_ms: Option.None,
+        staging_base,
+        base_path: config.base_path,
+        events: Vec.with_capacity(8u64),
+    })
+}
+
+/// Update the watched workflow/paths when the host switches explicit workflow selection.
+pub fn PreviewRuntime.update_watch_rules(mut runtime: PreviewRuntime, rules: PreviewWatchRules) {
+    runtime.watcher.rules = PreviewWatchRules.duplicate(rules)
+    runtime.host.rules = PreviewWatchRules.duplicate(rules)
+}
+
+/// Poll the filesystem watcher and feed changed watched paths into the debounce tracker.
+pub fn PreviewRuntime.poll_file_changes(mut runtime: PreviewRuntime, now_ms: u64) -> u64 needs { std.sys.Fs } {
+    let changes = PreviewFileWatcher.poll(mut runtime.watcher)
+    let count = 0u64
+    for i in 0..changes.len() {
+        if PreviewHostState.on_file_change(mut runtime.host, changes[i], now_ms) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Call from the host application loop: polls watched files, serves ready loopback requests,
+/// then returns the next due build generation for the host's off-UI-process Bouze runner.
+pub fn PreviewRuntime.pump(mut runtime: PreviewRuntime, now_ms: u64) -> Option<u64> needs { std.sys.Net, std.sys.Fs, std.sys.Poll } {
+    let poll_watch = match runtime.last_watch_ms {
+        Option.Some(last) => now_ms >= last.saturating_add(runtime.watch_interval_ms),
+        Option.None => true,
+    }
+    if poll_watch {
+        let _ = PreviewRuntime.poll_file_changes(mut runtime, now_ms)
+        runtime.last_watch_ms = Option.Some(now_ms)
+    }
+    PreviewRuntime.pump_connections(mut runtime)
+    PreviewHostState.poll_build(mut runtime.host, now_ms)
+}
+
+pub fn PreviewRuntime.on_file_change(mut runtime: PreviewRuntime, path: str, now_ms: u64) -> bool {
+    PreviewHostState.on_file_change(mut runtime.host, path, now_ms)
+}
+
+/// Schedule the first preview build when a project is opened.
+pub fn PreviewRuntime.request_initial_build(mut runtime: PreviewRuntime, now_ms: u64) {
+    PreviewHostState.mark_dirty(mut runtime.host, now_ms)
+}
+
+@derive(Eq, Show)
+pub struct PreviewBuildJob {
+    pub generation: u64
+    pub staging_root: str
+}
+
+/// Prepare a fresh isolated staging directory for a due build generation.
+pub fn PreviewRuntime.prepare_build_job(mut runtime: PreviewRuntime, generation: u64) -> Option<PreviewBuildJob> needs { std.sys.Fs } {
+    let generation_root = preview_generation_staging_root(runtime.staging_base, generation)
+    let cleaned = try {
+        std.sys.Fs.remove_tree(generation_root)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !cleaned {
+        let _ = PreviewRuntime.finish_build(mut runtime, generation, false, generation_root)
+        return Option.None
+    }
+    let created = try {
+        std.sys.Fs.make_dir_all(generation_root)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !created {
+        let _ = PreviewRuntime.finish_build(mut runtime, generation, false, generation_root)
+        return Option.None
+    }
+    Option.Some(PreviewBuildJob { generation, staging_root: generation_root })
+}
+
+/// Pump the runtime and, when a debounced build is due, prepare its fresh isolated
+/// generation directory and return a job the host can run off the UI thread.
+pub fn PreviewRuntime.begin_build(mut runtime: PreviewRuntime, now_ms: u64) -> Option<PreviewBuildJob> needs { std.sys.Net, std.sys.Fs, std.sys.Poll } {
+    let generation_opt = PreviewRuntime.pump(mut runtime, now_ms)
+    let generation = match generation_opt {
+        Option.Some(generation) => generation,
+        Option.None => return Option.None,
+    }
+    PreviewRuntime.prepare_build_job(mut runtime, generation)
+}
+
+/// Complete a build job and publish its snapshot when successful.
+pub fn PreviewRuntime.complete_build(mut runtime: PreviewRuntime, job: PreviewBuildJob, ok: bool) -> BuildFinish needs { std.sys.Fs } {
+    PreviewRuntime.finish_build(mut runtime, job.generation, ok, job.staging_root)
+}
+
+/// Run one prepared build job through the Bouze process runner.
+pub fn preview_run_build_job(job: PreviewBuildJob, program: str, project_root: str, options: PreviewOptions) -> bool needs { std.sys.Process } {
+    match run_preview_command(program, project_root, job.staging_root, options) {
+        Option.Some(output) => !output.failed,
+        Option.None => false,
+    }
+}
+
+/// Start one prepared build job without waiting, for polling from the host UI loop.
+pub fn preview_spawn_build_job(job: PreviewBuildJob, program: str, project_root: str, options: PreviewOptions) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = preview_args(project_root, job.staging_root, options)
+    cmd.cwd = project_root.clone()
+    let spawn_options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: false, detached: false }
+    let child_opt: Option<std.sys.IoChild> = try {
+        Option.Some(std.sys.spawn_io(cmd, spawn_options)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    child_opt
+}
+
+/// Host-loop step: pump ready HTTP requests, then when a debounced build is due,
+/// prepare its isolated generation directory, invoke run_build, and publish on success.
+pub fn PreviewRuntime.tick(
+    mut runtime: PreviewRuntime,
+    now_ms: u64,
+    run_build: |u64, str| -> bool from { run_build },
+) -> Option<BuildFinish> needs { std.sys.Net, std.sys.Fs, std.sys.Poll } {
+    let job = match PreviewRuntime.begin_build(mut runtime, now_ms) {
+        Option.Some(job) => job,
+        Option.None => return Option.None,
+    }
+    let ok = run_build(job.generation, job.staging_root.clone())
+    let finish = PreviewRuntime.complete_build(mut runtime, job, ok)
+    Option.Some(finish)
+}
+
+/// Host-loop step that runs Bouze synchronously for a due generation.
+/// UI hosts should use pump plus a worker task so the window thread never runs Bouze.
+pub fn PreviewRuntime.tick_with_process(
+    mut runtime: PreviewRuntime,
+    now_ms: u64,
+    program: str,
+    project_root: str,
+    options: PreviewOptions,
+) -> Option<BuildFinish> needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Process } {
+    PreviewRuntime.tick(mut runtime, now_ms, |_generation: u64, generation_root: str| -> bool {
+        match run_preview_command(program, project_root, generation_root, options) {
+            Option.Some(output) => !output.failed,
+            Option.None => false,
+        }
+    })
+}
+
+/// Staging directory for one isolated preview build generation.
+pub fn preview_generation_staging_root(staging_root: str, generation: u64) -> str {
+    let end = if staging_root.ends_with("/") || staging_root.ends_with("\\") {
+        staging_root.len() - 1u64
+    } else {
+        staging_root.len()
+    }
+    let base = staging_root[0u64..end]
+    if base.is_empty() { return "gen-${generation}" }
+    "${base}/gen-${generation}"
+}
+
+/// Record a completed Bouze build. Success rescans that build's isolated generation directory
+/// and publishes a new snapshot; failure leaves the previous snapshot and reload generation intact.
+pub fn PreviewRuntime.finish_build(
+    mut runtime: PreviewRuntime,
+    generation: u64,
+    ok: bool,
+    generation_root: str,
+) -> BuildFinish needs { std.sys.Fs } {
+    let finish = PreviewHostState.finish_build(mut runtime.host, generation, ok)
+    let published: Option<u64> = match finish {
+        .Published { generation: published_generation } => Option.Some(published_generation),
+        _ => Option.None,
+    }
+    if published is .Some(_) {
+        let published_generation = published ?? 0u64
+        let files_opt = preview_stage_files(generation_root)
+        if files_opt is .Some(_) {
+            let files = files_opt ?? Vec<str>.new()
+            PreviewSiteStore.publish(runtime.store, PreviewSiteSnapshot {
+                staging_root: generation_root.clone(),
+                files,
+                base_path: runtime.base_path.clone(),
+                generation: published_generation,
+            })
+        }
+    }
+    finish
+}
+
+pub fn PreviewRuntime.reload_generation(runtime: PreviewRuntime) -> u64 {
+    PreviewSiteStore.snapshot(runtime.store).generation
+}
+
+pub fn PreviewRuntime.status(runtime: PreviewRuntime) -> PreviewStatus {
+    PreviewHostState.status(runtime.host)
+}
+
+pub fn PreviewRuntime.viewport_url(runtime: PreviewRuntime) -> str {
+    "${PreviewRuntime.url(runtime)}__sitecrafter/preview"
+}
+
+pub fn PreviewRuntime.url(runtime: PreviewRuntime) -> str {
+    let base = preview_normalize_base(runtime.base_path)
+    if base.is_empty() { return "http://127.0.0.1:${runtime.server.port}/" }
+    "http://127.0.0.1:${runtime.server.port}${base}/"
+}
+
+pub fn PreviewRuntime.stop(move runtime: PreviewRuntime) needs { std.sys.Net, std.sys.Poll } {
+    let PreviewRuntime {
+        viewport: _,
+        server,
+        poller,
+        store,
+        host: _,
+        watcher: _,
+        watch_interval_ms: _,
+        last_watch_ms: _,
+        staging_base: _,
+        base_path: _,
+        events: _,
+    } = move runtime
+    std.sys.Poll.close(mut poller) ?? ()
+    PreviewServer.close(move server)
+    PreviewSiteStore.close(move store)
+}
+
+priv fn PreviewRuntime.pump_connections(mut runtime: PreviewRuntime) needs { std.sys.Net, std.sys.Fs, std.sys.Poll } {
+    let served = 0u64
+    while served < 16u64 {
+        let wait_opt: Option<u64> = try {
+            Option.Some(std.sys.Poll.wait(mut runtime.poller, mut runtime.events, Option.Some(0u64))?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let ready = match wait_opt {
+            Option.Some(count) => count,
+            Option.None => return (),
+        }
+        if ready == 0u64 { return }
+        let accepted: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.accept(runtime.server.listener)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let conn = match accepted {
+            Option.Some(fd) => fd,
+            Option.None => return (),
+        }
+        let _ = preview_serve_connection(move conn, PreviewSiteStore.snapshot(runtime.store), Option.Some(runtime.viewport))
+        served += 1u64
+    }
+}
+
+/// Recursively list files in a staged output root as forward-slash relative paths.
+pub fn preview_stage_files(staging_root: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let out = Vec<str>.new()
+    if preview_stage_collect(staging_root, "", mut out) {
+        Option.Some(out)
+    } else {
+        Option.None
+    }
+}
+
+priv fn preview_stage_collect(root: str, prefix: str, mut out: Vec<str>) -> bool needs { std.sys.Fs } {
+    let dir = if prefix.is_empty() {
+        root.clone()
+    } else if root.ends_with("/") || root.ends_with("\\") {
+        "${root}${prefix}"
+    } else {
+        "${root}/${prefix}"
+    }
+    let list_opt: Option<Vec<std.sys.DirEntry>> = try {
+        Option.Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let entries = match list_opt {
+        Option.Some(entries) => entries,
+        Option.None => return false,
+    }
+    let ok = true
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let relative = if prefix.is_empty() { entry.name.clone() } else { "${prefix}/${entry.name}" }
+        match entry.kind {
+            .Dir => {
+                if !preview_stage_collect(root, relative, mut out) { ok = false }
+            },
+            .File => out.push(relative),
+            .Symlink | .Other => (),
+        }
+    }
+    ok
+}

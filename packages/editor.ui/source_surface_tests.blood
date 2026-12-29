@@ -1,0 +1,88 @@
+namespace sitecrafter.editor.ui
+
+test "source surface wraps mono text on cells and preserves CRLF and empty lines" {
+    let text = "ab cd\r\nef\n"
+    let surface = source_surface_new(text, 3.0 * 8.0 + 16.0, 8.0, 20.0, 8.0, 6.0)
+    assert surface.lines.len() == 4u64
+    assert surface.lines[0u64].start == 0u64 && surface.lines[0u64].end == 3u64 && surface.lines[0u64].cells == 3u64
+    assert surface.lines[1u64].start == 3u64 && surface.lines[1u64].end == 5u64 && surface.lines[1u64].cells == 2u64
+    assert surface.lines[2u64].start == 7u64 && surface.lines[2u64].end == 9u64 && surface.lines[2u64].cells == 2u64
+    assert surface.lines[3u64].start == 10u64 && surface.lines[3u64].end == 10u64 && surface.lines[3u64].cells == 0u64
+}
+
+test "source surface hit testing rounds to grapheme boundaries around wide UTF-8" {
+    let text = "a界b"
+    let surface = source_surface_new(text, 320.0, 8.0, 20.0, 8.0, 6.0)
+    assert surface.lines.len() == 1u64 && surface.lines[0u64].cells == 4u64
+    assert source_hit_offset(surface, text, 8.0, 6.0) == 0u64
+    assert source_hit_offset(surface, text, 8.0 + 8.0 * 1.1, 6.0) == 1u64
+    assert source_hit_offset(surface, text, 8.0 + 8.0 * 2.1, 6.0) == 4u64
+    assert source_hit_offset(surface, text, 8.0 + 8.0 * 4.1, 6.0) == 5u64
+    assert source_clamp_offset(text, 2u64) == 1u64
+    assert source_clamp_offset(text, 4u64) == 4u64
+}
+
+test "source surface maps wrapped caret and selection rectangles" {
+    let text = "abcd"
+    let surface = source_surface_new(text, 2.0 * 8.0 + 16.0, 8.0, 20.0, 8.0, 6.0)
+    assert surface.lines.len() == 2u64
+    let seam = source_caret(surface, text, 2u64)
+    assert seam.row == 1u64 && seam.x == 8.0 && seam.y == 26.0
+    let end = source_caret(surface, text, 4u64)
+    assert end.row == 1u64 && end.x == 24.0 && end.y == 26.0
+    let rects = source_selection_rects(surface, text, ui.doc.Selection { anchor: 1u64, caret: 4u64 })
+    assert rects.len() == 2u64
+    assert rects[0u64].x == 16.0 && rects[0u64].w == 8.0
+    assert rects[1u64].x == 8.0 && rects[1u64].w == 16.0
+}
+
+test "source surface wraps wide graphemes without splitting them" {
+    let text = "a界b"
+    let surface = source_surface_new(text, 2.0 * 8.0 + 16.0, 8.0, 20.0, 8.0, 6.0)
+    assert surface.lines.len() == 3u64
+    assert surface.lines[0u64].start == 0u64 && surface.lines[0u64].end == 1u64
+    assert surface.lines[1u64].start == 1u64 && surface.lines[1u64].end == 4u64
+    assert surface.lines[2u64].start == 4u64 && surface.lines[2u64].end == 5u64
+}
+
+test "source surface selection splits across CRLF visual lines" {
+    let text = "ab\r\ncd"
+    let surface = source_surface_new(text, 320.0, 8.0, 20.0, 8.0, 6.0)
+    assert surface.lines.len() == 2u64
+    let rects = source_selection_rects(surface, text, ui.doc.Selection { anchor: 0u64, caret: 6u64 })
+    assert rects.len() == 2u64
+    assert rects[0u64].w == 16.0
+    assert rects[1u64].w == 16.0 && rects[1u64].y == 26.0
+}
+
+test "source view scrolls to a moved caret and leaves a wheel position alone" {
+    let text = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9"
+    let surface = source_surface_new(text, 320.0, 8.0, 20.0, 8.0, 6.0)
+    assert source_content_height(surface) == 212.0
+    let height = 72.0f32
+    assert source_scroll_top(surface, text, 0u64, SourceViewport {}, height) == 0.0
+    // Row 4 sits just below the pane: scroll only as far as needed.
+    let near = source_scroll_top(surface, text, 8u64, SourceViewport {}, height)
+    assert near == 40.0
+    let end = source_scroll_top(surface, text, text.len(), SourceViewport {}, height)
+    assert end == 140.0
+    let wheeled = SourceViewport { top: 100.0, seen_caret: .Some(0u64), seen_len: text.len() }
+    assert source_scroll_top(surface, text, 0u64, wheeled, height) == 100.0
+    assert source_scroll_top(surface, text, 2u64, wheeled, height) < 100.0
+    assert source_clamp_top(surface, 999.0, height) == 140.0
+}
+
+test "source rows move by wrapped line and keep their column" {
+    let text = "abcdef ghijkl\nx\nabcdef"
+    let surface = source_surface_new(text, 7.0 * 8.0 + 16.0, 8.0, 20.0, 8.0, 6.0)
+    assert surface.lines.len() == 4u64
+    let goal = source_caret(surface, text, 4u64).x
+    assert source_move_rows(surface, text, 4u64, goal, 1i64) == 11u64
+    assert source_move_rows(surface, text, 11u64, goal, 1i64) == 15u64
+    assert source_move_rows(surface, text, 15u64, goal, 1i64) == 20u64
+    assert source_move_rows(surface, text, 4u64, goal, -1i64) == 0u64
+    assert source_move_rows(surface, text, 20u64, goal, 5i64) == text.len()
+    // Clicking past a wrapped row stays on that row.
+    let hit = source_hit_offset(surface, text, 500.0, 10.0)
+    assert source_caret(surface, text, hit).row == 0u64
+}

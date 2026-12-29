@@ -1,0 +1,166 @@
+namespace sitecrafter.app
+
+priv fn starter_test_has_issue(diagnostics: Vec<StarterDiagnostic>, kind: StarterIssueKind) -> bool {
+    for i in 0..diagnostics.len() {
+        if diagnostics[i].kind == kind { return true }
+    }
+    false
+}
+
+priv fn starter_test_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let bytes_opt: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    bytes_opt ?? Vec<u8>.new()
+}
+
+test "starter catalog lists landing blog and docs descriptors" {
+    let catalog = starter_catalog()
+    assert catalog.len() == 3u64
+    assert catalog[0u64].id == "landing"
+    assert catalog[1u64].id == "blog"
+    assert catalog[2u64].id == "docs"
+    for i in 0..catalog.len() {
+        assert !catalog[i].label.trim().is_empty()
+        assert !catalog[i].description.trim().is_empty()
+    }
+    let blog = match starter_descriptor(" Blog ") {
+        .Some(descriptor) => descriptor,
+        .None => {
+            assert false
+            StarterDescriptor { id: "", label: "", description: "" }
+        },
+    }
+    assert blog.id == "blog"
+    assert blog.label == "Blog / personal site"
+    assert starter_descriptor("missing") is .None
+    assert starter_resolve_template_root("C:/repo/templates", "docs") == .Some("C:/repo/templates/docs")
+    assert starter_resolve_template_root("C:/repo/templates/", "landing") == .Some("C:/repo/templates/landing")
+    assert starter_resolve_template_root("C:/repo/templates", "missing") is .None
+    assert starter_resolve_template_root("  ", "landing") is .None
+}
+
+test "starter destination validation accepts missing or empty folders and refuses unsafe ones" {
+    provide { std.sys.MemFs } {
+        let empty = starter_validate_destination("")
+        assert !empty.ok
+        assert empty.problem == .Some(.Empty)
+        assert !starter_validate_destination("   ").ok
+        let relative = starter_validate_destination("sites/new-site")
+        assert !relative.ok
+        assert relative.problem == .Some(.NotAbsolute)
+        let root = starter_validate_destination("C:/")
+        assert !root.ok
+        assert root.problem == .Some(.FilesystemRoot)
+
+        let missing = starter_validate_destination("C:/sites/new-site")
+        assert missing.ok
+        assert missing.destination == "C:/sites/new-site"
+        assert missing.problem is .None
+
+        std.sys.Fs.make_dir_all("C:/sites/empty")?
+        let existing_empty = starter_validate_destination("C:/sites/empty")
+        assert existing_empty.ok
+        assert existing_empty.problem is .None
+
+        std.sys.Fs.make_dir_all("C:/sites/full")?
+        std.sys.Fs.write("C:/sites/full/index.md", std.bytes.of_str("hello"))?
+        let existing_full = starter_validate_destination("C:/sites/full")
+        assert !existing_full.ok
+        assert existing_full.problem == .Some(.NotEmpty)
+
+        std.sys.Fs.write("C:/sites/file.txt", std.bytes.of_str("file"))?
+        let existing_file = starter_validate_destination("C:/sites/file.txt")
+        assert !existing_file.ok
+        assert existing_file.problem == .Some(.NotADirectory)
+    }
+}
+
+test "starter create copies every regular template file byte for byte" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/repo/templates/landing/_content/assets")?
+        std.sys.Fs.make_dir_all("C:/repo/templates/landing/_includes")?
+        let config_bytes = std.bytes.of_str("site:\n  title: Landing\n")
+        let css_bytes = std.bytes.of_str("body { color: #111; }\n")
+        let binary: Vec<u8> = [0u8, 1u8, 127u8, 128u8, 255u8, 254u8, 10u8]
+        let icon: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+        let gitignore_bytes = std.bytes.of_str("_site/\n.bouze/\n")
+        std.sys.Fs.write("C:/repo/templates/landing/bouze.yml", config_bytes)?
+        std.sys.Fs.write("C:/repo/templates/landing/_content/assets/styles.css", css_bytes)?
+        std.sys.Fs.write("C:/repo/templates/landing/_content/assets/blob.bin", binary)?
+        std.sys.Fs.write("C:/repo/templates/landing/_content/assets/icon.png", icon)?
+        std.sys.Fs.write("C:/repo/templates/landing/.gitignore", gitignore_bytes)?
+
+        let plan = starter_plan_create("C:/repo/templates/landing", "C:/sites/new-site")
+        assert plan.ok
+        assert plan.template_root == "C:/repo/templates/landing"
+        assert plan.destination_root == "C:/sites/new-site"
+        assert plan.file_count == 5u64
+        assert !plan.destination_exists
+        assert plan.files.len() == 5u64
+        assert plan.files[0u64].path == ".gitignore"
+        assert !starter_test_has_issue(plan.diagnostics, .TemplateEmpty)
+
+        let result = starter_execute_plan(plan)
+        assert result.ok
+        assert result.file_count == 5u64
+        assert result.destination_root == "C:/sites/new-site"
+        assert result.created.len() == 5u64
+        assert result.created.contains("_content/assets/blob.bin")
+        assert result.created.contains(".gitignore")
+        assert result.total_size == config_bytes.len() + css_bytes.len() + binary.len() + icon.len() + gitignore_bytes.len()
+        assert std.bytes.eq(starter_test_read_bytes("C:/sites/new-site/bouze.yml").view_of(), config_bytes.view_of())
+        assert std.bytes.eq(starter_test_read_bytes("C:/sites/new-site/_content/assets/styles.css").view_of(), css_bytes.view_of())
+        assert std.bytes.eq(starter_test_read_bytes("C:/sites/new-site/_content/assets/blob.bin").view_of(), binary.view_of())
+        assert std.bytes.eq(starter_test_read_bytes("C:/sites/new-site/_content/assets/icon.png").view_of(), icon.view_of())
+        assert read_text_file("C:/sites/new-site/.gitignore") == .Some("_site/\n.bouze/\n")
+        assert std.bytes.eq(starter_test_read_bytes("C:/repo/templates/landing/_content/assets/blob.bin").view_of(), binary.view_of())
+        assert read_text_file("C:/repo/templates/landing/bouze.yml") == .Some("site:\n  title: Landing\n")
+    }
+}
+
+test "starter create refuses non-empty destinations files overlaps and invalid templates" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/repo/templates/blog")?
+        std.sys.Fs.write("C:/repo/templates/blog/bouze.yml", std.bytes.of_str("site: {}\n"))?
+        std.sys.Fs.make_dir_all("C:/sites/existing")?
+        std.sys.Fs.write("C:/sites/existing/keep.md", std.bytes.of_str("keep"))?
+
+        let occupied = starter_create("C:/repo/templates/blog", "C:/sites/existing")
+        assert !occupied.ok
+        assert occupied.file_count == 0u64
+        assert occupied.destination_root == "C:/sites/existing"
+        assert starter_test_has_issue(occupied.diagnostics, .DestinationNotEmpty)
+        assert read_text_file("C:/sites/existing/keep.md") == .Some("keep")
+        let blocked_plan = starter_plan_create("C:/repo/templates/blog", "C:/sites/existing")
+        assert !blocked_plan.ok
+        let entries = std.sys.Fs.list("C:/sites/existing")?
+        assert entries.len() == 1u64
+
+        let inside = starter_create("C:/repo/templates/blog", "C:/repo/templates/blog/copy")
+        assert !inside.ok
+        assert starter_test_has_issue(inside.diagnostics, .DestinationOverlapsTemplate)
+        let copy_exists = std.sys.Fs.exists("C:/repo/templates/blog/copy")?
+        assert !copy_exists
+
+        let missing = starter_create("C:/repo/templates/missing", "C:/sites/other")
+        assert !missing.ok
+        assert starter_test_has_issue(missing.diagnostics, .TemplateMissing)
+
+        std.sys.Fs.write("C:/repo/templates/not-a-dir", std.bytes.of_str("x"))?
+        let not_dir = starter_plan_create("C:/repo/templates/not-a-dir", "C:/sites/other2")
+        assert !not_dir.ok
+        assert starter_test_has_issue(not_dir.diagnostics, .TemplateNotDirectory)
+
+        std.sys.Fs.make_dir_all("C:/repo/templates/empty")?
+        let empty_template = starter_plan_create("C:/repo/templates/empty", "C:/sites/other3")
+        assert !empty_template.ok
+        assert starter_test_has_issue(empty_template.diagnostics, .TemplateEmpty)
+
+        let relative_dest = starter_plan_create("C:/repo/templates/blog", "relative/site")
+        assert !relative_dest.ok
+        assert starter_test_has_issue(relative_dest.diagnostics, .DestinationInvalid)
+    }
+}

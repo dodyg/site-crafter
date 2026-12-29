@@ -1,0 +1,708 @@
+namespace sitecrafter.app
+
+// PUB-02 GitHub Pages deployment handoff.
+//
+// Pure workflow generator and review model modeled on Bouze's documented
+// GitHub Pages recipe: install a pinned Bouze release, build with `--plain`,
+// upload the Pages artifact, and optionally check out full Git history for the
+// built-in `git` step. The model never embeds credentials and never pushes or
+// deploys; saving only writes the generated workflow file.
+
+@derive(Copy, Eq, Show)
+pub enum GitHubPagesDiagnosticSeverity {
+    Error
+    Warning
+}
+
+@derive(Copy, Eq, Show)
+pub enum GitHubPagesDiagnosticKind {
+    MissingRepo
+    InvalidRepo
+    MissingBranch
+    InvalidBranch
+    MissingVersion
+    InvalidVersion
+    InvalidSiteUrl
+    InvalidBasePath
+    BasePathMismatch
+    InvalidWorkflowPath
+    InvalidOutputDir
+    InvalidArtifactPath
+}
+
+@derive(Eq, Show)
+pub struct GitHubPagesDiagnostic {
+    pub severity: GitHubPagesDiagnosticSeverity
+    pub kind: GitHubPagesDiagnosticKind
+    pub field: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct GitHubPagesRequest {
+    pub repo: str
+    pub branch: str = "main"
+    pub site_url: str = ""
+    pub base_path: str = ""
+    pub bouze_version: str = "0.2.0"
+    pub output_dir: str = "_site"
+    /// Optional Pages artifact subdirectory, for example `_site/docs` when
+    /// content lives under a nested base folder.
+    pub artifact_path: str = ""
+    pub workflow_path: str = ".github/workflows/bouze-pages.yml"
+    /// Expected current workflow text; used for idempotent change review.
+    pub existing_text: str = ""
+    /// Include `fetch-depth: 0` on checkout for the Bouze `git` step.
+    pub needs_git_history: bool = true
+}
+
+@derive(Eq, Show)
+pub struct GitHubPagesPlan {
+    pub repo: str
+    pub branch: str
+    pub site_url: str
+    pub base_path: str
+    pub bouze_version: str
+    pub workflow_path: str
+    pub workflow_text: str
+    pub changed: bool
+    pub diagnostics: Vec<GitHubPagesDiagnostic>
+    pub output_dir: str
+    pub artifact_path: str
+    pub existing_text: str
+    pub diff_text: str
+    pub valid: bool
+}
+
+/// Exact file change for review: the workflow path, before/after text, and a
+/// full-line diff preview. Nothing is written or deployed by this model.
+@derive(Eq, Show)
+pub struct GitHubPagesFileChange {
+    pub path: str
+    pub before: str
+    pub after: str
+    pub changed: bool
+    pub diff_text: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum GitHubPagesSaveStatus {
+    Saved
+    Unchanged
+    Invalid
+    IoFailed
+}
+
+@derive(Eq, Show)
+pub struct GitHubPagesSaveResult {
+    pub status: GitHubPagesSaveStatus
+    pub path: str
+    pub message: str
+}
+
+/// Build a reviewable GitHub Pages workflow plan. Validation errors leave
+/// `workflow_text` empty, `changed` false, and `valid` false so callers cannot
+/// accidentally save an invalid or unexpected file.
+pub fn github_pages_plan(request: GitHubPagesRequest) -> GitHubPagesPlan {
+    let diagnostics: Vec<GitHubPagesDiagnostic> = []
+
+    let repo = request.repo.trim()
+    if repo.is_empty() {
+        diagnostics.push(ghp_error(.MissingRepo, "repo", "Enter the GitHub repository as owner/repo."))
+    } else if !ghp_valid_repo(repo) {
+        diagnostics.push(ghp_error(.InvalidRepo, "repo", "Repository '${repo}' must use owner/repo with only letters, digits, '.', '_' and '-' in its names."))
+    }
+
+    let branch = request.branch.trim()
+    if branch.is_empty() {
+        diagnostics.push(ghp_error(.MissingBranch, "branch", "Enter the branch that should deploy to GitHub Pages."))
+    } else if !ghp_valid_branch(branch) {
+        diagnostics.push(ghp_error(.InvalidBranch, "branch", "Branch '${branch}' is not a valid Git branch name."))
+    }
+
+    let raw_version = request.bouze_version.trim()
+    let version = ghp_normalize_version(raw_version)
+    let bouze_version = match version {
+        .Some(value) => value,
+        .None => {
+            if raw_version.is_empty() {
+                diagnostics.push(ghp_error(.MissingVersion, "bouze_version", "Pin a Bouze release version, for example 0.2.0."))
+            } else {
+                diagnostics.push(ghp_error(.InvalidVersion, "bouze_version", "Bouze version '${raw_version}' must be a pinned version such as 0.2.0 or v0.2.0."))
+            }
+            raw_version.clone()
+        },
+    }
+
+    let raw_url = request.site_url.trim()
+    let url_check = ghp_check_url(raw_url)
+    let site_url = raw_url.clone()
+    if !url_check.valid {
+        diagnostics.push(ghp_error(.InvalidSiteUrl, "site_url", url_check.message))
+    }
+
+    let raw_base = request.base_path.trim()
+    let base_path = raw_base.clone()
+    let base_valid = false
+    match ghp_normalize_base_path(raw_base) {
+        .Some(value) => {
+            base_path = value
+            base_valid = true
+        },
+        .None => {
+            diagnostics.push(ghp_error(.InvalidBasePath, "base_path", "Base path '${raw_base}' must start with '/' and contain no query, fragment, backslash, or '.'/'..' segments."))
+        },
+    }
+    if base_valid && url_check.valid && !url_check.path.is_empty() {
+        if raw_base.is_empty() {
+            base_path = url_check.path.clone()
+        } else if base_path != url_check.path {
+            diagnostics.push(ghp_error(.BasePathMismatch, "base_path", "Base path '${base_path}' does not match the path '${url_check.path}' in site_url."))
+        }
+    }
+
+    let raw_output = request.output_dir.trim()
+    let output_norm = ghp_normalize_relative(raw_output, "_site")
+    let output_dir = match output_norm {
+        .Some(value) => value,
+        .None => {
+            diagnostics.push(ghp_error(.InvalidOutputDir, "output_dir", "Output directory must be a relative path without '..' segments."))
+            raw_output.clone()
+        },
+    }
+
+    let raw_artifact = request.artifact_path.trim()
+    let artifact_path = if raw_artifact.is_empty() {
+        output_dir.clone()
+    } else {
+        match ghp_normalize_relative(raw_artifact, "") {
+            .Some(value) => value,
+            .None => {
+                diagnostics.push(ghp_error(.InvalidArtifactPath, "artifact_path", "Artifact path must be a relative path without '..' segments."))
+                raw_artifact.clone()
+            },
+        }
+    }
+
+    let raw_workflow = request.workflow_path.trim()
+    let workflow_default = ".github/workflows/bouze-pages.yml"
+    let workflow_norm = ghp_normalize_relative(raw_workflow, workflow_default)
+    let workflow_path = match workflow_norm {
+        .Some(value) => value,
+        .None => {
+            diagnostics.push(ghp_error(.InvalidWorkflowPath, "workflow_path", "Workflow path must be a relative path such as ${workflow_default}."))
+            raw_workflow.clone()
+        },
+    }
+
+    let valid = !ghp_has_errors(diagnostics)
+    let workflow_text = if valid {
+        ghp_render_workflow(repo, branch, site_url, base_path, bouze_version, output_dir, artifact_path, request.needs_git_history)
+    } else {
+        ""
+    }
+    let existing_text = request.existing_text.clone()
+    let changed = valid && existing_text != workflow_text
+    let diff_text = if changed {
+        ghp_diff(workflow_path, existing_text, workflow_text)
+    } else {
+        ""
+    }
+
+    GitHubPagesPlan {
+        repo: repo.clone(),
+        branch: branch.clone(),
+        site_url,
+        base_path,
+        bouze_version,
+        workflow_path,
+        workflow_text,
+        changed,
+        diagnostics,
+        output_dir,
+        artifact_path,
+        existing_text,
+        diff_text,
+        valid,
+    }
+}
+
+/// Return the exact reviewable file change represented by a plan.
+pub fn GitHubPagesPlan.file_change(plan: GitHubPagesPlan) -> GitHubPagesFileChange {
+    let after = if plan.valid { plan.workflow_text.clone() } else { "" }
+    GitHubPagesFileChange {
+        path: plan.workflow_path.clone(),
+        before: plan.existing_text.clone(),
+        after,
+        changed: plan.changed,
+        diff_text: plan.diff_text.clone(),
+    }
+}
+
+/// Save the generated workflow file only. Preview/save never runs git, pushes,
+/// changes repository settings, or triggers a deployment; any IO error is
+/// returned as a structured result.
+pub fn github_pages_save(plan: GitHubPagesPlan, project_root: str) -> GitHubPagesSaveResult needs { std.sys.Fs } {
+    let disk_path = ghp_join_path(project_root, plan.workflow_path)
+    if !plan.valid || plan.workflow_text.is_empty() {
+        return GitHubPagesSaveResult {
+            status: .Invalid,
+            path: disk_path,
+            message: "The GitHub Pages plan has validation errors; no workflow file was written.",
+        }
+    }
+    let existing = ghp_read_text(disk_path)
+    if existing is .Some(text) {
+        if text == plan.workflow_text {
+            return GitHubPagesSaveResult {
+                status: .Unchanged,
+                path: disk_path.clone(),
+                message: "The workflow file already matches the planned content; nothing was written.",
+            }
+        }
+    }
+    let parent = ghp_parent_path(disk_path)
+    if parent.is_empty() {
+        return GitHubPagesSaveResult {
+            status: .IoFailed,
+            path: disk_path,
+            message: "The workflow path has no parent directory.",
+        }
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.write_atomic(disk_path, std.bytes.of_str(plan.workflow_text))?
+        GitHubPagesSaveResult {
+            status: .Saved,
+            path: disk_path.clone(),
+            message: "Saved the GitHub Pages workflow file. Nothing was committed, pushed, or deployed.",
+        }
+    } catch {
+        std.sys.IoError { .. } => GitHubPagesSaveResult {
+            status: .IoFailed,
+            path: disk_path.clone(),
+            message: "The GitHub Pages workflow file could not be written.",
+        },
+    }
+}
+
+priv fn ghp_error(kind: GitHubPagesDiagnosticKind, field: str, message: str) -> GitHubPagesDiagnostic {
+    GitHubPagesDiagnostic {
+        severity: .Error,
+        kind,
+        field: field.clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn ghp_has_errors(diagnostics: Vec<GitHubPagesDiagnostic>) -> bool {
+    for diagnostic in diagnostics {
+        if diagnostic.severity is .Error { return true }
+    }
+    false
+}
+
+priv fn ghp_valid_repo(repo: str) -> bool {
+    let slash = match ghp_find_byte_from(repo, 47u8, 0u64) {
+        .Some(at) => at,
+        .None => return false,
+    }
+    if ghp_find_byte_from(repo, 47u8, slash + 1u64) is .Some(_) { return false }
+    let owner = repo[0u64..slash]
+    let name = repo[slash + 1u64..repo.len()]
+    if !ghp_valid_owner(owner) || !ghp_valid_repo_name(name) { return false }
+    true
+}
+
+priv fn ghp_valid_owner(owner: str) -> bool {
+    if owner.is_empty() || owner.len() > 39u64 { return false }
+    if owner.byte(0u64) == 45u8 || owner.byte(owner.len() - 1u64) == 45u8 { return false }
+    for i in 0..owner.len() {
+        let b = owner.byte(i)
+        let ok = ghp_ascii_alnum(b) || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn ghp_valid_repo_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 100u64 { return false }
+    if name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = ghp_ascii_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn ghp_valid_branch(branch: str) -> bool {
+    if branch.is_empty() || branch == "." || branch == "@" { return false }
+    if branch.starts_with("/") || branch.ends_with("/") || branch.ends_with(".") || branch.ends_with(".lock") { return false }
+    if branch.starts_with("-") { return false }
+    if ghp_contains(branch, "..") || ghp_contains(branch, "//") || ghp_contains(branch, "@{") { return false }
+    for i in 0..branch.len() {
+        let b = branch.byte(i)
+        let ok = ghp_ascii_alnum(b) || b == 47u8 || b == 95u8 || b == 45u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn ghp_normalize_version(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 64u64 { return .None }
+    let body = if trimmed.byte(0u64) == 118u8 || trimmed.byte(0u64) == 86u8 {
+        trimmed[1u64..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    if body.is_empty() { return .None }
+    let dash_opt = ghp_find_byte_from(body, 45u8, 0u64)
+    let main = match dash_opt {
+        .Some(at) => body[0u64..at].clone(),
+        .None => body.clone(),
+    }
+    let suffix = match dash_opt {
+        .Some(at) => body[at + 1u64..body.len()].clone(),
+        .None => "",
+    }
+    let parts = main.split(".")
+    if parts.len() != 3u64 { return .None }
+    for part in parts {
+        if part.is_empty() || part.len() > 6u64 { return .None }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if b < 48u8 || b > 57u8 { return .None }
+        }
+    }
+    if dash_opt is .Some(_) {
+        if suffix.is_empty() { return .None }
+        for i in 0..suffix.len() {
+            let b = suffix.byte(i)
+            let ok = ghp_ascii_alnum(b) || b == 46u8 || b == 45u8
+            if !ok { return .None }
+        }
+    }
+    .Some(body)
+}
+
+priv fn ghp_check_url(raw: str) -> GhpUrlCheck {
+    if raw.is_empty() {
+        return GhpUrlCheck { valid: true, path: "", message: "" }
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return GhpUrlCheck {
+                valid: false,
+                path: "",
+                message: "Site URL must not contain spaces or control characters.",
+            }
+        }
+    }
+    let lower = ghp_lower_ascii(raw)
+    let scheme_len = if lower.starts_with("https://") {
+        8u64
+    } else if lower.starts_with("http://") {
+        7u64
+    } else {
+        return GhpUrlCheck {
+            valid: false,
+            path: "",
+            message: "Site URL must start with http:// or https://.",
+        }
+    }
+    let rest = raw[scheme_len..raw.len()].clone()
+    if rest.contains("?") || rest.contains("#") || rest.contains("\\") {
+        return GhpUrlCheck {
+            valid: false,
+            path: "",
+            message: "Site URL must not include a query string, fragment, or backslash.",
+        }
+    }
+    let slash_opt = ghp_find_byte_from(rest, 47u8, 0u64)
+    let authority = match slash_opt {
+        .Some(at) => rest[0u64..at].clone(),
+        .None => rest.clone(),
+    }
+    let raw_path = match slash_opt {
+        .Some(at) => rest[at..rest.len()].clone(),
+        .None => "",
+    }
+    if authority.is_empty() {
+        return GhpUrlCheck {
+            valid: false,
+            path: "",
+            message: "Site URL must include a host name.",
+        }
+    }
+    if authority.contains("@") {
+        return GhpUrlCheck {
+            valid: false,
+            path: "",
+            message: "Site URL must not include credentials.",
+        }
+    }
+    for i in 0..authority.len() {
+        let b = authority.byte(i)
+        let ok = ghp_ascii_alnum(b) || b == 46u8 || b == 45u8 || b == 58u8 || b == 91u8 || b == 93u8
+        if !ok {
+            return GhpUrlCheck {
+                valid: false,
+                path: "",
+                message: "Site URL host contains invalid characters.",
+            }
+        }
+    }
+    let path_opt = ghp_normalize_url_path(raw_path)
+    let path = match path_opt {
+        .Some(value) => value,
+        .None => {
+            return GhpUrlCheck {
+                valid: false,
+                path: "",
+                message: "Site URL path must not contain '.' or '..' segments.",
+            }
+        },
+    }
+    GhpUrlCheck { valid: true, path, message: "" }
+}
+
+@derive(Eq, Show)
+priv struct GhpUrlCheck {
+    pub valid: bool
+    pub path: str
+    pub message: str
+}
+
+priv fn ghp_normalize_base_path(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "/" { return .Some("") }
+    if !trimmed.starts_with("/") { return .None }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 63u8 || b == 35u8 || b == 92u8 {
+            return .None
+        }
+    }
+    let normalized = ghp_normalize_url_path(trimmed)
+    match normalized {
+        .Some(path) => .Some(path),
+        .None => .None,
+    }
+}
+
+priv fn ghp_normalize_url_path(raw: str) -> Option<str> {
+    if raw.is_empty() || raw == "/" { return .Some("") }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let start = 0u64
+    let index = 0u64
+    while index <= raw.len() {
+        if index == raw.len() || raw.byte(index) == 47u8 {
+            let segment = raw[start..index]
+            if segment.len() == 1u64 && segment.byte(0u64) == 46u8 { return .None }
+            if segment.len() == 2u64 && segment.byte(0u64) == 46u8 && segment.byte(1u64) == 46u8 { return .None }
+            if segment.len() > 0u64 {
+                out.push_byte(47u8)
+                out.push_str(segment)
+            }
+            start = index + 1u64
+        }
+        index += 1u64
+    }
+    .Some(out.to_str() ?? "")
+}
+
+priv fn ghp_normalize_relative(raw: str, default_value: str) -> Option<str> {
+    let trimmed = raw.trim()
+    let value = if trimmed.is_empty() { default_value.clone() } else { trimmed.replace("\\", "/") }
+    if value.is_empty() { return .Some("") }
+    if value.starts_with("/") || value.len() >= 2u64 && value.byte(1u64) == 58u8 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    let start = 0u64
+    let index = 0u64
+    while index <= value.len() {
+        if index == value.len() || value.byte(index) == 47u8 {
+            let segment = value[start..index]
+            if segment == ".." { return .None }
+            if segment.len() > 0u64 && segment != "." {
+                for i in 0..segment.len() {
+                    let b = segment.byte(i)
+                    if b <= 32u8 || b == 127u8 || b == 63u8 || b == 35u8 {
+                        return .None
+                    }
+                }
+                if out.len() > 0u64 { out.push_byte(47u8) }
+                out.push_str(segment)
+            }
+            start = index + 1u64
+        }
+        index += 1u64
+    }
+    .Some(out.to_str() ?? "")
+}
+
+priv fn ghp_render_workflow(
+    repo: str,
+    branch: str,
+    site_url: str,
+    base_path: str,
+    version: str,
+    output_dir: str,
+    artifact_path: str,
+    needs_git_history: bool,
+) -> str {
+    let site_label = if site_url.is_empty() { "(not configured)" } else { site_url.clone() }
+    let base_label = if base_path.is_empty() { "/" } else { base_path.clone() }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("# Generated by Site Crafter for GitHub Pages.\n")
+    out.push_str("# Repository: ${repo}\n")
+    out.push_str("# Branch: ${branch}\n")
+    out.push_str("# Site URL: ${site_label}\n")
+    out.push_str("# Base path: ${base_label}\n")
+    out.push_str("# This workflow is reviewable configuration; saving it does not deploy the site.\n")
+    out.push_str("name: Deploy Bouze site to GitHub Pages\n\n")
+    out.push_str("on:\n")
+    out.push_str("  push:\n")
+    out.push_str("    branches: [${branch}]\n")
+    out.push_str("  workflow_dispatch:\n\n")
+    out.push_str("permissions:\n")
+    out.push_str("  contents: read\n")
+    out.push_str("  pages: write\n")
+    out.push_str("  id-token: write\n\n")
+    out.push_str("concurrency:\n")
+    out.push_str("  group: pages\n")
+    out.push_str("  cancel-in-progress: false\n\n")
+    out.push_str("jobs:\n")
+    out.push_str("  build:\n")
+    out.push_str("    runs-on: ubuntu-latest\n")
+    out.push_str("    steps:\n")
+    out.push_str("      - uses: actions/checkout@v7\n")
+    if needs_git_history {
+        out.push_str("        with:\n")
+        out.push_str("          fetch-depth: 0\n")
+    }
+    out.push_str("\n")
+    out.push_str("      - name: Install Bouze\n")
+    out.push_str("        run: |\n")
+    out.push_str("          curl -fsSL https://github.com/sebastienros/bouze/releases/download/v${version}/install.sh \\\n")
+    out.push_str("            | sh -s -- --version ${version} --no-modify-path\n")
+    out.push_str("          echo \"$$HOME/.bouze/bin\" >> \"$$GITHUB_PATH\"\n\n")
+    out.push_str("      - name: Build site\n")
+    out.push_str("        run: bouze -s . -o ${output_dir} --plain\n\n")
+    out.push_str("      - uses: actions/configure-pages@v6\n\n")
+    out.push_str("      - uses: actions/upload-pages-artifact@v5\n")
+    out.push_str("        with:\n")
+    out.push_str("          path: ${artifact_path}\n\n")
+    out.push_str("  deploy:\n")
+    out.push_str("    environment:\n")
+    out.push_str("      name: github-pages\n")
+    out.push_str("      url: $${{ steps.deployment.outputs.page_url }}\n")
+    out.push_str("    runs-on: ubuntu-latest\n")
+    out.push_str("    needs: build\n")
+    out.push_str("    steps:\n")
+    out.push_str("      - name: Deploy to GitHub Pages\n")
+    out.push_str("        id: deployment\n")
+    out.push_str("        uses: actions/deploy-pages@v5\n")
+    out.to_str() ?? ""
+}
+
+priv fn ghp_diff(path: str, before: str, after: str) -> str {
+    if before == after { return "" }
+    let out = std.bytes.Bytes.with_capacity(before.len() + after.len() + 128u64)
+    out.push_str("--- a/${path}\n")
+    out.push_str("+++ b/${path}\n")
+    if !before.is_empty() {
+        for line in before.lines() {
+            out.push_str("-${line}\n")
+        }
+    }
+    for line in after.lines() {
+        out.push_str("+${line}\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ghp_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+}
+
+priv fn ghp_join_path(root: str, relative: str) -> str {
+    let raw = root.trim().replace("\\", "/")
+    let start = 0u64
+    let end = raw.len()
+    while end > start && raw.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    let base = if start < end { raw[start..end].clone() } else { "" }
+    if base.is_empty() { return relative.clone() }
+    "${base}/${relative}"
+}
+
+priv fn ghp_parent_path(path: str) -> str {
+    let last = ghp_last_byte(path, 47u8)
+    match last {
+        .Some(at) => {
+            let end = if at == 0u64 { 1u64 } else { at }
+            path[0u64..end].clone()
+        },
+        .None => "",
+    }
+}
+
+priv fn ghp_last_byte(text: str, wanted: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..text.len() {
+        if text.byte(i) == wanted { found = .Some(i) }
+    }
+    found
+}
+
+priv fn ghp_find_byte_from(text: str, wanted: u8, start: u64) -> Option<u64> {
+    let i = start
+    while i < text.len() {
+        if text.byte(i) == wanted { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ghp_contains(text: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > text.len() { return false }
+    let limit = text.len() - needle.len()
+    let i = 0u64
+    while i <= limit {
+        let same = for j in 0..needle.len() {
+            if text.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if same { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ghp_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn ghp_lower_ascii(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}

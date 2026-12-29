@@ -1,0 +1,328 @@
+namespace sitecrafter.app
+
+/// Source of the project's active Bouze workflow configuration.
+@derive(Copy, Eq, Show)
+pub enum BouzeConfigKind {
+    BouzeYml
+    DouzeYml
+    InferredDefault
+    ExplicitWorkflow
+}
+
+/// Normalized `site` directory settings; relative paths are project-relative.
+@derive(Eq, Show)
+pub struct BouzeSitePaths {
+    pub content: str = "_content"
+    pub data: str = "_data"
+    pub includes: str = "_includes"
+    pub output: str = "_site"
+}
+
+/// Presence of workflow configuration files in a project folder.
+@derive(Copy, Eq, Show)
+pub struct ProjectConfigFiles {
+    pub has_bouze_yml: bool = false
+    pub has_douze_yml: bool = false
+}
+
+/// Resolved project root, active workflow, and configured Bouze site paths.
+@derive(Eq, Show)
+pub struct ProjectDetection {
+    pub project_root: str
+    pub config_kind: BouzeConfigKind
+    pub workflow_path: str
+    pub site: BouzeSitePaths
+}
+
+pub fn BouzeSitePaths.default() -> BouzeSitePaths {
+    BouzeSitePaths {
+        content: "_content",
+        data: "_data",
+        includes: "_includes",
+        output: "_site",
+    }
+}
+
+/// Choose the active config kind. Explicit `-w` wins, then an existing douze.yml
+/// (so it is never silently shadowed), then bouze.yml, then the inferred default.
+pub fn project_select_config(explicit_workflow: str, files: ProjectConfigFiles) -> BouzeConfigKind {
+    if !explicit_workflow.trim().is_empty() { return .ExplicitWorkflow }
+    if files.has_douze_yml { return .DouzeYml }
+    if files.has_bouze_yml { return .BouzeYml }
+    .InferredDefault
+}
+
+/// Resolve the normalized workflow path for a config kind.
+/// Explicit relative paths resolve against the project root; inferred default has none.
+pub fn project_workflow_path(project_root: str, explicit_workflow: str, kind: BouzeConfigKind) -> str {
+    let root = project_normalize_path(project_root)
+    match kind {
+        .InferredDefault => "",
+        .BouzeYml => project_resolve_path(root, "bouze.yml"),
+        .DouzeYml => project_resolve_path(root, "douze.yml"),
+        .ExplicitWorkflow => {
+            let explicit = project_normalize_path(explicit_workflow.trim())
+            if explicit.is_empty() { return "" }
+            project_resolve_path(root, explicit)
+        },
+    }
+}
+
+/// Detect the project workflow and site paths without modifying any files.
+pub fn project_detect(project_root: str, explicit_workflow: str) -> ProjectDetection needs { std.sys.Fs } {
+    let root = project_normalize_path(project_root)
+    let requested = explicit_workflow.trim()
+    if !requested.is_empty() {
+        let workflow_path = project_workflow_path(root, requested, .ExplicitWorkflow)
+        let config_text = project_read_text(workflow_path)
+        return ProjectDetection {
+            project_root: root,
+            config_kind: .ExplicitWorkflow,
+            workflow_path,
+            site: project_parse_site_paths(config_text),
+        }
+    }
+
+    let bouze_path = project_workflow_path(root, "", .BouzeYml)
+    let douze_path = project_workflow_path(root, "", .DouzeYml)
+    let has_bouze = project_fs_exists(bouze_path)
+    let has_douze = project_fs_exists(douze_path)
+    let config_kind = project_select_config("", ProjectConfigFiles { has_bouze_yml: has_bouze, has_douze_yml: has_douze })
+    let workflow_path = project_workflow_path(root, "", config_kind)
+    let config_text = match config_kind {
+        .DouzeYml => project_read_text(douze_path),
+        .BouzeYml => project_read_text(bouze_path),
+        _ => "",
+    }
+    ProjectDetection {
+        project_root: root,
+        config_kind,
+        workflow_path,
+        site: project_parse_site_paths(config_text),
+    }
+}
+
+/// Resolved content directory for a detected project.
+pub fn ProjectDetection.content_root(project: ProjectDetection) -> str {
+    project_resolve_path(project.project_root, project.site.content)
+}
+
+/// Resolved data directory for a detected project.
+pub fn ProjectDetection.data_root(project: ProjectDetection) -> str {
+    project_resolve_path(project.project_root, project.site.data)
+}
+
+/// Resolved includes directory for a detected project.
+pub fn ProjectDetection.includes_root(project: ProjectDetection) -> str {
+    project_resolve_path(project.project_root, project.site.includes)
+}
+
+/// Resolved configured output directory for a detected project.
+pub fn ProjectDetection.output_root(project: ProjectDetection) -> str {
+    project_resolve_path(project.project_root, project.site.output)
+}
+
+/// Normalize separators and dot segments while preserving absolute/drive prefixes.
+pub fn project_normalize_path(path: str) -> str {
+    if path.is_empty() { return "" }
+    let first = path.byte(0u64)
+    let starts_sep = first == 47u8 || first == 92u8
+    let drive = path.len() >= 2u64 && project_ascii_alpha(first) && path.byte(1u64) == 58u8
+    let out = std.bytes.Bytes.with_capacity(path.len() + 1u64)
+    let start = 0u64
+    if starts_sep {
+        out.push_byte(47u8)
+        start = 1u64
+    } else if drive {
+        out.push_byte(first)
+        out.push_byte(58u8)
+        start = 2u64
+    }
+    let segments = 0u64
+    let saw_dot = false
+    let segment_start = start
+    let index = start
+    while index <= path.len() {
+        let separator = index == path.len() || path.byte(index) == 47u8 || path.byte(index) == 92u8
+        if separator {
+            let segment = path[segment_start..index]
+            if segment.len() == 1u64 && segment.byte(0u64) == 46u8 {
+                saw_dot = true
+            } else if !segment.is_empty() {
+                if out.len() > 0u64 {
+                    let last = out.byte(out.len() - 1u64)
+                    if last != 47u8 { out.push_byte(47u8) }
+                }
+                out.push_str(segment)
+                segments += 1u64
+            }
+            segment_start = index + 1u64
+        }
+        index += 1u64
+    }
+    if starts_sep || segments > 0u64 { return out.to_str() ?? "" }
+    if drive {
+        if path.ends_with("/") || path.ends_with("\\") { out.push_byte(47u8) }
+        return out.to_str() ?? ""
+    }
+    if saw_dot { return "." }
+    out.to_str() ?? ""
+}
+
+/// Join a path to a project root unless it is absolute; both sides are normalized.
+pub fn project_resolve_path(project_root: str, path: str) -> str {
+    let root = project_normalize_path(project_root)
+    let normalized = project_normalize_path(path)
+    if normalized.is_empty() { return root }
+    if normalized == "." { return root }
+    if project_is_absolute(normalized) || root.is_empty() || root == "." { return normalized }
+    if root.ends_with("/") {
+        "${root}${normalized}"
+    } else {
+        "${root}/${normalized}"
+    }
+}
+
+/// Parse simple top-level `site:` directory settings, applying Bouze defaults.
+pub fn project_parse_site_paths(config_text: str) -> BouzeSitePaths {
+    let content = "_content"
+    let data = "_data"
+    let includes = "_includes"
+    let output = "_site"
+    let in_site = false
+    let child_indent: Option<u64> = .None
+    for raw in config_text.lines() {
+        let cleaned = project_strip_yaml_comment(raw)
+        let line = cleaned.trim()
+        if line.is_empty() { continue }
+        let indent = project_line_indent(raw)
+        if !in_site {
+            if indent == 0u64 {
+                let parsed = project_split_yaml_key(line)
+                if parsed is .Some(pair) {
+                    let (key, value) = pair
+                    if key == "site" && value.is_empty() {
+                        in_site = true
+                        child_indent = .None
+                    }
+                }
+            }
+            continue
+        }
+        if indent == 0u64 { break }
+        if child_indent is .None { child_indent = .Some(indent) }
+        let base = child_indent ?? indent
+        if indent > base { continue }
+        if indent < base { break }
+        let parsed = project_split_yaml_key(line)
+        if parsed is .Some(pair) {
+            let (key, value) = pair
+            if key == "content" {
+                content = project_site_setting(value, "_content")
+            } else if key == "data" {
+                data = project_site_setting(value, "_data")
+            } else if key == "includes" {
+                includes = project_site_setting(value, "_includes")
+            } else if key == "output" {
+                output = project_site_setting(value, "_site")
+            }
+        }
+    }
+    BouzeSitePaths { content, data, includes, output }
+}
+
+priv fn project_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn project_read_text(path: str) -> str needs { std.sys.Fs } {
+    read_text_file(path) ?? ""
+}
+
+priv fn project_is_absolute(path: str) -> bool {
+    if path.starts_with("/") { return true }
+    path.len() >= 3u64
+        && project_ascii_alpha(path.byte(0u64))
+        && path.byte(1u64) == 58u8
+        && path.byte(2u64) == 47u8
+}
+
+priv fn project_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn project_leading_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn project_line_indent(line: str) -> u64 {
+    let i = 0u64
+    while i < line.len() && project_leading_space(line.byte(i)) { i += 1u64 }
+    i
+}
+
+priv fn project_strip_yaml_comment(line: str) -> str {
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39u8 { in_single = false }
+        } else if b == 34u8 {
+            in_double = true
+        } else if b == 39u8 {
+            in_single = true
+        } else if b == 35u8 && (i == 0u64 || project_leading_space(line.byte(i - 1u64))) {
+            return line[0..i].clone()
+        }
+        i += 1u64
+    }
+    line.clone()
+}
+
+priv fn project_split_yaml_key(line: str) -> Option<(str, str)> {
+    let i = 0u64
+    while i < line.len() {
+        if line.byte(i) == 58u8 {
+            let key = line[0..i].trim()
+            let value = line[i + 1u64..line.len()].trim()
+            return .Some((key, value))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn project_site_setting(value: str, fallback: str) -> str {
+    let scalar = project_yaml_scalar(value)
+    if scalar.is_empty() { return fallback.clone() }
+    let normalized = project_normalize_path(scalar)
+    if normalized.is_empty() { return fallback.clone() }
+    normalized
+}
+
+priv fn project_yaml_scalar(value: str) -> str {
+    let trimmed = value.trim()
+    if trimmed.len() >= 2u64 {
+        let first = trimmed.byte(0u64)
+        let last = trimmed.byte(trimmed.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return trimmed[1u64..trimmed.len() - 1u64].clone()
+        }
+    }
+    trimmed
+}

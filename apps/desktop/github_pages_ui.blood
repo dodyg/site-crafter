@@ -1,0 +1,321 @@
+namespace sitecrafter.desktop
+
+// PUB-02 GitHub Pages deployment handoff dialog.
+
+pub enum ShellGitHubPagesMsg {
+    Open
+    Close
+    Repo(str)
+    Branch(str)
+    SiteUrl(str)
+    BasePath(str)
+    BouzeVersion(str)
+    OutputDir(str)
+    ArtifactPath(str)
+    ToggleGitHistory
+    Review
+    Save
+    Commit
+    Push
+    CancelPush
+}
+
+pub struct ShellGitHubPagesState {
+    pub open: bool = false
+    pub repo: str = ""
+    pub branch: str = "main"
+    pub site_url: str = ""
+    pub base_path: str = ""
+    pub bouze_version: str = "0.2.0"
+    pub output_dir: str = "_site"
+    pub artifact_path: str = ""
+    pub workflow_path: str = ".github/workflows/bouze-pages.yml"
+    pub existing_text: str = ""
+    pub needs_git_history: bool = true
+    pub plan: Option<sitecrafter.app.GitHubPagesPlan> = Option.None
+    pub push_armed: bool = false
+    pub notice: str = ""
+    pub error: str = ""
+}
+
+priv fn shell_github_pages_request(s: ShellGitHubPagesState) -> sitecrafter.app.GitHubPagesRequest {
+    sitecrafter.app.GitHubPagesRequest {
+        repo: s.repo.trim().clone()
+        branch: s.branch.trim().clone()
+        site_url: s.site_url.trim().clone()
+        base_path: s.base_path.trim().clone()
+        bouze_version: s.bouze_version.trim().clone()
+        output_dir: s.output_dir.trim().clone()
+        artifact_path: s.artifact_path.trim().clone()
+        workflow_path: s.workflow_path.trim().clone()
+        existing_text: s.existing_text.clone()
+        needs_git_history: s.needs_git_history
+    }
+}
+
+priv fn shell_github_pages_review(mut s: ShellState) {
+    let plan = sitecrafter.app.github_pages_plan(shell_github_pages_request(s.github_pages))
+    s.github_pages.plan = Option.Some(plan.clone())
+    s.github_pages.push_armed = false
+    if !plan.valid {
+        s.github_pages.error = if plan.diagnostics.len() > 0u64 { plan.diagnostics[0u64].message.clone() } else { "The GitHub Pages workflow could not be planned." }
+        s.github_pages.notice = ""
+    } else if !plan.changed {
+        s.github_pages.error = ""
+        s.github_pages.notice = "The existing ${plan.workflow_path} already matches this plan."
+    } else {
+        s.github_pages.error = ""
+        s.github_pages.notice = "Review the workflow diff, then save it to ${plan.workflow_path}."
+    }
+}
+
+priv fn shell_github_pages_git(project_root: str, args: Vec<str>) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args = args.clone()
+    cmd.cwd = project_root.clone()
+    let run_opt: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.Nonzero { output } => {
+            let detail = if !output.stderr.trim().is_empty() { output.stderr.trim().clone() } else { output.stdout.trim().clone() }
+            return (false, detail)
+        },
+        std.sys.IoError { kind, .. } => return (false, "Could not start git: ${std.sys.IoKind.message(kind)}."),
+    }
+    match run_opt {
+        Option.Some(output) => (true, output.stdout.trim().clone()),
+        Option.None => (false, "Could not start git."),
+    }
+}
+
+pub fn shell_github_pages_open(mut s: ShellState) needs { std.sys.Fs } {
+    let config_path = if !s.workflow_display.is_empty() {
+        s.workflow_display.clone()
+    } else {
+        sitecrafter.app.project_workflow_path(s.project_root, "", .BouzeYml)
+    }
+    let config_text = sitecrafter.app.read_text_file(config_path) ?? ""
+    let doc = sitecrafter.app.site_config_parse(config_text, s.project_root)
+    let workflow_path = ".github/workflows/bouze-pages.yml"
+    let existing = sitecrafter.app.read_text_file(shell_project_disk_path(s.project_root, workflow_path)) ?? ""
+    let version = match s.bouze_runtime.version {
+        Option.Some(v) => sitecrafter.app.bouze_version_text(v),
+        Option.None => "0.2.0",
+    }
+    s.github_pages = ShellGitHubPagesState {
+        open: true
+        repo: s.github_pages.repo.clone()
+        branch: if s.github_pages.branch.is_empty() { "main" } else { s.github_pages.branch.clone() }
+        site_url: doc.site.url.clone()
+        base_path: doc.publication.base_path.clone()
+        bouze_version: version
+        output_dir: doc.site.output.clone()
+        artifact_path: s.github_pages.artifact_path.clone()
+        workflow_path: workflow_path
+        existing_text: existing
+        needs_git_history: true
+        plan: Option.None
+        push_armed: false
+        notice: "Review the generated GitHub Pages workflow before saving, committing, or pushing."
+        error: ""
+    }
+    s.authoring.dialog = ShellAuthoringDialog.None
+    s.production.dialog = ShellProductionDialog.None
+    s.workspace.projects_open = false
+    s.runtime_update.open = false
+    shell_github_pages_review(mut s)
+}
+
+pub fn shell_github_pages_draw(mut v: ui.View<Msg>, s: ShellGitHubPagesState) needs { serum.Appearance } {
+    if !s.open { return }
+    let theme = shell_ui_theme()
+    let props = blood_ui.components.dialog.DialogProps {
+        open: true
+        variant: .Default
+        size: .Lg
+        modal: true
+        show_close_button: true
+        dismiss_on_escape: true
+        dismiss_on_outside: true
+    }
+    blood_ui.components.dialog.dialog(mut v, "shell_github_pages_dialog", props, theme,
+        Msg.GitHubPages(ShellGitHubPagesMsg.Close),
+        |mut v| {
+            blood_ui.components.dialog.dialog_header(mut v, "header", "GitHub Pages",
+                "Save a workflow file that publishes the site from GitHub. Nothing is deployed until you push.", theme)
+            let has_diff = match s.plan {
+                Option.Some(plan) => !plan.diff_text.is_empty(),
+                Option.None => false,
+            }
+            let form_height = (v.height() - if has_diff { 490.0 } else { 380.0 }).max(110.0)
+            v.scroll("github_form", ui.Box { w: .Fill, max_h: form_height, gap: 8.0 }, |mut v| {
+                serum.components.labeled_field(mut v, "github_repo", "GitHub repository (owner/repo)", s.repo, .Fill,
+                    |move value| Msg.GitHubPages(ShellGitHubPagesMsg.Repo(move value)))
+                v.row("github_row_branch_version", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                    serum.components.labeled_field(mut v, "github_branch", "Deploy branch", s.branch, .Fill,
+                        |move value| Msg.GitHubPages(ShellGitHubPagesMsg.Branch(move value)))
+                    serum.components.labeled_field(mut v, "github_version", "Bouze version", s.bouze_version, .Fixed { pt: serum.scaled(120.0) },
+                        |move value| Msg.GitHubPages(ShellGitHubPagesMsg.BouzeVersion(move value)))
+                })
+                v.row("github_row_url_base", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                    serum.components.labeled_field(mut v, "github_site_url", "Site URL", s.site_url, .Fill,
+                        |move value| Msg.GitHubPages(ShellGitHubPagesMsg.SiteUrl(move value)))
+                    serum.components.labeled_field(mut v, "github_base_path", "Site base path", s.base_path, .Fill,
+                        |move value| Msg.GitHubPages(ShellGitHubPagesMsg.BasePath(move value)))
+                })
+                v.row("github_row_paths", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                    serum.components.labeled_field(mut v, "github_output_dir", "Output directory", s.output_dir, .Fill,
+                        |move value| Msg.GitHubPages(ShellGitHubPagesMsg.OutputDir(move value)))
+                    serum.components.labeled_field(mut v, "github_artifact_path", "Pages artifact folder", s.artifact_path, .Fill,
+                        |move value| Msg.GitHubPages(ShellGitHubPagesMsg.ArtifactPath(move value)))
+                })
+                blood_ui.components.checkbox.checkbox_row(mut v, "github_git_history", "Fetch the full Git history", "",
+                    blood_ui.components.checkbox.from_bool(s.needs_git_history), false, theme,
+                    Msg.GitHubPages(ShellGitHubPagesMsg.ToggleGitHistory))
+            })
+            if s.plan is .Some(plan) && !plan.diff_text.is_empty() {
+                shell_code_diff(mut v, "github_diff", plan.workflow_path,
+                    shell_diff_preview(plan.diff_text, .GitHubPages), 160.0, theme)
+            } else {
+                serum.components.hint(mut v, "github_workflow_path", "Workflow file: ${s.workflow_path}")
+            }
+            if s.plan is .Some(plan) && !plan.diagnostics.is_empty() {
+                let diag = ""
+                for d in plan.diagnostics {
+                    diag = "${diag}${d.message}\n"
+                }
+                // The review error repeats the diagnostics when there is only one.
+                if diag.trim() != s.error.trim() {
+                    v.text_box("github_diagnostics", diag.trim_end(), .Fill, .Hug, serum.body(mut v))
+                }
+            }
+            if !s.notice.is_empty() { v.text_box("github_notice", s.notice, .Fill, .Hug, serum.body(mut v)) }
+            if !s.error.is_empty() { v.text_box("github_error", s.error, .Fill, .Hug, serum.body(mut v)) }
+            v.row("github_git_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                let outline = blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }
+                blood_ui.components.button.button(mut v, "github_commit", "Commit workflow file", outline, theme,
+                    Msg.GitHubPages(ShellGitHubPagesMsg.Commit))
+                if s.push_armed {
+                    blood_ui.components.button.button(mut v, "github_push_cancel", "Cancel push", outline, theme,
+                        Msg.GitHubPages(ShellGitHubPagesMsg.CancelPush))
+                    blood_ui.components.button.button(mut v, "github_push_confirm", "Confirm push to origin/${s.branch}",
+                        blood_ui.components.button.ButtonProps { size: .Sm, variant: .Destructive }, theme,
+                        Msg.GitHubPages(ShellGitHubPagesMsg.Push))
+                } else {
+                    blood_ui.components.button.button(mut v, "github_push", "Push branch…", outline, theme,
+                        Msg.GitHubPages(ShellGitHubPagesMsg.Push))
+                }
+            })
+            v.row("github_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .End }, |mut v| {
+                let outline = blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }
+                blood_ui.components.button.button(mut v, "github_close", "Close", outline, theme,
+                    Msg.GitHubPages(ShellGitHubPagesMsg.Close))
+                blood_ui.components.button.button(mut v, "github_review", "Review workflow", outline, theme,
+                    Msg.GitHubPages(ShellGitHubPagesMsg.Review))
+                blood_ui.components.button.button(mut v, "github_save", "Save workflow file",
+                    blood_ui.components.button.ButtonProps { size: .Sm }, theme,
+                    Msg.GitHubPages(ShellGitHubPagesMsg.Save))
+            })
+        })
+}
+
+pub fn shell_github_pages_handle(
+    mut s: ShellState,
+    move message: ShellGitHubPagesMsg,
+) needs { std.sys.Fs, std.sys.Process } {
+    match move message {
+        ShellGitHubPagesMsg.Open => shell_github_pages_open(mut s),
+        ShellGitHubPagesMsg.Close => s.github_pages.open = false,
+        ShellGitHubPagesMsg.Repo(value) => { s.github_pages.repo = value.clone(); s.github_pages.error = "" },
+        ShellGitHubPagesMsg.Branch(value) => { s.github_pages.branch = value.clone(); s.github_pages.error = "" },
+        ShellGitHubPagesMsg.SiteUrl(value) => { s.github_pages.site_url = value.clone(); s.github_pages.error = "" },
+        ShellGitHubPagesMsg.BasePath(value) => { s.github_pages.base_path = value.clone(); s.github_pages.error = "" },
+        ShellGitHubPagesMsg.BouzeVersion(value) => { s.github_pages.bouze_version = value.clone(); s.github_pages.error = "" },
+        ShellGitHubPagesMsg.OutputDir(value) => { s.github_pages.output_dir = value.clone(); s.github_pages.error = "" },
+        ShellGitHubPagesMsg.ArtifactPath(value) => { s.github_pages.artifact_path = value.clone(); s.github_pages.error = "" },
+        ShellGitHubPagesMsg.ToggleGitHistory => {
+            s.github_pages.needs_git_history = !s.github_pages.needs_git_history
+            shell_github_pages_review(mut s)
+        },
+        ShellGitHubPagesMsg.Review => shell_github_pages_review(mut s),
+        ShellGitHubPagesMsg.Save => {
+            let plan_opt = s.github_pages.plan.clone()
+            let plan = match plan_opt {
+                Option.Some(found) => found,
+                Option.None => {
+                    s.github_pages.error = "Review the workflow first."
+                    return
+                },
+            }
+            if !plan.valid {
+                s.github_pages.error = "Resolve the workflow diagnostics before saving."
+                return
+            }
+            if !plan.changed {
+                s.github_pages.notice = "No workflow file changes to save."
+                s.github_pages.error = ""
+                return
+            }
+            let result = sitecrafter.app.github_pages_save(plan, s.project_root)
+            match result.status {
+                .Saved => {
+                    shell_search_invalidate(mut s.search)
+                    s.github_pages.existing_text = plan.workflow_text.clone()
+                    s.github_pages.notice = result.message.clone()
+                    s.github_pages.error = ""
+                    shell_github_pages_review(mut s)
+                },
+                .Unchanged => {
+                    s.github_pages.notice = result.message.clone()
+                    s.github_pages.error = ""
+                },
+                .Invalid => s.github_pages.error = result.message.clone(),
+                .IoFailed => s.github_pages.error = result.message.clone(),
+            }
+        },
+        ShellGitHubPagesMsg.Commit => {
+            let path = shell_project_disk_path(s.project_root, s.github_pages.workflow_path)
+            let exists = try {
+                std.sys.Fs.exists(path)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !exists {
+                s.github_pages.error = "Save the workflow file before committing it."
+                return
+            }
+            let added = shell_github_pages_git(s.project_root, ["add", "--", s.github_pages.workflow_path.clone()])
+            if !added.0 {
+                s.github_pages.error = added.1.clone()
+                return
+            }
+            let committed = shell_github_pages_git(s.project_root, ["commit", "-m", "Add GitHub Pages deployment workflow", "--", s.github_pages.workflow_path.clone()])
+            if !committed.0 {
+                s.github_pages.error = committed.1.clone()
+            } else {
+                s.github_pages.error = ""
+                s.github_pages.notice = "Committed ${s.github_pages.workflow_path}. Push is still a separate explicit action."
+            }
+        },
+        ShellGitHubPagesMsg.Push => {
+            if !s.github_pages.push_armed {
+                s.github_pages.push_armed = true
+                s.github_pages.notice = "Confirm push to origin ${s.github_pages.branch}. No tokens are stored or embedded."
+                s.github_pages.error = ""
+                return
+            }
+            s.github_pages.push_armed = false
+            let pushed = shell_github_pages_git(s.project_root, ["push", "origin", s.github_pages.branch.clone()])
+            if !pushed.0 {
+                s.github_pages.error = if pushed.1.is_empty() { "git push failed." } else { pushed.1.clone() }
+            } else {
+                s.github_pages.error = ""
+                s.github_pages.notice = "Pushed ${s.github_pages.branch} to origin using the configured Git credential helper."
+            }
+        },
+        ShellGitHubPagesMsg.CancelPush => {
+            s.github_pages.push_armed = false
+            s.github_pages.notice = "Push cancelled."
+        },
+    }
+}

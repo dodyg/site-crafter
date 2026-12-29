@@ -1,0 +1,264 @@
+namespace sitecrafter.app
+
+test "save history records newest first and dedupes consecutive text" {
+    let history = SaveHistory.new()
+    history = SaveHistory.record(history, "pages/a.md", 100u64, "first")
+    history = SaveHistory.record(history, "pages/b.md", 200u64, "bee")
+    history = SaveHistory.record(history, "C:\\Work\\Site\\pages\\a.md", 300u64, "second")
+    assert history.entries.len() == 3u64
+    assert history.entries[0u64].path == "C:/Work/Site/pages/a.md"
+    assert history.entries[0u64].saved_ms == 300u64
+    assert history.entries[0u64].size == 6u64
+    assert history.entries[0u64].text == "second"
+    assert history.entries[1u64].path == "pages/b.md"
+    assert history.entries[2u64].path == "pages/a.md"
+    assert history.entries[2u64].text == "first"
+
+    // Saving the same text again for a path replaces that path's newest entry.
+    history = SaveHistory.record(history, "pages/b.md", 400u64, "bee")
+    assert history.entries.len() == 3u64
+    assert history.entries[0u64].path == "pages/b.md"
+    assert history.entries[0u64].saved_ms == 400u64
+    assert history.entries[0u64].text == "bee"
+
+    // A different text in between makes the earlier text consecutive again.
+    history = SaveHistory.record(history, "pages/b.md", 500u64, "bee2")
+    history = SaveHistory.record(history, "pages/b.md", 600u64, "bee")
+    let b_entries = SaveHistory.entries_for(history, "pages/b.md")
+    assert b_entries.len() == 3u64
+    assert b_entries[0u64].saved_ms == 600u64
+    assert b_entries[1u64].saved_ms == 500u64
+    assert b_entries[2u64].saved_ms == 400u64
+
+    let invalid = SaveHistory.record(history, "  ", 700u64, "ignored")
+    assert invalid == history
+    assert SaveHistory.entries_for(history, "").is_empty()
+    assert SaveHistory.entries_for(history, "pages/missing.md").is_empty()
+}
+
+test "save history bounds entries per path and globally" {
+    let history = SaveHistory.new()
+    let total = SAVE_HISTORY_MAX_PER_PATH + 4u64
+    for i in 0..total {
+        history = SaveHistory.record(history, "pages/a.md", i, "v${i}")
+    }
+    let entries = SaveHistory.entries_for(history, "pages/a.md")
+    assert entries.len() == SAVE_HISTORY_MAX_PER_PATH
+    assert entries[0u64].saved_ms == total - 1u64
+    assert entries[0u64].text == "v${total - 1u64}"
+    assert entries[SAVE_HISTORY_MAX_PER_PATH - 1u64].saved_ms == 4u64
+    assert history.entries.len() == SAVE_HISTORY_MAX_PER_PATH
+
+    let global = SaveHistory.new()
+    for i in 0..SAVE_HISTORY_MAX_TOTAL + 5u64 {
+        global = SaveHistory.record(global, "pages/p${i}.md", i, "body ${i}")
+    }
+    assert global.entries.len() == SAVE_HISTORY_MAX_TOTAL
+    assert global.entries[0u64].saved_ms == SAVE_HISTORY_MAX_TOTAL + 4u64
+    assert global.entries[SAVE_HISTORY_MAX_TOTAL - 1u64].saved_ms == 5u64
+}
+
+test "save history clears one path and all paths" {
+    let history = SaveHistory.new()
+    history = SaveHistory.record(history, "a.md", 1u64, "a1")
+    history = SaveHistory.record(history, "b.md", 2u64, "b1")
+    history = SaveHistory.record(history, "a.md", 3u64, "a2")
+    history = SaveHistory.record(history, "c.md", 4u64, "c1")
+
+    let cleared = SaveHistory.clear_path(history, "a.md")
+    assert cleared.entries.len() == 2u64
+    assert cleared.entries[0u64].path == "c.md"
+    assert cleared.entries[1u64].path == "b.md"
+    assert SaveHistory.entries_for(cleared, "a.md").is_empty()
+    assert SaveHistory.entries_for(cleared, "b.md").len() == 1u64
+    assert history.entries.len() == 4u64
+
+    let all = SaveHistory.clear_all(cleared)
+    assert all.entries.is_empty()
+    assert SaveHistory.entries_for(all, "b.md").is_empty()
+    let no_path = SaveHistory.clear_path(history, "")
+    assert no_path == history
+}
+
+test "save history codec round trips unicode CRLF BOM and empty text" {
+    let bom_bytes = std.bytes.Bytes.with_capacity(3u64)
+    bom_bytes.push_byte(0xEFu8)
+    bom_bytes.push_byte(0xBBu8)
+    bom_bytes.push_byte(0xBFu8)
+    let bom = bom_bytes.to_str() ?? ""
+    let crlf_text = "${bom}---\r\ntitle: Café 😀\r\n---\r\nbody\r\n"
+    let multiline = "one\ntwo\n\n"
+    let entries: Vec<SaveHistoryEntry> = [
+        SaveHistoryEntry { path: "pages/café 😀.md", saved_ms: 123456789u64, size: crlf_text.len(), text: crlf_text },
+        SaveHistoryEntry { path: "data/empty.json", saved_ms: 0u64, size: 0u64, text: "" },
+        SaveHistoryEntry { path: "notes/multi.md", saved_ms: 9u64, size: multiline.len(), text: multiline },
+    ]
+    let history = SaveHistory { entries }
+    let encoded = encode_save_history(history)
+    assert encoded.starts_with(SAVE_HISTORY_HEADER)
+    let decoded = decode_save_history(encoded) ?? SaveHistory.new()
+    assert decoded == history
+    assert decoded.entries[0u64].text.starts_with(bom)
+    assert decoded.entries[0u64].text.contains("\r\n")
+    assert decoded.entries[2u64].text == "one\ntwo\n\n"
+
+    assert decode_save_history("bad") is .None
+    assert decode_save_history("sitecrafter-save-history-v0\n0\n") is .None
+    assert decode_save_history("${SAVE_HISTORY_HEADER}1\n999\n") is .None
+    assert decode_save_history("${SAVE_HISTORY_HEADER}10001\n") is .None
+    assert decode_save_history("${encoded}x") is .None
+    // A path length that splits a multibyte UTF-8 character is rejected.
+    assert decode_save_history("${SAVE_HISTORY_HEADER}1\n1\n0\n0\n0\né") is .None
+}
+
+test "save history storage isolates projects and persists under app data" {
+    provide { std.sys.MemFs } {
+        let data_dir = "C:/Users/me/AppData/Local/SiteCrafter"
+        let project = "C:\\Work\\Site"
+        let other = "C:/Work/Other"
+        let history = SaveHistory.new()
+        history = SaveHistory.record(history, "_content/a.md", 10u64, "site a")
+        history = SaveHistory.record(history, "_content/b.md", 20u64, "site b")
+        let other_history = SaveHistory.new()
+        other_history = SaveHistory.record(other_history, "_content/a.md", 30u64, "other a")
+
+        let file = save_history_file(data_dir, project)
+        assert file.starts_with("C:/Users/me/AppData/Local/SiteCrafter/save-history/")
+        assert file.ends_with(".history")
+        assert save_history_file(data_dir, "c:/work/site") == file
+        assert save_history_file(data_dir, other) != file
+        assert save_history_file("", project).is_empty()
+        assert save_history_file(data_dir, "").is_empty()
+
+        assert save_history_save(data_dir, project, history)
+        assert save_history_save(data_dir, other, other_history)
+        assert save_history_load(data_dir, project) == history
+        assert save_history_load(data_dir, other) == other_history
+        assert save_history_load(data_dir, "c:/work/site") == history
+        assert save_history_load(data_dir, "C:/Work/Missing") == SaveHistory.new()
+        assert read_text_file(file) == .Some(encode_save_history(history))
+
+        assert save_history_clear_path(data_dir, project, "_content/a.md")
+        let after_clear_path = save_history_load(data_dir, project)
+        assert SaveHistory.entries_for(after_clear_path, "_content/a.md").is_empty()
+        assert SaveHistory.entries_for(after_clear_path, "_content/b.md").len() == 1u64
+        assert save_history_load(data_dir, other) == other_history
+
+        assert save_history_clear_project(data_dir, project)
+        assert save_history_load(data_dir, project) == SaveHistory.new()
+        assert save_history_load(data_dir, other) == other_history
+
+        // Malformed on-disk history loads as empty rather than failing.
+        assert write_text_atomic(file, "broken")
+        assert save_history_load(data_dir, project) == SaveHistory.new()
+    }
+}
+
+test "save history never writes inside the project and clearing leaves project files intact" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/Work/Site/_content")?
+        assert write_text_atomic("C:/Work/Site/_content/a.md", "project source\n")
+        assert write_text_atomic("C:/Work/Site/bouze.yml", "site:\n  title: Test\n")
+
+        let inside = "C:/Work/Site/.appdata"
+        let history = SaveHistory.new()
+        history = SaveHistory.record(history, "_content/a.md", 1u64, "saved")
+        assert !save_history_save(inside, "C:/Work/Site", history)
+        let inside_file = save_history_file(inside, "C:/Work/Site")
+        assert inside_file.contains("/.appdata/")
+        assert read_text_file(inside_file) is .None
+
+        let data_dir = "C:/Users/me/AppData/Local/SiteCrafter"
+        assert save_history_save(data_dir, "C:/Work/Site", history)
+        assert save_history_clear_project(data_dir, "C:/Work/Site")
+        assert save_history_load(data_dir, "C:/Work/Site") == SaveHistory.new()
+        assert read_text_file("C:/Work/Site/_content/a.md") == .Some("project source\n")
+        assert read_text_file("C:/Work/Site/bouze.yml") == .Some("site:\n  title: Test\n")
+
+        assert save_history_clear_path(data_dir, "C:/Work/Site", "missing.md")
+        assert save_history_load(data_dir, "C:/Work/Site") == SaveHistory.new()
+    }
+}
+
+test "save history diff reports same added and removed lines" {
+    let diff = save_history_diff("a\nb\nc\n", "a\nB\nc\nd\n")
+    assert diff.len() == 5u64
+    assert diff[0u64].kind is .Same
+    assert diff[0u64].text == "a"
+    assert diff[1u64].kind is .Removed
+    assert diff[1u64].text == "b"
+    assert diff[2u64].kind is .Added
+    assert diff[2u64].text == "B"
+    assert diff[3u64].kind is .Same
+    assert diff[3u64].text == "c"
+    assert diff[4u64].kind is .Added
+    assert diff[4u64].text == "d"
+
+    let identical = save_history_diff("one\r\ntwo\r\n", "one\ntwo\n")
+    assert identical.len() == 2u64
+    assert identical[0u64].kind is .Same
+    assert identical[1u64].kind is .Same
+
+    let additions = save_history_diff("", "new\nlines\n")
+    assert additions.len() == 2u64
+    assert additions[0u64].kind is .Added
+    assert additions[0u64].text == "new"
+    assert additions[1u64].kind is .Added
+    assert additions[1u64].text == "lines"
+
+    let removals = save_history_diff("gone\n", "")
+    assert removals.len() == 1u64
+    assert removals[0u64].kind is .Removed
+    assert removals[0u64].text == "gone"
+
+    let empty = save_history_diff("", "")
+    assert empty.is_empty()
+}
+
+test "save history restore plan replaces the whole document with exact saved text" {
+    let saved_text = "Café 😀\r\nline two\r\n"
+    let entry = SaveHistoryEntry {
+        path: "pages/a.md",
+        saved_ms: 42u64,
+        size: saved_text.len(),
+        text: saved_text.clone(),
+    }
+    let current = "different\ncontent\nwith more lines\n"
+    let plan = save_history_restore_plan(current, entry)
+    assert plan.edits.len() == 1u64
+    assert plan.edits[0u64].span.start == 0u64
+    assert plan.edits[0u64].span.end == current.len()
+    assert plan.edits[0u64].text == saved_text
+    assert plan.selection.start == 0u64
+    assert plan.selection.end == saved_text.len()
+
+    let restored = sitecrafter.editor.apply_edits(current, plan.edits) ?? "failed"
+    assert restored == saved_text
+
+    let doc = sitecrafter.editor.TextDocument.new(current)
+    match plan.apply(doc, 0u64) {
+        .Applied(next) => assert sitecrafter.editor.TextDocument.text(next) == saved_text,
+        .Rejected(_) => assert false,
+    }
+
+    let from_empty = save_history_replace_plan("", saved_text)
+    assert sitecrafter.editor.apply_edits("", from_empty.edits) == .Some(saved_text.clone())
+    let to_empty = save_history_replace_plan("old", "")
+    assert to_empty.selection == sitecrafter.editor.Span.new(0u64, 0u64)
+    assert sitecrafter.editor.apply_edits("old", to_empty.edits) == .Some("")
+}
+
+test "save history names times in words and dates older saves" {
+    let now = 1_798_545_600_000u64
+    let minute = 60_000u64
+    assert save_history_time_label(now, now) == "Just now"
+    assert save_history_time_label(now + minute, now) == "Just now"
+    assert save_history_time_label(now - minute, now) == "1 minute ago"
+    assert save_history_time_label(now - 59u64 * minute, now) == "59 minutes ago"
+    assert save_history_time_label(now - 60u64 * minute, now) == "1 hour ago"
+    assert save_history_time_label(now - 25u64 * 60u64 * minute, now) == "1 day ago"
+    assert save_history_time_label(1_767_225_600_000u64, now) == "1 Jan 2026"
+    assert save_history_time_label(1_734_998_400_000u64, now) == "24 Dec 2024"
+    // Saves made before dates were recorded hold a counter.
+    assert save_history_time_label(123_456u64, now) == "Earlier save"
+}

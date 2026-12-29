@@ -1,0 +1,74 @@
+namespace sitecrafter.editor
+
+priv fn markup_has(tokens: Vec<Token>, style: TokenStyle) -> bool {
+    for t in tokens { if t.style == style { return true } }
+    false
+}
+
+priv fn markup_expect(tokens: Vec<Token>, start: u64, end: u64, style: TokenStyle) -> bool {
+    let want = Token.new(start, end, style)
+    for t in tokens { if t == want { return true } }
+    false
+}
+
+test "html lexer tokenizes tags attributes values comments and closers" {
+    let tokens = tokenize_html("<p class=\"x\">Hi</p>", false)
+    assert tokens.len() == 9u64
+    assert tokens[0u64] == Token.new(0u64, 1u64, .Delimiter)
+    assert tokens[1u64] == Token.new(1u64, 2u64, .Tag)
+    assert tokens[2u64] == Token.new(3u64, 8u64, .Attribute)
+    assert tokens[3u64] == Token.new(8u64, 9u64, .Operator)
+    assert tokens[4u64] == Token.new(9u64, 12u64, .String)
+    assert tokens[5u64] == Token.new(12u64, 13u64, .Delimiter)
+    assert tokens[6u64] == Token.new(15u64, 17u64, .Delimiter)
+    assert tokens[7u64] == Token.new(17u64, 18u64, .Tag)
+    assert tokens[8u64] == Token.new(18u64, 19u64, .Delimiter)
+
+    let commented = tokenize_html("<!-- x -->", false)
+    assert commented.len() == 1u64
+    assert commented[0u64] == Token.new(0u64, 10u64, .Comment)
+}
+
+test "html lexer delegates style content to css and recognizes liquid overlay" {
+    let styled = tokenize_html("<style>a { color: red; }</style>", false)
+    assert markup_expect(styled, 11u64, 16u64, .Property)
+    assert markup_expect(styled, 18u64, 21u64, .Value)
+    assert markup_expect(styled, 26u64, 31u64, .Tag)
+
+    let template = tokenize_html("<p>{{ title }}</p>", true)
+    assert markup_expect(template, 1u64, 2u64, .Tag)
+    assert markup_expect(template, 6u64, 11u64, .Variable)
+    assert markup_expect(template, 16u64, 17u64, .Tag)
+    let plain = tokenize_html("<p>{{ title }}</p>", false)
+    assert !markup_has(plain, .Variable)
+}
+
+test "xml lexer handles processing instructions cdata tags and self-closing tags" {
+    let text = "<?xml version=\"1.0\"?><feed><item id=\"1\"/><![CDATA[a < b]]></feed>"
+    let tokens = tokenize_xml(text, false)
+    assert tokens[0u64].style == .Keyword
+    assert tokens[0u64].span.end == 21u64
+    assert markup_has(tokens, .Tag)
+    assert markup_has(tokens, .Attribute)
+    assert markup_has(tokens, .String)
+    assert markup_expect(tokens, 39u64, 41u64, .Delimiter)
+}
+
+test "tokenize_path applies language registry and liquid overlay rules" {
+    let page = tokenize_path("page.html.liquid", "<p>{{ title }}</p>")
+    assert markup_has(page, .Tag)
+    assert markup_has(page, .Variable)
+
+    let css = tokenize_path("theme.css", "a { color: red; }")
+    assert markup_has(css, .Property)
+    assert !markup_has(css, .Variable)
+
+    let css_liquid = tokenize_path("theme.css.liquid", "a { color: {{ c }}; }")
+    assert markup_has(css_liquid, .Variable)
+
+    let markdown = tokenize_path("post.md", "# {{ title }}")
+    assert markup_has(markdown, .Variable)
+
+    let unknown = tokenize_path("notes.unknown", "{{ x }}")
+    assert !markup_has(unknown, .Variable)
+}

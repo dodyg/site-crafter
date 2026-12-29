@@ -1,0 +1,612 @@
+namespace sitecrafter.app
+
+// Pure shell view-model and controller state for the CFG-02 workflow inspection panel.
+//
+// This module consumes the outputs of workflow_host and workflow_model: it never shells
+// out, reads or writes project files, changes configuration, or draws UI. Hosts build a
+// WorkflowPanelView from a WorkflowHostResult plus a small WorkflowPanelState, render the
+// deterministic labels and rows, and route selection/expand actions back through the
+// state transitions below.
+
+/// Panel title shown in the header.
+pub const WORKFLOW_PANEL_TITLE: str = "Workflow"
+
+/// Deterministic message shown when the effective workflow has no steps.
+pub const WORKFLOW_PANEL_EMPTY_MESSAGE: str = "No workflow steps."
+
+/// Deterministic fallback label when a step has neither 'uses' nor 'run'.
+pub const WORKFLOW_PANEL_NO_COMMAND_LABEL: str = "No command"
+
+/// Validation/disability status of one workflow step row. Errors and warnings from
+/// workflow_model_validate win over the disabled state.
+@derive(Copy, Eq, Show)
+pub enum WorkflowPanelStepStatus {
+    Ready
+    Disabled
+    Warning
+    Error
+}
+
+/// Overall readiness of the effective workflow model.
+@derive(Copy, Eq, Show)
+pub enum WorkflowPanelReadiness {
+    Ready
+    Warnings
+    Errors
+}
+
+/// Visual kind of the panel's fallback/error banner.
+@derive(Copy, Eq, Show)
+pub enum WorkflowPanelBannerKind {
+    None
+    Fallback
+    Error
+}
+
+/// Panel controller state: selected row index and collapsible section state. Selection is
+/// an ordered row index so duplicate or invalid step names stay selectable; it is cleared
+/// by the host with sync_rows when a refreshed model has fewer rows.
+@derive(Copy, Eq, Show)
+pub struct WorkflowPanelState {
+    pub selected_row: Option<u64> = .None
+    pub details_expanded: bool = false
+    pub dag_expanded: bool = false
+}
+
+/// Header summary: title, config/workflow variant, probe status, provenance badge,
+/// readiness, reason, command line, exit code, and issue counts.
+@derive(Eq, Show)
+pub struct WorkflowPanelHeader {
+    pub title: str
+    pub config_kind: BouzeConfigKind
+    pub config_label: str
+    pub explicit: bool
+    pub workflow_label: str
+    pub source: WorkflowHostModelSource
+    pub provenance_label: str
+    pub status: WorkflowHostProbeStatus
+    pub status_label: str
+    pub readiness: WorkflowPanelReadiness
+    pub readiness_label: str
+    pub reason: str
+    pub command: str
+    pub exit_code: Option<i64>
+    pub step_count: u64
+    pub error_count: u64
+    pub warning_count: u64
+    pub summary_label: str
+}
+
+/// Fallback/error banner shown above the panel content. Invisible banners have kind
+/// None and empty title/message strings.
+@derive(Eq, Show)
+pub struct WorkflowPanelBanner {
+    pub visible: bool
+    pub kind: WorkflowPanelBannerKind
+    pub title: str
+    pub message: str
+}
+
+/// One ordered workflow step row with display labels and selection/detail state.
+@derive(Eq, Show)
+pub struct WorkflowPanelStepRow {
+    pub index: u64
+    pub step_id: str
+    pub title: str
+    pub command: str
+    pub command_label: str
+    pub uses: str
+    pub run_command: str
+    pub dependencies: Vec<str>
+    pub dependency_label: str
+    pub inputs: Vec<str>
+    pub inputs_label: str
+    pub match_globs: Vec<str>
+    pub match_label: str
+    pub enabled: bool
+    pub enabled_label: str
+    pub status: WorkflowPanelStepStatus
+    pub status_label: str
+    pub source_line: u64
+    pub source_label: str
+    pub selected: bool
+    pub detail_expanded: bool
+}
+
+/// Deterministic DAG presentation: nodes, typed edges, edge labels, stable topological
+/// order, and cycle reporting for the expanded dependency view.
+@derive(Eq, Show)
+pub struct WorkflowPanelDagView {
+    pub expanded: bool
+    pub nodes: Vec<str>
+    pub edges: Vec<WorkflowModelEdge>
+    pub edge_labels: Vec<str>
+    pub order: Vec<str>
+    pub order_label: str
+    pub has_cycle: bool
+    pub cycle: Vec<str>
+    pub cycle_label: str
+    pub summary_label: str
+}
+
+/// Complete pure view-model for one workflow inspection panel render.
+@derive(Eq, Show)
+pub struct WorkflowPanelView {
+    pub header: WorkflowPanelHeader
+    pub banner: WorkflowPanelBanner
+    pub rows: Vec<WorkflowPanelStepRow>
+    pub issues: Vec<WorkflowModelIssue>
+    pub selected_index: Option<u64>
+    pub selected_step_id: str
+    pub details_expanded: bool
+    pub dag: WorkflowPanelDagView
+    pub empty_message: str
+}
+
+/// Fresh panel state: no selection, step details collapsed, DAG view collapsed.
+pub fn WorkflowPanelState.new() -> WorkflowPanelState {
+    WorkflowPanelState {
+        selected_row: .None,
+        details_expanded: false,
+        dag_expanded: false,
+    }
+}
+
+/// Select an existing row by ordered index. Out-of-range indices leave state unchanged
+/// and return false.
+pub fn WorkflowPanelState.select_row(mut state: WorkflowPanelState, row_index: u64, row_count: u64) -> bool {
+    if row_index >= row_count { return false }
+    state.selected_row = .Some(row_index)
+    true
+}
+
+/// Select the first row whose step id matches, using the rows of a built view.
+pub fn WorkflowPanelState.select_step(mut state: WorkflowPanelState, view: WorkflowPanelView, step_id: str) -> bool {
+    let trimmed = step_id.trim()
+    if trimmed.is_empty() { return false }
+    match workflow_panel_row_index(view.rows, trimmed) {
+        .Some(index) => {
+            if index >= view.rows.len() { return false }
+            state.selected_row = .Some(index)
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Clear the selected row, keeping expand/collapse state.
+pub fn WorkflowPanelState.clear_selection(mut state: WorkflowPanelState) {
+    state.selected_row = .None
+}
+
+/// Drop a selection that no longer fits the refreshed row count. Returns true when the
+/// selection is valid (including no selection), false when it was cleared.
+pub fn WorkflowPanelState.sync_rows(mut state: WorkflowPanelState, row_count: u64) -> bool {
+    match state.selected_row {
+        .Some(index) => {
+            if index < row_count { return true }
+            state.selected_row = .None
+            false
+        },
+        .None => true,
+    }
+}
+
+/// Expand or collapse the selected step's details; returns the new expanded state.
+pub fn WorkflowPanelState.toggle_details(mut state: WorkflowPanelState) -> bool {
+    state.details_expanded = !state.details_expanded
+    state.details_expanded
+}
+
+/// Set whether step details are expanded.
+pub fn WorkflowPanelState.set_details_expanded(mut state: WorkflowPanelState, expanded: bool) {
+    state.details_expanded = expanded
+}
+
+/// Expand or collapse the dependency DAG view; returns the new expanded state.
+pub fn WorkflowPanelState.toggle_dag(mut state: WorkflowPanelState) -> bool {
+    state.dag_expanded = !state.dag_expanded
+    state.dag_expanded
+}
+
+/// Set whether the dependency DAG view is expanded.
+pub fn WorkflowPanelState.set_dag_expanded(mut state: WorkflowPanelState, expanded: bool) {
+    state.dag_expanded = expanded
+}
+
+/// Collapse both the step details and DAG sections, keeping the selected row.
+pub fn WorkflowPanelState.collapse_sections(mut state: WorkflowPanelState) {
+    state.details_expanded = false
+    state.dag_expanded = false
+}
+
+/// Deterministic label for a workflow probe outcome.
+pub fn workflow_panel_probe_status_label(status: WorkflowHostProbeStatus) -> str {
+    match status {
+        .Succeeded => "Succeeded",
+        .MalformedOutput => "Malformed printed output",
+        .ExitFailure => "Probe failed",
+        .TimedOut => "Probe timed out",
+        .Unavailable => "Probe unavailable",
+    }
+}
+
+/// Provenance badge label distinguishing printed, source-fallback, and inferred output.
+pub fn workflow_panel_source_label(source: WorkflowHostModelSource) -> str {
+    match source {
+        .Printed => "Printed by Bouze",
+        .SourceFallback => "Source fallback",
+        .InferredFallback => "Inferred default",
+    }
+}
+
+/// Deterministic label for the active configuration source.
+pub fn workflow_panel_config_label(kind: BouzeConfigKind) -> str {
+    match kind {
+        .BouzeYml => "bouze.yml",
+        .DouzeYml => "douze.yml",
+        .InferredDefault => "Inferred default",
+        .ExplicitWorkflow => "Explicit workflow",
+    }
+}
+
+/// Whether the effective workflow is explicit or an inferred default.
+pub fn workflow_panel_workflow_label(explicit: bool) -> str {
+    if explicit { "Explicit workflow" } else { "Inferred default workflow" }
+}
+
+/// Short readiness badge label for the effective workflow.
+pub fn workflow_panel_readiness_label(readiness: WorkflowPanelReadiness) -> str {
+    match readiness {
+        .Ready => "Ready",
+        .Warnings => "Ready with warnings",
+        .Errors => "Needs attention",
+    }
+}
+
+/// Deterministic label for a step row's status.
+pub fn workflow_panel_step_status_label(status: WorkflowPanelStepStatus) -> str {
+    match status {
+        .Ready => "Ready",
+        .Disabled => "Disabled",
+        .Warning => "Warning",
+        .Error => "Error",
+    }
+}
+
+/// Banner title for a probe outcome. A successful probe shows a title only when the
+/// effective model still came from a fallback source.
+pub fn workflow_panel_banner_title(status: WorkflowHostProbeStatus, used_fallback: bool) -> str {
+    match status {
+        .Succeeded => if used_fallback { "Fallback workflow" } else { "" },
+        .MalformedOutput => "Malformed workflow output",
+        .ExitFailure => "Workflow probe failed",
+        .TimedOut => "Workflow probe timed out",
+        .Unavailable => "Workflow probe unavailable",
+    }
+}
+
+/// Effective command text: the shell 'run' command when present, otherwise 'uses'.
+pub fn workflow_panel_command_value(uses: str, run_command: str) -> str {
+    let run = run_command.trim()
+    if !run.is_empty() { return run.clone() }
+    uses.trim().clone()
+}
+
+/// Deterministic command display label such as "uses: frontmatter", "run: ...", or
+/// "No command".
+pub fn workflow_panel_command_label(uses: str, run_command: str) -> str {
+    let run = run_command.trim()
+    if !run.is_empty() { return "run: ${run}" }
+    let kind = uses.trim()
+    if !kind.is_empty() { return "uses: ${kind}" }
+    WORKFLOW_PANEL_NO_COMMAND_LABEL
+}
+
+/// Deterministic display label for a string list; empty lists render as "None".
+pub fn workflow_panel_list_label(items: Vec<str>) -> str {
+    if items.len() == 0u64 { return "None" }
+    std.text.join(items, ", ")
+}
+
+/// Deterministic arrow-separated label for an order or cycle path.
+pub fn workflow_panel_arrow_label(items: Vec<str>) -> str {
+    if items.len() == 0u64 { return "None" }
+    std.text.join(items, " -> ")
+}
+
+/// Display title for a step row: the step id when present, else a 1-based fallback title.
+pub fn workflow_panel_row_title(index: u64, step_id: str) -> str {
+    let trimmed = step_id.trim()
+    if !trimmed.is_empty() { return trimmed.clone() }
+    "Step ${index + 1u64}"
+}
+
+/// Toggle button label for the step details section.
+pub fn workflow_panel_details_toggle_label(expanded: bool) -> str {
+    if expanded { "Hide step details" } else { "Show step details" }
+}
+
+/// Toggle button label for the dependency DAG section.
+pub fn workflow_panel_dag_toggle_label(expanded: bool) -> str {
+    if expanded { "Hide dependency graph" } else { "Show dependency graph" }
+}
+
+/// Derive overall workflow readiness from validation issues (errors win over warnings).
+pub fn workflow_panel_readiness(issues: Vec<WorkflowModelIssue>) -> WorkflowPanelReadiness {
+    let has_error = false
+    let has_warning = false
+    for issue in issues {
+        if issue.severity is .Error {
+            has_error = true
+        } else {
+            has_warning = true
+        }
+    }
+    if has_error { return .Errors }
+    if has_warning { return .Warnings }
+    .Ready
+}
+
+/// Build the header summary from a host probe result and its validation issues.
+pub fn workflow_panel_build_header(result: WorkflowHostResult, issues: Vec<WorkflowModelIssue>) -> WorkflowPanelHeader {
+    let error_count = 0u64
+    let warning_count = 0u64
+    for issue in issues.clone() {
+        if issue.severity is .Error {
+            error_count += 1u64
+        } else {
+            warning_count += 1u64
+        }
+    }
+    let readiness = workflow_panel_readiness(issues)
+    let explicit = result.model.explicit
+    let workflow_label = workflow_panel_workflow_label(explicit)
+    let provenance_label = workflow_panel_source_label(result.source)
+    let status_label = workflow_panel_probe_status_label(result.status)
+    let steps_label = wfp_count_label(result.model.steps.len(), "step", "steps")
+    let errors_label = wfp_count_label(error_count, "error", "errors")
+    let warnings_label = wfp_count_label(warning_count, "warning", "warnings")
+    let summary_label = "${workflow_label} - ${provenance_label} - ${steps_label}, ${errors_label}, ${warnings_label}"
+    WorkflowPanelHeader {
+        title: WORKFLOW_PANEL_TITLE,
+        config_kind: result.config_kind,
+        config_label: workflow_panel_config_label(result.config_kind),
+        explicit: explicit,
+        workflow_label: workflow_label,
+        source: result.source,
+        provenance_label: provenance_label,
+        status: result.status,
+        status_label: status_label,
+        readiness: readiness,
+        readiness_label: workflow_panel_readiness_label(readiness),
+        reason: result.reason.clone(),
+        command: result.command.clone(),
+        exit_code: result.exit_code,
+        step_count: result.model.steps.len(),
+        error_count: error_count,
+        warning_count: warning_count,
+        summary_label: summary_label,
+    }
+}
+
+/// Build the fallback/error banner. Probe failures and non-printed sources show a
+/// fallback banner; otherwise validation errors show an error banner; otherwise the
+/// banner is hidden.
+pub fn workflow_panel_build_banner(
+    status: WorkflowHostProbeStatus,
+    source: WorkflowHostModelSource,
+    reason: str,
+    issues: Vec<WorkflowModelIssue>,
+) -> WorkflowPanelBanner {
+    let used_fallback = source != .Printed
+    if status != .Succeeded || used_fallback {
+        let trimmed = reason.trim()
+        let message = if trimmed.is_empty() {
+            "The workflow probe did not provide printed output; showing the ${workflow_panel_source_label(source)} workflow."
+        } else {
+            trimmed.clone()
+        }
+        return WorkflowPanelBanner {
+            visible: true,
+            kind: .Fallback,
+            title: workflow_panel_banner_title(status, used_fallback),
+            message: message,
+        }
+    }
+    if workflow_panel_readiness(issues) is .Errors {
+        return WorkflowPanelBanner {
+            visible: true,
+            kind: .Error,
+            title: "Workflow has errors",
+            message: wfp_first_error_message(issues),
+        }
+    }
+    WorkflowPanelBanner {
+        visible: false,
+        kind: .None,
+        title: "",
+        message: "",
+    }
+}
+
+/// Build ordered step rows from the effective model, validation issues, and panel state.
+pub fn workflow_panel_build_rows(
+    model: WorkflowModel,
+    issues: Vec<WorkflowModelIssue>,
+    state: WorkflowPanelState,
+) -> Vec<WorkflowPanelStepRow> {
+    let table_rows = workflow_model_table_rows(model)
+    let rows: Vec<WorkflowPanelStepRow> = []
+    for index in 0..model.steps.len() {
+        let step = model.steps[index].clone()
+        let row_selected = match state.selected_row {
+            .Some(selected) => selected == index,
+            .None => false,
+        }
+        let status = wfp_step_status(step, issues)
+        let dependencies = step.needs.clone()
+        let inputs = step.inputs.clone()
+        let match_globs = step.match_globs.clone()
+        let dependency_label = wfp_list_from_joined(table_rows[index].needs.clone())
+        let inputs_label = wfp_list_from_joined(table_rows[index].inputs.clone())
+        let match_label = wfp_list_from_joined(table_rows[index].match_globs.clone())
+        rows.push(WorkflowPanelStepRow {
+            index: index,
+            step_id: step.name.clone(),
+            title: workflow_panel_row_title(index, step.name),
+            command: workflow_panel_command_value(step.uses, step.run_command),
+            command_label: workflow_panel_command_label(step.uses, step.run_command),
+            uses: step.uses.clone(),
+            run_command: step.run_command.clone(),
+            dependencies: dependencies,
+            dependency_label: dependency_label,
+            inputs: inputs,
+            inputs_label: inputs_label,
+            match_globs: match_globs,
+            match_label: match_label,
+            enabled: step.enabled,
+            enabled_label: if step.enabled { "enabled" } else { "disabled" },
+            status: status,
+            status_label: workflow_panel_step_status_label(status),
+            source_line: step.source_line,
+            source_label: table_rows[index].source_label.clone(),
+            selected: row_selected,
+            detail_expanded: row_selected && state.details_expanded,
+        })
+    }
+    rows
+}
+
+/// Build deterministic DAG presentation for the dependency view.
+pub fn workflow_panel_build_dag(model: WorkflowModel, expanded: bool) -> WorkflowPanelDagView {
+    let dag = workflow_model_dag(model)
+    let edge_labels: Vec<str> = []
+    for edge in dag.edges {
+        edge_labels.push("${edge.from} -> ${edge.to}")
+    }
+    let order_label = workflow_panel_arrow_label(dag.order)
+    let cycle_label = if dag.has_cycle { workflow_panel_arrow_label(dag.cycle) } else { "" }
+    let nodes_label = wfp_count_label(dag.nodes.len(), "step", "steps")
+    let edges_label = wfp_count_label(dag.edges.len(), "dependency", "dependencies")
+    let summary_label = if dag.nodes.len() == 0u64 {
+        WORKFLOW_PANEL_EMPTY_MESSAGE
+    } else if dag.has_cycle {
+        "${nodes_label}, ${edges_label}, cycle: ${cycle_label}"
+    } else {
+        "${nodes_label}, ${edges_label}, order: ${order_label}"
+    }
+    WorkflowPanelDagView {
+        expanded: expanded,
+        nodes: dag.nodes.clone(),
+        edges: dag.edges.clone(),
+        edge_labels: edge_labels,
+        order: dag.order.clone(),
+        order_label: order_label,
+        has_cycle: dag.has_cycle,
+        cycle: dag.cycle.clone(),
+        cycle_label: cycle_label,
+        summary_label: summary_label,
+    }
+}
+
+/// Build the complete workflow panel view from a host probe result and controller state.
+pub fn workflow_panel_build(result: WorkflowHostResult, state: WorkflowPanelState) -> WorkflowPanelView {
+    let issues = workflow_model_validate(result.model)
+    let header = workflow_panel_build_header(result, issues)
+    let banner = workflow_panel_build_banner(result.status, result.source, result.reason, issues)
+    let rows = workflow_panel_build_rows(result.model, issues, state)
+    let dag = workflow_panel_build_dag(result.model, state.dag_expanded)
+    let selected_index: Option<u64> = match state.selected_row {
+        .Some(index) => if index < rows.len() { .Some(index) } else { .None },
+        .None => .None,
+    }
+    let selected_step_id = match selected_index {
+        .Some(index) => rows[index].step_id.clone(),
+        .None => "",
+    }
+    let empty_message = if rows.len() == 0u64 { WORKFLOW_PANEL_EMPTY_MESSAGE } else { "" }
+    WorkflowPanelView {
+        header: header,
+        banner: banner,
+        rows: rows,
+        issues: issues,
+        selected_index: selected_index,
+        selected_step_id: selected_step_id,
+        details_expanded: state.details_expanded,
+        dag: dag,
+        empty_message: empty_message,
+    }
+}
+
+/// First row whose step id matches, or none.
+pub fn workflow_panel_row_index(rows: Vec<WorkflowPanelStepRow>, step_id: str) -> Option<u64> {
+    let i = 0u64
+    for row in rows {
+        if row.step_id == step_id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// The currently selected row in a built view, or none when nothing valid is selected.
+pub fn workflow_panel_selected_row(view: WorkflowPanelView) -> Option<WorkflowPanelStepRow> {
+    match view.selected_index {
+        .Some(index) => {
+            if index < view.rows.len() { return .Some(view.rows[index].clone()) }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Private implementation (wfp_ prefix to keep package-wide names distinct)
+// ---------------------------------------------------------------------------
+
+priv fn wfp_count_label(count: u64, singular: str, plural: str) -> str {
+    if count == 1u64 { "1 ${singular}" } else { "${count} ${plural}" }
+}
+
+priv fn wfp_list_from_joined(joined: str) -> str {
+    let trimmed = joined.trim()
+    if trimmed.is_empty() { "None" } else { trimmed.clone() }
+}
+
+priv fn wfp_step_status(step: WorkflowModelStep, issues: Vec<WorkflowModelIssue>) -> WorkflowPanelStepStatus {
+    let has_error = false
+    let has_warning = false
+    if !step.name.is_empty() {
+        for issue in issues {
+            if issue.step == step.name {
+                if issue.severity is .Error {
+                    has_error = true
+                } else {
+                    has_warning = true
+                }
+            }
+        }
+    }
+    if has_error { return .Error }
+    if has_warning { return .Warning }
+    if !step.enabled { return .Disabled }
+    .Ready
+}
+
+priv fn wfp_first_error_message(issues: Vec<WorkflowModelIssue>) -> str {
+    for issue in issues.clone() {
+        if issue.severity is .Error {
+            let message = issue.message.trim()
+            if !message.is_empty() { return message.clone() }
+        }
+    }
+    let error_count = 0u64
+    for issue in issues {
+        if issue.severity is .Error { error_count += 1u64 }
+    }
+    if error_count > 0u64 {
+        let count_label = wfp_count_label(error_count, "workflow error", "workflow errors")
+        return "${count_label} need attention."
+    }
+    "Resolve workflow errors before building."
+}

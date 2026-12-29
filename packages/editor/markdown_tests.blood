@@ -1,0 +1,111 @@
+namespace sitecrafter.editor
+
+priv fn md_block(option: Option<MdBlock>) -> MdBlock {
+    match option {
+        .Some(block) => block.clone(),
+        .None => {
+            assert false
+            MdBlock { kind: .Rule, span: Span.new(0u64, 0u64), text_span: Span.new(0u64, 0u64), info_span: Span.new(0u64, 0u64) }
+        },
+    }
+}
+
+priv fn find_heading(blocks: Vec<MdBlock>, level: u64) -> Option<MdBlock> {
+    for i in 0..blocks.len() {
+        match blocks[i].kind {
+            .Heading { level: value } => if value == level { return .Some(blocks[i].clone()) },
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn find_task(blocks: Vec<MdBlock>, task: MdTaskState) -> Option<MdBlock> {
+    for i in 0..blocks.len() {
+        match blocks[i].kind {
+            .Item { task: value, .. } => if value == task { return .Some(blocks[i].clone()) },
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn has_block(blocks: Vec<MdBlock>, want: MdBlockKind) -> bool {
+    for i in 0..blocks.len() {
+        if blocks[i].kind == want { return true }
+    }
+    false
+}
+
+test "markdown parser emits heading paragraph list task and code blocks with spans" {
+    let text = "# Title\n\nHello **world**.\n\n- [x] done\n- [ ] todo\n\n```liquid\n{{ x }}\n```\n"
+    let doc = parse_markdown(text)
+    assert doc.front_matter is .None
+    assert doc.source_len == text.len()
+
+    let heading = md_block(find_heading(doc.blocks, 1u64))
+    assert heading.span == Span.new(0u64, 7u64)
+    assert slice_text(text, heading.text_span) == .Some("Title")
+    assert doc.block_at(2u64) is .Some
+
+    assert has_block(doc.blocks, .Rule) == false
+    assert find_task(doc.blocks, .Checked) is .Some
+    assert find_task(doc.blocks, .Unchecked) is .Some
+
+    let code: Option<MdBlock> = .None
+    for i in 0..doc.blocks.len() {
+        if doc.blocks[i].kind is .Code { .. } { code = .Some(doc.blocks[i].clone()) }
+    }
+    let block = md_block(code)
+    assert slice_text(text, block.info_span) == .Some("liquid")
+    let body = slice_text(text, block.text_span) ?? ""
+    assert body == "{{ x }}\n"
+
+    assert doc.protected.len() == 1u64
+    assert doc.protected[0u64].kind == .CodeFence
+}
+
+test "markdown parser offsets blocks after front matter and preserves protected liquid" {
+    let text = "---\ntitle: X\n---\n# Heading\n\nBody {{ name }}\n"
+    let doc = parse_markdown(text)
+    assert doc.front_matter is .Some
+    assert doc.body_start == 17u64
+    let heading = md_block(find_heading(doc.blocks, 1u64))
+    assert heading.span.start == 17u64
+    assert slice_text(text, heading.text_span) == .Some("Heading")
+    assert doc.protected.len() == 1u64
+    assert doc.protected[0u64].kind == .LiquidOutput
+    assert slice_text(text, doc.protected[0u64].span) == .Some("{{ name }}")
+}
+
+test "markdown parser maps spans across BOM CRLF and emoji" {
+    let bom = "﻿"
+    let text = "${bom}# Café 😀\r\n\r\nParagraph\r\n"
+    let doc = parse_markdown(text)
+    let heading = md_block(find_heading(doc.blocks, 1u64))
+    assert slice_text(text, heading.text_span) == .Some("Café 😀")
+    assert slice_text(text, heading.span) == .Some("# Café 😀")
+
+    let paragraph: Option<MdBlock> = .None
+    for i in 0..doc.blocks.len() {
+        if doc.blocks[i].kind is .Paragraph { .. } { paragraph = .Some(doc.blocks[i].clone()) }
+    }
+    assert slice_text(text, md_block(paragraph).text_span) == .Some("Paragraph")
+}
+
+test "markdown parser covers tables raw html and thematic breaks" {
+    let text = "| A | B |\n| - | - |\n| 1 | 2 |\n\n<div>raw</div>\n\n---\n"
+    let doc = parse_markdown(text)
+    assert has_block(doc.blocks, .Table)
+    assert has_block(doc.blocks, .Html)
+    assert has_block(doc.blocks, .Rule)
+
+    let table_ok = false
+    for i in 0..doc.blocks.len() {
+        if doc.blocks[i].kind == .Table {
+            let content = slice_text(text, doc.blocks[i].text_span) ?? ""
+            if content.contains("| A | B |") { table_ok = true }
+        }
+    }
+    assert table_ok
+}

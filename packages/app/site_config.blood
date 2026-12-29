@@ -1,0 +1,3944 @@
+namespace sitecrafter.app
+
+// Site and Markdown settings model for the active Bouze configuration (CFG-01).
+//
+// This file is pure: it parses and validates the documented `site` and `markdown`
+// sections of a Bouze v0.2.0 YAML configuration and plans lossless line-based
+// edits. It never reads or writes project files and never renders UI.
+//
+// Bouze v0.2.0 evidence (docs commit 5394884):
+//   docs/_content/bouze/reference/configuration.md
+//   workflow.blood (SiteOptions, MarkdownOptions, section validation)
+//   steps/links.blood (base-path prefix from site.url)
+//
+// Accepted-but-inert keys are preserved in the file and labelled instead of
+// being presented as working settings.
+
+/// Shape expected for one documented Bouze settings key.
+@derive(Copy, Eq, Show)
+pub enum SiteConfigKeyKind {
+    Folder
+    String
+    Bool
+    PositiveInteger
+    StringOrList
+    StringList
+    Mapping
+    BoolOrMapping
+    StringMapping
+    Any
+}
+
+/// Whether a key has documented behaviour or is only accepted by Bouze 0.2.0.
+@derive(Copy, Eq, Show)
+pub enum SiteConfigKeyStatus {
+    Working
+    Inert
+}
+
+/// Catalogue metadata for one `site` or `markdown` setting.
+@derive(Eq, Show)
+pub struct SiteConfigKeyInfo {
+    pub section: str
+    pub path: str
+    pub kind: SiteConfigKeyKind
+    pub status: SiteConfigKeyStatus
+    pub default_text: str
+    pub note: str
+}
+
+/// Validation severity.
+@derive(Copy, Eq, Show)
+pub enum SiteConfigIssueSeverity {
+    Error
+    Warning
+}
+
+/// Machine-readable validation issue category.
+@derive(Copy, Eq, Show)
+pub enum SiteConfigIssueKind {
+    MalformedYaml
+    UnsupportedValue
+    DuplicateKey
+    UnknownTopLevelKey
+    WrongSectionShape
+    UnknownKey
+    InvalidType
+    InvalidValue
+    InvalidUrl
+    InertKey
+    UnsafeOutput
+}
+
+/// One validation or labelling finding for a configuration document.
+@derive(Eq, Show)
+pub struct SiteConfigIssue {
+    pub severity: SiteConfigIssueSeverity
+    pub kind: SiteConfigIssueKind
+    pub key: str
+    pub line: u64
+    pub message: str
+    pub guidance: str
+}
+
+/// One accepted-but-inert key present in the document.
+@derive(Eq, Show)
+pub struct SiteConfigInertKey {
+    pub key: str
+    pub line: u64
+    pub label: str
+}
+
+/// Effective `site` settings with Bouze defaults applied for omitted/invalid values.
+@derive(Eq, Show)
+pub struct SiteConfigSite {
+    pub content: str
+    pub data: str
+    pub includes: str
+    pub output: str
+    pub url: str
+    pub sitemap: bool
+    pub parallelism: u64
+}
+
+/// Effective `markdown` settings with Bouze defaults applied.
+@derive(Eq, Show)
+pub struct SiteConfigMarkdown {
+    pub extensions: Vec<str>
+    pub aside_tag: str
+    pub aside_class: str
+    pub aside_kinds: Vec<str>
+    pub aside_titles: Vec<SiteConfigNamedValue>
+    pub code_class_prefix: str
+    pub tabs_enabled: bool
+    pub tabs_output: str
+    pub tabs_url: str
+    pub math_enabled: bool
+    pub math_output: str
+    pub math_macros_present: bool
+    pub mermaid: bool
+    pub graphviz: bool
+    pub charts: bool
+    pub links: str
+    pub broken_links: str
+}
+
+/// One string-to-string entry, used for `markdown.aside.titles`.
+@derive(Eq, Show)
+pub struct SiteConfigNamedValue {
+    pub key: str
+    pub value: str
+}
+
+/// Resolved project-relative/absolute roots for the effective settings.
+@derive(Eq, Show)
+pub struct SiteConfigPaths {
+    pub project_root: str
+    pub content_root: str
+    pub data_root: str
+    pub includes_root: str
+    pub output_root: str
+}
+
+/// Why a configured output directory is unsafe.
+@derive(Copy, Eq, Show)
+pub enum SiteConfigOutputProblem {
+    Empty
+    ProjectRoot
+    AncestorOfProject
+    SourceRoot
+    AncestorOfSource
+    InsideSource
+    DataRoot
+    AncestorOfData
+    InsideData
+    IncludesRoot
+    AncestorOfIncludes
+    InsideIncludes
+}
+
+/// Safety check for the configured output directory.
+@derive(Eq, Show)
+pub struct SiteConfigOutputCheck {
+    pub raw: str
+    pub resolved: str
+    pub project_root: str
+    pub content_root: str
+    pub safe: bool
+    pub problem: Option<SiteConfigOutputProblem>
+    pub guidance: str
+}
+
+/// Parse status of the configured `site.url`.
+@derive(Copy, Eq, Show)
+pub enum SiteConfigUrlStatus {
+    Empty
+    Valid
+    Invalid
+}
+
+/// Parsed `site.url` origin and publication base path.
+@derive(Eq, Show)
+pub struct SiteConfigUrlInfo {
+    pub status: SiteConfigUrlStatus
+    pub raw: str
+    pub scheme: str
+    pub host: str
+    pub origin: str
+    pub base_path: str
+    pub message: str
+}
+
+/// Site URL, derived publication base path, and `uses: links` base-path guidance.
+@derive(Eq, Show)
+pub struct SiteConfigPublication {
+    pub url: SiteConfigUrlInfo
+    pub base_path: str
+    pub needs_base_path_rewrite: bool
+    pub links_base_path_enabled: bool
+    pub message: str
+}
+
+/// Complete parsed, resolved, and validated settings document.
+@derive(Eq, Show)
+pub struct SiteConfigDocument {
+    pub site: SiteConfigSite
+    pub markdown: SiteConfigMarkdown
+    pub paths: SiteConfigPaths
+    pub publication: SiteConfigPublication
+    pub output_check: SiteConfigOutputCheck
+    pub issues: Vec<SiteConfigIssue>
+    pub inert_keys: Vec<SiteConfigInertKey>
+    pub present_keys: Vec<str>
+}
+
+/// One requested settings change for the lossless planning API.
+@derive(Eq, Show)
+pub struct SiteConfigEdit {
+    pub key: str
+    pub value: SiteConfigEditValue
+}
+
+/// Typed value supplied by a settings form.
+@derive(Eq, Show)
+pub enum SiteConfigEditValue {
+    Text { value: str }
+    Bool { value: bool }
+    Integer { value: u64 }
+    List { items: Vec<str> }
+}
+
+/// Why an edit plan could not be applied.
+@derive(Copy, Eq, Show)
+pub enum SiteConfigEditErrorKind {
+    InvalidKey
+    UnknownKey
+    InertKey
+    WrongValueKind
+    InvalidValue
+    MalformedYaml
+    DuplicateKey
+    UnsupportedExisting
+    DuplicateEdit
+    UnsafeOutput
+}
+
+/// Actionable edit rejection (the original text is left untouched).
+@derive(Eq, Show)
+pub struct SiteConfigEditError {
+    pub key: str
+    pub kind: SiteConfigEditErrorKind
+    pub message: str
+    pub guidance: str
+}
+
+/// A directory change that needs explicit confirmation and resolved old/new roots.
+@derive(Eq, Show)
+pub struct SiteConfigDirectoryChange {
+    pub key: str
+    pub old_value: str
+    pub new_value: str
+    pub old_root: str
+    pub new_root: str
+    pub message: str
+}
+
+/// Planned lossless result for one or more setting edits.
+@derive(Eq, Show)
+pub struct SiteConfigEditPlan {
+    pub ok: bool
+    pub text: str
+    pub changed: bool
+    pub applied_keys: Vec<str>
+    pub errors: Vec<SiteConfigEditError>
+    pub requires_confirmation: bool
+    pub directory_changes: Vec<SiteConfigDirectoryChange>
+    pub document: SiteConfigDocument
+}
+
+/// Supported `site` and `markdown` keys for Bouze v0.2.0.
+pub fn site_config_key_catalog() -> Vec<SiteConfigKeyInfo> {
+    let keys: Vec<SiteConfigKeyInfo> = []
+    keys.push(site_config_catalog_entry("site", "content", .Folder, .Working, "_content", "Folder containing pages, folder data files, and static assets."))
+    keys.push(site_config_catalog_entry("site", "data", .Folder, .Working, "_data", "Folder containing site-wide data files."))
+    keys.push(site_config_catalog_entry("site", "includes", .Folder, .Working, "_includes", "Folder containing layouts and Liquid partials."))
+    keys.push(site_config_catalog_entry("site", "output", .Folder, .Working, "_site", "Output directory relative to the source directory, or absolute; overridden by -o."))
+    keys.push(site_config_catalog_entry("site", "url", .String, .Working, "", "Site origin or base URL exposed as site.url."))
+    keys.push(site_config_catalog_entry("site", "sitemap", .Bool, .Working, "true", "Set to false to omit the sitemap step when site.url is set."))
+    keys.push(site_config_catalog_entry("site", "parallelism", .PositiveInteger, .Working, "0 (CPU count)", "Maximum worker threads; overridden by -p/--parallelism."))
+    keys.push(site_config_catalog_entry("site", "theme", .String, .Inert, "", "Accepted by Bouze 0.2.0 configuration parsing but has no documented effect."))
+    keys.push(site_config_catalog_entry("site", "shortcodes", .Folder, .Inert, "_shortcodes", "Accepted by Bouze 0.2.0 configuration parsing but has no documented effect."))
+    keys.push(site_config_catalog_entry("site", "locales", .Mapping, .Inert, "", "Accepted by Bouze 0.2.0 configuration parsing but has no documented effect."))
+    keys.push(site_config_catalog_entry("site", "liquid-tag", .Bool, .Inert, "false", "Accepted by Bouze 0.2.0 configuration parsing and stored without being read; liquid tags are always enabled."))
+
+    keys.push(site_config_catalog_entry("markdown", "extensions", .StringOrList, .Working, "[pipetables, footnotes, tasklists, autolinks]", "Enabled Markdown extension names."))
+    keys.push(site_config_catalog_entry("markdown", "aside", .Mapping, .Working, "", "Mapping configuring custom containers and GitHub-style alerts."))
+    keys.push(site_config_catalog_entry("markdown", "aside.tag", .String, .Working, "aside", "Wrapper HTML element name for asides."))
+    keys.push(site_config_catalog_entry("markdown", "aside.class", .String, .Working, "aside", "Base CSS class for asides."))
+    keys.push(site_config_catalog_entry("markdown", "aside.kinds", .StringList, .Working, "[] (note, tip, caution, danger, warning, important)", "Container names recognized as asides."))
+    keys.push(site_config_catalog_entry("markdown", "aside.titles", .StringMapping, .Working, "{}", "Default heading text per aside kind; edit markdown.aside.titles.<kind>."))
+    keys.push(site_config_catalog_entry("markdown", "aside.icons", .Any, .Inert, "", "Accepted by Bouze 0.2.0 parser with no documented effect."))
+    keys.push(site_config_catalog_entry("markdown", "aside.titles-from", .Any, .Inert, "", "Accepted by Bouze 0.2.0 parser with no documented effect."))
+    keys.push(site_config_catalog_entry("markdown", "code", .Mapping, .Working, "", "Mapping for fenced code block options."))
+    keys.push(site_config_catalog_entry("markdown", "code.class-prefix", .String, .Working, "language-", "Prefix added to the language class on code elements in fenced blocks."))
+    keys.push(site_config_catalog_entry("markdown", "code.passthrough", .Any, .Inert, "", "Accepted by Bouze 0.2.0 parser with no documented effect."))
+    keys.push(site_config_catalog_entry("markdown", "tabs", .BoolOrMapping, .Working, "false", "Enables tabs.css and tabs.js for synced tabs; boolean or mapping with output/url."))
+    keys.push(site_config_catalog_entry("markdown", "tabs.output", .Folder, .Working, "", "Output folder for tabs.css and tabs.js when tabs are used."))
+    keys.push(site_config_catalog_entry("markdown", "tabs.url", .String, .Working, "output, else /assets/tabs/", "URL prefix written into injected tab tags."))
+    keys.push(site_config_catalog_entry("markdown", "math", .BoolOrMapping, .Working, "false", "Enables MathML rendering; boolean or mapping with output/macros."))
+    keys.push(site_config_catalog_entry("markdown", "math.output", .Folder, .Working, "", "Output folder for the math stylesheet and font assets when math is used."))
+    keys.push(site_config_catalog_entry("markdown", "math.macros", .Mapping, .Inert, "{}", "Accepted macro mapping configuration with no documented rendering effect."))
+    keys.push(site_config_catalog_entry("markdown", "mermaid", .Bool, .Working, "false", "Renders mermaid fenced code blocks to inline SVG."))
+    keys.push(site_config_catalog_entry("markdown", "graphviz", .Bool, .Working, "false", "Renders dot and graphviz fenced code blocks to inline SVG."))
+    keys.push(site_config_catalog_entry("markdown", "charts", .Bool, .Working, "false", "Renders chart YAML fenced code blocks to inline SVG."))
+    keys.push(site_config_catalog_entry("markdown", "links", .String, .Working, "auto", "Relative link rewriting setting."))
+    keys.push(site_config_catalog_entry("markdown", "broken-links", .String, .Working, "warn", "Broken relative link handling setting."))
+    keys.push(site_config_catalog_entry("markdown", "images", .Any, .Inert, "", "Accepted by Bouze 0.2.0 parser with no documented effect."))
+    keys
+}
+
+priv fn site_config_catalog_entry(
+    section: str,
+    path: str,
+    kind: SiteConfigKeyKind,
+    status: SiteConfigKeyStatus,
+    default_text: str,
+    note: str,
+) -> SiteConfigKeyInfo {
+    SiteConfigKeyInfo {
+        section: section.clone(),
+        path: path.clone(),
+        kind,
+        status,
+        default_text: default_text.clone(),
+        note: note.clone(),
+    }
+}
+
+/// Look up catalogue metadata by full dotted key, including `markdown.aside.titles.<kind>`.
+pub fn site_config_key_info(key: str) -> Option<SiteConfigKeyInfo> {
+    let (section, path) = site_config_split_key(key.trim()) ?? ("", "")
+    if section.is_empty() || path.is_empty() { return .None }
+    if section != "site" && section != "markdown" { return .None }
+    for info in site_config_key_catalog() {
+        if info.section == section && info.path == path {
+            return .Some(info.clone())
+        }
+    }
+    if section == "markdown" && path.starts_with("aside.titles.") {
+        let leaf = path["aside.titles.".len()..path.len()]
+        if !leaf.is_empty() && !leaf.contains(".") {
+            return .Some(SiteConfigKeyInfo {
+                section: "markdown",
+                path: path.clone(),
+                kind: .String,
+                status: .Working,
+                default_text: "",
+                note: "Default aside title for kind '${leaf}'.",
+            })
+        }
+    }
+    .None
+}
+
+/// True when a catalogue key is accepted by Bouze but inert in the selected version.
+pub fn site_config_key_is_inert(key: str) -> bool {
+    match site_config_key_info(key) {
+        .Some(info) => info.status == .Inert,
+        .None => false,
+    }
+}
+
+/// Default `site` settings.
+pub fn site_config_default_site() -> SiteConfigSite {
+    SiteConfigSite {
+        content: "_content",
+        data: "_data",
+        includes: "_includes",
+        output: "_site",
+        url: "",
+        sitemap: true,
+        parallelism: 0u64,
+    }
+}
+
+/// Default `markdown` settings.
+pub fn site_config_default_markdown() -> SiteConfigMarkdown {
+    SiteConfigMarkdown {
+        extensions: ["pipetables", "footnotes", "tasklists", "autolinks"],
+        aside_tag: "aside",
+        aside_class: "aside",
+        aside_kinds: Vec<str>.new(),
+        aside_titles: Vec<SiteConfigNamedValue>.new(),
+        code_class_prefix: "language-",
+        tabs_enabled: false,
+        tabs_output: "",
+        tabs_url: "",
+        math_enabled: false,
+        math_output: "",
+        math_macros_present: false,
+        mermaid: false,
+        graphviz: false,
+        charts: false,
+        links: "auto",
+        broken_links: "warn",
+    }
+}
+
+/// Resolve configured roots against the project root without touching the filesystem.
+pub fn site_config_resolve_paths(site: SiteConfigSite, project_root: str) -> SiteConfigPaths {
+    let root = production_normalize_path(project_root)
+    SiteConfigPaths {
+        project_root: root.clone(),
+        content_root: production_resolve_path(root, site.content),
+        data_root: production_resolve_path(root, site.data),
+        includes_root: production_resolve_path(root, site.includes),
+        output_root: production_resolve_path(root, site.output),
+    }
+}
+
+/// Parse and validate a site URL, deriving the publication base path.
+pub fn site_config_parse_url(raw: str) -> SiteConfigUrlInfo {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return SiteConfigUrlInfo {
+            status: .Empty,
+            raw: trimmed.clone(),
+            scheme: "",
+            host: "",
+            origin: "",
+            base_path: "",
+            message: "No site URL is configured.",
+        }
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return site_config_url_invalid(trimmed, "Site URL must not contain spaces or control characters.")
+        }
+    }
+    let scheme_end_opt = site_config_find_substr(trimmed, "://")
+    if scheme_end_opt is .None {
+        return site_config_url_invalid(trimmed, "Site URL must start with http:// or https://.")
+    }
+    let scheme_end = scheme_end_opt ?? 0u64
+    let scheme_raw = site_config_lower_ascii(trimmed[0u64..scheme_end].clone())
+    if scheme_raw != "http" && scheme_raw != "https" {
+        return site_config_url_invalid(trimmed, "Site URL must start with http:// or https://.")
+    }
+    let rest = trimmed[scheme_end + 3u64..trimmed.len()].clone()
+    if rest.contains("?") || rest.contains("#") {
+        return site_config_url_invalid(trimmed, "Site URL must not include a query string or fragment.")
+    }
+    if rest.contains("\\") {
+        return site_config_url_invalid(trimmed, "Site URL must use '/' path separators.")
+    }
+    let slash_opt = site_config_find_char(rest, 47u8)
+    let authority = match slash_opt {
+        .Some(at) => rest[0u64..at].clone(),
+        .None => rest.clone(),
+    }
+    if authority.is_empty() {
+        return site_config_url_invalid(trimmed, "Site URL must include a host name.")
+    }
+    if authority.starts_with("/") || authority.contains("@") {
+        return site_config_url_invalid(trimmed, "Site URL authority is not a plain host.")
+    }
+    let raw_path = match slash_opt {
+        .Some(at) => rest[at..rest.len()].clone(),
+        .None => "",
+    }
+    let base_path_opt = site_config_normalize_url_path(raw_path)
+    if base_path_opt is .None {
+        return site_config_url_invalid(trimmed, "Site URL path must not contain '.' or '..' segments.")
+    }
+    let base_path = base_path_opt ?? ""
+    let origin = "${scheme_raw}://${authority}"
+    SiteConfigUrlInfo {
+        status: .Valid,
+        raw: trimmed.clone(),
+        scheme: scheme_raw,
+        host: authority,
+        origin,
+        base_path,
+        message: "",
+    }
+}
+
+priv fn site_config_url_invalid(raw: str, message: str) -> SiteConfigUrlInfo {
+    SiteConfigUrlInfo {
+        status: .Invalid,
+        raw: raw.clone(),
+        scheme: "",
+        host: "",
+        origin: "",
+        base_path: "",
+        message: message.clone(),
+    }
+}
+
+priv fn site_config_normalize_url_path(raw: str) -> Option<str> {
+    if raw.is_empty() || raw == "/" { return .Some("") }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let segmented = false
+    let start = 0u64
+    let index = 0u64
+    while index <= raw.len() {
+        if index == raw.len() || raw.byte(index) == 47u8 {
+            let segment = raw[start..index]
+            if segment.len() == 1u64 && segment.byte(0u64) == 46u8 { return .None }
+            if segment.len() == 2u64 && segment.byte(0u64) == 46u8 && segment.byte(1u64) == 46u8 { return .None }
+            if segment.len() > 0u64 {
+                out.push_byte(47u8)
+                out.push_str(segment)
+                segmented = true
+            }
+            start = index + 1u64
+        }
+        index += 1u64
+    }
+    if !segmented { return .Some("") }
+    .Some(out.to_str() ?? "")
+}
+
+/// Join a publication base path with an absolute site path, preserving trailing slash.
+pub fn site_config_base_path_join(base_path: str, path: str) -> str {
+    let base = site_config_trim_slashes(base_path.trim())
+    let raw = path.trim()
+    if raw.is_empty() { return if base.is_empty() { "" } else { "/${base}" } }
+    let with_leading = if raw.starts_with("/") { raw.clone() } else { "/${raw}" }
+    if base.is_empty() {
+        return with_leading
+    }
+    "/${base}${with_leading}"
+}
+
+priv fn site_config_trim_slashes(text: str) -> str {
+    let start = 0u64
+    let end = text.len()
+    while start < end && (text.byte(start) == 47u8 || text.byte(start) == 92u8) { start += 1u64 }
+    while end > start && (text.byte(end - 1u64) == 47u8 || text.byte(end - 1u64) == 92u8) { end -= 1u64 }
+    if start >= end { return "" }
+    text[start..end].clone()
+}
+
+/// True when the active workflow has a `uses: links` step with `with.base-path: true`.
+pub fn site_config_links_base_path_enabled(config_text: str) -> bool {
+    let spans = site_config_scan_lines(config_text)
+    let steps_opt = site_config_find_top_section(spans, "steps")
+    match steps_opt {
+        .None => return false,
+        .Some(steps) => {
+            let block_end = site_config_block_end(spans, steps.line_index, 0u64)
+            let mut_start = steps.line_index + 1u64
+            let indent_opt = site_config_first_content_indent(spans, mut_start, block_end)
+            if indent_opt is .None { return false }
+            let step_indent = indent_opt ?? 0u64
+            let i = mut_start
+            while i < block_end {
+                if site_config_line_is_blank_or_comment(spans[i].text) { i += 1u64; continue }
+                let line_trim = spans[i].text.trim()
+                let indent = site_config_leading_spaces(spans[i].text)
+                if indent != step_indent || line_trim.starts_with("-") { i += 1u64; continue }
+                let entry_end = site_config_block_end(spans, i, step_indent)
+                if site_config_step_links_base_path(spans, i, entry_end, step_indent) {
+                    return true
+                }
+                i = entry_end
+            }
+            false
+        },
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct SiteConfigTopSection {
+    pub line_index: u64
+}
+
+priv fn site_config_find_top_section(spans: Vec<SiteConfigLineSpan>, name: str) -> Option<SiteConfigTopSection> {
+    for i in 0..spans.len() {
+        let raw = spans[i].text
+        if site_config_line_is_blank_or_comment(raw) { continue }
+        if raw.trim() == "---" || raw.trim() == "..." { continue }
+        if site_config_line_has_tab_indent(raw) { continue }
+        if site_config_leading_spaces(raw) != 0u64 { continue }
+        let colon_opt = site_config_find_colon(raw, 0u64)
+        if colon_opt is .None { continue }
+        let colon = colon_opt ?? 0u64
+        let key = site_config_decode_key(raw[0u64..colon].trim())
+        if key == name {
+            let mut_value = raw[colon + 1u64..raw.len()].trim()
+            if !mut_value.is_empty() && !mut_value.starts_with("{") { continue }
+            return .Some(SiteConfigTopSection { line_index: i })
+        }
+    }
+    .None
+}
+
+priv fn site_config_step_links_base_path(
+    spans: Vec<SiteConfigLineSpan>,
+    entry_index: u64,
+    entry_end: u64,
+    step_indent: u64,
+) -> bool {
+    let uses_links = false
+    let base_path_true = false
+    let first = entry_index + 1u64
+    let field_indent_opt = site_config_first_content_indent(spans, first, entry_end)
+    if field_indent_opt is .None { return false }
+    let field_indent = field_indent_opt ?? (step_indent + 2u64)
+    let i = first
+    while i < entry_end {
+        let raw = spans[i].text
+        if site_config_line_is_blank_or_comment(raw) { i += 1u64; continue }
+        let mut_indent = site_config_leading_spaces(raw)
+        if mut_indent != field_indent { i += 1u64; continue }
+        let colon_opt = site_config_find_colon(raw, 0u64)
+        if colon_opt is .None { i += 1u64; continue }
+        let colon = colon_opt ?? 0u64
+        let key = site_config_decode_key(raw[0u64..colon].trim())
+        let token = site_config_value_token(raw, colon + 1u64)
+        if key == "uses" {
+            let scalar = site_config_parse_scalar(token)
+            if scalar.ok && scalar.plain == .String && scalar.text == "links" {
+                uses_links = true
+            }
+        } else if key == "with" {
+            if !token.is_empty() && token.starts_with("{") {
+                let entries_opt = site_config_parse_flow_map(token)
+                match entries_opt {
+                    .Some(entries) => {
+                        for e in entries {
+                            if e.key == "base-path" && e.plain == .Bool {
+                                let parsed = site_config_parse_scalar(e.raw_value)
+                                if parsed.ok && parsed.plain == .Bool && site_config_bool_text(parsed.text) == .Some(true) {
+                                    base_path_true = true
+                                }
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            } else if token.is_empty() {
+                let with_end = site_config_block_end(spans, i, field_indent)
+                let child_indent_opt = site_config_first_content_indent(spans, i + 1u64, with_end)
+                if child_indent_opt is .Some(child_indent) {
+                    let k = i + 1u64
+                    while k < with_end {
+                        let wraw = spans[k].text
+                        if site_config_line_is_blank_or_comment(wraw) { k += 1u64; continue }
+                        if site_config_leading_spaces(wraw) != child_indent { k += 1u64; continue }
+                        let wcolon_opt = site_config_find_colon(wraw, 0u64)
+                        if wcolon_opt is .Some(wcolon) {
+                            let wkey = site_config_decode_key(wraw[0u64..wcolon].trim())
+                            if wkey == "base-path" {
+                                let wtoken = site_config_value_token(wraw, wcolon + 1u64)
+                                let parsed = site_config_parse_scalar(wtoken)
+                                if parsed.ok && parsed.plain == .Bool && site_config_bool_text(parsed.text) == .Some(true) {
+                                    base_path_true = true
+                                }
+                            }
+                        }
+                        k += 1u64
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    uses_links && base_path_true
+}
+
+/// Parse, resolve, and validate the active configuration text.
+pub fn site_config_parse(config_text: str, project_root: str) -> SiteConfigDocument {
+    let parsed = site_config_parse_nodes(config_text)
+    let issues = parsed.issues.clone()
+    let inert: Vec<SiteConfigInertKey> = Vec<SiteConfigInertKey>.new()
+    let present: Vec<str> = Vec<str>.new()
+    let site = site_config_default_site()
+    let markdown = site_config_default_markdown()
+
+    // Record encountered keys and duplicate diagnostics.
+    for i in 0..parsed.nodes.len() {
+        let dotted = parsed.nodes[i].dotted.clone()
+        if !present.contains(dotted.clone()) {
+            present.push(dotted)
+        }
+    }
+
+    site_config_validate_site(parsed.nodes, mut issues, mut inert, mut site)
+    site_config_validate_markdown(parsed.nodes, mut issues, mut inert, mut markdown, parsed)
+
+    let paths = site_config_resolve_paths(site, project_root)
+    let publication = site_config_publication(site.url, site_config_links_base_path_enabled(config_text))
+    let output_check = site_config_check_output(site, project_root)
+    if !output_check.safe {
+        let line = 0u64
+        for i in 0..parsed.nodes.len() {
+            if parsed.nodes[i].dotted == "site.output" {
+                line = parsed.nodes[i].line
+                break
+            }
+        }
+        issues.push(site_config_issue(
+            .Error,
+            .UnsafeOutput,
+            "site.output",
+            line,
+            "site.output does not point to a safe dedicated output directory.",
+            output_check.guidance,
+        ))
+    }
+    SiteConfigDocument {
+        site,
+        markdown,
+        paths,
+        publication,
+        output_check,
+        issues,
+        inert_keys: inert,
+        present_keys: present,
+    }
+}
+
+priv fn site_config_validate_site(
+    nodes: Vec<SiteConfigNode>,
+    mut issues: Vec<SiteConfigIssue>,
+    mut inert: Vec<SiteConfigInertKey>,
+    mut site: SiteConfigSite,
+) {
+    for i in 0..nodes.len() {
+        let node = nodes[i].clone()
+        if node.section != "site" { continue }
+        if node.path.contains(".") { continue }
+        if !site_config_first_occurrence(nodes, i) { continue }
+        let info_opt = site_config_key_info(node.dotted)
+        match info_opt {
+            .None => {
+                issues.push(site_config_issue(
+                    .Error,
+                    .UnknownKey,
+                    node.dotted,
+                    node.line,
+                    "Unknown key '${node.key}' in 'site'.",
+                    "Remove or rename it; Bouze 0.2.0 rejects unknown site keys. Documented keys are content, data, includes, output, url, sitemap, and parallelism.",
+                ))
+            },
+            .Some(info) => {
+                if info.status == .Inert {
+                    let label = site_config_inert_label(info)
+                    inert.push(SiteConfigInertKey { key: node.dotted.clone(), line: node.line, label: label.clone() })
+                    issues.push(site_config_issue(
+                        .Warning,
+                        .InertKey,
+                        node.dotted,
+                        node.line,
+                        "'${node.dotted}' is accepted by Bouze 0.2.0 but has no documented effect; Site Crafter preserves it and does not present it as working.",
+                        info.note,
+                    ))
+                    continue
+                }
+                match node.key.clone() {
+                    "content" | "data" | "includes" | "output" => {
+                        let value_opt = site_config_folder_value(node)
+                        match value_opt {
+                            .None => {
+                                issues.push(site_config_issue(
+                                    .Error,
+                                    .InvalidType,
+                                    node.dotted,
+                                    node.line,
+                                    "'${node.dotted}' must be a folder string.",
+                                    "Use a relative folder name such as '_site' or an absolute directory path.",
+                                ))
+                            },
+                            .Some(value) => {
+                                if value.is_empty() {
+                                    issues.push(site_config_issue(
+                                        .Error,
+                                        .InvalidValue,
+                                        node.dotted,
+                                        node.line,
+                                        "'${node.dotted}' cannot be empty.",
+                                        "Use a dedicated folder such as '_content', '_data', '_includes', or '_site'.",
+                                    ))
+                                } else {
+                                    let normalized = project_normalize_path(value)
+                                    if node.key == "content" { site.content = normalized }
+                                    else if node.key == "data" { site.data = normalized }
+                                    else if node.key == "includes" { site.includes = normalized }
+                                    else { site.output = normalized }
+                                }
+                            },
+                        }
+                    },
+                    "url" => {
+                        match site_config_yaml_string(node) {
+                            .None => issues.push(site_config_issue(
+                                .Error,
+                                .InvalidType,
+                                node.dotted,
+                                node.line,
+                                "'site.url' must be a string.",
+                                "Use an http:// or https:// URL, or an empty string to clear it.",
+                            )),
+                            .Some(value) => {
+                                let info = site_config_parse_url(value)
+                                site.url = value.trim().clone()
+                                if info.status == .Invalid {
+                                    issues.push(site_config_issue(
+                                        .Error,
+                                        .InvalidUrl,
+                                        "site.url",
+                                        node.line,
+                                        "Invalid site.url: ${info.message}",
+                                        "Use an absolute http:// or https:// URL such as https://example.com or https://example.com/docs.",
+                                    ))
+                                }
+                            },
+                        }
+                    },
+                    "sitemap" => {
+                        match site_config_bool_value(node) {
+                            .None => issues.push(site_config_issue(
+                                .Error,
+                                .InvalidType,
+                                "site.sitemap",
+                                node.line,
+                                "'site.sitemap' must be true or false.",
+                                "Write an unquoted YAML boolean such as true or false.",
+                            )),
+                            .Some(value) => site.sitemap = value,
+                        }
+                    },
+                    "parallelism" => {
+                        match site_config_positive_int_value(node) {
+                            .None => issues.push(site_config_issue(
+                                .Error,
+                                .InvalidValue,
+                                "site.parallelism",
+                                node.line,
+                                "'site.parallelism' must be a positive integer.",
+                                "Write an unquoted integer greater than 0, for example parallelism: 4, or remove it to use the CPU count.",
+                            )),
+                            .Some(value) => site.parallelism = value,
+                        }
+                    },
+                    _ => {},
+                }
+            },
+        }
+    }
+}
+
+priv fn site_config_validate_markdown(
+    nodes: Vec<SiteConfigNode>,
+    mut issues: Vec<SiteConfigIssue>,
+    mut inert: Vec<SiteConfigInertKey>,
+    mut markdown: SiteConfigMarkdown,
+    parsed: SiteConfigParsed,
+) {
+    // Direct markdown keys first.
+    for i in 0..nodes.len() {
+        let node = nodes[i].clone()
+        if node.section != "markdown" { continue }
+        if node.path.contains(".") { continue }
+        if !site_config_first_occurrence(nodes, i) { continue }
+        let root = node.key.clone()
+        let info_opt = site_config_key_info(node.dotted)
+        match info_opt {
+            .None => {
+                issues.push(site_config_issue(
+                    .Error,
+                    .UnknownKey,
+                    node.dotted,
+                    node.line,
+                    "Unknown key '${node.key}' in 'markdown'.",
+                    "Remove or rename it; Bouze 0.2.0 rejects unknown markdown keys. Documented keys include extensions, aside, code, tabs, math, mermaid, graphviz, charts, links, and broken-links.",
+                ))
+            },
+            .Some(info) => {
+                if info.status == .Inert {
+                    site_config_warn_inert(node, info, mut issues, mut inert)
+                    continue
+                }
+                if root == "aside" || root == "code" || root == "tabs" || root == "math" || root == "images" {
+                    if root == "aside" || root == "code" || root == "math" || root == "tabs" {
+                        if node.kind != .Mapping && !(root == "tabs" && site_config_node_is_bool(node)) && !(root == "math" && site_config_node_is_bool(node)) {
+                            if root == "tabs" || root == "math" {
+                                issues.push(site_config_issue(
+                                    .Error,
+                                    .InvalidType,
+                                    node.dotted,
+                                    node.line,
+                                    "'markdown.${root}' must be true, false, or a mapping.",
+                                    "Use a boolean such as ${root}: true, or an indented mapping with output/url keys.",
+                                ))
+                            } else {
+                                issues.push(site_config_issue(
+                                    .Error,
+                                    .InvalidType,
+                                    node.dotted,
+                                    node.line,
+                                    "'markdown.${root}' must be a mapping.",
+                                    "Use an indented mapping under '${root}:'.",
+                                ))
+                            }
+                        } else if root == "tabs" {
+                            if node.kind == .Mapping {
+                                markdown.tabs_enabled = true
+                            } else if site_config_node_is_bool(node) {
+                                markdown.tabs_enabled = site_config_bool_value(node) ?? false
+                            }
+                        } else if root == "math" {
+                            if node.kind == .Mapping {
+                                markdown.math_enabled = true
+                            } else if site_config_node_is_bool(node) {
+                                markdown.math_enabled = site_config_bool_value(node) ?? false
+                            }
+                        }
+                    }
+                    continue
+                }
+                match root.clone() {
+                    "extensions" => {
+                        match site_config_string_list_value(node) {
+                            .None => issues.push(site_config_issue(
+                                .Error,
+                                .InvalidType,
+                                "markdown.extensions",
+                                node.line,
+                                "'markdown.extensions' must be a string or a list of strings.",
+                                "Use a single name such as extensions: pipetables or a flow list such as [pipetables, footnotes].",
+                            )),
+                            .Some(items) => {
+                                if node.kind == .List && node.invalid_items {
+                                    issues.push(site_config_issue(
+                                        .Error,
+                                        .InvalidType,
+                                        "markdown.extensions",
+                                        node.line,
+                                        "'markdown.extensions' list items must be strings.",
+                                        "Quote or replace non-string list items with extension names.",
+                                    ))
+                                } else {
+                                    let normalized = Vec<str>.new()
+                                    for item in items {
+                                        normalized.push(site_config_lower_ascii(item.trim().clone()))
+                                    }
+                                    markdown.extensions = normalized
+                                }
+                            },
+                        }
+                    },
+                    "mermaid" | "graphviz" | "charts" => {
+                        match site_config_bool_value(node) {
+                            .None => issues.push(site_config_issue(
+                                .Error,
+                                .InvalidType,
+                                node.dotted,
+                                node.line,
+                                "'${root}' must be true or false.",
+                                "Write an unquoted YAML boolean such as true or false.",
+                            )),
+                            .Some(value) => {
+                                if root == "mermaid" { markdown.mermaid = value }
+                                else if root == "graphviz" { markdown.graphviz = value }
+                                else { markdown.charts = value }
+                            },
+                        }
+                    },
+                    "links" | "broken-links" => {
+                        match site_config_yaml_string(node) {
+                            .None => issues.push(site_config_issue(
+                                .Error,
+                                .InvalidType,
+                                node.dotted.clone(),
+                                node.line,
+                                "'markdown.${root}' must be a string.",
+                                "Use a YAML string value such as ${root}: ${if root == "links" { "auto" } else { "warn" }}.",
+                            )),
+                            .Some(value) => {
+                                if root == "links" { markdown.links = value.trim().clone() }
+                                else { markdown.broken_links = value.trim().clone() }
+                            },
+                        }
+                    },
+                    _ => {},
+                }
+            },
+        }
+    }
+
+    // Nested markdown keys.
+    for i in 0..nodes.len() {
+        let node = nodes[i].clone()
+        if node.section != "markdown" { continue }
+        if !node.path.contains(".") { continue }
+        if !site_config_first_occurrence(nodes, i) { continue }
+        let root = site_config_root_segment(node.path)
+        if root != "aside" && root != "code" && root != "tabs" && root != "math" { continue }
+        let root_dotted = "markdown.${root}"
+        let root_info_opt = site_config_key_info(root_dotted)
+        match root_info_opt {
+            .None => continue,
+            .Some(root_info) => {
+                if root_info.status == .Inert { continue }
+            },
+        }
+        let info_opt = site_config_key_info(node.dotted)
+        match info_opt {
+            .None => {
+                if root == "aside" && (node.path.starts_with("aside.icons.") || node.path.starts_with("aside.titles-from.")) {
+                    continue
+                }
+                if root == "code" && node.path.starts_with("code.passthrough.") {
+                    continue
+                }
+                if root == "math" && node.path.starts_with("math.macros.") {
+                    continue
+                }
+                issues.push(site_config_issue(
+                    .Error,
+                    .UnknownKey,
+                    node.dotted,
+                    node.line,
+                    "Unknown key '${node.path}' in 'markdown.${root}'.",
+                    "Remove or rename it; Bouze 0.2.0 validates keys inside '${root}' and rejects unknown entries.",
+                ))
+            },
+            .Some(info) => {
+                if info.status == .Inert {
+                    site_config_warn_inert(node, info, mut issues, mut inert)
+                    if node.dotted == "markdown.math.macros" {
+                        markdown.math_macros_present = true
+                    }
+                    continue
+                }
+                let path = node.path.clone()
+                if path.starts_with("aside.titles.") {
+                    let leaf_opt = site_config_leaf_after(path, "aside.titles.")
+                    match leaf_opt {
+                        .Some(leaf) => {
+                            match site_config_yaml_string(node) {
+                                .Some(value) => {
+                                    markdown.aside_titles.push(SiteConfigNamedValue { key: leaf, value })
+                                },
+                                .None => issues.push(site_config_issue(
+                                    .Error,
+                                    .InvalidType,
+                                    node.dotted,
+                                    node.line,
+                                    "'${node.dotted}' must be a string title.",
+                                    "Use a string such as titles: { note: Note }.",
+                                )),
+                            }
+                        },
+                        .None => issues.push(site_config_issue(
+                            .Error,
+                            .InvalidType,
+                            node.dotted,
+                            node.line,
+                            "Unsupported nested key in 'markdown.aside.titles'.",
+                            "Use one string title per aside kind, for example markdown.aside.titles.note.",
+                        )),
+                    }
+                } else if path == "aside.tag" {
+                    match site_config_yaml_string(node) {
+                        .Some(value) => markdown.aside_tag = value.trim().clone(),
+                        .None => issues.push(site_config_issue(
+                            .Error,
+                            .InvalidType,
+                            node.dotted,
+                            node.line,
+                            "'markdown.aside.tag' must be a string.",
+                            "Use an HTML element name such as aside.",
+                        )),
+                    }
+                } else if path == "aside.class" {
+                    match site_config_yaml_string(node) {
+                        .Some(value) => markdown.aside_class = value.trim().clone(),
+                        .None => issues.push(site_config_issue(
+                            .Error,
+                            .InvalidType,
+                            node.dotted,
+                            node.line,
+                            "'markdown.aside.class' must be a string.",
+                            "Use a CSS class such as aside.",
+                        )),
+                    }
+                } else if path == "aside.kinds" {
+                    if node.kind != .List {
+                        issues.push(site_config_issue(
+                            .Error,
+                            .InvalidType,
+                            node.dotted,
+                            node.line,
+                            "'markdown.aside.kinds' must be a list of strings.",
+                            "Use a flow list such as kinds: [note, tip, caution, danger].",
+                        ))
+                    } else if node.invalid_items {
+                        issues.push(site_config_issue(
+                            .Error,
+                            .InvalidType,
+                            node.dotted,
+                            node.line,
+                            "'markdown.aside.kinds' list items must be strings.",
+                            "Use names such as [note, tip, caution, danger].",
+                        ))
+                    } else {
+                        let normalized = Vec<str>.new()
+                        for item in node.list.clone() {
+                            normalized.push(site_config_lower_ascii(item.trim().clone()))
+                        }
+                        markdown.aside_kinds = normalized
+                    }
+                } else if path == "aside.titles" {
+                    if node.kind != .Mapping {
+                        issues.push(site_config_issue(
+                            .Error,
+                            .InvalidType,
+                            node.dotted,
+                            node.line,
+                            "'markdown.aside.titles' must be a mapping.",
+                            "Use a mapping of kind names to title strings, for example titles: { note: Note }.",
+                        ))
+                    }
+                } else if path == "code.class-prefix" {
+                    match site_config_yaml_string(node) {
+                        .Some(value) => markdown.code_class_prefix = value.clone(),
+                        .None => issues.push(site_config_issue(
+                            .Error,
+                            .InvalidType,
+                            node.dotted,
+                            node.line,
+                            "'markdown.code.class-prefix' must be a string.",
+                            "Use a string prefix such as language-.",
+                        )),
+                    }
+                } else if path == "tabs.output" {
+                    match site_config_yaml_string(node) {
+                        .Some(value) => markdown.tabs_output = project_normalize_path(value.trim()),
+                        .None => issues.push(site_config_issue(
+                            .Error,
+                            .InvalidType,
+                            node.dotted,
+                            node.line,
+                            "'markdown.tabs.output' must be a folder string.",
+                            "Use an output folder such as assets/tabs, or remove it to skip emitting tab assets.",
+                        )),
+                    }
+                } else if path == "tabs.url" {
+                    match site_config_yaml_string(node) {
+                        .Some(value) => markdown.tabs_url = value.clone(),
+                        .None => issues.push(site_config_issue(
+                            .Error,
+                            .InvalidType,
+                            node.dotted,
+                            node.line,
+                            "'markdown.tabs.url' must be a string.",
+                            "Use a URL prefix such as /assets/tabs/.",
+                        )),
+                    }
+                } else if path == "math.output" {
+                    match site_config_yaml_string(node) {
+                        .Some(value) => markdown.math_output = project_normalize_path(value.trim()),
+                        .None => issues.push(site_config_issue(
+                            .Error,
+                            .InvalidType,
+                            node.dotted,
+                            node.line,
+                            "'markdown.math.output' must be a folder string.",
+                            "Use an output folder such as assets/math, or remove it to skip emitting math assets.",
+                        )),
+                    }
+                }
+            },
+        }
+    }
+    let _ = parsed
+}
+
+priv fn site_config_warn_inert(
+    node: SiteConfigNode,
+    info: SiteConfigKeyInfo,
+    mut issues: Vec<SiteConfigIssue>,
+    mut inert: Vec<SiteConfigInertKey>,
+) {
+    let label = site_config_inert_label(info)
+    inert.push(SiteConfigInertKey { key: node.dotted.clone(), line: node.line, label: label.clone() })
+    issues.push(site_config_issue(
+        .Warning,
+        .InertKey,
+        node.dotted,
+        node.line,
+        "'${node.dotted}' is accepted by Bouze 0.2.0 but has no documented effect; Site Crafter preserves it and does not present it as working.",
+        info.note,
+    ))
+}
+
+priv fn site_config_inert_label(info: SiteConfigKeyInfo) -> str {
+    "Accepted by Bouze 0.2.0; no documented effect (preserved, not offered as a working setting)."
+}
+
+priv fn site_config_first_occurrence(nodes: Vec<SiteConfigNode>, index: u64) -> bool {
+    let dotted = nodes[index].dotted.clone()
+    for j in 0..index {
+        if nodes[j].dotted == dotted { return false }
+    }
+    true
+}
+
+priv fn site_config_issue(
+    severity: SiteConfigIssueSeverity,
+    kind: SiteConfigIssueKind,
+    key: str,
+    line: u64,
+    message: str,
+    guidance: str,
+) -> SiteConfigIssue {
+    SiteConfigIssue {
+        severity,
+        kind,
+        key: key.clone(),
+        line,
+        message: message.clone(),
+        guidance: guidance.clone(),
+    }
+}
+
+priv fn site_config_folder_value(node: SiteConfigNode) -> Option<str> {
+    if node.kind != .Scalar || node.plain != .String { return .None }
+    .Some(node.scalar.clone())
+}
+
+priv fn site_config_yaml_string(node: SiteConfigNode) -> Option<str> {
+    if node.kind == .Empty { return .Some("") }
+    if node.kind != .Scalar { return .None }
+    match node.plain {
+        .String => .Some(node.scalar.clone()),
+        _ => .None,
+    }
+}
+
+priv fn site_config_node_is_bool(node: SiteConfigNode) -> bool {
+    node.kind == .Scalar && node.plain == .Bool && site_config_bool_text(node.scalar) is .Some(_)
+}
+
+priv fn site_config_bool_value(node: SiteConfigNode) -> Option<bool> {
+    if node.kind != .Scalar || node.plain != .Bool { return .None }
+    site_config_bool_text(node.scalar)
+}
+
+priv fn site_config_bool_text(text: str) -> Option<bool> {
+    if text == "true" || text == "True" || text == "TRUE" { return .Some(true) }
+    if text == "false" || text == "False" || text == "FALSE" { return .Some(false) }
+    .None
+}
+
+priv fn site_config_positive_int_value(node: SiteConfigNode) -> Option<u64> {
+    if node.kind != .Scalar || node.plain != .Integer { return .None }
+    let parsed = site_config_parse_u64(node.scalar)
+    match parsed {
+        .Some(value) => if value > 0u64 { .Some(value) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn site_config_string_list_value(node: SiteConfigNode) -> Option<Vec<str>> {
+    if node.kind == .List {
+        return .Some(node.list.clone())
+    }
+    if node.kind == .Scalar && node.plain == .String {
+        let single: Vec<str> = [node.scalar.clone()]
+        return .Some(single)
+    }
+    .None
+}
+
+priv fn site_config_parse_u64(text: str) -> Option<u64> {
+    let raw = text.trim()
+    if raw.is_empty() { return .None }
+    let mut_index = 0u64
+    if raw.byte(0u64) == 43u8 { mut_index = 1u64 }
+    if mut_index >= raw.len() { return .None }
+    if raw.len() - mut_index > 1u64 && raw.byte(mut_index) == 48u8 { return .None }
+    let mut_value = 0u64
+    let digits = 0u64
+    let i = mut_index
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        if digits >= 18u64 { return .None }
+        mut_value = mut_value * 10u64 + (b - 48u8).to_u64()
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 { return .None }
+    .Some(mut_value)
+}
+
+/// Check whether `site.output` is a safe dedicated output directory.
+pub fn site_config_check_output(site: SiteConfigSite, project_root: str) -> SiteConfigOutputCheck {
+    let project = production_normalize_path(project_root)
+    let content_root = production_resolve_path(project, site.content)
+    let data_root = production_resolve_path(project, site.data)
+    let includes_root = production_resolve_path(project, site.includes)
+    let raw = site.output.clone()
+    if raw.trim().is_empty() {
+        return SiteConfigOutputCheck {
+            raw,
+            resolved: "",
+            project_root: project,
+            content_root,
+            safe: false,
+            problem: .Some(.Empty),
+            guidance: "Set site.output to a dedicated output folder such as '_site'; an empty output path cannot be published safely.",
+        }
+    }
+    let resolved = production_resolve_path(project, raw)
+    if resolved.is_empty() {
+        return SiteConfigOutputCheck {
+            raw,
+            resolved,
+            project_root: project,
+            content_root,
+            safe: false,
+            problem: .Some(.Empty),
+            guidance: "Set site.output to a dedicated output folder such as '_site'.",
+        }
+    }
+    if !project.is_empty() && site_config_same_path(resolved, project) {
+        let guidance = "Output directory resolves to the project root '${resolved}'. Choose a dedicated output folder such as '_site'; publishing or cleaning the output would affect the whole project."
+        return site_config_output_result(raw, resolved, project, content_root, .ProjectRoot, guidance)
+    }
+    if !project.is_empty() && production_path_is_within(project, resolved) {
+        let guidance = "Output directory '${resolved}' contains the project root '${project}'. Choose a dedicated output folder such as '_site' inside the project or a sibling folder outside the project."
+        return site_config_output_result(raw, resolved, project, content_root, .AncestorOfProject, guidance)
+    }
+    if !content_root.is_empty() {
+        if site_config_same_path(resolved, content_root) {
+            let guidance = "Output directory resolves to the content/source directory '${content_root}'. Choose a separate output folder such as '_site' so source files are not overwritten."
+            return site_config_output_result(raw, resolved, project, content_root, .SourceRoot, guidance)
+        }
+        if production_path_is_within(content_root, resolved) {
+            let guidance = "Output directory '${resolved}' contains the content directory '${content_root}'. Choose a dedicated output folder such as '_site' that does not contain source folders."
+            return site_config_output_result(raw, resolved, project, content_root, .AncestorOfSource, guidance)
+        }
+        if production_path_is_within(resolved, content_root) {
+            let guidance = "Output directory '${resolved}' is inside the content directory '${content_root}', which Bouze's default workflow scans as source. Use an output folder outside source inputs (for example '_site') or exclude the output path from every workflow input that scans it."
+            return site_config_output_result(raw, resolved, project, content_root, .InsideSource, guidance)
+        }
+    }
+    if !data_root.is_empty() {
+        if site_config_same_path(resolved, data_root) {
+            let guidance = "Output directory resolves to the configured data directory '${data_root}'. Choose a separate output folder such as '_site' so data files are not overwritten."
+            return site_config_output_result(raw, resolved, project, content_root, .DataRoot, guidance)
+        }
+        if production_path_is_within(data_root, resolved) {
+            let guidance = "Output directory '${resolved}' contains the data directory '${data_root}'. Choose a dedicated output folder such as '_site'."
+            return site_config_output_result(raw, resolved, project, content_root, .AncestorOfData, guidance)
+        }
+        if production_path_is_within(resolved, data_root) {
+            let guidance = "Output directory '${resolved}' is inside the data directory '${data_root}', which Bouze's default site-data step scans as source. Use an output folder outside source inputs or exclude it from workflow inputs."
+            return site_config_output_result(raw, resolved, project, content_root, .InsideData, guidance)
+        }
+    }
+    if !includes_root.is_empty() {
+        if site_config_same_path(resolved, includes_root) {
+            let guidance = "Output directory resolves to the includes directory '${includes_root}'. Choose a separate output folder such as '_site' so layouts and partials are not overwritten."
+            return site_config_output_result(raw, resolved, project, content_root, .IncludesRoot, guidance)
+        }
+        if production_path_is_within(includes_root, resolved) {
+            let guidance = "Output directory '${resolved}' contains the includes directory '${includes_root}'. Choose a dedicated output folder such as '_site'."
+            return site_config_output_result(raw, resolved, project, content_root, .AncestorOfIncludes, guidance)
+        }
+        if production_path_is_within(resolved, includes_root) {
+            let guidance = "Output directory '${resolved}' is inside the includes directory '${includes_root}', which would overwrite layouts and Liquid partials. Choose an output folder outside source inputs."
+            return site_config_output_result(raw, resolved, project, content_root, .InsideIncludes, guidance)
+        }
+    }
+    SiteConfigOutputCheck {
+        raw,
+        resolved,
+        project_root: project,
+        content_root,
+        safe: true,
+        problem: .None,
+        guidance: "Output directory is a safe dedicated location.",
+    }
+}
+
+priv fn site_config_output_result(
+    raw: str,
+    resolved: str,
+    project: str,
+    content_root: str,
+    problem: SiteConfigOutputProblem,
+    guidance: str,
+) -> SiteConfigOutputCheck {
+    SiteConfigOutputCheck {
+        raw: raw.clone(),
+        resolved: resolved.clone(),
+        project_root: project.clone(),
+        content_root: content_root.clone(),
+        safe: false,
+        problem: .Some(problem),
+        guidance: guidance.clone(),
+    }
+}
+
+priv fn site_config_same_path(a: str, b: str) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    production_path_is_within(a, b) && production_path_is_within(b, a)
+}
+
+/// Build publication URL/base-path details and actionable base-path guidance.
+pub fn site_config_publication(url: str, links_base_path_enabled: bool) -> SiteConfigPublication {
+    let info = site_config_parse_url(url)
+    let base_path = if info.status == .Valid { info.base_path.clone() } else { "" }
+    let needs_rewrite = info.status == .Valid && !base_path.is_empty()
+    let message = match info.status {
+        .Empty => "No site.url is configured; preview and production URLs are root-relative.",
+        .Invalid => "site.url is invalid: ${info.message} Fix the URL before building.".clone(),
+        .Valid => {
+            if base_path.is_empty() {
+                "Site URL '${info.origin}/' publishes at the domain root; base-path rewriting is not needed.".clone()
+            } else if links_base_path_enabled {
+                "Site URL publishes under '${base_path}'. The links step has base-path: true, so Bouze rewrites root-relative href/src attributes under that path.".clone()
+            } else {
+                "Site URL publishes under '${base_path}'. Enable base-path: true on the links step (with: { base-path: true }) or publish pages under a nested content folder so root-relative links and assets resolve under '${base_path}'.".clone()
+            }
+        },
+    }
+    SiteConfigPublication {
+        url: info,
+        base_path,
+        needs_base_path_rewrite: needs_rewrite,
+        links_base_path_enabled,
+        message,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Line-oriented YAML parsing (settings sections only)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct SiteConfigLineSpan {
+    pub start: u64
+    pub content_end: u64
+    pub end: u64
+    pub text: str
+    pub eol: str
+}
+
+@derive(Copy, Eq, Show)
+priv enum SiteConfigNodeKind {
+    Scalar
+    List
+    Mapping
+    Empty
+}
+
+@derive(Copy, Eq, Show)
+priv enum SiteConfigPlainKind {
+    Empty
+    String
+    Bool
+    Integer
+    Float
+    Null
+    Invalid
+}
+
+@derive(Eq, Show)
+priv struct SiteConfigFlowEntry {
+    pub key: str
+    pub raw_value: str
+    pub decoded: str
+    pub quoted: bool,
+    pub plain: SiteConfigPlainKind,
+}
+
+@derive(Eq, Show)
+priv struct SiteConfigNode {
+    pub section: str,
+    pub path: str,
+    pub dotted: str,
+    pub key: str,
+    pub line_index: u64,
+    pub line: u64,
+    pub indent: u64,
+    pub content_end: u64,
+    pub kind: SiteConfigNodeKind,
+    pub plain: SiteConfigPlainKind,
+    pub scalar: str,
+    pub quoted: bool,
+    pub raw_value: str,
+    pub list: Vec<str>,
+    pub invalid_items: bool,
+    pub is_block_list: bool,
+    pub is_flow_mapping: bool,
+    pub flow_entries: Vec<SiteConfigFlowEntry>,
+    pub in_flow: bool,
+    pub malformed: bool,
+    pub block_scalar: bool,
+}
+
+@derive(Eq, Show)
+priv struct SiteConfigParsed {
+    pub nodes: Vec<SiteConfigNode>,
+    pub issues: Vec<SiteConfigIssue>,
+    pub site_header: Option<u64>,
+    pub markdown_header: Option<u64>,
+    pub site_flow: bool,
+    pub markdown_flow: bool,
+}
+
+@derive(Eq, Show)
+priv struct SiteConfigScalarParse {
+    pub ok: bool,
+    pub text: str,
+    pub quoted: bool,
+    pub plain: SiteConfigPlainKind,
+}
+
+@derive(Eq, Show)
+priv struct SiteConfigListParse {
+    pub ok: bool,
+    pub items: Vec<str>,
+    pub invalid_items: bool,
+}
+
+priv fn site_config_scan_lines(text: str) -> Vec<SiteConfigLineSpan> {
+    let lines: Vec<SiteConfigLineSpan> = []
+    let i = 0u64
+    let start = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 {
+            let content_end = i
+            let end = if b == 13u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8 {
+                i + 2u64
+            } else {
+                i + 1u64
+            }
+            lines.push(SiteConfigLineSpan {
+                start,
+                content_end,
+                end,
+                text: text[start..content_end].clone(),
+                eol: text[content_end..end].clone(),
+            })
+            i = end
+            start = end
+        } else {
+            i += 1u64
+        }
+    }
+    if start < text.len() {
+        lines.push(SiteConfigLineSpan {
+            start,
+            content_end: text.len(),
+            end: text.len(),
+            text: text[start..text.len()].clone(),
+            eol: "",
+        })
+    }
+    lines
+}
+
+priv fn site_config_detect_eol(text: str) -> str {
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 {
+            if i > 0u64 && text.byte(i - 1u64) == 13u8 { return "\r\n" }
+            return "\n"
+        }
+        if b == 13u8 {
+            if i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8 { return "\r\n" }
+            return "\r"
+        }
+        i += 1u64
+    }
+    "\n"
+}
+
+priv fn site_config_replace_range(text: str, start: u64, end: u64, replacement: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + replacement.len())
+    out.push_str(text[0u64..start])
+    out.push_str(replacement)
+    out.push_str(text[end..text.len()])
+    out.to_str() ?? ""
+}
+
+priv fn site_config_line_is_blank_or_comment(line: str) -> bool {
+    let trimmed = line.trim()
+    trimmed.is_empty() || trimmed.starts_with("#")
+}
+
+priv fn site_config_leading_spaces(line: str) -> u64 {
+    let i = 0u64
+    while i < line.len() && line.byte(i) == 32u8 { i += 1u64 }
+    i
+}
+
+priv fn site_config_line_has_tab_indent(line: str) -> bool {
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 32u8 { i += 1u64 } else { return b == 9u8 }
+    }
+    false
+}
+
+priv fn site_config_comment_start(line: str, start: u64) -> Option<u64> {
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let i = start
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39u8 {
+                if i + 1u64 < line.len() && line.byte(i + 1u64) == 39u8 {
+                    i += 1u64
+                } else {
+                    in_single = false
+                }
+            }
+        } else if b == 34u8 {
+            in_double = true
+        } else if b == 39u8 {
+            in_single = true
+        } else if b == 35u8 && (i == 0u64 || line.byte(i - 1u64) == 32u8 || line.byte(i - 1u64) == 9u8) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn site_config_find_colon(line: str, start: u64) -> Option<u64> {
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let i = start
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39u8 {
+                if i + 1u64 < line.len() && line.byte(i + 1u64) == 39u8 {
+                    i += 1u64
+                } else {
+                    in_single = false
+                }
+            }
+        } else if b == 34u8 {
+            in_double = true
+        } else if b == 39u8 {
+            in_single = true
+        } else if b == 58u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn site_config_value_region(line: str, value_start: u64) -> (u64, u64) {
+    let comment_opt = site_config_comment_start(line, value_start)
+    let end = match comment_opt {
+        .Some(pos) => pos,
+        .None => line.len(),
+    }
+    (value_start, end)
+}
+
+priv fn site_config_value_token(line: str, value_start: u64) -> str {
+    let (start, end) = site_config_value_region(line, value_start)
+    let mut_start = start
+    while mut_start < end && (line.byte(mut_start) == 32u8 || line.byte(mut_start) == 9u8) { mut_start += 1u64 }
+    let mut_end = end
+    while mut_end > mut_start && (line.byte(mut_end - 1u64) == 32u8 || line.byte(mut_end - 1u64) == 9u8) { mut_end -= 1u64 }
+    if mut_start >= mut_end { return "" }
+    line[mut_start..mut_end].clone()
+}
+
+priv fn site_config_decode_key(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() >= 2u64 {
+        let first = trimmed.byte(0u64)
+        let last = trimmed.byte(trimmed.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return trimmed[1u64..trimmed.len() - 1u64].clone()
+        }
+    }
+    trimmed.clone()
+}
+
+priv fn site_config_parse_scalar(raw: str) -> SiteConfigScalarParse {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return SiteConfigScalarParse { ok: true, text: "", quoted: false, plain: .Empty }
+    }
+    let first = trimmed.byte(0u64)
+    if first == 34u8 || first == 39u8 {
+        if first == 34u8 {
+            let out = std.bytes.Bytes.with_capacity(trimmed.len())
+            let i = 1u64
+            let closed = false
+            let close_at = 0u64
+            while i < trimmed.len() {
+                let b = trimmed.byte(i)
+                if b == 92u8 {
+                    if i + 1u64 >= trimmed.len() {
+                        return SiteConfigScalarParse { ok: false, text: "", quoted: true, plain: .Invalid }
+                    }
+                    let next = trimmed.byte(i + 1u64)
+                    if next == 110u8 { out.push_byte(10u8) }
+                    else if next == 114u8 { out.push_byte(13u8) }
+                    else if next == 116u8 { out.push_byte(9u8) }
+                    else if next == 34u8 { out.push_byte(34u8) }
+                    else if next == 92u8 { out.push_byte(92u8) }
+                    else if next == 117u8 {
+                        if i + 5u64 >= trimmed.len() {
+                            return SiteConfigScalarParse { ok: false, text: "", quoted: true, plain: .Invalid }
+                        }
+                        let cp_opt = site_config_hex4(trimmed, i + 2u64)
+                        if cp_opt is .None {
+                            return SiteConfigScalarParse { ok: false, text: "", quoted: true, plain: .Invalid }
+                        }
+                        let code = cp_opt ?? 0u64
+                        if code > 127u64 {
+                            return SiteConfigScalarParse { ok: false, text: "", quoted: true, plain: .Invalid }
+                        }
+                        out.push_byte(code.to_u8())
+                        i += 4u64
+                    } else {
+                        out.push_byte(next)
+                    }
+                    i += 2u64
+                    continue
+                }
+                if b == 34u8 {
+                    closed = true
+                    close_at = i
+                    break
+                }
+                out.push_byte(b)
+                i += 1u64
+            }
+            if !closed {
+                return SiteConfigScalarParse { ok: false, text: "", quoted: true, plain: .Invalid }
+            }
+            let tail = trimmed[close_at + 1u64..trimmed.len()].trim()
+            if !tail.is_empty() && !tail.starts_with("#") {
+                return SiteConfigScalarParse { ok: false, text: "", quoted: true, plain: .Invalid }
+            }
+            return SiteConfigScalarParse { ok: true, text: out.to_str() ?? "", quoted: true, plain: .String }
+        }
+        let out = std.bytes.Bytes.with_capacity(trimmed.len())
+        let i = 1u64
+        let closed = false
+        let close_at = 0u64
+        while i < trimmed.len() {
+            let b = trimmed.byte(i)
+            if b == 39u8 {
+                if i + 1u64 < trimmed.len() && trimmed.byte(i + 1u64) == 39u8 {
+                    out.push_byte(39u8)
+                    i += 2u64
+                    continue
+                }
+                closed = true
+                close_at = i
+                break
+            }
+            out.push_byte(b)
+            i += 1u64
+        }
+        if !closed {
+            return SiteConfigScalarParse { ok: false, text: "", quoted: true, plain: .Invalid }
+        }
+        let tail = trimmed[close_at + 1u64..trimmed.len()].trim()
+        if !tail.is_empty() && !tail.starts_with("#") {
+            return SiteConfigScalarParse { ok: false, text: "", quoted: true, plain: .Invalid }
+        }
+        return SiteConfigScalarParse { ok: true, text: out.to_str() ?? "", quoted: true, plain: .String }
+    }
+    if trimmed == "|" || trimmed == ">" || trimmed.starts_with("|") || trimmed.starts_with(">") {
+        return SiteConfigScalarParse { ok: true, text: trimmed.clone(), quoted: false, plain: .String }
+    }
+    if trimmed == "null" || trimmed == "Null" || trimmed == "NULL" || trimmed == "~" {
+        return SiteConfigScalarParse { ok: true, text: trimmed.clone(), quoted: false, plain: .Null }
+    }
+    if site_config_bool_text(trimmed) is .Some(_) {
+        return SiteConfigScalarParse { ok: true, text: trimmed.clone(), quoted: false, plain: .Bool }
+    }
+    if site_config_is_plain_int(trimmed) {
+        return SiteConfigScalarParse { ok: true, text: trimmed.clone(), quoted: false, plain: .Integer }
+    }
+    if site_config_is_plain_float(trimmed) {
+        return SiteConfigScalarParse { ok: true, text: trimmed.clone(), quoted: false, plain: .Float }
+    }
+    SiteConfigScalarParse { ok: true, text: trimmed.clone(), quoted: false, plain: .String }
+}
+
+priv fn site_config_hex4(text: str, start: u64) -> Option<u64> {
+    if start + 4u64 > text.len() { return .None }
+    let value = 0u64
+    for i in 0..4u64 {
+        let b = text.byte(start + i)
+        let digit = if b >= 48u8 && b <= 57u8 {
+            b.to_u64() - 48u64
+        } else if b >= 65u8 && b <= 70u8 {
+            b.to_u64() - 55u64
+        } else if b >= 97u8 && b <= 102u8 {
+            b.to_u64() - 87u64
+        } else {
+            return .None
+        }
+        value = value * 16u64 + digit
+    }
+    .Some(value)
+}
+
+priv fn site_config_is_plain_int(s: str) -> bool {
+    if s.is_empty() { return false }
+    let mut_i = 0u64
+    if s.byte(0u64) == 43u8 || s.byte(0u64) == 45u8 {
+        mut_i = 1u64
+        if mut_i >= s.len() { return false }
+    }
+    if s.len() - mut_i > 1u64 && s.byte(mut_i) == 48u8 { return false }
+    let i = mut_i
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn site_config_is_plain_float(s: str) -> bool {
+    if s.is_empty() { return false }
+    let mut_i = 0u64
+    if s.byte(0u64) == 43u8 || s.byte(0u64) == 45u8 {
+        mut_i = 1u64
+        if mut_i >= s.len() { return false }
+    }
+    let has_digit = false
+    let has_dot_or_exp = false
+    let i = mut_i
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            has_digit = true
+            i += 1u64
+        } else if b == 46u8 {
+            if has_dot_or_exp { return false }
+            has_dot_or_exp = true
+            i += 1u64
+        } else if b == 101u8 || b == 69u8 {
+            if !has_digit { return false }
+            has_dot_or_exp = true
+            i += 1u64
+            if i < s.len() && (s.byte(i) == 43u8 || s.byte(i) == 45u8) { i += 1u64 }
+            if i >= s.len() { return false }
+            while i < s.len() {
+                let eb = s.byte(i)
+                if eb < 48u8 || eb > 57u8 { return false }
+                i += 1u64
+            }
+            return true
+        } else {
+            return false
+        }
+    }
+    has_digit && has_dot_or_exp
+}
+
+priv fn site_config_parse_flow_list(raw: str) -> SiteConfigListParse {
+    let trimmed = raw.trim()
+    if trimmed.len() < 2u64 || trimmed.byte(0u64) != 91u8 || trimmed.byte(trimmed.len() - 1u64) != 93u8 {
+        return SiteConfigListParse { ok: false, items: Vec<str>.new(), invalid_items: false }
+    }
+    let inner = trimmed[1u64..trimmed.len() - 1u64].clone()
+    let items: Vec<str> = Vec<str>.new()
+    if inner.trim().is_empty() {
+        return SiteConfigListParse { ok: true, items, invalid_items: false }
+    }
+    let invalid = false
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let depth = 0u64
+    let part_start = 0u64
+    let i = 0u64
+    while i <= inner.len() {
+        let at_end = i == inner.len()
+        let b = if at_end { 0u8 } else { inner.byte(i) }
+        if !at_end {
+            if in_double {
+                if escaped { escaped = false }
+                else if b == 92u8 { escaped = true }
+                else if b == 34u8 { in_double = false }
+            } else if in_single {
+                if b == 39u8 {
+                    if i + 1u64 < inner.len() && inner.byte(i + 1u64) == 39u8 { i += 1u64 }
+                    else { in_single = false }
+                }
+            } else if b == 34u8 { in_double = true }
+            else if b == 39u8 { in_single = true }
+            else if b == 91u8 || b == 123u8 { depth += 1u64 }
+            else if b == 93u8 || b == 125u8 { if depth > 0u64 { depth -= 1u64 } }
+        }
+        let split = at_end || (b == 44u8 && depth == 0u64 && !in_single && !in_double)
+        if split {
+            let part = inner[part_start..i].trim()
+            if part.is_empty() {
+                return SiteConfigListParse { ok: false, items: Vec<str>.new(), invalid_items: false }
+            }
+            let parsed = site_config_parse_scalar(part)
+            if !parsed.ok {
+                return SiteConfigListParse { ok: false, items: Vec<str>.new(), invalid_items: false }
+            }
+            if parsed.plain != .String {
+                invalid = true
+            }
+            items.push(parsed.text)
+            part_start = i + 1u64
+        }
+        if at_end { break }
+        i += 1u64
+    }
+    if in_single || in_double {
+        return SiteConfigListParse { ok: false, items: Vec<str>.new(), invalid_items: false }
+    }
+    SiteConfigListParse { ok: true, items, invalid_items: invalid }
+}
+
+priv fn site_config_parse_flow_map(raw: str) -> Option<Vec<SiteConfigFlowEntry>> {
+    let trimmed = raw.trim()
+    if trimmed.len() < 2u64 || trimmed.byte(0u64) != 123u8 || trimmed.byte(trimmed.len() - 1u64) != 125u8 {
+        return .None
+    }
+    let inner = trimmed[1u64..trimmed.len() - 1u64].clone()
+    let entries: Vec<SiteConfigFlowEntry> = Vec<SiteConfigFlowEntry>.new()
+    if inner.trim().is_empty() { return .Some(entries) }
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let depth = 0u64
+    let part_start = 0u64
+    let i = 0u64
+    while i <= inner.len() {
+        let at_end = i == inner.len()
+        let b = if at_end { 0u8 } else { inner.byte(i) }
+        if !at_end {
+            if in_double {
+                if escaped { escaped = false }
+                else if b == 92u8 { escaped = true }
+                else if b == 34u8 { in_double = false }
+            } else if in_single {
+                if b == 39u8 {
+                    if i + 1u64 < inner.len() && inner.byte(i + 1u64) == 39u8 { i += 1u64 }
+                    else { in_single = false }
+                }
+            } else if b == 34u8 { in_double = true }
+            else if b == 39u8 { in_single = true }
+            else if b == 91u8 || b == 123u8 { depth += 1u64 }
+            else if b == 93u8 || b == 125u8 { if depth > 0u64 { depth -= 1u64 } }
+        }
+        let split = at_end || (b == 44u8 && depth == 0u64 && !in_single && !in_double)
+        if split {
+            let part = inner[part_start..i].trim()
+            if part.is_empty() {
+                return .None
+            }
+            let colon_opt = site_config_find_colon(part, 0u64)
+            if colon_opt is .None { return .None }
+            let colon = colon_opt ?? 0u64
+            let key = site_config_decode_key(part[0u64..colon].trim())
+            if key.is_empty() { return .None }
+            let raw_value = part[colon + 1u64..part.len()].trim().clone()
+            let parsed = site_config_parse_scalar(raw_value)
+            if !parsed.ok { return .None }
+            entries.push(SiteConfigFlowEntry {
+                key,
+                raw_value,
+                decoded: parsed.text,
+                quoted: parsed.quoted,
+                plain: parsed.plain,
+            })
+            part_start = i + 1u64
+        }
+        if at_end { break }
+        i += 1u64
+    }
+    if in_single || in_double { return .None }
+    .Some(entries)
+}
+
+priv fn site_config_find_substr(text: str, needle: str) -> Option<u64> {
+    if needle.len() > text.len() { return .None }
+    if needle.is_empty() { return .Some(0u64) }
+    let last = text.len() - needle.len()
+    let i = 0u64
+    while i <= last {
+        let matches = for j in 0..needle.len() {
+            if text.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if matches { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn site_config_find_char(text: str, byte: u8) -> Option<u64> {
+    for i in 0..text.len() {
+        if text.byte(i) == byte { return .Some(i) }
+    }
+    .None
+}
+
+priv fn site_config_lower_ascii(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn site_config_split_key(key: str) -> Option<(str, str)> {
+    for i in 0..key.len() {
+        if key.byte(i) == 46u8 {
+            let section = key[0u64..i].trim()
+            let path = key[i + 1u64..key.len()].trim()
+            if section.is_empty() || path.is_empty() { return .None }
+            return .Some((section.clone(), path.clone()))
+        }
+    }
+    .None
+}
+
+priv fn site_config_root_segment(path: str) -> str {
+    for i in 0..path.len() {
+        if path.byte(i) == 46u8 {
+            return path[0u64..i].clone()
+        }
+    }
+    path.clone()
+}
+
+priv fn site_config_leaf_after(path: str, prefix: str) -> Option<str> {
+    if !path.starts_with(prefix) { return .None }
+    let leaf = path[prefix.len()..path.len()].clone()
+    if leaf.is_empty() || leaf.contains(".") { return .None }
+    .Some(leaf)
+}
+
+priv fn site_config_first_content_indent(spans: Vec<SiteConfigLineSpan>, start: u64, end: u64) -> Option<u64> {
+    let i = start
+    while i < end {
+        if !site_config_line_is_blank_or_comment(spans[i].text) {
+            return .Some(site_config_leading_spaces(spans[i].text))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn site_config_block_end(spans: Vec<SiteConfigLineSpan>, line_index: u64, indent: u64) -> u64 {
+    let j = line_index + 1u64
+    while j < spans.len() {
+        let raw = spans[j].text
+        if site_config_line_is_blank_or_comment(raw) {
+            j += 1u64
+            continue
+        }
+        if site_config_line_has_tab_indent(raw) {
+            j += 1u64
+            continue
+        }
+        if site_config_leading_spaces(raw) <= indent {
+            break
+        }
+        j += 1u64
+    }
+    j
+}
+
+priv fn site_config_parse_nodes(text: str) -> SiteConfigParsed {
+    let spans = site_config_scan_lines(text)
+    let nodes: Vec<SiteConfigNode> = Vec<SiteConfigNode>.new()
+    let issues: Vec<SiteConfigIssue> = Vec<SiteConfigIssue>.new()
+    let site_header: Option<u64> = .None
+    let markdown_header: Option<u64> = .None
+    let site_flow = false
+    let markdown_flow = false
+    let seen_sections: Vec<str> = Vec<str>.new()
+    let i = 0u64
+    while i < spans.len() {
+        let raw = spans[i].text
+        if site_config_line_is_blank_or_comment(raw) { i += 1u64; continue }
+        let trimmed = raw.trim()
+        if trimmed == "---" || trimmed == "..." { i += 1u64; continue }
+        if site_config_line_has_tab_indent(raw) {
+            issues.push(site_config_issue(
+                .Error,
+                .MalformedYaml,
+                "",
+                i + 1u64,
+                "YAML indentation cannot use tabs.",
+                "Replace tab indentation with spaces.",
+            ))
+            i += 1u64
+            continue
+        }
+        let indent = site_config_leading_spaces(raw)
+        if indent != 0u64 {
+            issues.push(site_config_issue(
+                .Error,
+                .MalformedYaml,
+                "",
+                i + 1u64,
+                "Unexpected indentation at the top level.",
+                "Start top-level keys such as site:, markdown:, steps:, and vars: at column 0.",
+            ))
+            i += 1u64
+            continue
+        }
+        let colon_opt = site_config_find_colon(raw, 0u64)
+        if colon_opt is .None {
+            issues.push(site_config_issue(
+                .Error,
+                .MalformedYaml,
+                "",
+                i + 1u64,
+                "Expected a top-level 'key:' YAML mapping entry.",
+                "A Bouze configuration must be a YAML mapping with top-level site, markdown, steps, and vars keys.",
+            ))
+            i += 1u64
+            continue
+        }
+        let colon = colon_opt ?? 0u64
+        let key = site_config_decode_key(raw[0u64..colon].trim())
+        if key.is_empty() {
+            issues.push(site_config_issue(
+                .Error,
+                .MalformedYaml,
+                "",
+                i + 1u64,
+                "Top-level key name is empty.",
+                "Write a key such as site: or markdown:.",
+            ))
+            i += 1u64
+            continue
+        }
+        let token = site_config_value_token(raw, colon + 1u64)
+        let block_end = site_config_block_end(spans, i, 0u64)
+        if key == "site" || key == "markdown" {
+            if seen_sections.contains(key.clone()) {
+                issues.push(site_config_issue(
+                    .Error,
+                    .DuplicateKey,
+                    key,
+                    i + 1u64,
+                    "Duplicate top-level '${key}' section.",
+                    "Keep a single '${key}:' section so settings are unambiguous.",
+                ))
+                i = block_end
+                continue
+            }
+            seen_sections.push(key.clone())
+            if !token.is_empty() && token.starts_with("{") {
+                let flow_opt = site_config_parse_flow_map(token)
+                match flow_opt {
+                    .Some(entries) => {
+                        if key == "site" { site_header = .Some(i); site_flow = true }
+                        else { markdown_header = .Some(i); markdown_flow = true }
+                        site_config_push_flow_children(mut nodes, mut issues, key, "", entries, i, 0u64)
+                    },
+                    .None => {
+                        issues.push(site_config_issue(
+                            .Error,
+                            .MalformedYaml,
+                            key,
+                            i + 1u64,
+                            "Could not parse the flow mapping for '${key}'.",
+                            "Use an indented block mapping under '${key}:' or a valid inline mapping such as {}.",
+                        ))
+                    },
+                }
+                i = block_end
+                continue
+            }
+            if !token.is_empty() {
+                issues.push(site_config_issue(
+                    .Error,
+                    .WrongSectionShape,
+                    key,
+                    i + 1u64,
+                    "'${key}' must be a mapping in Bouze 0.2.0.",
+                    "Use an indented block under '${key}:' with key: value entries.",
+                ))
+                i = block_end
+                continue
+            }
+            if key == "site" { site_header = .Some(i) } else { markdown_header = .Some(i) }
+            site_config_parse_block(mut nodes, mut issues, spans, i + 1u64, block_end, key, "", false)
+            i = block_end
+            continue
+        }
+        if key == "steps" || key == "vars" {
+            i = block_end
+            continue
+        }
+        issues.push(site_config_issue(
+            .Error,
+            .UnknownTopLevelKey,
+            key,
+            i + 1u64,
+            "Unknown top-level key '${key}'; expected 'site', 'vars', 'markdown' or 'steps'.",
+            "Remove or rename the key; Bouze 0.2.0 rejects unknown top-level keys.",
+        ))
+        i = block_end
+    }
+    // Duplicate keys in settings.
+    for i in 0..nodes.len() {
+        let dotted = nodes[i].dotted.clone()
+        for j in 0..i {
+            if nodes[j].dotted == dotted {
+                issues.push(site_config_issue(
+                    .Error,
+                    .DuplicateKey,
+                    dotted,
+                    nodes[i].line,
+                    "Duplicate configuration key '${dotted}'.",
+                    "Remove the duplicate key so each setting appears once.",
+                ))
+                break
+            }
+        }
+    }
+    SiteConfigParsed {
+        nodes,
+        issues,
+        site_header,
+        markdown_header,
+        site_flow,
+        markdown_flow,
+    }
+}
+
+priv fn site_config_push_flow_children(
+    mut nodes: Vec<SiteConfigNode>,
+    mut issues: Vec<SiteConfigIssue>,
+    section: str,
+    prefix: str,
+    entries: Vec<SiteConfigFlowEntry>,
+    line_index: u64,
+    parent_indent: u64,
+) {
+    for entry in entries {
+        let path = if prefix.is_empty() { entry.key.clone() } else { "${prefix}.${entry.key}" }
+        let dotted = "${section}.${path}"
+        let key = entry.key.clone()
+        if entry.raw_value.starts_with("{") || entry.raw_value.starts_with("[") {
+            issues.push(site_config_issue(
+                .Error,
+                .UnsupportedValue,
+                dotted,
+                line_index + 1u64,
+                "Nested flow collection for '${dotted}' is not supported by the settings model.",
+                "Use block YAML under '${dotted}' or edit raw YAML.",
+            ))
+            continue
+        }
+        let parsed = site_config_parse_scalar(entry.raw_value)
+        let kind = if parsed.plain == .Empty { SiteConfigNodeKind.Empty } else { SiteConfigNodeKind.Scalar }
+        nodes.push(SiteConfigNode {
+            section: section.clone(),
+            path: path.clone(),
+            dotted: dotted.clone(),
+            key,
+            line_index,
+            line: line_index + 1u64,
+            indent: parent_indent + 2u64,
+            content_end: line_index + 1u64,
+            kind,
+            plain: parsed.plain,
+            scalar: parsed.text,
+            quoted: parsed.quoted,
+            raw_value: entry.raw_value.clone(),
+            list: Vec<str>.new(),
+            invalid_items: false,
+            is_block_list: false,
+            is_flow_mapping: false,
+            flow_entries: Vec<SiteConfigFlowEntry>.new(),
+            in_flow: true,
+            malformed: !parsed.ok,
+            block_scalar: false,
+        })
+    }
+}
+
+priv fn site_config_parse_block(
+    mut nodes: Vec<SiteConfigNode>,
+    mut issues: Vec<SiteConfigIssue>,
+    spans: Vec<SiteConfigLineSpan>,
+    start: u64,
+    end: u64,
+    section: str,
+    prefix: str,
+    in_flow: bool,
+) {
+    let first = start
+    while first < end && site_config_line_is_blank_or_comment(spans[first].text) { first += 1u64 }
+    if first >= end { return }
+    if site_config_line_has_tab_indent(spans[first].text) {
+        issues.push(site_config_issue(
+            .Error,
+            .MalformedYaml,
+            "",
+            first + 1u64,
+            "YAML indentation cannot use tabs.",
+            "Replace tab indentation with spaces.",
+        ))
+        return
+    }
+    let block_indent = site_config_leading_spaces(spans[first].text)
+    let i = first
+    while i < end {
+        let raw = spans[i].text.clone()
+        if site_config_line_is_blank_or_comment(raw) { i += 1u64; continue }
+        if site_config_line_has_tab_indent(raw) {
+            issues.push(site_config_issue(
+                .Error,
+                .MalformedYaml,
+                "",
+                i + 1u64,
+                "YAML indentation cannot use tabs.",
+                "Replace tab indentation with spaces.",
+            ))
+            i += 1u64
+            continue
+        }
+        let indent = site_config_leading_spaces(raw)
+        if indent > block_indent {
+            i += 1u64
+            continue
+        }
+        if indent < block_indent {
+            issues.push(site_config_issue(
+                .Error,
+                .MalformedYaml,
+                "",
+                i + 1u64,
+                "Inconsistent indentation in '${section}' mapping.",
+                "Align sibling keys at the same indentation level.",
+            ))
+            i += 1u64
+            continue
+        }
+        let entry_end = site_config_block_end(spans, i, block_indent)
+        let colon_opt = site_config_find_colon(raw, 0u64)
+        if colon_opt is .None {
+            issues.push(site_config_issue(
+                .Error,
+                .MalformedYaml,
+                "",
+                i + 1u64,
+                "Expected a 'key: value' mapping entry.",
+                "Fix the line's YAML syntax; Bouze expects a mapping under '${section}'.",
+            ))
+            i = entry_end
+            continue
+        }
+        let colon = colon_opt ?? 0u64
+        let key = site_config_decode_key(raw[0u64..colon].trim())
+        if key.is_empty() {
+            issues.push(site_config_issue(
+                .Error,
+                .MalformedYaml,
+                "",
+                i + 1u64,
+                "Configuration key name is empty.",
+                "Write a key name before the colon.",
+            ))
+            i = entry_end
+            continue
+        }
+        let path = if prefix.is_empty() { key.clone() } else { "${prefix}.${key}" }
+        let dotted = "${section}.${path}"
+        let token = site_config_value_token(raw, colon + 1u64)
+        let child_first: Option<u64> = .None
+        let child_last = i
+        let child_indent_opt: Option<u64> = .None
+        for k in i + 1u64..entry_end {
+            let child_raw = spans[k].text.clone()
+            if site_config_line_is_blank_or_comment(child_raw) { continue }
+            if site_config_line_has_tab_indent(child_raw) {
+                issues.push(site_config_issue(
+                    .Error,
+                    .MalformedYaml,
+                    dotted,
+                    k + 1u64,
+                    "YAML indentation cannot use tabs.",
+                    "Replace tab indentation with spaces.",
+                ))
+                continue
+            }
+            let child_indent = site_config_leading_spaces(child_raw)
+            if child_indent > block_indent {
+                if child_first is .None {
+                    child_first = .Some(k)
+                    child_indent_opt = .Some(child_indent)
+                }
+                child_last = k
+            }
+        }
+        let has_children = child_first is .Some(_)
+        let content_end = if has_children { child_last + 1u64 } else { i + 1u64 }
+        if token.is_empty() {
+            if has_children {
+                let first_child = child_first ?? (i + 1u64)
+                let first_child_trim = spans[first_child].text.trim()
+                if first_child_trim == "-" || first_child_trim.starts_with("- ") {
+                    let list: Vec<str> = Vec<str>.new()
+                    let invalid_items = false
+                    let malformed = false
+                    for k in first_child..child_last + 1u64 {
+                        let item_raw = spans[k].text.clone()
+                        if site_config_line_is_blank_or_comment(item_raw) { continue }
+                        let item_comment_opt = site_config_comment_start(item_raw, 0u64)
+                        let item_code = match item_comment_opt {
+                            .Some(pos) => item_raw[0u64..pos].trim().clone(),
+                            .None => item_raw.trim().clone(),
+                        }
+                        if !(item_code == "-" || item_code.starts_with("- ")) {
+                            malformed = true
+                            continue
+                        }
+                        let mut_value = if item_code == "-" { "" } else { item_code[2u64..item_code.len()].trim().clone() }
+                        if mut_value.is_empty() {
+                            malformed = true
+                            continue
+                        }
+                        let parsed = site_config_parse_scalar(mut_value)
+                        if !parsed.ok {
+                            malformed = true
+                            continue
+                        }
+                        if parsed.plain != .String { invalid_items = true }
+                        list.push(parsed.text)
+                    }
+                    if malformed {
+                        issues.push(site_config_issue(
+                            .Error,
+                            .MalformedYaml,
+                            dotted,
+                            i + 1u64,
+                            "Unsupported or malformed block list for '${dotted}'.",
+                            "Use simple '- value' string entries.",
+                        ))
+                    }
+                    nodes.push(SiteConfigNode {
+                        section: section.clone(),
+                        path: path.clone(),
+                        dotted: dotted.clone(),
+                        key,
+                        line_index: i,
+                        line: i + 1u64,
+                        indent: block_indent,
+                        content_end,
+                        kind: .List,
+                        plain: .Empty,
+                        scalar: "",
+                        quoted: false,
+                        raw_value: "",
+                        list,
+                        invalid_items,
+                        is_block_list: true,
+                        is_flow_mapping: false,
+                        flow_entries: Vec<SiteConfigFlowEntry>.new(),
+                        in_flow,
+                        malformed,
+                        block_scalar: false,
+                    })
+                } else {
+                    nodes.push(SiteConfigNode {
+                        section: section.clone(),
+                        path: path.clone(),
+                        dotted: dotted.clone(),
+                        key: key.clone(),
+                        line_index: i,
+                        line: i + 1u64,
+                        indent: block_indent,
+                        content_end,
+                        kind: .Mapping,
+                        plain: .Empty,
+                        scalar: "",
+                        quoted: false,
+                        raw_value: "",
+                        list: Vec<str>.new(),
+                        invalid_items: false,
+                        is_block_list: false,
+                        is_flow_mapping: false,
+                        flow_entries: Vec<SiteConfigFlowEntry>.new(),
+                        in_flow,
+                        malformed: false,
+                        block_scalar: false,
+                    })
+                    let child_indent = child_indent_opt ?? (block_indent + 2u64)
+                    site_config_parse_block_expected(mut nodes, mut issues, spans, first_child, child_last + 1u64, section, path, in_flow, child_indent)
+                }
+            } else {
+                nodes.push(SiteConfigNode {
+                    section: section.clone(),
+                    path: path.clone(),
+                    dotted: dotted.clone(),
+                    key,
+                    line_index: i,
+                    line: i + 1u64,
+                    indent: block_indent,
+                    content_end,
+                    kind: .Empty,
+                    plain: .Empty,
+                    scalar: "",
+                    quoted: false,
+                    raw_value: "",
+                    list: Vec<str>.new(),
+                    invalid_items: false,
+                    is_block_list: false,
+                    is_flow_mapping: false,
+                    flow_entries: Vec<SiteConfigFlowEntry>.new(),
+                    in_flow,
+                    malformed: false,
+                    block_scalar: false,
+                })
+            }
+        } else {
+            if has_children {
+                issues.push(site_config_issue(
+                    .Error,
+                    .MalformedYaml,
+                    dotted,
+                    i + 1u64,
+                    "Key '${dotted}' has a scalar value and nested indented content.",
+                    "Remove the nested lines or leave the value empty to start a mapping.",
+                ))
+            }
+            if token == "|" || token == ">" || token.starts_with("|") || token.starts_with(">") {
+                issues.push(site_config_issue(
+                    .Error,
+                    .UnsupportedValue,
+                    dotted,
+                    i + 1u64,
+                    "Block scalar values are not supported for '${dotted}' by the settings model.",
+                    "Use a quoted scalar on the same line or edit raw YAML.",
+                ))
+                nodes.push(SiteConfigNode {
+                    section: section.clone(),
+                    path: path.clone(),
+                    dotted: dotted.clone(),
+                    key,
+                    line_index: i,
+                    line: i + 1u64,
+                    indent: block_indent,
+                    content_end,
+                    kind: .Scalar,
+                    plain: .Invalid,
+                    scalar: "",
+                    quoted: false,
+                    raw_value: token,
+                    list: Vec<str>.new(),
+                    invalid_items: false,
+                    is_block_list: false,
+                    is_flow_mapping: false,
+                    flow_entries: Vec<SiteConfigFlowEntry>.new(),
+                    in_flow,
+                    malformed: true,
+                    block_scalar: true,
+                })
+                i = entry_end
+                continue
+            }
+            let first_byte = token.byte(0u64)
+            if first_byte == 91u8 {
+                let parsed_list = site_config_parse_flow_list(token)
+                if !parsed_list.ok {
+                    issues.push(site_config_issue(
+                        .Error,
+                        .MalformedYaml,
+                        dotted,
+                        i + 1u64,
+                        "Malformed flow list for '${dotted}'.",
+                        "Use a valid single-line list such as [pipetables, footnotes].",
+                    ))
+                }
+                nodes.push(SiteConfigNode {
+                    section: section.clone(),
+                    path: path.clone(),
+                    dotted: dotted.clone(),
+                    key,
+                    line_index: i,
+                    line: i + 1u64,
+                    indent: block_indent,
+                    content_end,
+                    kind: .List,
+                    plain: .Empty,
+                    scalar: "",
+                    quoted: false,
+                    raw_value: token,
+                    list: parsed_list.items,
+                    invalid_items: parsed_list.invalid_items,
+                    is_block_list: false,
+                    is_flow_mapping: false,
+                    flow_entries: Vec<SiteConfigFlowEntry>.new(),
+                    in_flow,
+                    malformed: !parsed_list.ok,
+                    block_scalar: false,
+                })
+                i = entry_end
+                continue
+            }
+            if first_byte == 123u8 {
+                let flow_opt = site_config_parse_flow_map(token)
+                match flow_opt {
+                    .Some(entries) => {
+                        nodes.push(SiteConfigNode {
+                            section: section.clone(),
+                            path: path.clone(),
+                            dotted: dotted.clone(),
+                            key,
+                            line_index: i,
+                            line: i + 1u64,
+                            indent: block_indent,
+                            content_end,
+                            kind: .Mapping,
+                            plain: .Empty,
+                            scalar: "",
+                            quoted: false,
+                            raw_value: token,
+                            list: Vec<str>.new(),
+                            invalid_items: false,
+                            is_block_list: false,
+                            is_flow_mapping: true,
+                            flow_entries: entries.clone(),
+                            in_flow,
+                            malformed: false,
+                            block_scalar: false,
+                        })
+                        site_config_push_flow_children(mut nodes, mut issues, section, path, entries, i, block_indent)
+                    },
+                    .None => {
+                        issues.push(site_config_issue(
+                            .Error,
+                            .MalformedYaml,
+                            dotted,
+                            i + 1u64,
+                            "Malformed flow mapping for '${dotted}'.",
+                            "Use valid { key: value } syntax or an indented block mapping.",
+                        ))
+                        nodes.push(SiteConfigNode {
+                            section: section.clone(),
+                            path: path.clone(),
+                            dotted: dotted.clone(),
+                            key,
+                            line_index: i,
+                            line: i + 1u64,
+                            indent: block_indent,
+                            content_end,
+                            kind: .Mapping,
+                            plain: .Empty,
+                            scalar: "",
+                            quoted: false,
+                            raw_value: token,
+                            list: Vec<str>.new(),
+                            invalid_items: false,
+                            is_block_list: false,
+                            is_flow_mapping: true,
+                            flow_entries: Vec<SiteConfigFlowEntry>.new(),
+                            in_flow,
+                            malformed: true,
+                            block_scalar: false,
+                        })
+                    },
+                }
+                i = entry_end
+                continue
+            }
+            let parsed = site_config_parse_scalar(token)
+            if !parsed.ok {
+                issues.push(site_config_issue(
+                    .Error,
+                    .MalformedYaml,
+                    dotted,
+                    i + 1u64,
+                    "Malformed YAML scalar for '${dotted}'.",
+                    "Check quoting and escaping; use a plain or double-quoted scalar.",
+                ))
+            }
+            let kind = if parsed.plain == .Empty && token.is_empty() { SiteConfigNodeKind.Empty } else { SiteConfigNodeKind.Scalar }
+            nodes.push(SiteConfigNode {
+                section: section.clone(),
+                path: path.clone(),
+                dotted: dotted.clone(),
+                key,
+                line_index: i,
+                line: i + 1u64,
+                indent: block_indent,
+                content_end,
+                kind,
+                plain: parsed.plain,
+                scalar: parsed.text,
+                quoted: parsed.quoted,
+                raw_value: token,
+                list: Vec<str>.new(),
+                invalid_items: false,
+                is_block_list: false,
+                is_flow_mapping: false,
+                flow_entries: Vec<SiteConfigFlowEntry>.new(),
+                in_flow,
+                malformed: !parsed.ok,
+                block_scalar: false,
+            })
+        }
+        i = entry_end
+    }
+}
+
+priv fn site_config_parse_block_expected(
+    mut nodes: Vec<SiteConfigNode>,
+    mut issues: Vec<SiteConfigIssue>,
+    spans: Vec<SiteConfigLineSpan>,
+    start: u64,
+    end: u64,
+    section: str,
+    prefix: str,
+    in_flow: bool,
+    expected_indent: u64,
+) {
+    // Reuse the main block parser; indentation is derived from its first content line.
+    // The expected indent is accepted for documentation and future consistency checks;
+    // nested blocks in YAML may use any consistent indent greater than the parent.
+    let _ = expected_indent
+    site_config_parse_block(mut nodes, mut issues, spans, start, end, section, prefix, in_flow)
+}
+
+// ---------------------------------------------------------------------------
+// Lossless edit planning
+// ---------------------------------------------------------------------------
+
+priv enum SiteConfigPreparedOutcome {
+    Ready(SiteConfigPrepared)
+    Rejected(SiteConfigEditError)
+}
+
+priv struct SiteConfigPrepared {
+    pub full_key: str
+    pub section: str
+    pub path: str
+    pub formatted: str
+    pub scalar_value: str
+    pub bool_value: Option<bool>
+    pub int_value: Option<u64>
+    pub list_value: Vec<str>
+    pub kind: SiteConfigKeyKind
+    pub value_kind_tag: u64
+}
+
+priv enum SiteConfigApplyOutcome {
+    Applied { text: str, changed: bool }
+    Rejected(SiteConfigEditError)
+}
+
+priv fn site_config_edit_error(key: str, kind: SiteConfigEditErrorKind, message: str, guidance: str) -> SiteConfigEditError {
+    SiteConfigEditError {
+        key: key.clone(),
+        kind,
+        message: message.clone(),
+        guidance: guidance.clone(),
+    }
+}
+
+/// Plan lossless edits for selected `site`/`markdown` keys only.
+/// Comments, CRLF/LF line endings, unknown/inert keys, ordering, and unrelated sections are preserved.
+pub fn site_config_plan_edits(
+    config_text: str,
+    project_root: str,
+    edits: Vec<SiteConfigEdit>,
+) -> SiteConfigEditPlan {
+    let initial_doc = site_config_parse(config_text, project_root)
+    let current_text = config_text.clone()
+    let current_doc = initial_doc.clone()
+    let errors: Vec<SiteConfigEditError> = Vec<SiteConfigEditError>.new()
+    let applied: Vec<str> = Vec<str>.new()
+    let seen_keys: Vec<str> = Vec<str>.new()
+    let changed_any = false
+    let directory_keys: Vec<str> = Vec<str>.new()
+
+    for edit in edits {
+        let raw_key = edit.key.trim().clone()
+        if seen_keys.contains(raw_key.clone()) {
+            errors.push(site_config_edit_error(raw_key, .DuplicateEdit, "The same key was requested more than once in one edit plan.", "Request each setting key once."))
+            continue
+        }
+        seen_keys.push(raw_key.clone())
+        let prepared_outcome = site_config_prepare_edit(edit, raw_key)
+        match prepared_outcome {
+            .Rejected(error) => {
+                errors.push(error)
+            },
+            .Ready(prepared) => {
+                match site_config_apply_one(current_text, prepared) {
+                    .Rejected(error) => {
+                        errors.push(error)
+                    },
+                    .Applied { text, changed } => {
+                        current_text = text
+                        if changed {
+                            changed_any = true
+                            applied.push(prepared.full_key.clone())
+                            if prepared.full_key == "site.content"
+                                || prepared.full_key == "site.data"
+                                || prepared.full_key == "site.includes"
+                                || prepared.full_key == "site.output" {
+                                if !directory_keys.contains(prepared.full_key.clone()) {
+                                    directory_keys.push(prepared.full_key.clone())
+                                }
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    if errors.len() > 0u64 {
+        return SiteConfigEditPlan {
+            ok: false,
+            text: config_text.clone(),
+            changed: false,
+            applied_keys: Vec<str>.new(),
+            errors,
+            requires_confirmation: false,
+            directory_changes: Vec<SiteConfigDirectoryChange>.new(),
+            document: initial_doc,
+        }
+    }
+
+    current_doc = site_config_parse(current_text, project_root)
+    // Reject if an edit produced a configuration error on an edited key or an unsafe output.
+    let final_errors: Vec<SiteConfigEditError> = Vec<SiteConfigEditError>.new()
+    for i in 0..current_doc.issues.len() {
+        let issue = current_doc.issues[i].clone()
+        if issue.severity != .Error { continue }
+        let edited_key = applied.contains(issue.key.clone())
+            || (issue.kind == .UnsafeOutput && directory_keys.len() > 0u64)
+        if edited_key {
+            final_errors.push(site_config_edit_error(
+                issue.key.clone(),
+                if issue.kind == .UnsafeOutput { .UnsafeOutput } else { .InvalidValue },
+                issue.message,
+                issue.guidance,
+            ))
+        }
+    }
+    if final_errors.len() > 0u64 {
+        return SiteConfigEditPlan {
+            ok: false,
+            text: config_text.clone(),
+            changed: false,
+            applied_keys: Vec<str>.new(),
+            errors: final_errors,
+            requires_confirmation: false,
+            directory_changes: Vec<SiteConfigDirectoryChange>.new(),
+            document: initial_doc,
+        }
+    }
+
+    let directory_changes = site_config_directory_changes(initial_doc, current_doc, project_root)
+    let requires_confirmation = directory_changes.len() > 0u64
+    SiteConfigEditPlan {
+        ok: true,
+        text: current_text,
+        changed: changed_any,
+        applied_keys: applied,
+        errors: Vec<SiteConfigEditError>.new(),
+        requires_confirmation,
+        directory_changes,
+        document: current_doc,
+    }
+}
+
+priv fn site_config_directory_changes(
+    before: SiteConfigDocument,
+    after: SiteConfigDocument,
+    project_root: str,
+) -> Vec<SiteConfigDirectoryChange> {
+    let changes: Vec<SiteConfigDirectoryChange> = Vec<SiteConfigDirectoryChange>.new()
+    let entries: Vec<(str, str, str, str, str)> = [
+        ("site.content", before.site.content.clone(), after.site.content.clone(), before.paths.content_root.clone(), after.paths.content_root.clone()),
+        ("site.data", before.site.data.clone(), after.site.data.clone(), before.paths.data_root.clone(), after.paths.data_root.clone()),
+        ("site.includes", before.site.includes.clone(), after.site.includes.clone(), before.paths.includes_root.clone(), after.paths.includes_root.clone()),
+        ("site.output", before.site.output.clone(), after.site.output.clone(), before.paths.output_root.clone(), after.paths.output_root.clone()),
+    ]
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        if entry.1 == entry.2 && entry.3 == entry.4 { continue }
+        let message = "Changing ${entry.0} from '${entry.1}' to '${entry.2}' affects files under '${entry.3}' and '${entry.4}'; confirm before applying."
+        changes.push(SiteConfigDirectoryChange {
+            key: entry.0,
+            old_value: entry.1,
+            new_value: entry.2,
+            old_root: entry.3,
+            new_root: entry.4,
+            message,
+        })
+    }
+    let _ = project_root
+    changes
+}
+
+priv fn site_config_prepare_edit(edit: SiteConfigEdit, raw_key: str) -> SiteConfigPreparedOutcome {
+    let info_opt = site_config_key_info(raw_key)
+    if info_opt is .None {
+        let (section, path) = site_config_split_key(raw_key) ?? ("", "")
+        if section != "site" && section != "markdown" {
+            return .Rejected(site_config_edit_error(
+                raw_key,
+                .InvalidKey,
+                "Only site and markdown settings can be edited by this API.",
+                "Use CFG-03 workflow editing for steps/vars, or edit raw YAML.",
+            ))
+        }
+        return .Rejected(site_config_edit_error(
+            raw_key,
+            .UnknownKey,
+            "Unknown or unsupported configuration key '${raw_key}'.",
+            "Only documented site and markdown keys accepted by Bouze 0.2.0 can be written.",
+        ))
+    }
+    let info = info_opt ?? SiteConfigKeyInfo {
+        section: "",
+        path: "",
+        kind: .Any,
+        status: .Inert,
+        default_text: "",
+        note: "",
+    }
+    if info.status == .Inert {
+        return .Rejected(site_config_edit_error(
+            raw_key,
+            .InertKey,
+            "'${raw_key}' is accepted by Bouze 0.2.0 but has no documented effect; it is preserved rather than presented as a working setting.",
+            info.note,
+        ))
+    }
+    let (section, path) = site_config_split_key(raw_key) ?? ("", "")
+    match info.kind {
+        .Folder => {
+            match edit.value {
+                .Text { value } => {
+                    let trimmed = value.trim()
+                    if trimmed.is_empty() {
+                        return .Rejected(site_config_edit_error(raw_key, .InvalidValue, "'${raw_key}' cannot be empty.", "Use a dedicated folder such as '_site'."))
+                    }
+                    let normalized = project_normalize_path(trimmed)
+                    if normalized.is_empty() || normalized == "." && (raw_key == "site.output") {
+                        if normalized == "." && raw_key == "site.output" {
+                            return .Rejected(site_config_edit_error(raw_key, .InvalidValue, "site.output cannot resolve to the project root.", "Choose a dedicated output folder such as '_site'."))
+                        }
+                        return .Rejected(site_config_edit_error(raw_key, .InvalidValue, "'${raw_key}' is not a valid folder path.", "Use a relative folder name or an absolute directory path."))
+                    }
+                    let formatted = site_config_yaml_format_scalar(normalized)
+                    .Ready(SiteConfigPrepared {
+                        full_key: raw_key.clone(),
+                        section,
+                        path,
+                        formatted,
+                        scalar_value: normalized,
+                        bool_value: .None,
+                        int_value: .None,
+                        list_value: Vec<str>.new(),
+                        kind: .Folder,
+                        value_kind_tag: 1u64,
+                    })
+                },
+                _ => .Rejected(site_config_edit_error(raw_key, .WrongValueKind, "'${raw_key}' requires a folder text value.", "Supply SiteConfigEditValue.Text.")),
+            }
+        },
+        .String => {
+            match edit.value {
+                .Text { value } => {
+                    let trimmed = value.trim().clone()
+                    if raw_key == "site.url" {
+                        let url_info = site_config_parse_url(trimmed)
+                        if url_info.status == .Invalid {
+                            return .Rejected(site_config_edit_error(
+                                raw_key,
+                                .InvalidValue,
+                                "Invalid site.url: ${url_info.message}",
+                                "Use an absolute http:// or https:// URL such as https://example.com or https://example.com/docs, or clear the value.",
+                            ))
+                        }
+                    }
+                    if raw_key == "markdown.aside.tag" && trimmed.is_empty() {
+                        return .Rejected(site_config_edit_error(raw_key, .InvalidValue, "markdown.aside.tag cannot be empty.", "Use an HTML element name such as aside."))
+                    }
+                    let formatted = site_config_yaml_format_scalar(trimmed)
+                    .Ready(SiteConfigPrepared {
+                        full_key: raw_key.clone(),
+                        section,
+                        path,
+                        formatted,
+                        scalar_value: trimmed,
+                        bool_value: .None,
+                        int_value: .None,
+                        list_value: Vec<str>.new(),
+                        kind: .String,
+                        value_kind_tag: 2u64,
+                    })
+                },
+                _ => .Rejected(site_config_edit_error(raw_key, .WrongValueKind, "'${raw_key}' requires a text value.", "Supply SiteConfigEditValue.Text.")),
+            }
+        },
+        .Bool => {
+            match edit.value {
+                .Bool { value } => {
+                    let formatted = if value { "true" } else { "false" }
+                    .Ready(SiteConfigPrepared {
+                        full_key: raw_key.clone(),
+                        section,
+                        path,
+                        formatted: formatted.clone(),
+                        scalar_value: formatted,
+                        bool_value: .Some(value),
+                        int_value: .None,
+                        list_value: Vec<str>.new(),
+                        kind: .Bool,
+                        value_kind_tag: 3u64,
+                    })
+                },
+                _ => .Rejected(site_config_edit_error(raw_key, .WrongValueKind, "'${raw_key}' requires a boolean value.", "Supply SiteConfigEditValue.Bool.")),
+            }
+        },
+        .PositiveInteger => {
+            match edit.value {
+                .Integer { value } => {
+                    if value == 0u64 {
+                        return .Rejected(site_config_edit_error(raw_key, .InvalidValue, "'${raw_key}' must be a positive integer.", "Supply a value greater than 0, or remove the key to use the CPU count."))
+                    }
+                    let formatted = "${value}"
+                    .Ready(SiteConfigPrepared {
+                        full_key: raw_key.clone(),
+                        section,
+                        path,
+                        formatted: formatted.clone(),
+                        scalar_value: formatted,
+                        bool_value: .None,
+                        int_value: .Some(value),
+                        list_value: Vec<str>.new(),
+                        kind: .PositiveInteger,
+                        value_kind_tag: 4u64,
+                    })
+                },
+                _ => .Rejected(site_config_edit_error(raw_key, .WrongValueKind, "'${raw_key}' requires a positive integer value.", "Supply SiteConfigEditValue.Integer greater than 0.")),
+            }
+        },
+        .StringOrList => {
+            match edit.value {
+                .Text { value } => {
+                    let trimmed = value.trim().clone()
+                    if trimmed.is_empty() {
+                        return .Rejected(site_config_edit_error(raw_key, .InvalidValue, "'${raw_key}' cannot be an empty extension name.", "Use a name such as pipetables or a list of names."))
+                    }
+                    let normalized = site_config_lower_ascii(trimmed)
+                    let formatted = site_config_yaml_format_scalar(normalized)
+                    let list: Vec<str> = [normalized.clone()]
+                    .Ready(SiteConfigPrepared {
+                        full_key: raw_key.clone(),
+                        section,
+                        path,
+                        formatted,
+                        scalar_value: normalized,
+                        bool_value: .None,
+                        int_value: .None,
+                        list_value: list,
+                        kind: .StringOrList,
+                        value_kind_tag: 5u64,
+                    })
+                },
+                .List { items } => {
+                    let normalized_opt = site_config_normalize_string_list(items)
+                    match normalized_opt {
+                        .None => .Rejected(site_config_edit_error(raw_key, .InvalidValue, "'${raw_key}' list items cannot be empty.", "Supply non-empty extension names.")),
+                        .Some(items_norm) => {
+                            let formatted = site_config_yaml_format_list(items_norm)
+                            .Ready(SiteConfigPrepared {
+                                full_key: raw_key.clone(),
+                                section,
+                                path,
+                                formatted,
+                                scalar_value: "",
+                                bool_value: .None,
+                                int_value: .None,
+                                list_value: items_norm,
+                                kind: .StringOrList,
+                                value_kind_tag: 6u64,
+                            })
+                        },
+                    }
+                },
+                _ => .Rejected(site_config_edit_error(raw_key, .WrongValueKind, "'${raw_key}' requires text or a list of strings.", "Supply SiteConfigEditValue.Text or SiteConfigEditValue.List.")),
+            }
+        },
+        .StringList => {
+            match edit.value {
+                .List { items } => {
+                    let normalized_opt = site_config_normalize_string_list(items)
+                    match normalized_opt {
+                        .None => .Rejected(site_config_edit_error(raw_key, .InvalidValue, "'${raw_key}' list items cannot be empty.", "Supply non-empty kind names.")),
+                        .Some(items_norm) => {
+                            let formatted = site_config_yaml_format_list(items_norm)
+                            .Ready(SiteConfigPrepared {
+                                full_key: raw_key.clone(),
+                                section,
+                                path,
+                                formatted,
+                                scalar_value: "",
+                                bool_value: .None,
+                                int_value: .None,
+                                list_value: items_norm,
+                                kind: .StringList,
+                                value_kind_tag: 6u64,
+                            })
+                        },
+                    }
+                },
+                _ => .Rejected(site_config_edit_error(raw_key, .WrongValueKind, "'${raw_key}' requires a list of strings.", "Supply SiteConfigEditValue.List.")),
+            }
+        },
+        .BoolOrMapping => {
+            match edit.value {
+                .Bool { value } => {
+                    let formatted = if value { "true" } else { "false" }
+                    .Ready(SiteConfigPrepared {
+                        full_key: raw_key.clone(),
+                        section,
+                        path,
+                        formatted: formatted.clone(),
+                        scalar_value: formatted,
+                        bool_value: .Some(value),
+                        int_value: .None,
+                        list_value: Vec<str>.new(),
+                        kind: .BoolOrMapping,
+                        value_kind_tag: 3u64,
+                    })
+                },
+                _ => .Rejected(site_config_edit_error(raw_key, .WrongValueKind, "'${raw_key}' requires a boolean value; edit its nested keys for mapping options.", "Supply SiteConfigEditValue.Bool or edit markdown.${path}.output / url.")),
+            }
+        },
+        .Mapping | .StringMapping | .Any => {
+            .Rejected(site_config_edit_error(
+                raw_key,
+                .WrongValueKind,
+                "'${raw_key}' is a mapping setting and cannot be replaced by a scalar value.",
+                "Edit its documented nested keys instead (for example markdown.aside.tag or markdown.aside.titles.note).",
+            ))
+        },
+    }
+}
+
+priv fn site_config_normalize_string_list(items: Vec<str>) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec<str>.new()
+    for item in items {
+        let trimmed = item.trim().clone()
+        if trimmed.is_empty() { return .None }
+        let normalized = site_config_lower_ascii(trimmed)
+        if !out.contains(normalized.clone()) {
+            out.push(normalized)
+        }
+    }
+    .Some(out)
+}
+
+priv fn site_config_yaml_format_scalar(value: str) -> str {
+    if site_config_yaml_plain_safe(value) { return value.clone() }
+    let out = std.bytes.Bytes.with_capacity(value.len() + 8u64)
+    out.push_byte(34u8)
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 || b == 127u8 {
+            out.push_str("\\u00")
+            out.push_byte(site_config_hex_digit(b / 16u8))
+            out.push_byte(site_config_hex_digit(b % 16u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+    out.to_str() ?? ""
+}
+
+priv fn site_config_hex_digit(b: u8) -> u8 {
+    if b < 10u8 { 48u8 + b } else { 87u8 + b }
+}
+
+priv fn site_config_yaml_plain_safe(value: str) -> bool {
+    if value.is_empty() || value.trim() != value { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    let first = value.byte(0u64)
+    if first == 45u8 || first == 63u8 || first == 58u8 || first == 44u8
+        || first == 91u8 || first == 93u8 || first == 123u8 || first == 125u8
+        || first == 35u8 || first == 38u8 || first == 42u8 || first == 33u8
+        || first == 124u8 || first == 62u8 || first == 39u8 || first == 34u8
+        || first == 37u8 || first == 64u8 || first == 96u8 {
+        return false
+    }
+    if value.contains(": ") || value.ends_with(":") || value.contains("# ")
+        || value.starts_with("#") { return false }
+    if site_config_bool_text(value) is .Some(_) { return false }
+    if value == "null" || value == "Null" || value == "NULL" || value == "~" { return false }
+    if site_config_is_plain_int(value) || site_config_is_plain_float(value) { return false }
+    true
+}
+
+priv fn site_config_yaml_format_list(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_byte(91u8)
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(site_config_yaml_format_scalar(items[i].clone()))
+    }
+    out.push_byte(93u8)
+    out.to_str() ?? "[]"
+}
+
+priv fn site_config_node_equals_prepared(node: SiteConfigNode, prepared: SiteConfigPrepared) -> bool {
+    if prepared.kind == .Folder || prepared.kind == .String {
+        if node.kind == .Empty && prepared.scalar_value.is_empty() { return true }
+        return node.kind == .Scalar && node.plain == .String && node.scalar == prepared.scalar_value
+    }
+    if prepared.kind == .Bool || prepared.kind == .BoolOrMapping {
+        let existing = site_config_bool_value(node)
+        return existing is .Some(v) && prepared.bool_value is .Some(p) && v == p
+    }
+    if prepared.kind == .PositiveInteger {
+        let existing = site_config_positive_int_value(node)
+        return existing is .Some(v) && prepared.int_value is .Some(p) && v == p
+    }
+    if prepared.kind == .StringOrList || prepared.kind == .StringList {
+        if node.kind == .List {
+            return node.list == prepared.list_value
+        }
+        if node.kind == .Scalar && node.plain == .String {
+            let single: Vec<str> = [node.scalar.clone()]
+            return single == prepared.list_value
+        }
+        return false
+    }
+    false
+}
+
+priv fn site_config_apply_one(text: str, prepared: SiteConfigPrepared) -> SiteConfigApplyOutcome {
+    let parsed = site_config_parse_nodes(text)
+    for i in 0..parsed.issues.len() {
+        let issue = parsed.issues[i].clone()
+        if issue.severity != .Error { continue }
+        if issue.kind == .MalformedYaml || issue.kind == .DuplicateKey || issue.kind == .UnsupportedValue {
+            return .Rejected(site_config_edit_error(
+                prepared.full_key.clone(),
+                if issue.kind == .DuplicateKey { .DuplicateKey } else if issue.kind == .UnsupportedValue { .UnsupportedExisting } else { .MalformedYaml },
+                issue.message,
+                issue.guidance,
+            ))
+        }
+        if issue.kind == .WrongSectionShape {
+            return .Rejected(site_config_edit_error(
+                prepared.full_key,
+                .UnsupportedExisting,
+                issue.message,
+                issue.guidance,
+            ))
+        }
+    }
+    let spans = site_config_scan_lines(text)
+    let target_opt = site_config_find_node(parsed.nodes, prepared.section, prepared.path)
+    if target_opt is .Some(target_index) {
+        let node = parsed.nodes[target_index].clone()
+        if node.malformed {
+            return .Rejected(site_config_edit_error(prepared.full_key, .MalformedYaml, "The existing '${prepared.full_key}' entry is malformed.", "Fix the YAML or edit raw YAML."))
+        }
+        if site_config_node_equals_prepared(node, prepared) {
+            return .Applied { text: text.clone(), changed: false }
+        }
+        if node.in_flow {
+            return site_config_apply_flow_member(text, spans, parsed, node, prepared)
+        }
+        if node.kind == .Mapping {
+            if node.is_flow_mapping {
+                // Replace a flow mapping with a scalar only when the requested value is a scalar bool.
+                if prepared.kind == .Bool || prepared.kind == .BoolOrMapping {
+                    let new_line_opt = site_config_update_scalar_line(spans[node.line_index].text.clone(), prepared.formatted)
+                    match new_line_opt {
+                        .Some(new_line) => {
+                            let new_text = site_config_replace_range(text, spans[node.line_index].start, spans[node.line_index].content_end, new_line)
+                            return .Applied { text: new_text, changed: true }
+                        },
+                        .None => return .Rejected(site_config_edit_error(prepared.full_key, .UnsupportedExisting, "Could not rewrite the flow mapping for '${prepared.full_key}'.", "Edit raw YAML.")),
+                    }
+                }
+                return .Rejected(site_config_edit_error(prepared.full_key, .UnsupportedExisting, "'${prepared.full_key}' is an inline mapping and cannot take a list or text value.", "Edit its nested keys or use raw YAML."))
+            }
+            if prepared.kind == .Bool || prepared.kind == .BoolOrMapping {
+                let new_line_opt = site_config_update_scalar_line(spans[node.line_index].text.clone(), prepared.formatted)
+                match new_line_opt {
+                    .Some(new_line) => {
+                        let parent_eol = if !spans[node.line_index].eol.is_empty() { spans[node.line_index].eol.clone() } else { site_config_detect_eol(text) }
+                        let replacement = "${new_line}${parent_eol}"
+                        let new_text = site_config_replace_line_range(text, spans, node.line_index, node.content_end, replacement)
+                        return .Applied { text: new_text, changed: true }
+                    },
+                    .None => return .Rejected(site_config_edit_error(prepared.full_key, .UnsupportedExisting, "Could not rewrite the mapping header for '${prepared.full_key}'.", "Edit raw YAML.")),
+                }
+            }
+            return .Rejected(site_config_edit_error(prepared.full_key, .WrongValueKind, "'${prepared.full_key}' is a mapping setting and cannot be replaced by a scalar value.", "Edit its nested keys instead."))
+        }
+        if node.kind == .List {
+            if node.is_block_list {
+                let keep_block = prepared.kind == .StringList || (prepared.kind == .StringOrList && prepared.value_kind_tag == 6u64)
+                if keep_block {
+                    return site_config_apply_block_list(text, spans, node, prepared)
+                }
+                // Replace a block list with a scalar.
+                let new_line_opt = site_config_update_scalar_line(spans[node.line_index].text.clone(), prepared.formatted)
+                match new_line_opt {
+                    .Some(new_line) => {
+                        let eol = if !spans[node.line_index].eol.is_empty() { spans[node.line_index].eol.clone() } else { site_config_detect_eol(text) }
+                        let replacement = "${new_line}${eol}"
+                        let new_text = site_config_replace_line_range(text, spans, node.line_index, node.content_end, replacement)
+                        return .Applied { text: new_text, changed: true }
+                    },
+                    .None => return .Rejected(site_config_edit_error(prepared.full_key, .UnsupportedExisting, "Could not rewrite the list header for '${prepared.full_key}'.", "Edit raw YAML.")),
+                }
+            }
+            let new_line_opt = site_config_update_scalar_line(spans[node.line_index].text.clone(), prepared.formatted)
+            match new_line_opt {
+                .Some(new_line) => {
+                    let new_text = site_config_replace_range(text, spans[node.line_index].start, spans[node.line_index].content_end, new_line)
+                    return .Applied { text: new_text, changed: true }
+                },
+                .None => return .Rejected(site_config_edit_error(prepared.full_key, .UnsupportedExisting, "Could not rewrite the list value for '${prepared.full_key}'.", "Edit raw YAML.")),
+            }
+        }
+        // Scalar or empty value on a single line.
+        if node.block_scalar {
+            return .Rejected(site_config_edit_error(prepared.full_key, .UnsupportedExisting, "The existing value of '${prepared.full_key}' is a block scalar.", "Use a single-line scalar or edit raw YAML."))
+        }
+        let new_line_opt = site_config_update_scalar_line(spans[node.line_index].text.clone(), prepared.formatted)
+        match new_line_opt {
+            .Some(new_line) => {
+                let new_text = site_config_replace_range(text, spans[node.line_index].start, spans[node.line_index].content_end, new_line)
+                return .Applied { text: new_text, changed: true }
+            },
+            .None => return .Rejected(site_config_edit_error(prepared.full_key, .UnsupportedExisting, "Could not rewrite '${prepared.full_key}'.", "Edit raw YAML.")),
+        }
+    }
+    site_config_insert_missing(text, spans, parsed, prepared)
+}
+
+priv fn site_config_find_node(nodes: Vec<SiteConfigNode>, section: str, path: str) -> Option<u64> {
+    for i in 0..nodes.len() {
+        if nodes[i].section == section && nodes[i].path == path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn site_config_update_scalar_line(line: str, formatted: str) -> Option<str> {
+    let colon_opt = site_config_find_colon(line, 0u64)
+    if colon_opt is .None { return .None }
+    let colon = colon_opt ?? 0u64
+    let comment_opt = site_config_comment_start(line, colon + 1u64)
+    let region_end = match comment_opt {
+        .Some(pos) => pos,
+        .None => line.len(),
+    }
+    let token_start_opt = site_config_first_non_space(line, colon + 1u64, region_end)
+    if token_start_opt is .Some(token_start) {
+        let token_end = site_config_last_non_space(line, token_start, region_end)
+        let out = std.bytes.Bytes.with_capacity(line.len() + formatted.len())
+        out.push_str(line[0u64..token_start])
+        out.push_str(formatted)
+        out.push_str(line[token_end..line.len()])
+        return .Some(out.to_str() ?? "")
+    }
+    let out = std.bytes.Bytes.with_capacity(line.len() + formatted.len() + 2u64)
+    out.push_str(line[0u64..colon + 1u64])
+    out.push_byte(32u8)
+    out.push_str(formatted)
+    if comment_opt is .Some(pos) {
+        out.push_byte(32u8)
+        out.push_str(line[pos..line.len()])
+    }
+    .Some(out.to_str() ?? "")
+}
+
+priv fn site_config_first_non_space(line: str, start: u64, end: u64) -> Option<u64> {
+    let i = start
+    while i < end {
+        let b = line.byte(i)
+        if b != 32u8 && b != 9u8 { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn site_config_last_non_space(line: str, start: u64, end: u64) -> u64 {
+    let i = end
+    while i > start {
+        let b = line.byte(i - 1u64)
+        if b != 32u8 && b != 9u8 { return i }
+        i -= 1u64
+    }
+    start
+}
+
+priv fn site_config_clear_scalar_line(line: str) -> Option<str> {
+    let colon_opt = site_config_find_colon(line, 0u64)
+    if colon_opt is .None { return .None }
+    let colon = colon_opt ?? 0u64
+    let comment_opt = site_config_comment_start(line, colon + 1u64)
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    out.push_str(line[0u64..colon + 1u64])
+    if comment_opt is .Some(pos) {
+        out.push_byte(32u8)
+        out.push_str(line[pos..line.len()])
+    }
+    .Some(out.to_str() ?? "")
+}
+
+priv fn site_config_replace_line_range(
+    text: str,
+    spans: Vec<SiteConfigLineSpan>,
+    first: u64,
+    end_exclusive: u64,
+    replacement: str,
+) -> str {
+    if end_exclusive <= first { return site_config_insert_at(text, spans, first, replacement) }
+    let start = spans[first].start
+    let end = spans[end_exclusive - 1u64].end
+    site_config_replace_range(text, start, end, replacement)
+}
+
+priv fn site_config_insert_at(text: str, spans: Vec<SiteConfigLineSpan>, at: u64, replacement: str) -> str {
+    let eol = site_config_detect_eol(text)
+    if at < spans.len() {
+        let start = spans[at].start
+        let out = std.bytes.Bytes.with_capacity(text.len() + replacement.len() + 2u64)
+        out.push_str(text[0u64..start])
+        out.push_str(replacement)
+        out.push_str(text[start..text.len()])
+        return out.to_str() ?? ""
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + replacement.len() + 2u64)
+    out.push_str(text)
+    if !text.is_empty() && !text.ends_with("\n") && !text.ends_with("\r") {
+        out.push_str(eol)
+    }
+    out.push_str(replacement)
+    out.to_str() ?? ""
+}
+
+priv fn site_config_apply_flow_member(
+    text: str,
+    spans: Vec<SiteConfigLineSpan>,
+    parsed: SiteConfigParsed,
+    node: SiteConfigNode,
+    prepared: SiteConfigPrepared,
+) -> SiteConfigApplyOutcome {
+    // Find the nearest flow mapping parent (either a nested mapping node or the top-level flow section).
+    let parent_path = site_config_parent_path(node.path)
+    let parent_line_index_opt: Option<u64> = .None
+    let target_key = node.key.clone()
+    if parent_path.is_empty() {
+        if node.section == "site" && parsed.site_flow {
+            parent_line_index_opt = parsed.site_header
+        } else if node.section == "markdown" && parsed.markdown_flow {
+            parent_line_index_opt = parsed.markdown_header
+        }
+    } else {
+        let parent_opt = site_config_find_node(parsed.nodes, node.section, parent_path)
+        match parent_opt {
+            .Some(index) => {
+                let parent = parsed.nodes[index].clone()
+                if parent.is_flow_mapping && parent.kind == .Mapping {
+                    parent_line_index_opt = .Some(parent.line_index)
+                }
+            },
+            .None => {},
+        }
+    }
+    if parent_line_index_opt is .None {
+        return .Rejected(site_config_edit_error(prepared.full_key, .UnsupportedExisting, "Could not locate the inline mapping for '${prepared.full_key}'.", "Edit raw YAML."))
+    }
+    let line_index = parent_line_index_opt ?? 0u64
+    let line = spans[line_index].text.clone()
+    let colon_opt = site_config_find_colon(line, 0u64)
+    if colon_opt is .None {
+        return .Rejected(site_config_edit_error(prepared.full_key, .UnsupportedExisting, "Could not rewrite the inline mapping for '${prepared.full_key}'.", "Edit raw YAML."))
+    }
+    let colon = colon_opt ?? 0u64
+    let token = site_config_value_token(line, colon + 1u64)
+    let parsed_entries_opt = site_config_parse_flow_map(token)
+    if parsed_entries_opt is .None {
+        return .Rejected(site_config_edit_error(prepared.full_key, .UnsupportedExisting, "Could not parse the inline mapping for '${prepared.full_key}'.", "Edit raw YAML."))
+    }
+    let entries = parsed_entries_opt ?? Vec<SiteConfigFlowEntry>.new()
+    let found = for i in 0..entries.len() {
+        if entries[i].key == target_key {
+            entries[i].raw_value = prepared.formatted.clone()
+            entries[i].decoded = prepared.scalar_value.clone()
+            break true
+        }
+    } else { false }
+    if !found {
+        entries.push(SiteConfigFlowEntry {
+            key: target_key,
+            raw_value: prepared.formatted.clone(),
+            decoded: prepared.scalar_value.clone(),
+            quoted: false,
+            plain: .String,
+        })
+    }
+    let flow_text = site_config_format_flow_map(entries)
+    let new_line_opt = site_config_update_scalar_line(line, flow_text)
+    match new_line_opt {
+        .Some(new_line) => {
+            let new_text = site_config_replace_range(text, spans[line_index].start, spans[line_index].content_end, new_line)
+            .Applied { text: new_text, changed: true }
+        },
+        .None => .Rejected(site_config_edit_error(prepared.full_key, .UnsupportedExisting, "Could not rewrite the inline mapping.", "Edit raw YAML.")),
+    }
+}
+
+priv fn site_config_parent_path(path: str) -> str {
+    let last = -1i64
+    for i in 0..path.len() {
+        if path.byte(i) == 46u8 { last = i.to_i64() }
+    }
+    if last < 0i64 { return "" }
+    path[0u64..last.to_u64()].clone()
+}
+
+priv fn site_config_format_flow_map(entries: Vec<SiteConfigFlowEntry>) -> str {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str("{ ")
+    for i in 0..entries.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(entries[i].key.clone())
+        out.push_str(": ")
+        out.push_str(entries[i].raw_value.clone())
+    }
+    if entries.len() > 0u64 { out.push_str(" ") }
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+priv fn site_config_apply_block_list(
+    text: str,
+    spans: Vec<SiteConfigLineSpan>,
+    node: SiteConfigNode,
+    prepared: SiteConfigPrepared,
+) -> SiteConfigApplyOutcome {
+    let items = prepared.list_value.clone()
+    let item_index = 0u64
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let start_line = node.line_index + 1u64
+    let end_line = node.content_end
+    if start_line >= end_line {
+        return site_config_apply_one_scalar_list_fallback(text, spans, node, prepared)
+    }
+    let start_offset = spans[start_line].start
+    let end_offset = spans[end_line - 1u64].end
+    out.push_str(text[0u64..start_offset])
+    for k in start_line..end_line {
+        let raw = spans[k].text.clone()
+        let eol = spans[k].eol.clone()
+        if site_config_line_is_blank_or_comment(raw) {
+            out.push_str(raw)
+            out.push_str(eol)
+            continue
+        }
+        let trimmed = raw.trim()
+        if !(trimmed == "-" || trimmed.starts_with("- ")) {
+            return .Rejected(site_config_edit_error(prepared.full_key, .UnsupportedExisting, "The block list contains a non-list line.", "Edit raw YAML."))
+        }
+        if item_index >= items.len() {
+            // Drop extra items; keep surrounding comments.
+            continue
+        }
+        let indent = site_config_leading_spaces(raw)
+        let dash_opt = site_config_find_char(raw, 45u8)
+        let dash = dash_opt ?? indent
+        let comment_opt = site_config_comment_start(raw, dash + 1u64)
+        let comment_part = match comment_opt {
+            .Some(pos) => " ${raw[pos..raw.len()]}",
+            .None => "",
+        }
+        let formatted_item = site_config_yaml_format_scalar(items[item_index].clone())
+        out.push_str(raw[0u64..dash + 1u64])
+        out.push_byte(32u8)
+        out.push_str(formatted_item)
+        out.push_str(comment_part)
+        out.push_str(eol)
+        item_index += 1u64
+    }
+    // Append any remaining new items with the block's indentation.
+    if item_index < items.len() {
+        let child_indent_opt = site_config_first_content_indent(spans, start_line, end_line)
+        let child_indent = child_indent_opt ?? (node.indent + 2u64)
+        let eol = site_config_detect_eol(text)
+        let prefix = site_config_spaces(child_indent)
+        while item_index < items.len() {
+            out.push_str(prefix)
+            out.push_str("- ")
+            out.push_str(site_config_yaml_format_scalar(items[item_index].clone()))
+            out.push_str(eol)
+            item_index += 1u64
+        }
+    }
+    out.push_str(text[end_offset..text.len()])
+    let new_text = out.to_str() ?? ""
+    .Applied { text: new_text, changed: true }
+}
+
+priv fn site_config_apply_one_scalar_list_fallback(
+    text: str,
+    spans: Vec<SiteConfigLineSpan>,
+    node: SiteConfigNode,
+    prepared: SiteConfigPrepared,
+) -> SiteConfigApplyOutcome {
+    let new_line_opt = site_config_update_scalar_line(spans[node.line_index].text.clone(), prepared.formatted)
+    match new_line_opt {
+        .Some(new_line) => {
+            let new_text = site_config_replace_range(text, spans[node.line_index].start, spans[node.line_index].content_end, new_line)
+            .Applied { text: new_text, changed: true }
+        },
+        .None => .Rejected(site_config_edit_error(prepared.full_key, .UnsupportedExisting, "Could not rewrite the list.", "Edit raw YAML.")),
+    }
+}
+
+priv fn site_config_spaces(count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count)
+    for i in 0..count { out.push_byte(32u8) }
+    out.to_str() ?? ""
+}
+
+priv fn site_config_insert_missing(
+    text: str,
+    spans: Vec<SiteConfigLineSpan>,
+    parsed: SiteConfigParsed,
+    prepared: SiteConfigPrepared,
+) -> SiteConfigApplyOutcome {
+    let segments_opt = site_config_split_path_segments(prepared.path)
+    if segments_opt is .None {
+        return .Rejected(site_config_edit_error(prepared.full_key, .InvalidKey, "Invalid key path '${prepared.full_key}'.", "Use dot-separated keys such as site.output or markdown.aside.tag."))
+    }
+    let segments = segments_opt ?? Vec<str>.new()
+    if segments.len() == 0u64 {
+        return .Rejected(site_config_edit_error(prepared.full_key, .InvalidKey, "Invalid key path '${prepared.full_key}'.", "Use dot-separated keys."))
+    }
+    // If the section is an inline flow mapping, add/update the first path segment there.
+    let section_flow = if prepared.section == "site" { parsed.site_flow } else { parsed.markdown_flow }
+    let section_header_opt = if prepared.section == "site" { parsed.site_header } else { parsed.markdown_header }
+    if section_flow && section_header_opt is .Some(_) {
+        if segments.len() == 1u64 {
+            let header_index = section_header_opt ?? 0u64
+            let header_node = SiteConfigNode {
+                section: prepared.section.clone(),
+                path: segments[0].clone(),
+                dotted: prepared.full_key.clone(),
+                key: segments[0].clone(),
+                line_index: header_index,
+                line: header_index + 1u64,
+                indent: 0u64,
+                content_end: header_index + 1u64,
+                kind: .Scalar,
+                plain: .String,
+                scalar: "",
+                quoted: false,
+                raw_value: "",
+                list: Vec<str>.new(),
+                invalid_items: false,
+                is_block_list: false,
+                is_flow_mapping: false,
+                flow_entries: Vec<SiteConfigFlowEntry>.new(),
+                in_flow: true,
+                malformed: false,
+                block_scalar: false,
+            }
+            return site_config_apply_flow_member(text, spans, parsed, header_node, prepared)
+        }
+        return .Rejected(site_config_edit_error(prepared.full_key, .UnsupportedExisting, "'${prepared.section}' is an inline mapping; nested key '${prepared.path}' cannot be added to it losslessly.", "Convert the section to block YAML or edit raw YAML."))
+    }
+
+    // Walk up to the nearest existing mapping ancestor.
+    let base_depth = segments.len() - 1u64
+    let base_node_index = 0u64
+    let base_is_section = true
+    let found_base = false
+    while base_depth > 0u64 {
+        let prefix = site_config_join_segments(segments, 0u64, base_depth)
+        let node_opt = site_config_find_node(parsed.nodes, prepared.section, prefix)
+        match node_opt {
+            .Some(index) => {
+                let ancestor = parsed.nodes[index].clone()
+                if ancestor.is_flow_mapping && ancestor.kind == .Mapping {
+                    if segments.len() == base_depth + 1u64 {
+                        // Add this one leaf to the existing flow mapping.
+                        let leaf = segments[base_depth].clone()
+                        let fake = SiteConfigNode {
+                            section: prepared.section.clone(),
+                            path: "${prefix}.${leaf}",
+                            dotted: "${prepared.section}.${prefix}.${leaf}",
+                            key: leaf.clone(),
+                            line_index: ancestor.line_index,
+                            line: ancestor.line + 1u64,
+                            indent: ancestor.indent,
+                            content_end: ancestor.content_end,
+                            kind: .Scalar,
+                            plain: .String,
+                            scalar: "",
+                            quoted: false,
+                            raw_value: "",
+                            list: Vec<str>.new(),
+                            invalid_items: false,
+                            is_block_list: false,
+                            is_flow_mapping: false,
+                            flow_entries: Vec<SiteConfigFlowEntry>.new(),
+                            in_flow: true,
+                            malformed: false,
+                            block_scalar: false,
+                        }
+                        return site_config_apply_flow_member(text, spans, parsed, fake, prepared)
+                    }
+                    return .Rejected(site_config_edit_error(prepared.full_key, .UnsupportedExisting, "'${prefix}' is an inline mapping; nested key '${prepared.path}' cannot be added to it losslessly.", "Edit raw YAML."))
+                }
+                if ancestor.kind == .Mapping && !ancestor.is_flow_mapping {
+                    base_node_index = index
+                    base_is_section = false
+                    found_base = true
+                    break
+                }
+                if (prepared.section == "markdown" && (prefix == "tabs" || prefix == "math"))
+                    && (ancestor.kind == .Scalar || ancestor.kind == .Empty) {
+                    if segments.len() == base_depth + 1u64 {
+                        base_node_index = index
+                        base_is_section = false
+                        found_base = true
+                        break
+                    }
+                }
+                return .Rejected(site_config_edit_error(prepared.full_key, .UnsupportedExisting, "'${prefix}' is not a mapping; cannot add nested key '${prepared.path}' to it.", "Fix the existing value in raw YAML first."))
+            },
+            .None => {
+                base_depth -= 1u64
+            },
+        }
+    }
+    let remaining_start = 0u64
+    if found_base {
+        remaining_start = base_depth
+    } else {
+        base_is_section = true
+        remaining_start = 0u64
+    }
+
+    // Build the missing lines and insertion point.
+    let eol = site_config_detect_eol(text)
+    let insert_at = 0u64
+    let child_indent = 2u64
+    let conversion_node_opt: Option<u64> = .None
+    if base_is_section {
+        match section_header_opt {
+            .None => {
+                // Append a new section at the end of the document.
+                let lines = site_config_missing_lines(prepared, segments, 0u64, 2u64, eol)
+                let block_text = std.bytes.Bytes.with_capacity(lines.len() + prepared.section.len() + 4u64)
+                block_text.push_str("${prepared.section}:")
+                block_text.push_str(eol)
+                block_text.push_str(lines)
+                let new_text = site_config_insert_at(text.clone(), spans, spans.len(), block_text.to_str() ?? "")
+                return .Applied { text: new_text, changed: true }
+            },
+            .Some(header_index) => {
+                let block_end = site_config_block_end(spans, header_index, 0u64)
+                let (point, indent_opt) = site_config_section_insert_point(spans, header_index, block_end)
+                insert_at = point
+                child_indent = indent_opt ?? 2u64
+            },
+        }
+    } else {
+        let ancestor = parsed.nodes[base_node_index].clone()
+        if ancestor.kind == .Scalar || ancestor.kind == .Empty {
+            conversion_node_opt = .Some(base_node_index)
+            insert_at = ancestor.line_index + 1u64
+            child_indent = ancestor.indent + 2u64
+        } else {
+            insert_at = ancestor.content_end
+            let child_indent_opt = site_config_mapping_child_indent(spans, ancestor)
+            child_indent = child_indent_opt ?? (ancestor.indent + 2u64)
+        }
+    }
+    let lines = site_config_missing_lines(prepared, segments, remaining_start, child_indent, eol)
+    if conversion_node_opt is .Some(index) {
+        let node = parsed.nodes[index].clone()
+        let cleared_opt = site_config_clear_scalar_line(spans[node.line_index].text.clone())
+        if cleared_opt is .None {
+            return .Rejected(site_config_edit_error(prepared.full_key, .UnsupportedExisting, "Could not convert '${node.dotted}' into a block mapping.", "Edit raw YAML."))
+        }
+        let cleared = cleared_opt ?? ""
+        let parent_eol = if !spans[node.line_index].eol.is_empty() { spans[node.line_index].eol.clone() } else { eol.clone() }
+        let replacement = std.bytes.Bytes.with_capacity(cleared.len() + lines.len() + 4u64)
+        replacement.push_str(cleared)
+        replacement.push_str(parent_eol)
+        replacement.push_str(lines)
+        let new_text = site_config_replace_range(text.clone(), spans[node.line_index].start, spans[node.line_index].end, replacement.to_str() ?? "")
+        return .Applied { text: new_text, changed: true }
+    }
+    let new_text = site_config_insert_at(text, spans, insert_at, lines)
+    .Applied { text: new_text, changed: true }
+}
+
+priv fn site_config_split_path_segments(path: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec<str>.new()
+    let start = 0u64
+    let mut_index = 0u64
+    while mut_index <= path.len() {
+        if mut_index == path.len() || path.byte(mut_index) == 46u8 {
+            let segment = path[start..mut_index].trim()
+            if segment.is_empty() { return .None }
+            out.push(segment.clone())
+            start = mut_index + 1u64
+        }
+        mut_index += 1u64
+    }
+    .Some(out)
+}
+
+priv fn site_config_join_segments(segments: Vec<str>, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in start..end {
+        if i > start { out.push_byte(46u8) }
+        out.push_str(segments[i].clone())
+    }
+    out.to_str() ?? ""
+}
+
+priv fn site_config_missing_lines(
+    prepared: SiteConfigPrepared,
+    segments: Vec<str>,
+    start: u64,
+    base_indent: u64,
+    eol: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in start..segments.len() {
+        let indent = base_indent + (i - start) * 2u64
+        out.push_str(site_config_spaces(indent))
+        out.push_str(segments[i].clone())
+        out.push_byte(58u8)
+        if i + 1u64 == segments.len() {
+            out.push_byte(32u8)
+            out.push_str(prepared.formatted)
+        }
+        out.push_str(eol)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn site_config_section_insert_point(
+    spans: Vec<SiteConfigLineSpan>,
+    header_index: u64,
+    block_end: u64,
+) -> (u64, Option<u64>) {
+    let last = header_index
+    let indent_opt: Option<u64> = .None
+    for k in header_index + 1u64..block_end {
+        let raw = spans[k].text.clone()
+        if site_config_line_is_blank_or_comment(raw) { continue }
+        let indent = site_config_leading_spaces(raw)
+        if indent > 0u64 {
+            if indent_opt is .None { indent_opt = .Some(indent) }
+            last = k
+        }
+    }
+    (last + 1u64, indent_opt)
+}
+
+priv fn site_config_mapping_child_indent(
+    spans: Vec<SiteConfigLineSpan>,
+    node: SiteConfigNode,
+) -> Option<u64> {
+    for k in node.line_index + 1u64..node.content_end {
+        let raw = spans[k].text.clone()
+        if site_config_line_is_blank_or_comment(raw) { continue }
+        let indent = site_config_leading_spaces(raw)
+        if indent > node.indent { return .Some(indent) }
+    }
+    .None
+}

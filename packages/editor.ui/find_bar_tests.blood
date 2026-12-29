@@ -1,0 +1,391 @@
+namespace sitecrafter.editor.ui
+
+priv fn fb_test_plan(move option: Option<sitecrafter.editor.EditPlan>) -> sitecrafter.editor.EditPlan {
+    match move option {
+        .Some(plan) => plan,
+        .None => {
+            assert false
+            sitecrafter.editor.EditPlan { edits: [], selection: sitecrafter.editor.Span.new(0u64, 0u64) }
+        },
+    }
+}
+
+priv fn fb_test_span(move option: Option<sitecrafter.editor.Span>) -> sitecrafter.editor.Span {
+    match move option {
+        .Some(span) => span,
+        .None => {
+            assert false
+            sitecrafter.editor.Span.new(0u64, 0u64)
+        },
+    }
+}
+
+test "find bar transitions update matches status options and errors" {
+    let text = "Hello hello HELLO shell"
+    let state = FindBarState {}
+    assert !state.open
+    assert find_bar_focus_id(state) is .None
+
+    find_bar_update(mut state, FindBarMsg.Open { replace: false }, text)
+    assert state.open
+    assert !state.replace_visible
+    assert state.match_count == 0u64
+    assert state.status == ""
+    assert find_bar_focus_id(state) == .Some(find_bar_query_id())
+
+    find_bar_update(mut state, FindBarMsg.SetQuery("hello"), text)
+    assert state.match_count == 3u64
+    assert state.active_index == 0u64
+    assert state.status == "1 of 3"
+    assert !state.error
+
+    find_bar_update(mut state, FindBarMsg.Next, text)
+    assert state.active_index == 1u64
+    assert state.status == "2 of 3"
+    find_bar_update(mut state, FindBarMsg.Previous, text)
+    assert state.active_index == 0u64
+    find_bar_update(mut state, FindBarMsg.Next, text)
+    find_bar_update(mut state, FindBarMsg.Next, text)
+    assert state.active_index == 2u64
+    assert state.status == "3 of 3"
+    find_bar_update(mut state, FindBarMsg.Next, text)
+    assert state.active_index == 0u64
+
+    find_bar_update(mut state, FindBarMsg.ToggleCase, text)
+    assert state.options.match_case
+    assert state.match_count == 1u64
+    assert state.status == "1 of 1"
+    find_bar_update(mut state, FindBarMsg.ToggleCase, text)
+    assert !state.options.match_case
+    assert state.match_count == 3u64
+
+    find_bar_update(mut state, FindBarMsg.SetQuery("hello"), text)
+    find_bar_update(mut state, FindBarMsg.ToggleWholeWord, text)
+    assert state.options.whole_word
+    assert state.match_count == 3u64
+    find_bar_update(mut state, FindBarMsg.ToggleWholeWord, text)
+    assert !state.options.whole_word
+
+    find_bar_update(mut state, FindBarMsg.SetQuery("h.llo"), text)
+    assert state.match_count == 0u64
+    assert state.status == "No matches"
+    assert !state.error
+    find_bar_update(mut state, FindBarMsg.ToggleRegex, text)
+    assert state.options.regex
+    assert state.match_count == 3u64
+    find_bar_update(mut state, FindBarMsg.ToggleRegex, text)
+    assert !state.options.regex
+
+    find_bar_update(mut state, FindBarMsg.ToggleRegex, text)
+    find_bar_update(mut state, FindBarMsg.SetQuery("("), text)
+    assert state.error
+    assert state.status == "Invalid regular expression"
+    assert state.match_count == 0u64
+    assert find_bar_replace_all_plan(text, state) is .None
+
+    find_bar_update(mut state, FindBarMsg.ToggleRegex, text)
+    find_bar_update(mut state, FindBarMsg.SetQuery("missing"), text)
+    assert state.status == "No matches"
+    assert !state.error
+
+    find_bar_update(mut state, FindBarMsg.SetQuery("hello"), text)
+    find_bar_update(mut state, FindBarMsg.Close, text)
+    assert !state.open
+    assert !state.replace_visible
+    assert state.status == ""
+    assert state.query == "hello"
+    assert find_bar_focus_id(state) is .None
+
+    find_bar_update(mut state, FindBarMsg.Open { replace: true }, text)
+    assert state.open
+    assert state.replace_visible
+    assert state.match_count == 3u64
+}
+
+test "find bar whole word and UTF-8 active spans" {
+    let text = "hellos hello café CAFÉ"
+    let state = FindBarState { open: true }
+    find_bar_update(mut state, FindBarMsg.SetQuery("hello"), text)
+    assert state.match_count == 2u64
+    find_bar_update(mut state, FindBarMsg.ToggleWholeWord, text)
+    assert state.match_count == 1u64
+    find_bar_update(mut state, FindBarMsg.ToggleWholeWord, text)
+    assert state.match_count == 2u64
+
+    find_bar_update(mut state, FindBarMsg.SetQuery("café"), text)
+    assert state.match_count == 2u64
+    let active = fb_test_span(find_bar_active_span(text, state))
+    assert sitecrafter.editor.slice_text(text, active) == .Some("café")
+    find_bar_update(mut state, FindBarMsg.ToggleCase, text)
+    assert state.match_count == 1u64
+    assert find_bar_selection(text, state) == .Some(active)
+}
+
+test "find bar replace current replaces only active match and expands regex captures" {
+    let text = "Café 😀 foo\r\nfoo\r\n"
+    let state = FindBarState { open: true, query: "foo", replacement: "bar" }
+    find_bar_refresh(mut state, text)
+    assert state.match_count == 2u64
+    let first = fb_test_plan(find_bar_replace_current_plan(text, state))
+    assert sitecrafter.editor.apply_edits(text, first.edits) == .Some("Café 😀 bar\r\nfoo\r\n")
+    assert first.selection == sitecrafter.editor.Span.new(14u64, 14u64)
+
+    find_bar_update(mut state, FindBarMsg.Next, text)
+    let second = fb_test_plan(find_bar_replace_current_plan(text, state))
+    let updated = sitecrafter.editor.apply_edits(text, second.edits) ?? ""
+    assert updated == "Café 😀 foo\r\nbar\r\n"
+    assert second.selection == sitecrafter.editor.Span.new(19u64, 19u64)
+
+    let regex_text = "Name: Ann, Age: 30"
+    let regex_state = FindBarState {
+        open: true
+        query: "([A-Za-z]+): ([A-Za-z0-9]+)"
+        replacement: "$$2=$$1"
+        options: sitecrafter.editor.SearchOptions { match_case: true, regex: true, whole_word: false }
+    }
+    find_bar_refresh(mut regex_state, regex_text)
+    assert regex_state.match_count == 2u64
+    find_bar_update(mut regex_state, FindBarMsg.Next, regex_text)
+    let current = fb_test_plan(find_bar_replace_current_plan(regex_text, regex_state))
+    assert sitecrafter.editor.apply_edits(regex_text, current.edits) == .Some("Name: Ann, 30=Age")
+    let all = fb_test_plan(find_bar_replace_all_plan(regex_text, regex_state))
+    assert sitecrafter.editor.apply_edits(regex_text, all.edits) == .Some("Ann=Name, 30=Age")
+    let active = fb_test_span(find_bar_active_span(regex_text, regex_state))
+    assert sitecrafter.editor.slice_text(regex_text, active) == .Some("Age: 30")
+}
+
+test "find bar whole word replace and replace all preserve untouched bytes" {
+    let word_text = "hellos hello"
+    let word_state = FindBarState {
+        open: true
+        query: "hello"
+        replacement: "hi"
+        options: sitecrafter.editor.SearchOptions { match_case: true, regex: false, whole_word: true }
+    }
+    find_bar_refresh(mut word_state, word_text)
+    assert word_state.match_count == 1u64
+    let word_plan = fb_test_plan(find_bar_replace_current_plan(word_text, word_state))
+    assert sitecrafter.editor.apply_edits(word_text, word_plan.edits) == .Some("hellos hi")
+
+    let text = "Café 😀 foo\r\nfoo\r\n"
+    let state = FindBarState { open: true, query: "foo", replacement: "bar" }
+    find_bar_refresh(mut state, text)
+    let all = fb_test_plan(find_bar_replace_all_plan(text, state))
+    let updated = sitecrafter.editor.apply_edits(text, all.edits) ?? ""
+    assert updated == "Café 😀 bar\r\nbar\r\n"
+    assert all.selection == sitecrafter.editor.Span.new(19u64, 19u64)
+}
+
+test "find bar plan builders reject empty missing invalid and out of range states" {
+    let text = "abc"
+    assert find_bar_replace_current_plan(text, FindBarState { open: true }) is .None
+    assert find_bar_replace_all_plan(text, FindBarState { open: true }) is .None
+
+    let missing = FindBarState { open: true, query: "zzz", replacement: "x" }
+    assert find_bar_replace_current_plan(text, missing) is .None
+    assert find_bar_replace_all_plan(text, missing) is .None
+
+    let invalid = FindBarState {
+        open: true
+        query: "("
+        replacement: "x"
+        options: sitecrafter.editor.SearchOptions { match_case: true, regex: true, whole_word: false }
+    }
+    assert find_bar_replace_current_plan(text, invalid) is .None
+    assert find_bar_replace_all_plan(text, invalid) is .None
+
+    let out_of_range = FindBarState { open: true, query: "a", replacement: "b", active_index: 9u64 }
+    assert find_bar_replace_current_plan(text, out_of_range) is .None
+    assert find_bar_replace_all_plan(text, out_of_range) is .Some(_)
+}
+
+test "find bar focus and selection helpers use stable ids and UTF-8 spans" {
+    assert find_bar_id() == ui.key("find_bar")
+    assert find_bar_query_id() == ui.key("find_bar").child("find_query")
+    assert find_bar_replacement_id() == ui.key("find_bar").child("find_replacement")
+    assert find_bar_focus_id(FindBarState {}) is .None
+    assert find_bar_focus_id(FindBarState { open: true }) == .Some(find_bar_query_id())
+
+    let text = "é foo 😀 foo"
+    let state = FindBarState { open: true, query: "foo", active_index: 1u64 }
+    assert find_bar_selection(text, state) == .Some(sitecrafter.editor.Span.new(12u64, 15u64))
+    assert find_bar_active_span(text, state) == .Some(sitecrafter.editor.Span.new(12u64, 15u64))
+    assert find_bar_active_span(text, FindBarState { open: true, query: "foo", active_index: 5u64 }) is .None
+    assert find_bar_active_span(text, FindBarState { open: true }) is .None
+}
+
+priv enum FindBarTestMsg {
+    Bar(FindBarMsg)
+}
+
+priv struct FindBarTestApp {
+    state: FindBarState
+    text: str
+    replacements: u64 = 0u64
+}
+
+priv fn find_bar_test_draw(app: FindBarTestApp, mut v: ui.View<FindBarTestMsg>) needs { serum.Appearance } {
+    draw_find_bar(app.state, |msg: FindBarMsg| -> FindBarTestMsg { .Bar(msg.clone()) }, mut v)
+}
+
+priv fn find_bar_test_on(
+    mut app: FindBarTestApp,
+    move msg: FindBarTestMsg,
+    move cmds: ui.Cmds<FindBarTestMsg>,
+) -> ui.Cmds<FindBarTestMsg> {
+    match move msg {
+        .Bar(bar_msg) => match move bar_msg {
+            FindBarMsg.ReplaceCurrent => {
+                let plan = find_bar_replace_current_plan(app.text, app.state)
+                if plan is .Some(found) {
+                    if sitecrafter.editor.apply_edits(app.text, found.edits) is .Some(updated) {
+                        app.text = updated
+                    }
+                    app.replacements += 1u64
+                }
+                find_bar_update(mut app.state, FindBarMsg.ReplaceCurrent, app.text)
+            },
+            FindBarMsg.ReplaceAll => {
+                let plan = find_bar_replace_all_plan(app.text, app.state)
+                if plan is .Some(found) {
+                    if sitecrafter.editor.apply_edits(app.text, found.edits) is .Some(updated) {
+                        app.text = updated
+                    }
+                    app.replacements += 1u64
+                }
+                find_bar_update(mut app.state, FindBarMsg.ReplaceAll, app.text)
+            },
+            other => find_bar_update(mut app.state, move other, app.text),
+        },
+    }
+    cmds
+}
+
+priv fn find_bar_test_click(
+    mut w: ui.Scene<FindBarTestMsg>,
+    mut app: FindBarTestApp,
+    id: ui.Id,
+) needs { serum.Appearance } {
+    let .Some(r) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    w.input_with(mut app, .Move { x, y }, find_bar_test_draw, find_bar_test_on)
+    w.input_with(mut app, .Down { x, y }, find_bar_test_draw, find_bar_test_on)
+    w.input_with(mut app, .Up { x, y }, find_bar_test_draw, find_bar_test_on)
+}
+
+priv fn find_bar_test_type(
+    mut w: ui.Scene<FindBarTestMsg>,
+    mut app: FindBarTestApp,
+    field: ui.Id,
+    value: str,
+) needs { serum.Appearance } {
+    w.input_with(mut app, .Focus { id: field }, find_bar_test_draw, find_bar_test_on)
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        w.input_with(mut app, .Key { key: .Char { ch: b.to_u32() } }, find_bar_test_draw, find_bar_test_on)
+    }
+}
+
+test "find bar renders fields buttons and routes query options next and close" {
+    provide { serum.Appearance.Standard } {
+    let text = "Hello hello HELLO\r\nhello"
+    let state = FindBarState {}
+    find_bar_update(mut state, FindBarMsg.Open { replace: false }, text)
+    let app = FindBarTestApp { state, text }
+    let w = ui.Scene.open<FindBarTestMsg>(256u64, 1600.0, 400.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let frame = w.step_with(app, mut sh, ui.OutlineText {}, find_bar_test_draw)
+    assert frame != .Idle
+
+    let root = ui.key("find_bar")
+    assert w.rect_of(root) is .Some
+    let query = root.child("find_query")
+    assert w.rect_of(query) is .Some
+    assert w.rect_of(root.child("find_prev")) is .Some
+    assert w.rect_of(root.child("find_next")) is .Some
+    assert w.rect_of(root.child("find_match_case")) is .Some
+    assert w.rect_of(root.child("find_regex")) is .Some
+    assert w.rect_of(root.child("find_whole_word")) is .Some
+    assert w.rect_of(root.child("find_close")) is .Some
+    assert w.rect_of(root.child("find_replacement")) is .None
+    assert w.rect_of(root.child("find_replace")) is .None
+    assert w.rect_of(root.child("find_replace_all")) is .None
+
+    find_bar_test_type(mut w, mut app, query, "hello")
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, find_bar_test_draw)
+    assert app.state.query == "hello"
+    assert app.state.match_count == 4u64
+    assert app.state.status == "1 of 4"
+
+    find_bar_test_click(mut w, mut app, root.child("find_next"))
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, find_bar_test_draw)
+    assert app.state.active_index == 1u64
+    assert app.state.status == "2 of 4"
+
+    find_bar_test_click(mut w, mut app, root.child("find_prev"))
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, find_bar_test_draw)
+    assert app.state.active_index == 0u64
+
+    find_bar_test_click(mut w, mut app, root.child("find_match_case"))
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, find_bar_test_draw)
+    assert app.state.options.match_case
+    assert app.state.match_count == 2u64
+
+    find_bar_test_click(mut w, mut app, root.child("find_regex"))
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, find_bar_test_draw)
+    assert app.state.options.regex
+
+    find_bar_test_click(mut w, mut app, root.child("find_whole_word"))
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, find_bar_test_draw)
+    assert app.state.options.whole_word
+
+    find_bar_test_click(mut w, mut app, root.child("find_close"))
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, find_bar_test_draw)
+    assert !app.state.open
+    assert w.rect_of(root) is .None
+    }
+}
+
+test "find bar replace controls route replacement field and plan messages" {
+    provide { serum.Appearance.Standard } {
+    let text = "foo foo foo"
+    let state = FindBarState {}
+    find_bar_update(mut state, FindBarMsg.Open { replace: true }, text)
+    find_bar_update(mut state, FindBarMsg.SetQuery("foo"), text)
+    let app = FindBarTestApp { state, text }
+    let w = ui.Scene.open<FindBarTestMsg>(256u64, 1600.0, 400.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, find_bar_test_draw)
+
+    let root = ui.key("find_bar")
+    let replacement = root.child("find_replacement")
+    assert w.rect_of(replacement) is .Some
+    assert w.rect_of(root.child("find_replace")) is .Some
+    assert w.rect_of(root.child("find_replace_all")) is .Some
+
+    find_bar_test_type(mut w, mut app, replacement, "bar")
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, find_bar_test_draw)
+    assert app.state.replacement == "bar"
+    assert app.state.match_count == 3u64
+
+    find_bar_test_click(mut w, mut app, root.child("find_replace"))
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, find_bar_test_draw)
+    assert app.replacements == 1u64
+    assert app.text == "bar foo foo"
+    assert app.state.match_count == 2u64
+    assert app.state.status == "1 of 2"
+
+    find_bar_test_click(mut w, mut app, root.child("find_replace_all"))
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, find_bar_test_draw)
+    assert app.replacements == 2u64
+    assert app.text == "bar bar bar"
+    assert app.state.match_count == 0u64
+    assert app.state.status == "No matches"
+    }
+}

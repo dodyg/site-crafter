@@ -1,0 +1,651 @@
+namespace sitecrafter.app
+
+priv fn page_ops_test_file(path: str, text: str) -> sitecrafter.editor.ContentFileInput {
+    sitecrafter.editor.ContentFileInput { path: path.clone(), text: text.clone() }
+}
+
+priv fn page_ops_test_empty_create_plan() -> PageOpsCreatePlan {
+    PageOpsCreatePlan {
+        source_path: "",
+        file_name: "",
+        slug: "",
+        title: "",
+        url: .None,
+        status: .Published,
+        text: "",
+    }
+}
+
+priv fn page_ops_test_create_plan(move outcome: PageOpsCreateOutcome) -> PageOpsCreatePlan {
+    match move outcome {
+        .Planned(plan) => plan,
+        .Collision { .. } => {
+            assert false
+            page_ops_test_empty_create_plan()
+        },
+        .Rejected(_) => {
+            assert false
+            page_ops_test_empty_create_plan()
+        },
+    }
+}
+
+priv fn page_ops_test_create_collision(move outcome: PageOpsCreateOutcome) -> (str, PageOpsCreatePlan) {
+    match move outcome {
+        .Collision { requested_path, suggestion } => (requested_path, suggestion),
+        .Planned(_) => {
+            assert false
+            ("", page_ops_test_empty_create_plan())
+        },
+        .Rejected(_) => {
+            assert false
+            ("", page_ops_test_empty_create_plan())
+        },
+    }
+}
+
+priv fn page_ops_test_create_error(move outcome: PageOpsCreateOutcome) -> PageOpsCreateError {
+    match move outcome {
+        .Rejected(err) => err,
+        .Planned(_) => {
+            assert false
+            PageOpsCreateError.MissingTitle
+        },
+        .Collision { .. } => {
+            assert false
+            PageOpsCreateError.MissingTitle
+        },
+    }
+}
+
+priv fn page_ops_test_duplicate_plan(move outcome: PageOpsDuplicateOutcome) -> PageOpsDuplicatePlan {
+    match move outcome {
+        .Planned(plan) => plan,
+        .Rejected(_) => {
+            assert false
+            PageOpsDuplicatePlan { source_path: "", destination_path: "", url: .None, text: "" }
+        },
+    }
+}
+
+priv fn page_ops_test_duplicate_error(move outcome: PageOpsDuplicateOutcome) -> PageOpsPageError {
+    match move outcome {
+        .Rejected(err) => err,
+        .Planned(_) => {
+            assert false
+            PageOpsPageError.InvalidSourcePath
+        },
+    }
+}
+
+priv fn page_ops_test_empty_report() -> PageOpsReferenceReport {
+    PageOpsReferenceReport { known: [], dynamic: [], unsupported: [] }
+}
+
+priv fn page_ops_test_empty_relocate_plan() -> PageOpsRelocatePlan {
+    PageOpsRelocatePlan {
+        kind: .Rename,
+        source_path: "",
+        destination_path: "",
+        old_url: .None,
+        new_url: .None,
+        references: page_ops_test_empty_report(),
+        link_updates: [],
+        requires_confirmation: true,
+    }
+}
+
+priv fn page_ops_test_relocate_plan(move outcome: PageOpsRelocateOutcome) -> PageOpsRelocatePlan {
+    match move outcome {
+        .Planned(plan) => plan,
+        .Rejected(_) => {
+            assert false
+            page_ops_test_empty_relocate_plan()
+        },
+    }
+}
+
+priv fn page_ops_test_relocate_error(move outcome: PageOpsRelocateOutcome) -> PageOpsPageError {
+    match move outcome {
+        .Rejected(err) => err,
+        .Planned(_) => {
+            assert false
+            PageOpsPageError.InvalidSourcePath
+        },
+    }
+}
+
+priv fn page_ops_test_relocate_action(move option: Option<PageOpsRelocateAction>) -> PageOpsRelocateAction {
+    match move option {
+        .Some(action) => action,
+        .None => {
+            assert false
+            PageOpsRelocateAction { kind: .Rename, source_path: "", destination_path: "", link_patches: [] }
+        },
+    }
+}
+
+priv fn page_ops_test_empty_delete_plan() -> PageOpsDeletePlan {
+    PageOpsDeletePlan {
+        source_path: "",
+        url: .None,
+        strategy: .PermanentDelete,
+        fallback_folder: "",
+        description: "",
+        references: page_ops_test_empty_report(),
+        requires_confirmation: true,
+    }
+}
+
+priv fn page_ops_test_delete_plan(move outcome: PageOpsDeleteOutcome) -> PageOpsDeletePlan {
+    match move outcome {
+        .Planned(plan) => plan,
+        .Rejected(_) => {
+            assert false
+            page_ops_test_empty_delete_plan()
+        },
+    }
+}
+
+priv fn page_ops_test_delete_error(move outcome: PageOpsDeleteOutcome) -> PageOpsPageError {
+    match move outcome {
+        .Rejected(err) => err,
+        .Planned(_) => {
+            assert false
+            PageOpsPageError.InvalidSourcePath
+        },
+    }
+}
+
+priv fn page_ops_test_delete_action(move option: Option<PageOpsDeleteAction>) -> PageOpsDeleteAction {
+    match move option {
+        .Some(action) => action,
+        .None => {
+            assert false
+            PageOpsDeleteAction { source_path: "", strategy: .PermanentDelete, fallback_folder: "" }
+        },
+    }
+}
+
+priv fn page_ops_test_patch_for(patches: Vec<PageOpsFilePatch>, path: str) -> PageOpsFilePatch {
+    for i in 0..patches.len() {
+        if patches[i].path == path { return patches[i].clone() }
+    }
+    assert false
+    PageOpsFilePatch { path: path.clone(), edits: [] }
+}
+
+test "page ops slugify normalizes unicode punctuation and path safety" {
+    assert page_ops_slugify("Hello, World!") == "hello-world"
+    assert page_ops_slugify("  Café déjà vu  ") == "café-déjà-vu"
+    assert page_ops_slugify("A--B__C") == "a-b-c"
+    assert page_ops_slugify("...") == ""
+    assert page_ops_slugify("2026 Guide") == "2026-guide"
+
+    assert page_ops_normalize_path("./_content//blog/./café.md") == .Some("_content/blog/café.md")
+    assert page_ops_normalize_path("_content\\guide\\page.md") == .Some("_content/guide/page.md")
+    assert page_ops_normalize_path("../outside.md") is .None
+    assert page_ops_normalize_path("_content/../outside.md") is .None
+    assert page_ops_normalize_path("/_content/page.md") is .None
+    assert page_ops_normalize_path("C:\\site\\_content\\page.md") is .None
+    assert page_ops_normalize_path("_content/bad:name.md") is .None
+
+    let existing: Vec<str> = ["_content/HELLO.MD", "_content/hello-1.md", "_content/blog/café.md"]
+    assert page_ops_choose_unique_path("_content/hello.md", existing) == .Some("_content/hello-2.md")
+    assert page_ops_choose_unique_path("_content/blog/café.md", existing) == .Some("_content/blog/café-1.md")
+    assert page_ops_choose_unique_path("_content/blog/CAFÉ.md", existing) == .Some("_content/blog/CAFÉ-1.md")
+    assert page_ops_choose_unique_path("../outside.md", existing) is .None
+}
+
+test "page ops create generates exact markdown front matter and url hints" {
+    let roots = sitecrafter.editor.ContentRoots.new()
+    let spec = PageOpsCreateSpec {
+        title: "Hello World",
+        slug: "",
+        folder: "blog",
+        layout: .Some("post.html"),
+        collection: .Some("post"),
+        tags: ["Notes", "web design"],
+        draft: true,
+        date: .Some("2026-12-31"),
+        body: "# Hi\n\nBody\n",
+        newline: .Lf,
+    }
+    let plan = page_ops_test_create_plan(page_ops_plan_create(roots, "2026-12-28", [], spec))
+    assert plan.source_path == "_content/blog/hello-world.md"
+    assert plan.file_name == "hello-world.md"
+    assert plan.slug == "hello-world"
+    assert plan.url == .Some("/blog/hello-world/")
+    assert plan.status == .DraftFuture
+    assert plan.text == "---\ntitle: Hello World\nlayout: post.html\ncollection: post\ntags: [Notes, web design]\ndraft: true\ndate: 2026-12-31\n---\n\n# Hi\n\nBody\n"
+
+    let metadata = sitecrafter.editor.content_parse_metadata(plan.text, "2026-12-28")
+    assert metadata.state == .Yaml
+    assert metadata.title == .Some("Hello World")
+    assert metadata.draft
+    assert metadata.date == .Some("2026-12-31")
+    assert metadata.future
+}
+
+test "page ops create preserves crlf and quotes yaml scalars safely" {
+    let roots = sitecrafter.editor.ContentRoots.new()
+    let spec = PageOpsCreateSpec {
+        title: "Hello: \"World\"",
+        slug: "custom-name",
+        folder: "_content/guide",
+        layout: .None,
+        collection: .Some("docs"),
+        tags: ["c++", "a,b"],
+        draft: false,
+        date: .Some("2026-12-01"),
+        body: "Line 1\r\nLine 2",
+        newline: .Crlf,
+    }
+    let plan = page_ops_test_create_plan(page_ops_plan_create(roots, "2026-12-28", [], spec))
+    assert plan.source_path == "_content/guide/custom-name.md"
+    assert plan.url == .Some("/guide/custom-name/")
+    assert plan.status == .Published
+    assert plan.text == "---\r\ntitle: \"Hello: \\\"World\\\"\"\r\ncollection: docs\r\ntags: [c++, \"a,b\"]\r\ndate: 2026-12-01\r\n---\r\n\r\nLine 1\r\nLine 2\r\n"
+    let stripped = plan.text.replace("\r\n", "")
+    assert !stripped.contains("\n")
+    assert !stripped.contains("\r")
+
+    let numeric = page_ops_test_create_plan(page_ops_plan_create(roots, "2026-12-28", [], PageOpsCreateSpec {
+        title: "123",
+        slug: "num",
+        newline: .Lf,
+    }))
+    assert numeric.text == "---\ntitle: \"123\"\n---\n"
+
+    let future = page_ops_test_create_plan(page_ops_plan_create(roots, "2026-12-28", [], PageOpsCreateSpec {
+        title: "Soon",
+        slug: "soon",
+        date: .Some("2027-01-01"),
+        newline: .Lf,
+    }))
+    assert future.status == .Future
+    assert future.text.contains("date: 2027-01-01")
+}
+
+test "page ops create validates inputs and reports collisions without overwriting" {
+    let roots = sitecrafter.editor.ContentRoots.new()
+    let empty: Vec<str> = []
+    assert page_ops_test_create_error(page_ops_plan_create(roots, "2026-12-28", empty, PageOpsCreateSpec { title: "   ", slug: "x" })) == .MissingTitle
+    assert page_ops_test_create_error(page_ops_plan_create(roots, "2026-12-28", empty, PageOpsCreateSpec { title: "!!!", slug: "" })) == .MissingSlug
+    assert page_ops_test_create_error(page_ops_plan_create(roots, "2026-12-28", empty, PageOpsCreateSpec { title: "X", slug: "../evil" })) == .InvalidSlug
+    assert page_ops_test_create_error(page_ops_plan_create(roots, "2026-12-28", empty, PageOpsCreateSpec { title: "X", slug: "a/b" })) == .InvalidSlug
+    assert page_ops_test_create_error(page_ops_plan_create(roots, "2026-12-28", empty, PageOpsCreateSpec { title: "X", slug: ".hidden" })) == .InvalidSlug
+    assert page_ops_test_create_error(page_ops_plan_create(roots, "2026-12-28", empty, PageOpsCreateSpec { title: "X", slug: "x", folder: "../outside" })) == .InvalidFolder
+    assert page_ops_test_create_error(page_ops_plan_create(roots, "2026-12-28", empty, PageOpsCreateSpec { title: "X", slug: "x", folder: "/outside" })) == .InvalidFolder
+    assert page_ops_test_create_error(page_ops_plan_create(roots, "2026-12-28", empty, PageOpsCreateSpec { title: "X", slug: "x", layout: .Some("../layout.html") })) == .InvalidLayout
+    assert page_ops_test_create_error(page_ops_plan_create(roots, "2026-12-28", empty, PageOpsCreateSpec { title: "X", slug: "x", collection: .Some("bad\nline") })) == .InvalidCollection
+    assert page_ops_test_create_error(page_ops_plan_create(roots, "2026-12-28", empty, PageOpsCreateSpec { title: "X", slug: "x", tags: ["bad\nline"] })) == .InvalidTag
+    assert page_ops_test_create_error(page_ops_plan_create(roots, "2026-12-28", empty, PageOpsCreateSpec { title: "X", slug: "x", date: .Some("not-a-date") })) == .InvalidDate
+    assert page_ops_test_create_error(page_ops_plan_create(roots, "2026-12-28", empty, PageOpsCreateSpec { title: "X", slug: "x", date: .Some("2026-13-01") })) == .InvalidDate
+    assert page_ops_test_create_error(page_ops_plan_create(roots, "2026-12-28", empty, PageOpsCreateSpec { title: "X", slug: "about.html" })) == .UnsupportedExtension { extension: ".html" }
+
+    let existing: Vec<str> = ["_content/blog/Hello.md", "_content/blog/hello-1.md", "_content/blog/café.md"]
+    let (requested, suggestion) = page_ops_test_create_collision(page_ops_plan_create(roots, "2026-12-28", existing, PageOpsCreateSpec {
+        title: "Hello",
+        slug: "hello",
+        folder: "blog",
+    }))
+    assert requested == "_content/blog/hello.md"
+    assert suggestion.source_path == "_content/blog/hello-2.md"
+    assert suggestion.file_name == "hello-2.md"
+    assert suggestion.url == .Some("/blog/hello-2/")
+    assert suggestion.text.contains("title: Hello")
+
+    let (unicode_requested, unicode_suggestion) = page_ops_test_create_collision(page_ops_plan_create(roots, "2026-12-28", existing, PageOpsCreateSpec {
+        title: "Café",
+        slug: "",
+        folder: "blog",
+    }))
+    assert unicode_requested == "_content/blog/café.md"
+    assert unicode_suggestion.source_path == "_content/blog/café-1.md"
+    assert unicode_suggestion.url == .Some("/blog/café-1/")
+
+    let case_existing: Vec<str> = ["_content/blog/Café.md"]
+    let (case_requested, case_suggestion) = page_ops_test_create_collision(page_ops_plan_create(roots, "2026-12-28", case_existing, PageOpsCreateSpec {
+        title: "Café",
+        slug: "",
+        folder: "blog",
+    }))
+    assert case_requested == "_content/blog/café.md"
+    assert case_suggestion.source_path == "_content/blog/café-1.md"
+
+    let custom_roots = sitecrafter.editor.ContentRoots { content: "pages", data: "data", includes: "templates" }
+    let custom = page_ops_test_create_plan(page_ops_plan_create(custom_roots, "2026-12-28", [], PageOpsCreateSpec {
+        title: "Start",
+        slug: "start",
+        folder: "guide",
+    }))
+    assert custom.source_path == "pages/guide/start.md"
+    assert custom.url == .Some("/guide/start/")
+}
+
+test "page ops duplicate copies exact bytes and chooses collision free names" {
+    let roots = sitecrafter.editor.ContentRoots.new()
+    let existing: Vec<str> = ["_content/blog/post.md", "_content/blog/post-copy.md", "_content/blog/POST-copy-2.md"]
+    let source_text = "---\r\ntitle: \"Post: One\"\r\n---\r\nBody\r\n"
+    let plan = page_ops_test_duplicate_plan(page_ops_plan_duplicate(roots, existing, "_content/blog/post.md", source_text))
+    assert plan.source_path == "_content/blog/post.md"
+    assert plan.destination_path == "_content/blog/post-copy-3.md"
+    assert plan.url == .Some("/blog/post-copy-3/")
+    assert plan.text == source_text
+
+    let custom = page_ops_test_duplicate_plan(page_ops_plan_duplicate(roots, ["_content/custom.md"], "_content/custom.md", "---\npermalink: /keep/\n---\nBody\n"))
+    assert custom.destination_path == "_content/custom-copy.md"
+    assert custom.url == .Some("/keep/")
+
+    let liquid = page_ops_test_duplicate_plan(page_ops_plan_duplicate(roots, ["_content/dyn.md"], "_content/dyn.md", "---\npermalink: \"{{ page.slug }}/\"\n---\n"))
+    assert liquid.url is .None
+
+    assert page_ops_test_duplicate_error(page_ops_plan_duplicate(roots, [], "_content/logo.png", "")) == .SourceNotPage
+    assert page_ops_test_duplicate_error(page_ops_plan_duplicate(roots, [], "_data/site.yml", "")) == .SourceOutsideContentRoot
+    assert page_ops_test_duplicate_error(page_ops_plan_duplicate(roots, [], "../about.md", "")) == .InvalidSourcePath
+}
+
+test "page ops rename updates simple relative and root relative links byte for byte" {
+    let roots = sitecrafter.editor.ContentRoots.new()
+    let about_text = "---\ntitle: About\n---\nSelf [team](about.md#team) and [home](/).\n"
+    let post_text = "Read [about](../about.md \"About page\") and ![img](../assets/logo.png) and <a href='../about.md?x=1#y'>A</a>.\n"
+    let guide_text = "Link [about](/about/) and [about2](/about/#top).\n"
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        page_ops_test_file("_content/about.md", about_text),
+        page_ops_test_file("_content/blog/post.md", post_text),
+        page_ops_test_file("_content/guide/index.md", guide_text),
+    ]
+    let plan = page_ops_test_relocate_plan(page_ops_plan_rename(roots, files, "_content/about.md", "team"))
+    assert plan.kind == .Rename
+    assert plan.source_path == "_content/about.md"
+    assert plan.destination_path == "_content/team.md"
+    assert plan.old_url == .Some("/about/")
+    assert plan.new_url == .Some("/team/")
+    assert plan.requires_confirmation
+    assert plan.references.known.len() == 5u64
+    assert plan.references.dynamic.len() == 0u64
+    assert plan.references.unsupported.len() == 0u64
+    assert plan.link_updates.len() == 3u64
+
+    let about_patch = page_ops_test_patch_for(plan.link_updates, "_content/about.md")
+    assert page_ops_apply_patch(about_text, about_patch) == .Some("---\ntitle: About\n---\nSelf [team](team.md#team) and [home](/).\n")
+
+    let post_patch = page_ops_test_patch_for(plan.link_updates, "_content/blog/post.md")
+    assert page_ops_apply_patch(post_text, post_patch) == .Some("Read [about](../team.md \"About page\") and ![img](../assets/logo.png) and <a href='../team.md?x=1#y'>A</a>.\n")
+
+    let guide_patch = page_ops_test_patch_for(plan.link_updates, "_content/guide/index.md")
+    assert page_ops_apply_patch(guide_text, guide_patch) == .Some("Link [about](/team/) and [about2](/team/#top).\n")
+
+    assert page_ops_confirm_relocate(plan, .Cancelled) is .None
+    let moved_only = page_ops_test_relocate_action(page_ops_confirm_relocate(plan, .MoveOnly))
+    assert moved_only.source_path == "_content/about.md"
+    assert moved_only.destination_path == "_content/team.md"
+    assert moved_only.link_patches.len() == 0u64
+    let with_links = page_ops_test_relocate_action(page_ops_confirm_relocate(plan, .MoveAndUpdateLinks))
+    assert with_links.link_patches.len() == 3u64
+}
+
+test "page ops move resolves collisions and preserves unicode and case rules" {
+    let roots = sitecrafter.editor.ContentRoots.new()
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        page_ops_test_file("_content/blog/post.md", "---\ntitle: Post\n---\n[home](../index.md)\n"),
+        page_ops_test_file("_content/index.md", "---\ntitle: Home\n---\n[post](blog/post.md)\n"),
+    ]
+    let plan = page_ops_test_relocate_plan(page_ops_plan_move(roots, files, "_content/blog/post.md", "guide"))
+    assert plan.kind == .Move
+    assert plan.destination_path == "_content/guide/post.md"
+    assert plan.old_url == .Some("/blog/post/")
+    assert plan.new_url == .Some("/guide/post/")
+    let index_patch = page_ops_test_patch_for(plan.link_updates, "_content/index.md")
+    assert page_ops_apply_patch("---\ntitle: Home\n---\n[post](blog/post.md)\n", index_patch) == .Some("---\ntitle: Home\n---\n[post](guide/post.md)\n")
+
+    let blocked: Vec<sitecrafter.editor.ContentFileInput> = [
+        page_ops_test_file("_content/blog/post.md", "---\ntitle: Post\n---\n"),
+        page_ops_test_file("_content/guide/POST.md", "---\ntitle: Existing\n---\n"),
+    ]
+    assert page_ops_test_relocate_error(page_ops_plan_move(roots, blocked, "_content/blog/post.md", "guide")) == .Collision { path: "_content/guide/POST.md" }
+
+    let case_only: Vec<sitecrafter.editor.ContentFileInput> = [
+        page_ops_test_file("_content/Post.md", "---\ntitle: Post\n---\n"),
+    ]
+    let renamed = page_ops_test_relocate_plan(page_ops_plan_rename(roots, case_only, "_content/Post.md", "post"))
+    assert renamed.destination_path == "_content/post.md"
+    assert renamed.old_url == .Some("/Post/")
+    assert renamed.new_url == .Some("/post/")
+    assert page_ops_test_relocate_error(page_ops_plan_rename(roots, case_only, "_content/Post.md", "Post")) == .Unchanged
+    assert page_ops_test_relocate_error(page_ops_plan_rename(roots, case_only, "_content/Post.md", "../escape")) == .InvalidDestination
+    assert page_ops_test_relocate_error(page_ops_plan_rename(roots, case_only, "_content/Post.md", "post.txt")) == .UnsupportedExtension { extension: ".txt" }
+    assert page_ops_test_relocate_error(page_ops_plan_move(roots, case_only, "_content/Post.md", "../outside")) == .InvalidDestination
+    assert page_ops_test_relocate_error(page_ops_plan_relocate(roots, case_only, "_content/Post.md", "_data/Post.md")) == .DestinationOutsideContentRoot
+    assert page_ops_test_relocate_error(page_ops_plan_relocate(roots, case_only, "_content/Post.md", "_content/Post.txt")) == .DestinationNotPage
+    assert page_ops_test_relocate_error(page_ops_plan_relocate(roots, case_only, "_content/logo.png", "_content/x.md")) == .SourceNotPage
+    assert page_ops_test_relocate_error(page_ops_plan_relocate(roots, case_only, "_data/Post.md", "_content/x.md")) == .SourceOutsideContentRoot
+
+    let unicode_files: Vec<sitecrafter.editor.ContentFileInput> = [
+        page_ops_test_file("_content/café.md", "---\ntitle: Café\n---\nBody\n"),
+    ]
+    let unicode = page_ops_test_relocate_plan(page_ops_plan_relocate(roots, unicode_files, "_content/café.md", "_content/notes/café-note.md"))
+    assert unicode.destination_path == "_content/notes/café-note.md"
+    assert unicode.new_url == .Some("/notes/café-note/")
+
+    let permalink_files: Vec<sitecrafter.editor.ContentFileInput> = [
+        page_ops_test_file("_content/about.md", "---\npermalink: /custom/about/\n---\nBody\n"),
+        page_ops_test_file("_content/blog/post.md", "[about](../about.md)\n[root](/custom/about/)\n"),
+    ]
+    let fixed = page_ops_test_relocate_plan(page_ops_plan_relocate(roots, permalink_files, "_content/about.md", "_content/team.md"))
+    assert fixed.old_url == .Some("/custom/about/")
+    assert fixed.new_url == .Some("/custom/about/")
+    assert fixed.references.known.len() == 2u64
+    assert fixed.link_updates.len() == 1u64
+    let fixed_patch = page_ops_test_patch_for(fixed.link_updates, "_content/blog/post.md")
+    assert fixed_patch.edits.len() == 1u64
+    assert page_ops_apply_patch("[about](../about.md)\n[root](/custom/about/)\n", fixed_patch) == .Some("[about](../team.md)\n[root](/custom/about/)\n")
+}
+
+test "page ops scan skips code comments scripts and front matter and reports dynamic refs" {
+    let md = "---\nlink: [front](/about/)\n---\n[about](about.md \"Title\") ![pic](images/café.png) [angle](<my page.md>)\n[ref]: refs/target.md\n`[code](code.md)`\n```\n[fence](fence.md)\n```\n<!-- [comment](comment.md) -->\n[ext](https://example.com/a) [mail](mailto:a@b.c) [frag](#top) [dyn]({{ site.baseurl }}/about/) <a href='html-a.md#x'>A</a> <img src=\"img.png\">\n"
+    let refs = page_ops_scan_file_references("_content/guide/page.md", md)
+    assert refs.len() == 7u64
+    assert refs[0u64].kind == .MarkdownLink
+    assert refs[0u64].raw_target == "about.md"
+    assert refs[0u64].state == .SimpleRelative
+    assert refs[0u64].resolved_path == .Some("_content/guide/about.md")
+    assert refs[1u64].kind == .MarkdownImage
+    assert refs[1u64].raw_target == "images/café.png"
+    assert refs[1u64].resolved_path == .Some("_content/guide/images/café.png")
+    assert refs[2u64].kind == .MarkdownLink
+    assert refs[2u64].raw_target == "my page.md"
+    assert refs[2u64].resolved_path == .Some("_content/guide/my page.md")
+    let angle_slice = md[refs[2u64].path_start..refs[2u64].path_end].clone()
+    assert angle_slice == "my page.md"
+    assert refs[3u64].kind == .MarkdownReferenceDefinition
+    assert refs[3u64].resolved_path == .Some("_content/guide/refs/target.md")
+    assert refs[4u64].kind == .MarkdownLink
+    assert refs[4u64].state == .Dynamic
+    assert refs[4u64].raw_target == "{{ site.baseurl }}/about/"
+    assert refs[5u64].kind == .HtmlHref
+    assert refs[5u64].path_part == "html-a.md"
+    assert refs[5u64].suffix == "#x"
+    assert refs[5u64].resolved_path == .Some("_content/guide/html-a.md")
+    assert refs[6u64].kind == .HtmlSrc
+    assert refs[6u64].resolved_path == .Some("_content/guide/img.png")
+
+    let pct_refs = page_ops_scan_file_references("_content/guide/page.md", "[x](../caf%C3%A9.md#top)")
+    assert pct_refs.len() == 1u64
+    assert pct_refs[0u64].state == .SimpleRelative
+    assert pct_refs[0u64].percent_encoded
+    assert pct_refs[0u64].raw_target == "../caf%C3%A9.md#top"
+    assert pct_refs[0u64].path_part == "../caf%C3%A9.md"
+    assert pct_refs[0u64].suffix == "#top"
+    assert pct_refs[0u64].resolved_path == .Some("_content/café.md")
+
+    let escape_refs = page_ops_scan_file_references("_content/page.md", "[escape](../../outside.md)")
+    assert escape_refs.len() == 1u64
+    assert escape_refs[0u64].state == .Unsupported
+
+    let html = "<a href=\"{% link _content/about.md %}\">A</a><a href=\"{{ site.url }}/about/\">B</a><script>var x = '<a href=\"fake.md\">';</script><style>/* href=\"fake.css\" */</style><!-- <a href=\"hidden.md\"> -->{% raw %}<a href=\"raw.md\">{% endraw %}<img src=../img.png/>"
+    let html_refs = page_ops_scan_file_references("_content/guide/page.html", html)
+    assert html_refs.len() == 3u64
+    assert html_refs[0u64].kind == .HtmlHref
+    assert html_refs[0u64].state == .Dynamic
+    assert html_refs[1u64].kind == .HtmlHref
+    assert html_refs[1u64].state == .Dynamic
+    assert html_refs[2u64].kind == .HtmlSrc
+    assert html_refs[2u64].raw_target == "../img.png"
+    assert html_refs[2u64].resolved_path == .Some("_content/img.png")
+}
+
+test "page ops relocate reports dynamic and unsupported references instead of guessing" {
+    let roots = sitecrafter.editor.ContentRoots.new()
+    let target_text = "---\ntitle: About\n---\nBody\n"
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        page_ops_test_file("_content/about.md", target_text),
+        page_ops_test_file("_content/blog/post.md", "[rel](../about.md)\n[dyn]({{ site.baseurl }}/about/)\n[liquid]({% link _content/about.md %})\n[root](/about/)\n[ext](https://example.com/about/)\n"),
+        page_ops_test_file("_content/sub/a.md", "[escape](../../../_content/about.md)\n"),
+    ]
+    let plan = page_ops_test_relocate_plan(page_ops_plan_relocate(roots, files, "_content/about.md", "_content/company/team.md"))
+    assert plan.references.known.len() == 2u64
+    assert plan.references.dynamic.len() == 2u64
+    assert plan.references.unsupported.len() == 1u64
+    assert plan.link_updates.len() == 1u64
+    let post_patch = page_ops_test_patch_for(plan.link_updates, "_content/blog/post.md")
+    let original = "[rel](../about.md)\n[dyn]({{ site.baseurl }}/about/)\n[liquid]({% link _content/about.md %})\n[root](/about/)\n[ext](https://example.com/about/)\n"
+    assert page_ops_apply_patch(original, post_patch) == .Some("[rel](../company/team.md)\n[dyn]({{ site.baseurl }}/about/)\n[liquid]({% link _content/about.md %})\n[root](/company/team/)\n[ext](https://example.com/about/)\n")
+
+    let liquid_target = "---\npermalink: \"{{ page.slug }}/\"\n---\nBody\n"
+    let liquid_files: Vec<sitecrafter.editor.ContentFileInput> = [
+        page_ops_test_file("_content/about.md", liquid_target),
+        page_ops_test_file("_content/blog/post.md", "[rel](../about.md)\n[root](/about/)\n[dyn]({{ '/about/' | relative_url }})\n"),
+    ]
+    let liquid_plan = page_ops_test_relocate_plan(page_ops_plan_relocate(roots, liquid_files, "_content/about.md", "_content/team.md"))
+    assert liquid_plan.old_url is .None
+    assert liquid_plan.new_url is .None
+    assert liquid_plan.references.known.len() == 1u64
+    assert liquid_plan.references.unsupported.len() == 1u64
+    assert liquid_plan.references.dynamic.len() == 1u64
+    assert liquid_plan.link_updates.len() == 1u64
+    let rel_patch = page_ops_test_patch_for(liquid_plan.link_updates, "_content/blog/post.md")
+    assert page_ops_apply_patch("[rel](../about.md)\n[root](/about/)\n[dyn]({{ '/about/' | relative_url }})\n", rel_patch) == .Some("[rel](../team.md)\n[root](/about/)\n[dyn]({{ '/about/' | relative_url }})\n")
+}
+
+test "page ops link edits preserve bytes crlf titles angle brackets and unicode encoding" {
+    let roots = sitecrafter.editor.ContentRoots.new()
+    let target_text = "---\ntitle: Café\n---\nBody\n"
+    let page_text = "Line one\r\n[r1](../caf%C3%A9.md#top \"Title\")\r\n[r2](../café.md) and [r3](<../café.md>)\r\n<a href=\"../café.md?q=1\">x</a>\r\n"
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        page_ops_test_file("_content/café.md", target_text),
+        page_ops_test_file("_content/guide/page.md", page_text),
+    ]
+    let plan = page_ops_test_relocate_plan(page_ops_plan_relocate(roots, files, "_content/café.md", "_content/notes/café-new.md"))
+    assert plan.old_url == .Some("/café/")
+    assert plan.new_url == .Some("/notes/café-new/")
+    let page_patch = page_ops_test_patch_for(plan.link_updates, "_content/guide/page.md")
+    assert page_patch.edits.len() == 4u64
+    let updated = page_ops_apply_patch(page_text, page_patch) ?? ""
+    assert updated == "Line one\r\n[r1](../notes/caf%C3%A9-new.md#top \"Title\")\r\n[r2](../notes/café-new.md) and [r3](<../notes/café-new.md>)\r\n<a href=\"../notes/café-new.md?q=1\">x</a>\r\n"
+    let without_crlf = updated.replace("\r\n", "")
+    assert !without_crlf.contains("\n")
+    assert !without_crlf.contains("\r")
+}
+
+test "page ops delete requires confirmation and describes trash and fallback strategies" {
+    let roots = sitecrafter.editor.ContentRoots.new()
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        page_ops_test_file("_content/about.md", "---\ntitle: About\n---\nBody\n"),
+        page_ops_test_file("_content/blog/post.md", "See [about](../about.md) and [dyn]({{ site.baseurl }}/about/).\n"),
+    ]
+    let trash_plan = page_ops_test_delete_plan(page_ops_plan_delete(roots, files, "_content/about.md", true, ""))
+    assert trash_plan.source_path == "_content/about.md"
+    assert trash_plan.url == .Some("/about/")
+    assert trash_plan.strategy == .OsTrash
+    assert trash_plan.fallback_folder == ""
+    assert trash_plan.description.contains("trash")
+    assert trash_plan.requires_confirmation
+    assert trash_plan.references.known.len() == 1u64
+    assert trash_plan.references.dynamic.len() == 1u64
+    assert page_ops_confirm_delete(trash_plan, false) is .None
+    let action = page_ops_test_delete_action(page_ops_confirm_delete(trash_plan, true))
+    assert action.source_path == "_content/about.md"
+    assert action.strategy == .OsTrash
+
+    let fallback_plan = page_ops_test_delete_plan(page_ops_plan_delete(roots, files, "_content/about.md", false, ".bouze/site-crafter/trash"))
+    assert fallback_plan.strategy == .FallbackTrashFolder
+    assert fallback_plan.fallback_folder == ".bouze/site-crafter/trash"
+    assert fallback_plan.description.contains(".bouze/site-crafter/trash")
+    assert fallback_plan.requires_confirmation
+    assert page_ops_confirm_delete(fallback_plan, false) is .None
+    let fallback_action = page_ops_test_delete_action(page_ops_confirm_delete(fallback_plan, true))
+    assert fallback_action.strategy == .FallbackTrashFolder
+    assert fallback_action.fallback_folder == ".bouze/site-crafter/trash"
+
+    let permanent = page_ops_test_delete_plan(page_ops_plan_delete(roots, files, "_content/about.md", false, ""))
+    assert permanent.strategy == .PermanentDelete
+    assert permanent.description.contains("permanent")
+    assert permanent.requires_confirmation
+    assert page_ops_confirm_delete(permanent, false) is .None
+
+    assert page_ops_test_delete_error(page_ops_plan_delete(roots, files, "_content/about.md", false, "../trash")) == .InvalidFallbackFolder
+    assert page_ops_test_delete_error(page_ops_plan_delete(roots, files, "_content/about.md", false, "_content")) == .InvalidFallbackFolder
+    assert page_ops_test_delete_error(page_ops_plan_delete(roots, files, "_content/about.md", false, "_content/trash")) == .InvalidFallbackFolder
+    assert page_ops_test_delete_error(page_ops_plan_delete(roots, files, "_content/about.md", false, "_data/trash")) == .InvalidFallbackFolder
+    assert page_ops_test_delete_error(page_ops_plan_delete(roots, files, "_content/logo.png", true, "")) == .SourceNotPage
+    assert page_ops_test_delete_error(page_ops_plan_delete(roots, files, "_data/site.yml", true, "")) == .SourceOutsideContentRoot
+}
+
+test "page ops find references and scan project are deterministic" {
+    let roots = sitecrafter.editor.ContentRoots.new()
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        page_ops_test_file("_content/blog/b.md", "[a](../about.md#x)\n"),
+        page_ops_test_file("_content/about.md", "---\ntitle: About\n---\n[a](blog/b.md)\n"),
+        page_ops_test_file("_data/nav.yml", "url: /about/\n"),
+    ]
+    let scanned = page_ops_scan_references(files)
+    assert scanned.len() == 2u64
+    assert scanned[0u64].path == "_content/about.md"
+    assert scanned[1u64].path == "_content/blog/b.md"
+
+    let report = page_ops_find_references(roots, files, "_content/about.md", "---\ntitle: About\n---\n")
+    assert report.known.len() == 1u64
+    assert report.known[0u64].path == "_content/blog/b.md"
+    assert report.known[0u64].suffix == "#x"
+}
+
+test "page ops filesystem helpers create duplicate and patch through MemFs" {
+    provide { std.sys.MemFs } {
+        let roots = sitecrafter.editor.ContentRoots.new()
+        let plan = page_ops_test_create_plan(page_ops_plan_create(roots, "2026-12-28", [], PageOpsCreateSpec {
+            title: "Hello",
+            slug: "hello",
+            folder: "blog",
+            body: "# Hi",
+        }))
+        assert page_ops_apply_create(plan)
+        assert read_text_file("_content/blog/hello.md") == .Some(plan.text.clone())
+        assert !page_ops_apply_create(plan)
+
+        assert write_text_atomic("_content/x.md", "See [a](about.md).\r\n")
+        let files: Vec<sitecrafter.editor.ContentFileInput> = [
+            sitecrafter.editor.ContentFileInput.new("_content/about.md", "---\ntitle: About\n---\n"),
+            sitecrafter.editor.ContentFileInput.new("_content/x.md", "See [a](about.md).\r\n"),
+        ]
+        let link_plan = page_ops_plan_link_updates(roots, files, "_content/about.md", "_content/team.md")
+        assert link_plan.updates.len() == 1u64
+        assert page_ops_apply_patch_files(link_plan.updates) == 1u64
+        assert read_text_file("_content/x.md") == .Some("See [a](team.md).\r\n")
+
+        let missing = PageOpsFilePatch { path: "_content/missing.md", edits: [] }
+        assert !page_ops_apply_patch_file(missing)
+        let invalid_edit = PageOpsFilePatch {
+            path: "_content/x.md",
+            edits: [PageOpsTextEdit { start: 999u64, end: 1000u64, replacement: "z" }],
+        }
+        assert !page_ops_apply_patch_file(invalid_edit)
+        assert read_text_file("_content/x.md") == .Some("See [a](team.md).\r\n")
+
+        let dup = page_ops_test_duplicate_plan(page_ops_plan_duplicate(roots, ["_content/about.md"], "_content/about.md", "---\ntitle: About\n---\nBody\r\n"))
+        assert page_ops_apply_duplicate(dup)
+        assert read_text_file(dup.destination_path) == .Some(dup.text.clone())
+        assert !page_ops_apply_duplicate(dup)
+    }
+}

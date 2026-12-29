@@ -1,0 +1,94 @@
+namespace sitecrafter.desktop
+
+// DEV-05 advisory validation: the side panel's list of possible problems in the open file.
+// Warnings never block and never replace the Bouze build as the output authority.
+
+@derive(Copy, Eq, Show)
+pub enum ShellAdvisoryMsg {
+    OpenWarning { index: u64 }
+}
+
+pub struct ShellAdvisoryState {
+    pub source_path: str = ""
+    pub warnings: Vec<sitecrafter.app.AdvisoryWarning> = []
+    /// Warnings for the file in the editor, which may not be the file listed.
+    pub count: u64 = 0u64
+    pub opened: Option<u64> = Option.None
+    pub note: str = ""
+}
+
+fn shell_advisory_check(s: ShellState, files: Vec<sitecrafter.editor.ContentFileInput>) -> Vec<sitecrafter.app.AdvisoryWarning> needs { std.sys.Fs } {
+    let rel = shell_project_relative(s.project_root, s.path)
+    if rel.is_empty() { return [] }
+    let config_path = shell_workflow_config_path(s)
+    let config_rel = shell_project_relative(s.project_root, config_path)
+    sitecrafter.app.advisory_build(sitecrafter.app.AdvisoryInput {
+        project_root: s.project_root.clone()
+        source_path: rel
+        source_text: sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+        config_path: if config_rel.is_empty() { config_path.clone() } else { config_rel }
+        config_text: if config_path.is_empty() { "" } else { sitecrafter.app.read_text_file(config_path) ?? "" }
+        files: files.clone()
+        roots: sitecrafter.editor.ContentRoots.duplicate(s.content_roots)
+    })
+}
+
+/// `page` is the open page's path, or empty when the open file is not a page.
+pub fn shell_advisory_draw(mut v: ui.View<Msg>, s: ShellAdvisoryState, missing: ShellMissingPageState, page: str, held: bool) needs { serum.Appearance } {
+    shell_panel_head(mut v, "Checks", if s.source_path.is_empty() { "" } else { "In ${s.source_path} and the site settings" }, held)
+    shell_panel_scroll(mut v, "advisory_body", 6.0) { mut v =>
+        if !s.note.is_empty() { serum.components.hint(mut v, "advisory_note", s.note) }
+        if s.warnings.is_empty() {
+            serum.components.hint(mut v, "advisory_empty", "No problems found.")
+        } else {
+            serum.components.hint(mut v, "advisory_help", "Possible problems. You can still save the file.")
+        }
+        for i in 0..s.warnings.len() {
+            let item = s.warnings[i]
+            let place = if item.path == s.source_path { "Line ${item.line}" } else { "${item.path}, line ${item.line}" }
+            let detail = if item.detail.is_empty() { place } else { "${place}\n${item.detail}" }
+            if item.path.is_empty() {
+                shell_panel_problem(mut v, "advisory_item_${i}", item.message, item.detail, true)
+            } else {
+                serum.components.choice_row(mut v, "advisory_item_${i}", item.message, detail, s.opened == .Some(i),
+                    Msg.Advisory(ShellAdvisoryMsg.OpenWarning { index: i }))
+            }
+        }
+        if !page.is_empty() { shell_missing_page_draw(mut v, missing) }
+    }
+}
+
+pub fn shell_advisory_handle(
+    mut s: ShellState,
+    message: ShellAdvisoryMsg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs } {
+    match message {
+        ShellAdvisoryMsg.OpenWarning { index } => shell_advisory_open_warning(mut s, index, mut cmds),
+    }
+}
+
+priv fn shell_advisory_open_warning(
+    mut s: ShellState,
+    index: u64,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs } {
+    if index >= s.advisory.warnings.len() { return }
+    let warning = s.advisory.warnings[index].clone()
+    if warning.path.is_empty() { return }
+    s.advisory.note = ""
+    let rel = shell_project_relative(s.project_root, warning.path)
+    let label = if rel.is_empty() { warning.path.clone() } else { rel }
+    let absolute = label.contains(":") || label.starts_with("/")
+    let disk = if absolute { label.clone() } else { shell_project_disk_path(s.project_root, label) }
+    match sitecrafter.app.open_file_tab(mut s.session, disk) {
+        .Opened { id } | .Existing { id } => {
+            s.advisory.opened = Option.Some(index)
+            shell_side_hold(mut s, id)
+            let text = sitecrafter.app.TabSession.tab_text(s.session, id) ?? ""
+            let location = sitecrafter.app.diagnostic_nav_locate(text, warning.line, 1u64)
+            shell_activate_content_tab(mut s, id, label, Option.Some(location), mut cmds)
+        },
+        .ReadFailed => s.advisory.note = "Could not open ${label}.",
+    }
+}

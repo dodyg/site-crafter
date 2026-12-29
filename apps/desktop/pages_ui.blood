@@ -1,0 +1,171 @@
+namespace sitecrafter.desktop
+
+// Full pages that take the place of the editor. The sidebar, top bar and status bar stay,
+// so a page is left by picking another sidebar entry or any file.
+
+/// What fills the area beside the sidebar.
+@derive(Copy, Eq, Show)
+enum ShellPage {
+    Editor
+    Media
+    Workflow
+    SiteSettings
+    /// The parts of the open page that its template describes.
+    Sections
+    /// Earlier saves of the open file; keeps the file's tabs and toolbar in view.
+    History
+    /// Theme and fonts, kept for this computer.
+    Appearance
+}
+
+const SHELL_PAGE_LIST_WIDTH: f32 = 270.0
+const SHELL_PAGE_PAD: f32 = 24.0
+
+/// Switch to a full page. The file list then stops marking a file, because none is on screen.
+priv fn shell_show_page(mut s: ShellState, page: ShellPage) {
+    s.page = page
+    s.editor_note = ""
+    if !shell_page_shows_file(page) { s.content.selected = Option.None }
+}
+
+/// Return to the open file.
+priv fn shell_show_editor(mut s: ShellState) {
+    s.page = .Editor
+    let rel = shell_project_relative(s.project_root, s.path)
+    s.content.selected = if rel.is_empty() { Option.None } else { Option.Some(rel) }
+}
+
+/// True while the open file, or a view of it, is on screen.
+priv fn shell_page_shows_file(page: ShellPage) -> bool {
+    page is .Editor | .Sections | .History
+}
+
+/// Heading, one line of help, and the page's own actions, above a body that fills the rest.
+fn shell_page_frame(
+    mut v: ui.View<Msg>, title: str, detail: str,
+    actions: |mut ui.View<Msg>| -> (), body: |mut ui.View<Msg>| -> (),
+) needs { serum.Appearance } {
+    let p = serum.palette()
+    let head = v.style(ui.Style { pad: ui.Insets { left: SHELL_PAGE_PAD, top: 16.0, right: 16.0, bottom: 14.0 } })
+    let title_style = v.style(ui.Style { font: serum.font(18.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("page_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: head }) { mut v =>
+            v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                v.text("title", title, title_style)
+                v.describe_heading()
+                serum.components.hint(mut v, "detail", detail)
+            }
+            actions(mut v)
+            serum.components.action(mut v, "page_close", "Close", .Ghost, Msg.ShowEditor)
+        }
+        shell_rule("page_rule", mut v)
+        body(mut v)
+    }
+}
+
+/// A list on the left that picks what the right side shows. Each side scrolls on its own.
+fn shell_page_split(
+    mut v: ui.View<Msg>, list: |mut ui.View<Msg>| -> (), detail: |mut ui.View<Msg>| -> (),
+) needs { serum.Appearance } {
+    let p = serum.palette()
+    let list_style = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 14.0, right: 12.0, bottom: 16.0 } })
+    let line = v.style(ui.Style { bg: .Some(p.border) })
+    v.row("page_split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.scroll("page_list", ui.Box { w: .Fixed { pt: SHELL_PAGE_LIST_WIDTH }, h: .Fill, gap: 2.0, style: list_style }) { mut v =>
+            list(mut v)
+        }
+        v.rect("page_list_rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
+        v.col("page_detail", ui.Box { w: .Fill, h: .Fill }) { mut v => detail(mut v) }
+    }
+}
+
+/// The scrolling part of a page's detail side.
+fn shell_page_scroll(mut v: ui.View<Msg>, key: str, gap: f32, body: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style { pad: ui.Insets { left: SHELL_PAGE_PAD, top: 18.0, right: SHELL_PAGE_PAD, bottom: 28.0 } })
+    v.scroll(key, ui.Box { w: .Fill, h: .Fill, gap, style }) { mut v => body(mut v) }
+}
+
+fn shell_page_heading(mut v: ui.View<Msg>, key: str, text: str) needs { serum.Appearance } {
+    let style = v.style(ui.Style { font: serum.font(15.0, ui.FACE_SEMIBOLD), color: .Some(serum.palette().text) })
+    v.text_box(key, text, .Fill, .Hug, style)
+    v.describe_heading()
+}
+
+/// Small caption over a group in a page's list.
+fn shell_page_caption(mut v: ui.View<Msg>, key: str, text: str) needs { serum.Appearance } {
+    let style = v.style(ui.Style {
+        font: serum.font(11.5, ui.FACE_SEMIBOLD)
+        color: .Some(serum.palette().muted)
+        pad: ui.Insets { left: 8.0, top: 12.0, right: 8.0, bottom: 4.0 }
+    })
+    v.text(key, text, style)
+}
+
+/// A view with nothing in it yet: what belongs here, and the way to get it.
+fn shell_page_empty(
+    mut v: ui.View<Msg>, key: str, icon: blood_ui.components.icon.LucideIcon, title: str, detail: str,
+    actions: |mut ui.View<Msg>| -> (),
+) needs { serum.Appearance } {
+    let p = serum.palette()
+    let tile = v.style(ui.Style { bg: .Some(p.raised), border_w: 1.0, border: .Some(p.border), radius: 12.0 })
+    let title_style = v.style(ui.Style { font: serum.font_aligned(16.0, ui.FACE_SEMIBOLD, .Center), color: .Some(p.text) })
+    let detail_style = v.style(ui.Style { font: serum.font_aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(p.muted) })
+    v.col(key, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(SHELL_PAGE_PAD) }) { mut v =>
+        v.row("tile", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: tile }) { mut v =>
+            v.decorative()
+            blood_ui.components.icon.icon(mut v, "icon", icon, 20.0, p.muted)
+        }
+        v.spacer("tile_gap", .Fill, .Fixed { pt: 14.0 })
+        v.text("title", title, title_style)
+        v.spacer("title_gap", .Fill, .Fixed { pt: 5.0 })
+        // Wrapped text is always set from the left, so each centred line is its own text.
+        let lines: Vec<str> = []
+        let line = ""
+        for word in detail.split(" ") {
+            let longer = if line.is_empty() { word.clone() } else { "${line} ${word}" }
+            if !line.is_empty() && v.measure_text(longer, serum.font(13.0, ui.FACE_REGULAR)) > 380.0 {
+                lines.push(line)
+                line = word.clone()
+            } else {
+                line = longer
+            }
+        }
+        lines.push(line)
+        for i in 0..lines.len() { v.text("detail_${i}", lines[i], detail_style) }
+        v.spacer("detail_gap", .Fill, .Fixed { pt: 16.0 })
+        v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v => actions(mut v) }
+    }
+}
+
+fn shell_page_text(mut v: ui.View<Msg>, key: str, text: str) needs { serum.Appearance } {
+    let style = v.style(ui.Style { font: serum.font(13.0, ui.FACE_REGULAR), color: .Some(serum.palette().text) })
+    v.text_box(key, text, .Fill, .Hug, style)
+}
+
+/// A caption and its value on one line of a detail list. Nothing is drawn for an empty value.
+fn shell_page_fact(mut v: ui.View<Msg>, key: str, label: str, value: str) needs { serum.Appearance } {
+    if value.is_empty() { return }
+    let p = serum.palette()
+    let label_style = v.style(ui.Style { font: serum.font(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let value_style = v.style(ui.Style { font: serum.font(12.5, ui.FACE_REGULAR), color: .Some(p.text) })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+        v.text_box("label", label, .Fixed { pt: serum.scaled(110.0) }, .Hug, label_style)
+        v.text_box("value", value, .Fill, .Hug, value_style)
+    }
+}
+
+fn shell_page_error(mut v: ui.View<Msg>, key: str, title: str, text: str) needs { serum.Appearance } {
+    if text.is_empty() { return }
+    blood_ui.components.alert.alert(mut v, key, title, text, .Destructive, shell_ui_theme())
+}
+
+/// The page that fills the workspace instead of the open file.
+priv fn shell_site_page_draw(s: ShellState, mut v: ui.View<Msg>) needs { serum.Appearance } {
+    match s.page {
+        .Media => shell_library_draw(mut v, s.library, shell_insert_target(s), shell_main_width(s, mut v)),
+        .Workflow => shell_workflow_draw(mut v, s.workflow),
+        .SiteSettings => shell_site_settings_draw(mut v, s.site_settings, s.template, s.project, s.bouze_runtime.message),
+        .Appearance => shell_appearance_draw(mut v, s.appearance, shell_main_width(s, mut v)),
+        .Editor | .Sections | .History => (),
+    }
+}

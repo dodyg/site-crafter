@@ -1,0 +1,84 @@
+namespace sitecrafter.editor
+
+/// Only decode escapes owned by the plain field. Other Markdown stays in Source.
+pub fn visual_table_field(raw: str) -> Option<str> {
+    let protection = scan_markdown_protection(raw)
+    if !protection.ranges.is_empty() || raw.contains("{{") || raw.contains("{%")
+        || raw.contains("{#") || raw.contains("<") || raw.contains("`")
+        || !scan_markdown_inlines(raw, 0u64, raw.len(), protection).is_empty() {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i = 0u64
+    while i < raw.len() {
+        if raw.byte(i) == 92u8 && i + 1u64 < raw.len() {
+            let next = raw.byte(i + 1u64)
+            if next == 124u8 || next == 92u8 { i += 1u64 }
+        }
+        if raw.byte(i) == 38u8 && i + 5u64 <= raw.len() {
+            let entity = slice_text(raw, Span.new(i, i + 5u64)) ?? ""
+            if entity == "&#32;" || entity == "&#38;" {
+                out.push_byte(if entity == "&#32;" { 32u8 } else { 38u8 })
+                i += 5u64
+                continue
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1u64
+    }
+    .Some(out.to_str() ?? raw.clone())
+}
+
+pub fn visual_table_can_remove(text: str, table: VisualTable, column: u64) -> bool {
+    if table.columns <= 1u64 || column >= table.columns { return false }
+    for row in 0..table.row_count {
+        if row == 1u64 { continue }
+        let cell = table.cells[row * table.columns + column]
+        if visual_table_field(slice_text(text, cell.span) ?? "") is .None {
+            return false
+        }
+    }
+    true
+}
+
+/// Insert before column (columns means append), or remove it, in one transaction.
+/// Splice at separator boundaries to retain padding, alignment and line endings.
+pub fn visctl_table_column_plan(text: str, block: VisualBlock, column: u64, remove: bool) -> Option<EditPlan> {
+    let table = match visual_table(text, block) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    if column > table.columns || (remove && !visual_table_can_remove(text, table, column)) { return .None }
+    let edits: Vec<Edit> = []
+    for row in 0..table.row_count {
+        let append = column == table.columns
+        let target = if append { column - 1u64 } else { column }
+        let cell = table.cells[row * table.columns + target]
+        let start = cell.span.start
+        let end = cell.span.end
+        while start > 0u64 && tc_hspace(text.byte(start - 1u64)) { start -= 1u64 }
+        while end < text.len() && tc_hspace(text.byte(end)) { end += 1u64 }
+        let left = start > 0u64 && text.byte(start - 1u64) == 124u8
+        let right = end < text.len() && text.byte(end) == 124u8
+        if remove {
+            // Keep a boundary pipe even when reducing an unbordered pair to one cell.
+            if table.columns == 2u64 && (!left || !right) {
+                edits.push(Edit.delete(Span.new(start, end)))
+            } else if right {
+                edits.push(Edit.delete(Span.new(start, end + 1u64)))
+            } else if left {
+                edits.push(Edit.delete(Span.new(start - 1u64, end)))
+            } else { return .None }
+        } else {
+            let value = if row == 1u64 { " --- " } else { "  " }
+            if append {
+                let suffix = if right { "" } else { "|" }
+                edits.push(Edit.insert(end, "|${value}${suffix}"))
+            } else {
+                let prefix = if left { "" } else { "|" }
+                edits.push(Edit.insert(start, "${prefix}${value}|"))
+            }
+        }
+    }
+    .Some(EditPlan { selection: Span.new(block.span.start, map_offset(block.span.end, edits)), edits })
+}

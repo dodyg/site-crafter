@@ -1,0 +1,289 @@
+namespace sitecrafter.editor.ui
+
+/// Headless state of the source editor find/replace bar.
+pub struct FindBarState {
+    pub open: bool = false
+    pub replace_visible: bool = false
+    pub query: str = ""
+    pub replacement: str = ""
+    pub options: sitecrafter.editor.SearchOptions = sitecrafter.editor.SearchOptions {}
+    pub status: str = ""
+    pub error: bool = false
+    pub match_count: u64 = 0u64
+    pub active_index: u64 = 0u64
+}
+
+/// Messages emitted by the find bar controls.
+@derive(Eq, Show)
+pub enum FindBarMsg {
+    Open { replace: bool }
+    Close
+    SetQuery(str)
+    SetReplacement(str)
+    ToggleCase
+    ToggleRegex
+    ToggleWholeWord
+    Next
+    Previous
+    ReplaceCurrent
+    ReplaceAll
+}
+
+/// Stable root id for the find bar.
+pub fn find_bar_id() -> ui.Id {
+    ui.key("find_bar")
+}
+
+/// Stable id for the query field.
+pub fn find_bar_query_id() -> ui.Id {
+    find_bar_id().child("find_query")
+}
+
+/// Stable id for the replacement field.
+pub fn find_bar_replacement_id() -> ui.Id {
+    find_bar_id().child("find_replacement")
+}
+
+/// Field that should take keyboard focus after opening or while the bar is open.
+pub fn find_bar_focus_id(state: FindBarState) -> Option<ui.Id> {
+    if !state.open { return .None }
+    .Some(find_bar_query_id())
+}
+
+/// Recompute match count, active index clamp, status text, and regex error state.
+pub fn find_bar_refresh(mut s: FindBarState, text: str) {
+    if s.query.is_empty() {
+        s.match_count = 0u64
+        s.active_index = 0u64
+        s.status = ""
+        s.error = false
+        return
+    }
+    let matches_opt = sitecrafter.editor.find_matches(text, s.query, s.options)
+    if matches_opt is .None {
+        s.match_count = 0u64
+        s.active_index = 0u64
+        s.status = "Invalid regular expression"
+        s.error = true
+        return
+    }
+    let matches = matches_opt ?? []
+    s.match_count = matches.len()
+    s.error = false
+    if matches.len() == 0u64 {
+        s.active_index = 0u64
+        s.status = "No matches"
+        return
+    }
+    if s.active_index >= matches.len() {
+        s.active_index = matches.len() - 1u64
+    }
+    s.status = "${s.active_index + 1u64} of ${matches.len()}"
+}
+
+/// Open the bar in find or replace mode and refresh against text.
+pub fn find_bar_open(mut s: FindBarState, replace: bool, text: str) {
+    s.open = true
+    s.replace_visible = replace
+    s.active_index = 0u64
+    find_bar_refresh(mut s, text)
+}
+
+/// Close the bar while remembering the query, replacement, and options.
+pub fn find_bar_close(mut s: FindBarState) {
+    s.open = false
+    s.replace_visible = false
+    s.status = ""
+    s.error = false
+    s.match_count = 0u64
+    s.active_index = 0u64
+}
+
+/// Apply a find bar message to state against the current document text.
+/// Replace messages only refresh counts; hosts apply the pure plan builders and then call
+/// find_bar_refresh again with the document's new text.
+pub fn find_bar_update(mut s: FindBarState, move msg: FindBarMsg, text: str) {
+    match move msg {
+        FindBarMsg.Open { replace } => find_bar_open(mut s, replace, text),
+        FindBarMsg.Close => find_bar_close(mut s),
+        FindBarMsg.SetQuery(query) => {
+            s.query = query
+            s.active_index = 0u64
+            find_bar_refresh(mut s, text)
+        },
+        FindBarMsg.SetReplacement(replacement) => {
+            s.replacement = replacement
+            find_bar_refresh(mut s, text)
+        },
+        FindBarMsg.ToggleCase => {
+            let current = s.options
+            s.options = sitecrafter.editor.SearchOptions {
+                match_case: !current.match_case
+                regex: current.regex
+                whole_word: current.whole_word
+            }
+            s.active_index = 0u64
+            find_bar_refresh(mut s, text)
+        },
+        FindBarMsg.ToggleRegex => {
+            let current = s.options
+            s.options = sitecrafter.editor.SearchOptions {
+                match_case: current.match_case
+                regex: !current.regex
+                whole_word: current.whole_word
+            }
+            s.active_index = 0u64
+            find_bar_refresh(mut s, text)
+        },
+        FindBarMsg.ToggleWholeWord => {
+            let current = s.options
+            s.options = sitecrafter.editor.SearchOptions {
+                match_case: current.match_case
+                regex: current.regex
+                whole_word: !current.whole_word
+            }
+            s.active_index = 0u64
+            find_bar_refresh(mut s, text)
+        },
+        FindBarMsg.Next => {
+            find_bar_refresh(mut s, text)
+            if s.match_count > 0u64 {
+                if s.active_index + 1u64 < s.match_count {
+                    s.active_index += 1u64
+                } else {
+                    s.active_index = 0u64
+                }
+                s.status = "${s.active_index + 1u64} of ${s.match_count}"
+            }
+        },
+        FindBarMsg.Previous => {
+            find_bar_refresh(mut s, text)
+            if s.match_count > 0u64 {
+                if s.active_index > 0u64 {
+                    s.active_index -= 1u64
+                } else {
+                    s.active_index = s.match_count - 1u64
+                }
+                s.status = "${s.active_index + 1u64} of ${s.match_count}"
+            }
+        },
+        FindBarMsg.ReplaceCurrent | FindBarMsg.ReplaceAll => find_bar_refresh(mut s, text),
+    }
+}
+
+/// Span of the active match in text, or None when the query is empty/invalid or has no matches.
+pub fn find_bar_active_span(text: str, state: FindBarState) -> Option<sitecrafter.editor.Span> {
+    if state.query.is_empty() { return .None }
+    let matches = sitecrafter.editor.find_matches(text, state.query, state.options) ?? return .None
+    if matches.len() == 0u64 || state.active_index >= matches.len() { return .None }
+    .Some(matches[state.active_index])
+}
+
+/// Selection to show in the source editor for the active match.
+pub fn find_bar_selection(text: str, state: FindBarState) -> Option<sitecrafter.editor.Span> {
+    find_bar_active_span(text, state)
+}
+
+/// Plan replacing the active match, preserving all bytes outside its span.
+pub fn find_bar_replace_current_plan(text: str, state: FindBarState) -> Option<sitecrafter.editor.EditPlan> {
+    if state.query.is_empty() { return .None }
+    let result = sitecrafter.editor.replace_all(text, state.query, state.replacement, state.options) ?? return .None
+    if result.count == 0u64 || result.edits.len() == 0u64 { return .None }
+    let index = state.active_index
+    if index >= result.edits.len() { return .None }
+    let span = result.edits[index].span
+    let replacement = result.edits[index].text.clone()
+    let caret = span.start + replacement.len()
+    let edits: Vec<sitecrafter.editor.Edit> = [sitecrafter.editor.Edit.replace(span, replacement)]
+    .Some(sitecrafter.editor.EditPlan {
+        edits
+        selection: sitecrafter.editor.Span.new(caret, caret),
+    })
+}
+
+/// Plan replacing every match as one edit transaction, preserving line endings and untouched text.
+pub fn find_bar_replace_all_plan(text: str, state: FindBarState) -> Option<sitecrafter.editor.EditPlan> {
+    if state.query.is_empty() { return .None }
+    let result = sitecrafter.editor.replace_all(text, state.query, state.replacement, state.options) ?? return .None
+    if result.count == 0u64 || result.edits.len() == 0u64 { return .None }
+    let last = result.edits.len() - 1u64
+    let last_start = result.edits[last].span.start
+    let last_len = result.edits[last].text.len()
+    let shift = 0i64
+    for i in 0..last {
+        let text_len = result.edits[i].text.len()
+        let span_len = result.edits[i].span.len()
+        shift += text_len.to_i64() - span_len.to_i64()
+    }
+    let raw_caret = last_start.to_i64() + shift + last_len.to_i64()
+    let caret = if raw_caret < 0i64 { 0u64 } else { raw_caret.to_u64() }
+    let edits = result.edits
+    .Some(sitecrafter.editor.EditPlan {
+        edits
+        selection: sitecrafter.editor.Span.new(caret, caret),
+    })
+}
+
+/// Draw the find/replace bar using plain fields and buttons with stable keys.
+pub fn draw_find_bar<Msg>(
+    state: FindBarState,
+    wrap: |FindBarMsg| -> Msg from { wrap },
+    mut v: ui.View<Msg>,
+) needs { serum.Appearance } {
+    if !state.open { return }
+    let t = serum.palette()
+    let root_style = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+    let field_style = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 4.0
+        font: serum.font(13.0, ui.FACE_REGULAR)
+        color: .Some(t.text)
+        pad: ui.Insets.xy(6.0, 4.0)
+    })
+    let muted_style = v.style(ui.Style { font: serum.font(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let error_style = v.style(ui.Style { font: serum.font(12.5, ui.FACE_REGULAR), color: .Some(t.danger) })
+    v.row("find_bar", ui.Box { h: .Hug, w: .Fill, gap: 4.0, align: .Center, style: root_style }) { mut v =>
+        v.field(
+                        "find_query",
+            "Find",
+            state.query,
+            ui.FieldSpec { w: .Fill, h: .Fixed { pt: serum.scaled(28.0) }, style: field_style },
+            |move value| wrap(FindBarMsg.SetQuery(move value)),
+        )
+        serum.components.icon_action(mut v, serum.components.IconAction { key: "find_prev", label: "Previous match", icon: .ChevronUp }, wrap(FindBarMsg.Previous))
+        serum.components.icon_action(mut v, serum.components.IconAction { key: "find_next", label: "Next match", icon: .ChevronDown }, wrap(FindBarMsg.Next))
+        serum.components.icon_action(mut v, serum.components.IconAction {
+            key: "find_match_case", label: "Match case", icon: .MatchCase, on: state.options.match_case, switch: true
+        }, wrap(FindBarMsg.ToggleCase))
+        serum.components.icon_action(mut v, serum.components.IconAction {
+            key: "find_regex", label: "Regular expression", icon: .Regex, on: state.options.regex, switch: true
+        }, wrap(FindBarMsg.ToggleRegex))
+        serum.components.icon_action(mut v, serum.components.IconAction {
+            key: "find_whole_word", label: "Whole word", icon: .WholeWord, on: state.options.whole_word, switch: true
+        }, wrap(FindBarMsg.ToggleWholeWord))
+        if state.replace_visible {
+            v.field(
+                                "find_replacement",
+                "Replace with",
+                state.replacement,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: serum.scaled(28.0) }, style: field_style },
+                |move value| wrap(FindBarMsg.SetReplacement(move value)),
+            )
+            serum.components.action(mut v, "find_replace", "Replace", .Secondary, wrap(FindBarMsg.ReplaceCurrent))
+            serum.components.action(mut v, "find_replace_all", "Replace all", .Secondary, wrap(FindBarMsg.ReplaceAll))
+        }
+        if !state.status.is_empty() {
+            let status_style = if state.error { error_style } else { muted_style }
+            v.text("find_status", state.status, status_style)
+        }
+        serum.components.icon_action(mut v, serum.components.IconAction { key: "find_close", label: "Close", icon: .Close, tip: .End }, wrap(FindBarMsg.Close))
+    }
+}

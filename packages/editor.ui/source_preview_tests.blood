@@ -1,0 +1,132 @@
+namespace sitecrafter.editor.ui
+
+test "the page holds both ends and lines up in between" {
+    let tops: Vec<f32> = [0.0, 100.0, 200.0, 300.0]
+    let heights: Vec<f32> = [150.0, 150.0, 150.0, 150.0]
+    let start = preview_place(tops, 400.0, heights, 0.0, 0.0, 200.0)
+    assert start.first == 0u64 && start.anchor == 0u64 && start.top == 0.0
+    // Halfway into the third block, put 50 points below the top.
+    let middle = preview_place(tops, 400.0, heights, 250.0, 50.0, 200.0)
+    assert middle.anchor == 2u64 && middle.top == -25.0
+    let finish = preview_place(tops, 400.0, heights, 400.0, 200.0, 200.0)
+    assert finish.anchor == 3u64 && finish.top == 50.0 && finish.end == 4u64
+    // A page shorter than the pane stays at the top.
+    assert preview_place(tops, 400.0, heights, 400.0, 900.0, 900.0).top == 0.0
+    assert preview_place([], 0.0, [], 0.0, 0.0, 100.0).end == 0u64
+}
+
+test "the reading point moves down the pane as the source scrolls" {
+    assert preview_reading_point(1000.0, 200.0, 0.0, 0.0) == (0.0, 0.0)
+    assert preview_reading_point(1000.0, 200.0, 400.0, 0.0) == (500.0, 100.0)
+    assert preview_reading_point(1000.0, 200.0, 800.0, 0.0) == (1000.0, 200.0)
+    // Nothing to scroll: the caret leads.
+    assert preview_reading_point(100.0, 200.0, 0.0, 50.0) == (50.0, 100.0)
+}
+
+test "toolbar commands without room move to the front of the Insert panel" {
+    let commands = sitecrafter.editor.commands_for_path("post.md", false)
+    let widths: Vec<f32> = [50.0 for _c in commands]
+    let (shown, panel) = source_toolbar_fit(commands, widths, 260.0)
+    assert shown.len() == 5u64
+    assert commands[shown[4u64]] == .CycleHeading
+    assert panel[0u64] == .ToggleStrong
+    let (all, rest) = source_toolbar_fit(commands, widths, 2000.0)
+    assert all.len() == 12u64 && rest[0u64] == .ToggleStrike
+}
+
+priv struct SplitState {
+    book: ui.SharedDocument
+    pane: ui.authority.Owner
+    text: str
+    view: SourceViewport = SourceViewport {}
+    went: Option<u64> = Option.None
+    ticked: Option<u64> = Option.None
+}
+
+@derive(Copy, Eq)
+priv enum SplitMsg {
+    View(SourceMsg)
+    Scrolled { top: f32, height: f32, caret: u64, len: u64 }
+}
+
+priv fn split_draw(s: SplitState, mut v: ui.View<SplitMsg>) needs { serum.Appearance } {
+    let blocks = sitecrafter.editor.parse_visual(s.text).blocks
+    let outline = sitecrafter.editor.outline_for(s.text, .Markdown)
+    draw_source_polished(s.book, s.pane, "post.md", outline, [], s.text, "", false, true, false, true, v.width(), s.view, .None, .Some(blocks),
+        |_show: bool| -> SplitMsg { .View(.ToggleInsert) },
+        |msg: SourceMsg| -> SplitMsg { .View(msg) },
+        |move input: SourceInput, view: SourceViewport| -> ui.Reply<SplitMsg> {
+            if input is .Scroll { return .Send(.Scrolled { top: view.top, height: view.height, caret: view.seen_caret ?? 0u64, len: view.seen_len }) }
+            .Pass
+        }, mut v)
+}
+
+priv fn split_on(mut s: SplitState, move msg: SplitMsg, move cmds: ui.Cmds<SplitMsg>) -> ui.Cmds<SplitMsg> {
+    match move msg {
+        .Scrolled { top, height, caret, len } => s.view = SourceViewport { top, height, seen_caret: .Some(caret), seen_len: len },
+        .View(.Navigate { offset }) => s.went = Option.Some(offset),
+        .View(.Page(.ToggleTask { index })) => s.ticked = Option.Some(index),
+        _ => (),
+    }
+    cmds
+}
+
+priv fn split_page() -> str {
+    let text = "---\ntitle: A\n---\n\n- [ ] task\n\n| a | b |\n|---|---|\n| 1 | **2** |\n\n:::note[Read me]\n- [ ] inner\n\n::::tip\ndeep\n::::\n:::\n\n"
+    for i in 0..60u64 { text = "${text}## Part ${i}\n\nSome words about part ${i} that take up a line or two in a narrow pane.\n\n" }
+    text
+}
+
+test "split view shows the page beside the source and scrolls both to the end" {
+    provide { serum.Appearance.Standard } {
+    let text = split_page()
+    let .Some(book) = ui.SharedDocument.new(ui.key("split_book"), text.clone(), ui.doc.HistoryLimit {}, 1u64) else { assert false; return }
+    let .Some(pane) = book.mount(ui.key("split_editor"), 1u64) else { assert false; return }
+    let app = SplitState { book: move book, pane, text, view: SourceViewport { height: 500.0 } }
+    let w = ui.Scene.open_in<SplitMsg>(1u64, 512u64, 900.0, 600.0)
+    let sh = ui.Window.headless(.Dark)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, split_draw)
+    let body = ui.key("source_root").child("source_body")
+    // The outline makes way, and both sides get the same width.
+    assert w.rect_of(body.child("outline_panel")) is .None
+    let .Some(left) = w.rect_of(body.child("editor_panel")) else { assert false; return }
+    let .Some(right) = w.rect_of(body.child("preview_panel")) else { assert false; return }
+    assert left.w == right.w && right.x == left.x + left.w + 8.0
+    let list = body.child("preview_panel").child("preview_list")
+    let count = sitecrafter.editor.parse_visual(app.text).blocks.len()
+    let .Some(task) = w.rect_of(list.index(1u64)) else { assert false; return }
+    assert task.y >= right.y && task.y < right.y + 20.0
+    assert w.rect_of(list.index(count - 1u64)) is .None
+    // The box ticks the task; the rest of the row goes to it.
+    w.input_with(mut app, .Down { x: task.x + 20.0, y: task.y + 12.0 }, split_draw, split_on)
+    w.input_with(mut app, .Up { x: task.x + 20.0, y: task.y + 12.0 }, split_draw, split_on)
+    assert app.ticked == Option.Some(1u64) && app.went is .None
+    w.input_with(mut app, .Down { x: task.x + task.w - 20.0, y: task.y + 12.0 }, split_draw, split_on)
+    w.input_with(mut app, .Up { x: task.x + task.w - 20.0, y: task.y + 12.0 }, split_draw, split_on)
+    assert app.went == Option.Some(18u64)
+    // The wheel over the page moves the source, and the page's last block ends up on screen.
+    for _n in 0..40u64 {
+        w.input_with(mut app, .Wheel { x: right.x + 50.0, y: right.y + 100.0, dx: 0.0, dy: 200.0 }, split_draw, split_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, split_draw)
+    }
+    assert app.view.top > 1000.0
+    let .Some(last) = w.rect_of(list.index(count - 1u64)) else { assert false; return }
+    let bottom = last.y + last.h
+    assert bottom <= right.y + right.h + 30.0 && bottom > right.y + right.h - 60.0
+    }
+}
+
+test "a narrow split shows the source alone and says why" {
+    provide { serum.Appearance.Standard } {
+    let text = "# A\n"
+    let .Some(book) = ui.SharedDocument.new(ui.key("narrow_book"), text.clone(), ui.doc.HistoryLimit {}, 1u64) else { assert false; return }
+    let .Some(pane) = book.mount(ui.key("narrow_editor"), 1u64) else { assert false; return }
+    let app = SplitState { book: move book, pane, text }
+    let w = ui.Scene.open_in<SplitMsg>(1u64, 256u64, 500.0, 400.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, split_draw)
+    assert w.rect_of(ui.key("source_root").child("source_body").child("preview_panel")) is .None
+    assert w.rect_of(ui.key("source_root").child("split_narrow")) is .Some
+    }
+}

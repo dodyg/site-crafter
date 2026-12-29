@@ -1,0 +1,101 @@
+namespace sitecrafter.desktop
+
+// Leaving the site: quitting, closing the window and switching sites all ask first while
+// anything is unsaved.
+
+@derive(Copy)
+pub enum ShellQuitMsg {
+    Confirm
+    Cancel
+}
+
+/// Something that has not been saved.
+@derive(Eq)
+pub struct ShellUnsaved {
+    pub label: str
+    /// Text edits are kept on this computer and offered when the site is opened again.
+    pub kept: bool
+}
+
+pub struct ShellQuitState {
+    pub open: bool = false
+    /// Site to open in a new window on the way out, or "" to only quit.
+    pub next_site: str = ""
+    pub unsaved: Vec<ShellUnsaved> = []
+}
+
+/// Everything that is typed and not saved, in the order it appears in the app.
+fn shell_unsaved(s: ShellState) -> Vec<ShellUnsaved> {
+    let out: Vec<ShellUnsaved> = []
+    let ids = sitecrafter.app.TabSession.tab_ids(s.session)
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let path = sitecrafter.app.TabSession.tab_path(s.session, id) ?? ""
+        let rel = shell_project_relative(s.project_root, path)
+        let name = if rel.is_empty() { path } else { rel }
+        if sitecrafter.app.TabSession.tab_is_dirty(s.session, id) ?? false { out.push(ShellUnsaved { label: name.clone(), kept: true }) }
+        if shell_details_pending(s.authoring, id) { out.push(ShellUnsaved { label: "Page details of ${name}", kept: false }) }
+    }
+    if s.sections.sections_dirty { out.push(ShellUnsaved { label: "Sections of ${s.sections.form.page_path}", kept: false }) }
+    for kept in s.sections_kept { out.push(ShellUnsaved { label: "Sections of ${kept.form.page_path}", kept: false }) }
+    if s.workflow.pending_ok || !s.workflow.new_step_name.trim().is_empty() || !s.workflow.new_step_uses.trim().is_empty() {
+        out.push(ShellUnsaved { label: "Build workflow", kept: false })
+    }
+    if shell_site_settings_changes(s.site_settings, "") > 0u64 || s.template.settings_dirty || s.template.nav_dirty || shell_project_changed(s.project) {
+        out.push(ShellUnsaved { label: "Site settings", kept: false })
+    }
+    out
+}
+
+/// Leave the site, for `next_site` unless it is "". Asks first when something is unsaved.
+fn shell_quit(mut s: ShellState, next_site: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    // Closing the window again while the question is open changes nothing.
+    if s.quit.open { return }
+    let unsaved = shell_unsaved(s)
+    if unsaved.is_empty() {
+        shell_quit_now(mut s, next_site, mut cmds)
+        return
+    }
+    s.quit = ShellQuitState { open: true, next_site: next_site.clone(), unsaved }
+}
+
+priv fn shell_quit_now(mut s: ShellState, next_site: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !next_site.is_empty() && !shell_workspace_spawn_project(next_site, s.data_dir) {
+        s.workspace.projects_error = "Could not start a Site Crafter window for '${next_site}'."
+        return
+    }
+    shell_session_persist(mut s)
+    shell_recovery_persist(mut s)
+    cmds.quit()
+}
+
+fn shell_quit_handle(mut s: ShellState, message: ShellQuitMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let next_site = s.quit.next_site.clone()
+    s.quit = ShellQuitState {}
+    if message is .Confirm { shell_quit_now(mut s, next_site, mut cmds) }
+}
+
+fn shell_quit_draw(mut v: ui.View<Msg>, s: ShellQuitState) needs { serum.Appearance } {
+    if !s.open { return }
+    let theme = shell_ui_theme()
+    let switching = !s.next_site.is_empty()
+    blood_ui.components.dialog.dialog(mut v, "shell_quit_dialog", shell_workspace_dialog_props(.Sm), theme, Msg.Quitting(.Cancel), |mut v| {
+        blood_ui.components.dialog.dialog_header(mut v, "header", if switching { "Switch sites with unsaved changes?" } else { "Quit with unsaved changes?" },
+            "To keep these changes, go back and save them.", theme)
+        v.scroll("quit_list", ui.Box { w: .Fill, max_h: 220.0, gap: 8.0 }, |mut v| {
+            for i in 0..s.unsaved.len() {
+                v.col("quit_item_${i}", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                    v.text("label", s.unsaved[i].label, serum.body(mut v))
+                    serum.components.hint(mut v, "detail",
+                        if s.unsaved[i].kept { "You can recover it when you open this site again." } else { "Will be lost." })
+                }
+            }
+        })
+        v.row("quit_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+            blood_ui.components.button.button(mut v, "quit_cancel", "Go back",
+                blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme, Msg.Quitting(.Cancel))
+            blood_ui.components.button.button(mut v, "quit_confirm", if switching { "Switch without saving" } else { "Quit without saving" },
+                blood_ui.components.button.ButtonProps { size: .Sm, variant: .Destructive }, theme, Msg.Quitting(.Confirm))
+        })
+    })
+}

@@ -1,0 +1,122 @@
+namespace sitecrafter.editor
+
+/// Tokenize a whole document through Blood pkg/syntax with a named language.
+pub fn syntax_tokens(text: str, language_name: str) -> Vec<Token> {
+    syntax_tokens_range(text, 0u64, text.len(), language_name)
+}
+
+/// Tokenize a byte range through pkg/syntax while preserving cross-line lexer state.
+pub fn syntax_tokens_range(text: str, from: u64, to: u64, language_name: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    if from >= to || to > text.len() { return out }
+    let lexer = syntax.start(language_name)
+    let line_start = from
+    while line_start < to {
+        let line_end = bridge_line_content_end(text, line_start, to)
+        let line = text[line_start..line_end]
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, line, mut spans)
+        for j in 0..spans.len() {
+            let span = spans[j]
+            let style = syntax_tone_style(span.tone)
+            if style is .Some(found) && span.end > span.start {
+                out.push(Token.new(line_start + span.start, line_start + span.end, found))
+            }
+        }
+        let next = bridge_next_line_start(text, line_start, to)
+        if next <= line_start { break }
+        line_start = next
+    }
+    out
+}
+
+/// Tokenize a language through pkg/syntax and optionally overlay Liquid constructs.
+pub fn syntax_tokens_with_liquid(text: str, language_name: str, liquid_overlay: bool) -> Vec<Token> {
+    let base = syntax_tokens(text, language_name)
+    if !liquid_overlay { return base }
+    merge_token_layers(base, tokenize_liquid(text))
+}
+
+/// Merge higher-priority overlay tokens into base tokens without overlaps, in source order.
+pub fn merge_token_layers(base: Vec<Token>, overlay: Vec<Token>) -> Vec<Token> {
+    let out: Vec<Token> = []
+    for i in 0..base.len() {
+        let token = base[i]
+        let overlapped = for j in 0..overlay.len() {
+            if token.span.overlaps(overlay[j].span) { break true }
+        } else { false }
+        if !overlapped { out.push(token) }
+    }
+    for i in 0..overlay.len() { out.push(overlay[i]) }
+    let k = 1u64
+    while k < out.len() {
+        let current = out[k]
+        let j = k
+        while j > 0u64 && out[j - 1u64].span.start > current.span.start {
+            out[j] = out[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = current
+        k += 1u64
+    }
+    out
+}
+
+/// Tokenize embedded JavaScript in HTML <script> content and append tokens to out.
+pub fn tokenize_javascript_range(text: str, from: u64, to: u64, liquid_overlay: bool, mut out: Vec<Token>) -> u64 {
+    let end = if to > text.len() { text.len() } else { to }
+    if from >= end { return end }
+    let base = syntax_tokens_range(text, from, end, "js")
+    if !liquid_overlay {
+        for i in 0..base.len() { out.push(base[i]) }
+        return end
+    }
+    let relative = tokenize_liquid(text[from..end].clone())
+    let overlay: Vec<Token> = []
+    for i in 0..relative.len() {
+        let token = relative[i]
+        overlay.push(Token.new(from + token.span.start, from + token.span.end, token.style))
+    }
+    let merged = merge_token_layers(base, overlay)
+    for i in 0..merged.len() { out.push(merged[i]) }
+    end
+}
+
+pub fn syntax_tone_style(tone: syntax.Tone) -> Option<TokenStyle> {
+    match tone {
+        .Plain => .None,
+        .Space => .None,
+        .Keyword => .Some(.Keyword),
+        .StringLit => .Some(.String),
+        .Comment => .Some(.Comment),
+        .Number => .Some(.Number),
+        .Type => .Some(.Type),
+        .Function => .Some(.Function),
+        .Property => .Some(.Property),
+        .Parameter => .Some(.Parameter),
+        .Variable => .Some(.Variable),
+        .Constant => .Some(.Constant),
+        .Operator => .Some(.Operator),
+        .Punctuation => .Some(.Punctuation),
+        .Addition => .Some(.Inserted),
+        .Deletion => .Some(.Deleted),
+        .Info => .Some(.Info),
+    }
+}
+
+priv fn bridge_line_content_end(text: str, line_start: u64, limit: u64) -> u64 {
+    let i = line_start
+    while i < limit {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return i }
+        i += 1u64
+    }
+    i
+}
+
+priv fn bridge_next_line_start(text: str, line_start: u64, limit: u64) -> u64 {
+    let end = bridge_line_content_end(text, line_start, limit)
+    if end >= limit { return end }
+    if text.byte(end) == 10u8 { return end + 1u64 }
+    if end + 1u64 < limit && text.byte(end + 1u64) == 10u8 { end + 2u64 } else { end + 1u64 }
+}

@@ -1,0 +1,944 @@
+namespace sitecrafter.editor
+
+/// Block-level Visual mode elements derived from the source Markdown model.
+@derive(Copy, Eq, Show)
+pub enum VisualBlockKind {
+    FrontMatter { kind: FrontMatterKind }
+    Heading { level: u64 }
+    Paragraph
+    ListItem { kind: MdListKind }
+    Task { kind: MdListKind, state: MdTaskState }
+    Quote { depth: u64 }
+    Callout { kind: AlertKind }
+    Container { kind: ContainerKind }
+    Code { role: FenceRole }
+    Table
+    Rule
+    Protected { kind: ProtectedKind }
+}
+
+/// One Visual-mode block with exact source spans.
+/// span is the canonical editable region, content_span is the displayed body,
+/// detail_span holds fence info/title/marker text, and marker_span holds a list item marker.
+@derive(Copy, Eq, Show)
+pub struct VisualBlock {
+    pub kind: VisualBlockKind
+    pub span: Span
+    pub content_span: Span
+    pub detail_span: Span
+    pub marker_span: Span
+}
+
+/// Block-first Visual model for a Markdown document.
+pub struct VisualDocument {
+    pub source_len: u64
+    pub blocks: Vec<VisualBlock>
+}
+
+@derive(Copy)
+priv struct VisualItemContext {
+    kind: MdListKind
+    task: MdTaskState
+    marker_span: Span
+    has_block: bool
+}
+
+/// Parse Markdown into non-overlapping Visual blocks with source spans.
+pub fn parse_visual(text: str) -> VisualDocument {
+    let md = parse_markdown(text)
+    let empty = Span.new(0u64, 0u64)
+    let blocks: Vec<VisualBlock> = []
+    if md.front_matter is .Some(fm) {
+        blocks.push(VisualBlock {
+            kind: .FrontMatter { kind: fm.kind }
+            span: fm.span
+            content_span: fm.content
+            detail_span: fm.span
+            marker_span: empty
+        })
+    }
+    let specials = vis_collect_special(md)
+    for i in 0..specials.len() { blocks.push(specials[i]) }
+
+    let items: Vec<VisualItemContext> = []
+    let quote_depth = 0u64
+    // Open list items when the innermost quote began: a paragraph at that level is quoted.
+    let quote_items = 0u64
+    for i in 0..md.blocks.len() {
+        let block = md.blocks[i].clone()
+        match block.kind {
+            .Quote { count } => {
+                quote_depth += count
+                quote_items = items.len()
+                continue
+            },
+            .EndQuote { count } => {
+                quote_depth = if quote_depth > count { quote_depth - count } else { 0u64 }
+                continue
+            },
+            .Item { kind, task } => {
+                items.push(VisualItemContext { kind, task, marker_span: block.span, has_block: false })
+                continue
+            },
+            .EndItem => {
+                if items.len() > 0u64 { let _ = items.pop() ?? VisualItemContext { kind: .Bullet, task: .None, marker_span: empty, has_block: false } }
+                continue
+            },
+            // One event can close several nested lists, each with its last item still open.
+            .ListEnd { count, .. } => {
+                for _ in 0..count {
+                    if items.len() == 0u64 { break }
+                    let _ = items.pop() ?? VisualItemContext { kind: .Bullet, task: .None, marker_span: empty, has_block: false }
+                }
+                continue
+            },
+            _ => (),
+        }
+        let leaf = block.kind is .Heading { .. } || block.kind is .Paragraph { .. }
+            || block.kind is .Rule || block.kind is .Code { .. }
+            || block.kind is .Html || block.kind is .Table
+        if !leaf { continue }
+        if vis_in_special(specials, block.span) { continue }
+
+        let kind: VisualBlockKind = .Paragraph
+        let span = block.span
+        let content_span = block.text_span
+        let detail_span = block.info_span
+        let marker_span = empty
+        match block.kind {
+            .Heading { level } => { kind = .Heading { level } },
+            .Rule => {
+                kind = .Rule
+            },
+            .Code { role } => {
+                kind = .Code { role }
+            },
+            .Table => {
+                kind = .Table
+            },
+            .Html => {
+                kind = .Protected { kind: .Html }
+                content_span = block.span
+            },
+            .Paragraph { .. } => {
+                if quote_depth > 0u64 && items.len() <= quote_items {
+                    kind = .Quote { depth: quote_depth }
+                } else if items.len() > 0u64 {
+                    let index = items.len() - 1u64
+                    let context = items[index]
+                    let task_kind: VisualBlockKind = if context.task == .None { .ListItem { kind: context.kind } } else { .Task { kind: context.kind, state: context.task } }
+                    kind = task_kind
+                    marker_span = context.marker_span
+                    if !context.has_block {
+                        span = Span.new(if context.marker_span.start < block.span.start { context.marker_span.start } else { block.span.start }, block.span.end)
+                        items[index].has_block = true
+                    }
+                }
+            },
+            _ => (),
+        }
+        let protected_opt = vis_protected_kind(md.protected, block.span)
+        if protected_opt is .Some(protected) {
+            if !(kind is .Protected { .. }) && !(kind is .Code { .. }) {
+                kind = .Protected { kind: protected }
+                content_span = span
+            }
+        }
+        blocks.push(VisualBlock { kind, span, content_span, detail_span, marker_span })
+    }
+
+    for i in 0..md.protected.len() {
+        let range = md.protected[i]
+        if range.kind == .CodeFence { continue }
+        if vis_any_overlaps(blocks, range.span) || vis_any_overlaps(specials, range.span) { continue }
+        blocks.push(VisualBlock {
+            kind: .Protected { kind: range.kind }
+            span: range.span
+            content_span: range.span
+            detail_span: empty
+            marker_span: empty
+        })
+    }
+
+    let oi = 1u64
+    while oi < blocks.len() {
+        let current = blocks[oi]
+        let j = oi
+        while j > 0u64 && vis_before(current, blocks[j - 1u64]) {
+            blocks[j] = blocks[j - 1u64]
+            j -= 1u64
+        }
+        blocks[j] = current
+        oi += 1u64
+    }
+    VisualDocument { source_len: text.len(), blocks }
+}
+
+/// Displayable body text for a block. Protected/callout/container/front-matter blocks return source verbatim;
+/// other blocks trim surrounding blank lines and strip a leading task checkbox when present.
+pub fn visual_content_text(text: str, block: VisualBlock) -> str {
+    let content = slice_text(text, block.content_span) ?? ""
+    match block.kind {
+        .FrontMatter { .. } | .Protected { .. } | .Callout { .. } | .Container { .. } | .Quote { .. } => content,
+        .Task { .. } => {
+            let trimmed = content.trim()
+            if trimmed.starts_with("[ ]") || trimmed.starts_with("[x]") || trimmed.starts_with("[X]") {
+                return trimmed[3u64..].trim()
+            }
+            trimmed
+        },
+        _ => content.trim(),
+    }
+}
+
+pub fn visual_source_text(text: str, block: VisualBlock) -> str {
+    slice_text(text, block.span) ?? ""
+}
+
+pub fn visual_detail_text(text: str, block: VisualBlock) -> str {
+    slice_text(text, block.detail_span) ?? ""
+}
+
+/// Name shown for a callout, such as `Tip`.
+pub fn visual_alert_name(kind: AlertKind) -> str { vis_alert_label(kind) }
+
+pub fn visual_block_label(block: VisualBlock) -> str {
+    match block.kind {
+        .FrontMatter { kind } => if kind == .Yaml { "Front matter · YAML" } else { "Front matter · TOML" },
+        .Heading { level } => "Heading ${level}",
+        .Paragraph => "Paragraph",
+        .ListItem { kind } => if kind is .Ordered { .. } { "Ordered list item" } else { "List item" },
+        .Task { .. } => "Task",
+        .Quote { .. } => "Quote",
+        .Callout { kind } => "Callout · ${vis_alert_label(kind)}",
+        .Container { kind } => "Container · ${vis_container_label(kind)}",
+        .Code { role } => if role == .Code { "Code" } else { "Code · ${vis_role_label(role)}" },
+        .Table => "Table",
+        .Rule => "Divider",
+        .Protected { kind } => "Protected source · ${vis_protected_label(kind)}",
+    }
+}
+
+/// Toggle a GFM task marker inside the block, returning a single-character source edit.
+pub fn visual_toggle_task(text: str, block: VisualBlock) -> Option<Edit> {
+    match block.kind {
+        .Task { .. } => {
+            let search_start = if block.marker_span.start < block.span.start { block.marker_span.start } else { block.span.start }
+            let search_end = if block.marker_span.end > block.span.end { block.marker_span.end } else { block.span.end }
+            if search_end > text.len() { return Option.None }
+            let i = search_start
+            while i + 2u64 < search_end {
+                if text.byte(i) == 91u8 && text.byte(i + 2u64) == 93u8 {
+                    let mark = text.byte(i + 1u64)
+                    if mark == 32u8 {
+                        return .Some(Edit.replace(Span.new(i + 1u64, i + 2u64), "x"))
+                    }
+                    if mark == 120u8 || mark == 88u8 {
+                        return .Some(Edit.replace(Span.new(i + 1u64, i + 2u64), " "))
+                    }
+                }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+/// Index of the first block whose source span contains offset.
+pub fn visual_block_at(doc: VisualDocument, offset: u64) -> Option<u64> {
+    for i in 0..doc.blocks.len() {
+        if doc.blocks[i].span.contains(offset) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn vis_collect_special(md: MarkdownDocument) -> Vec<VisualBlock> {
+    let empty = Span.new(0u64, 0u64)
+    let candidates: Vec<VisualBlock> = []
+    for i in 0..md.extensions.alerts.len() {
+        let alert = md.extensions.alerts[i]
+        candidates.push(VisualBlock {
+            kind: .Callout { kind: alert.kind }
+            span: alert.span
+            content_span: Span.new(alert.marker_span.end, alert.span.end)
+            detail_span: alert.marker_span
+            marker_span: empty
+        })
+    }
+    for i in 0..md.extensions.containers.len() {
+        let container = md.extensions.containers[i]
+        if container.kind == .Unknown || !container.closed { continue }
+        candidates.push(VisualBlock {
+            kind: .Container { kind: container.kind }
+            span: container.span
+            content_span: container.span
+            detail_span: container.title_span
+            marker_span: empty
+        })
+    }
+    let oi = 1u64
+    while oi < candidates.len() {
+        let current = candidates[oi]
+        let j = oi
+        while j > 0u64 && vis_before(current, candidates[j - 1u64]) {
+            candidates[j] = candidates[j - 1u64]
+            j -= 1u64
+        }
+        candidates[j] = current
+        oi += 1u64
+    }
+    let out: Vec<VisualBlock> = []
+    for i in 0..candidates.len() {
+        let candidate = candidates[i]
+        let contained = false
+        for j in 0..out.len() {
+            if candidate.span.start >= out[j].span.start && candidate.span.end <= out[j].span.end {
+                contained = true
+            }
+        }
+        if !contained { out.push(candidate) }
+    }
+    out
+}
+
+priv fn vis_before(a: VisualBlock, b: VisualBlock) -> bool {
+    if a.span.start != b.span.start { a.span.start < b.span.start } else { a.span.end > b.span.end }
+}
+
+priv fn vis_in_special(specials: Vec<VisualBlock>, span: Span) -> bool {
+    for i in 0..specials.len() {
+        if span.start >= specials[i].span.start && span.end <= specials[i].span.end { return true }
+    }
+    false
+}
+
+priv fn vis_any_overlaps(blocks: Vec<VisualBlock>, span: Span) -> bool {
+    for i in 0..blocks.len() {
+        if span.start < blocks[i].span.end && span.end > blocks[i].span.start { return true }
+    }
+    false
+}
+
+priv fn vis_protected_kind(ranges: Vec<ProtectedRange>, span: Span) -> Option<ProtectedKind> {
+    for i in 0..ranges.len() {
+        let range = ranges[i]
+        if range.kind == .CodeFence { continue }
+        if span.start < range.span.end && span.end > range.span.start { return .Some(range.kind) }
+    }
+    .None
+}
+
+priv fn vis_alert_label(kind: AlertKind) -> str {
+    match kind {
+        .Note => "Note"
+        .Tip => "Tip"
+        .Important => "Important"
+        .Warning => "Warning"
+        .Caution => "Caution"
+    }
+}
+
+priv fn vis_container_label(kind: ContainerKind) -> str {
+    match kind {
+        .Note => "Note"
+        .Tip => "Tip"
+        .Caution => "Caution"
+        .Danger => "Danger"
+        .Tabs => "Tabs"
+        .Tab => "Tab"
+        .Unknown => "Unknown"
+    }
+}
+
+priv fn vis_role_label(role: FenceRole) -> str {
+    match role {
+        .Code => "Code"
+        .Mermaid => "Mermaid"
+        .Graphviz => "Graphviz"
+        .Chart => "Chart"
+        .Math => "Math"
+    }
+}
+
+priv fn vis_protected_label(kind: ProtectedKind) -> str {
+    match kind {
+        .LiquidOutput => "Liquid output"
+        .LiquidTag => "Liquid tag"
+        .LiquidRaw => "Liquid raw"
+        .Html => "HTML"
+        .CodeFence => "Code fence"
+        .BouzeSyntax => "Bouze syntax"
+    }
+}
+/// One editable GFM table cell with its matrix position and trimmed source span.
+@derive(Copy, Eq, Show)
+pub struct VisualTableCell {
+    pub row: u64
+    pub column: u64
+    pub span: Span
+}
+
+/// Parsed table rows and cells for dedicated Visual table controls.
+@derive(Eq, Show)
+pub struct VisualTable {
+    pub row_count: u64
+    pub columns: u64
+    pub cells: Vec<VisualTableCell>
+}
+
+/// Parse a Visual Table block into header/data rows with exact cell spans.
+/// Row 1 is the delimiter row and is exposed for validation but not editable.
+pub fn visual_table(text: str, block: VisualBlock) -> Option<VisualTable> {
+    if !(block.kind is .Table) { return .None }
+    if block.span.end > text.len() || block.span.start >= block.span.end { return .None }
+    let cells: Vec<VisualTableCell> = []
+    let row = 0u64
+    let columns = 0u64
+    let line = block.span.start
+    while line < block.span.end {
+        let found = match table_cells(text, line) {
+            .Some(spans) => spans,
+            .None => return .None,
+        }
+        if columns == 0u64 { columns = found.len() }
+        if found.len() != columns { return .None }
+        for c in 0..found.len() {
+            if row == 1u64 && tf_align(text, found[c]) is .None { return .None }
+            cells.push(VisualTableCell { row, column: c, span: found[c] })
+        }
+        row += 1u64
+        let next = vis_next_line_start(text, line, block.span.end)
+        if next <= line || next >= block.span.end { break }
+        line = next
+    }
+    if row < 2u64 || columns == 0u64 { return .None }
+    .Some(VisualTable { row_count: row, columns, cells })
+}
+
+pub fn visual_table_cell(table: VisualTable, row: u64, column: u64) -> Option<VisualTableCell> {
+    if row >= table.row_count || column >= table.columns { return .None }
+    let index = row * table.columns + column
+    if index >= table.cells.len() { return .None }
+    .Some(table.cells[index])
+}
+
+/// Replace one table cell's trimmed content while preserving its surrounding padding and table layout.
+/// Newlines become spaces and unescaped pipes are escaped so the row stays valid Markdown.
+pub fn visual_table_set_cell(text: str, block: VisualBlock, row: u64, column: u64, value: str) -> Option<Edit> {
+    if row == 1u64 { return .None }
+    let table = match visual_table(text, block) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let cell = match visual_table_cell(table, row, column) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let raw = slice_text(text, cell.span) ?? ""
+    let current = match visual_table_field(raw) {
+        .Some(field) => field,
+        .None => return .None,
+    }
+    if current == value { return .Some(Edit.replace(cell.span, raw)) }
+    // Clearing an unbordered edge must leave an explicit empty cell.
+    if value.len() == 0u64 {
+        if column == 0u64 && tc_line_start(text, cell.span.start) == cell.span.start {
+            return .Some(Edit.replace(cell.span, "| "))
+        }
+        if column + 1u64 == table.columns && tc_line_content_end(text, cell.span.end) == cell.span.end {
+            return .Some(Edit.replace(cell.span, " |"))
+        }
+    }
+    let encoded = vis_table_escape_cell(value)
+    if visual_table_field(encoded) is .None { return .None }
+    .Some(Edit.replace(cell.span, encoded))
+}
+
+/// Insert an empty row after the table's last row, preserving columns and line endings.
+pub fn visual_table_insert_row(text: str, block: VisualBlock) -> Option<EditPlan> {
+    let table = match visual_table(text, block) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    if table.row_count == 0u64 { return .None }
+    let last = match visual_table_cell(table, table.row_count - 1u64, 0u64) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    insert_table_row(text, last.span.start)
+}
+
+/// Format the whole table block without touching surrounding source.
+pub fn visual_table_format(text: str, block: VisualBlock) -> Option<EditPlan> {
+    if !(block.kind is .Table) { return .None }
+    format_table_at(text, block.span.start)
+}
+
+/// Container body excluding the opening/closing colon lines, trimmed for display.
+pub fn visual_container_body(text: str, block: VisualBlock) -> str {
+    let body_opt = visctl_container_body_span(text, block)
+    let body = match body_opt {
+        .Some(found) => found,
+        .None => return "",
+    }
+    text[body.start..body.end].trim().clone()
+}
+
+/// Apply an inline table-cell value as a complete EditPlan through the shared edit model.
+/// The delimiter row stays read-only, pipes are escaped, newlines become spaces, and an
+/// unchanged value yields no edits so applying the plan does not advance the revision.
+pub fn visctl_table_cell_plan(text: str, block: VisualBlock, row: u64, column: u64, value: str) -> Option<EditPlan> {
+    let edit = match visual_table_set_cell(text, block, row, column, value) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let current = slice_text(text, edit.span) ?? ""
+    let new_end = edit.span.start + edit.text.len()
+    if current == edit.text {
+        return .Some(EditPlan { edits: [], selection: Span.new(edit.span.start, edit.span.end) })
+    }
+    let selection = Span.new(edit.span.start, new_end)
+    .Some(EditPlan { edits: [edit], selection })
+}
+
+/// Apply an inline container title value as a complete EditPlan.
+/// Existing titles are replaced in place, clearing a title removes its brackets, and an
+/// untitled container gains a bracketed title after its kind token. Titles stay single-line;
+/// line breaks/tabs become spaces and a closing bracket is rejected because Bouze's container
+/// grammar has no escape for it. Line endings outside the title are never touched.
+pub fn visctl_container_title_plan(text: str, block: VisualBlock, value: str) -> Option<EditPlan> {
+    if !visctl_valid_container(parse_markdown(text), block) || !visctl_safe_title(text, block) || !visctl_plain(value) { return .None }
+    let geometry = match visctl_title_geometry(text, block) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let clean_opt = visctl_clean_title(value)
+    if clean_opt is .None { return .None }
+    let clean = clean_opt ?? ""
+    if geometry.has_brackets {
+        let existing = slice_text(text, geometry.title_span) ?? ""
+        if clean.is_empty() {
+            if existing.is_empty() {
+                return .Some(EditPlan { edits: [], selection: Span.new(geometry.open_bracket, geometry.open_bracket) })
+            }
+            let brackets = Span.new(geometry.open_bracket, geometry.close_bracket + 1u64)
+            return .Some(EditPlan { edits: [Edit.delete(brackets)], selection: Span.new(geometry.open_bracket, geometry.open_bracket) })
+        }
+        if existing == clean {
+            return .Some(EditPlan { edits: [], selection: Span.new(geometry.title_span.start, geometry.title_span.end) })
+        }
+        let end = geometry.title_span.start + clean.len()
+        return .Some(EditPlan {
+            edits: [Edit.replace(geometry.title_span, clean)]
+            selection: Span.new(geometry.title_span.start, end)
+        })
+    }
+    if clean.is_empty() {
+        return .Some(EditPlan { edits: [], selection: Span.new(geometry.kind_end, geometry.kind_end) })
+    }
+    let inserted = "[${clean}]"
+    let end = geometry.kind_end + inserted.len()
+    .Some(EditPlan {
+        edits: [Edit.insert(geometry.kind_end, inserted)]
+        selection: Span.new(end, end)
+    })
+}
+
+/// Known, closed Bouze containers nested strictly inside a container block, in source order.
+/// The outer block remains a single non-overlapping VisualBlock; nested cards are exposed here
+/// with their depth so views and hosts can render and edit them without changing block spans.
+@derive(Copy, Eq, Show)
+pub struct VisctlNestedContainer {
+    pub block: VisualBlock
+    pub depth: u64
+}
+
+/// Resolve nested containers inside a container block using the existing Bouze extension scan.
+pub fn visctl_nested_containers(text: str, block: VisualBlock) -> Vec<VisctlNestedContainer> {
+    visctl_children(parse_markdown(text), block)
+}
+
+priv fn visctl_supported(md: MarkdownDocument, container: BouzeContainer) -> bool {
+    if container.kind == .Unknown || !container.closed { return false }
+    for i in 0..md.protected.len() {
+        if md.protected[i].span.contains(container.span.start) { return false }
+    }
+    true
+}
+
+priv fn visctl_valid_container(md: MarkdownDocument, block: VisualBlock) -> bool {
+    for i in 0..md.extensions.containers.len() {
+        let c = md.extensions.containers[i]
+        if c.span == block.span && c.title_span == block.detail_span && block.kind == (VisualBlockKind.Container { kind: c.kind }) {
+            return visctl_supported(md, c)
+        }
+    }
+    false
+}
+
+priv fn visctl_children(md: MarkdownDocument, block: VisualBlock) -> Vec<VisctlNestedContainer> {
+    let out: Vec<VisctlNestedContainer> = []
+    if !visctl_valid_container(md, block) { return out }
+    let empty = Span.new(0u64, 0u64)
+    let ends: Vec<u64> = []
+    for i in 0..md.extensions.containers.len() {
+        let container = md.extensions.containers[i]
+        if container.span.start <= block.span.start || container.span.end > block.span.end { continue }
+        if !visctl_supported(md, container) { continue }
+        while ends.len() > 0u64 && ends[ends.len() - 1u64] <= container.span.start {
+            let _ = ends.pop() ?? 0u64
+        }
+        ends.push(container.span.end)
+        let depth = ends.len()
+        out.push(VisctlNestedContainer {
+            block: VisualBlock {
+                kind: .Container { kind: container.kind }
+                span: container.span
+                content_span: container.span
+                detail_span: container.title_span
+                marker_span: empty
+            }
+            depth
+        })
+    }
+    out
+}
+
+/// Resolve one nested container by its source-order index inside a container block.
+pub fn visctl_nested_container(text: str, block: VisualBlock, child: u64) -> Option<VisualBlock> {
+    let nested = visctl_nested_containers(text, block)
+    if child >= nested.len() { return .None }
+    .Some(nested[child].block)
+}
+
+/// Outer container body text with nested container regions removed, trimmed for display.
+/// Texts before/between/after nested containers stay visible; untouched nested content is
+/// rendered by its own nested cards rather than repeated raw in the parent card.
+pub fn visctl_container_loose_text(text: str, block: VisualBlock) -> str {
+    let body = match visctl_container_body_span(text, block) {
+        .Some(found) => found,
+        .None => return "",
+    }
+    let nested = visctl_nested_containers(text, block)
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let cursor = body.start
+    let wrote = false
+    for i in 0..nested.len() {
+        let child = nested[i]
+        if child.depth != 1u64 { continue }
+        let cstart = if child.block.span.start < body.start { body.start } else { child.block.span.start }
+        let cend = if child.block.span.end > body.end { body.end } else { child.block.span.end }
+        if cstart > cursor {
+            let segment = text[cursor..cstart].trim()
+            if !segment.is_empty() {
+                if wrote { out.push_byte(10u8) }
+                out.push_str(segment)
+                wrote = true
+            }
+        }
+        if cend > cursor { cursor = cend }
+    }
+    if cursor < body.end {
+        let segment = text[cursor..body.end].trim()
+        if !segment.is_empty() {
+            if wrote { out.push_byte(10u8) }
+            out.push_str(segment)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+@derive(Copy)
+priv struct VisctlTitleGeometry {
+    kind_end: u64
+    open_bracket: u64
+    close_bracket: u64
+    has_brackets: bool
+    title_span: Span
+}
+
+priv fn visctl_container_body_span(text: str, block: VisualBlock) -> Option<Span> {
+    if !(block.kind is .Container { .. }) { return .None }
+    let line = block.span.start
+    if line >= text.len() || block.span.end > text.len() { return .None }
+    let open_end = vis_line_content_end(text, line)
+    if open_end >= block.span.end { return .None }
+    let body_start = vis_next_line_start(text, line, block.span.end)
+    let close_start = vis_container_close_start(text, block.span.start, block.span.end)
+    let end = close_start
+    if body_start > end || end > text.len() { return .None }
+    .Some(Span.new(body_start, end))
+}
+
+priv fn visctl_title_geometry(text: str, block: VisualBlock) -> Option<VisctlTitleGeometry> {
+    if !(block.kind is .Container { .. }) { return .None }
+    if block.span.start >= text.len() { return .None }
+    let line_end = vis_line_content_end(text, block.span.start)
+    let i = block.span.start
+    let spaces = 0u64
+    while i < line_end && spaces < 3u64 && text.byte(i) == 32u8 {
+        i += 1u64
+        spaces += 1u64
+    }
+    let colon_start = i
+    while i < line_end && text.byte(i) == 58u8 { i += 1u64 }
+    if i - colon_start < 3u64 { return .None }
+    while i < line_end && (text.byte(i) == 32u8 || text.byte(i) == 9u8) { i += 1u64 }
+    let kind_start = i
+    while i < line_end && vis_ascii_letter(text.byte(i)) { i += 1u64 }
+    if i == kind_start { return .None }
+    let kind_end = i
+    let j = i
+    while j < line_end && (text.byte(j) == 32u8 || text.byte(j) == 9u8) { j += 1u64 }
+    if j < line_end && text.byte(j) == 91u8 {
+        let open_bracket = j
+        j += 1u64
+        let title_start = j
+        while j < line_end && text.byte(j) != 93u8 { j += 1u64 }
+        if j < line_end && text.byte(j) == 93u8 {
+            return .Some(VisctlTitleGeometry {
+                kind_end
+                open_bracket
+                close_bracket: j
+                has_brackets: true
+                title_span: Span.new(title_start, j)
+            })
+        }
+        return .None
+    }
+    .Some(VisctlTitleGeometry {
+        kind_end
+        open_bracket: 0u64
+        close_bracket: 0u64
+        has_brackets: false
+        title_span: Span.new(0u64, 0u64)
+    })
+}
+
+priv fn visctl_clean_title(value: str) -> Option<str> {
+    let trimmed = value.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 93u8 { return .None }
+        if b == 13u8 || b == 10u8 || b == 9u8 {
+            if out.len() > 0u64 && out.byte(out.len() - 1u64) != 32u8 {
+                out.push_byte(32u8)
+            }
+            continue
+        }
+        if b < 32u8 || b == 127u8 { return .None }
+        out.push_byte(b)
+    }
+    let cleaned = out.to_str() ?? ""
+    .Some(cleaned.trim().clone())
+}
+
+/// Cycle a simple Bouze aside container kind while preserving colon count, title, body, and line endings.
+pub fn visual_cycle_container_kind(text: str, block: VisualBlock) -> Option<Edit> {
+    if !visctl_valid_container(parse_markdown(text), block) { return .None }
+    let kind = match block.kind {
+        .Container { kind: found } => found,
+        _ => return .None,
+    }
+    let next = match kind {
+        .Note => "tip"
+        .Tip => "caution"
+        .Caution => "danger"
+        .Danger => "note"
+        _ => return .None,
+    }
+    let line_end = vis_line_content_end(text, block.span.start)
+    let i = block.span.start
+    let spaces = 0u64
+    while i < line_end && spaces < 3u64 && text.byte(i) == 32u8 {
+        i += 1u64
+        spaces += 1u64
+    }
+    while i < line_end && text.byte(i) == 58u8 { i += 1u64 }
+    while i < line_end && (text.byte(i) == 32u8 || text.byte(i) == 9u8) { i += 1u64 }
+    let start = i
+    while i < line_end && vis_ascii_letter(text.byte(i)) { i += 1u64 }
+    if i == start { return .None }
+    .Some(Edit.replace(Span.new(start, i), next))
+}
+
+priv fn vis_table_escape_cell(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 8u64)
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 10u8 && i > 0u64 && value.byte(i - 1u64) == 13u8 { continue }
+        if b == 32u8 || b == 13u8 || b == 10u8 || b == 9u8 {
+            // An edge space would otherwise become padding on the next keystroke.
+            if i == 0u64 || i + 1u64 == value.len() || (b == 13u8 && i + 2u64 == value.len() && value.byte(i + 1u64) == 10u8) {
+                out.push_str("&#32;")
+            } else { out.push_byte(32u8) }
+            continue
+        }
+        if b == 38u8 && i + 5u64 <= value.len() {
+            let entity = slice_text(value, Span.new(i, i + 5u64)) ?? ""
+            if entity == "&#32;" || entity == "&#38;" {
+                out.push_str("&#38;")
+                continue
+            }
+        }
+        if b == 124u8 || b == 92u8 { out.push_byte(92u8) }
+        out.push_byte(b)
+    }
+    out.to_str() ?? value.clone()
+}
+
+priv fn vis_line_content_end(text: str, line_start: u64) -> u64 {
+    let i = line_start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return i }
+        i += 1u64
+    }
+    i
+}
+
+priv fn vis_next_line_start(text: str, line_start: u64, limit: u64) -> u64 {
+    let end = vis_line_content_end(text, line_start)
+    if end >= limit || end >= text.len() { return limit }
+    if text.byte(end) == 13u8 {
+        if end + 1u64 < text.len() && text.byte(end + 1u64) == 10u8 {
+            let next = end + 2u64
+            return if next > limit { limit } else { next }
+        }
+        let next = end + 1u64
+        return if next > limit { limit } else { next }
+    }
+    let next = end + 1u64
+    if next > limit { limit } else { next }
+}
+
+priv fn vis_container_close_start(text: str, start: u64, end: u64) -> u64 {
+    let mut_end = end
+    while mut_end > start {
+        let b = text.byte(mut_end - 1u64)
+        if b != 10u8 && b != 13u8 { break }
+        mut_end -= 1u64
+    }
+    let i = mut_end
+    while i > start {
+        let b = text.byte(i - 1u64)
+        if b == 10u8 || b == 13u8 { return i }
+        i -= 1u64
+    }
+    start
+}
+
+priv fn vis_ascii_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+@derive(Copy, Eq, Show)
+pub struct VisctlBodyLine {
+    pub span: Span
+    pub editable: bool
+}
+
+/// A card starts at its opener and resumes after each direct child. Child
+/// indices count openers only, so title and kind controls keep their identities.
+pub struct VisctlContainerSection {
+    pub owner: VisctlNestedContainer
+    pub child: u64
+    pub header: bool
+    pub lines: Vec<VisctlBodyLine>
+}
+
+priv fn visctl_plain(value: str) -> bool {
+    !value.contains("{{") && !value.contains("{%") && !value.contains("{#") && !value.contains("<")
+}
+
+pub fn visctl_safe_title(text: str, block: VisualBlock) -> bool {
+    if block.span.start >= text.len() { return false }
+    let end = vis_line_content_end(text, block.span.start)
+    visctl_plain(text[block.span.start..end])
+}
+
+priv fn visctl_safe_line(value: str) -> bool {
+    let trimmed = value.trim()
+    visctl_plain(value) && !trimmed.starts_with(":::") && !trimmed.starts_with("~~~")
+        && !trimmed.starts_with("```") && !value.contains("\r") && !value.contains("\n")
+}
+
+priv fn visctl_section(text: str, md: MarkdownDocument, owner: VisctlNestedContainer, child: u64,
+    header: bool, start: u64, end: u64, mut sections: Vec<VisctlContainerSection>) {
+    let lines: Vec<VisctlBodyLine> = []
+    let pos = start
+    while pos < end {
+        let stop = vis_line_content_end(text, pos)
+        let span = Span.new(pos, stop)
+        let editable = visctl_safe_line(text[pos..stop])
+        for i in 0..md.protected.len() {
+            let range = md.protected[i].span
+            if range.contains(pos) || range.overlaps(span) { editable = false }
+        }
+        lines.push(VisctlBodyLine { span, editable })
+        pos = vis_next_line_start(text, pos, end)
+    }
+    if header && start == end && end == vis_container_close_start(text, owner.block.span.start, owner.block.span.end) {
+        lines.push(VisctlBodyLine { span: Span.new(start, start), editable: true })
+    }
+    if header || lines.len() > 0u64 {
+        sections.push(VisctlContainerSection { owner, child, header, lines: move lines })
+    }
+}
+
+/// Walk the sorted opener stream with an explicit stack, including text
+/// between sibling tabs and after the last nested card at every depth.
+pub fn visctl_container_sections(text: str, block: VisualBlock) -> Vec<VisctlContainerSection> {
+    let sections: Vec<VisctlContainerSection> = []
+    let md = parse_markdown(text)
+    if !visctl_valid_container(md, block) { return sections }
+    let nested = visctl_children(md, block)
+    let root = VisctlNestedContainer { block, depth: 0u64 }
+    let stack: Vec<u64> = [nested.len()]
+    let next = 0u64
+    let pos = vis_next_line_start(text, block.span.start, block.span.end)
+    let header = true
+    while stack.len() > 0u64 {
+        let child = stack[stack.len() - 1u64]
+        let owner = if child == nested.len() { root } else { nested[child] }
+        let close = vis_container_close_start(text, owner.block.span.start, owner.block.span.end)
+        if next < nested.len() && nested[next].block.span.start < close {
+            let inner = nested[next].block.span
+            visctl_section(text, md, owner, child, header, pos, inner.start, mut sections)
+            stack.push(next)
+            next += 1u64
+            pos = vis_next_line_start(text, inner.start, inner.end)
+            header = true
+        } else {
+            visctl_section(text, md, owner, child, header, pos, close, mut sections)
+            let _ = stack.pop() ?? 0u64
+            pos = owner.block.span.end
+            header = false
+        }
+    }
+    sections
+}
+
+/// Accept only an exact current field span. Never replace a fence or line ending.
+pub fn visctl_container_body_plan(text: str, block: VisualBlock, span: Span, value: str) -> Option<EditPlan> {
+    if !visctl_safe_line(value) { return .None }
+    let sections = visctl_container_sections(text, block)
+    for i in 0..sections.len() {
+        for j in 0..sections[i].lines.len() {
+            let line = sections[i].lines[j]
+            if line.span != span || !line.editable { continue }
+            if text[span.start..span.end] == value { return .Some(EditPlan { edits: [], selection: span }) }
+            let body = visctl_container_body_span(text, sections[i].owner.block) ?? span
+            let suffix = if body.is_empty() && span.start >= 2u64 && text.byte(span.start - 2u64) == 13u8 {
+                "\r\n"
+            } else if body.is_empty() { "\n" } else { "" }
+            return .Some(EditPlan {
+                edits: [Edit.replace(span, "${value}${suffix}")]
+                selection: Span.new(span.start, span.start + value.len())
+            })
+        }
+    }
+    .None
+}

@@ -1,0 +1,308 @@
+namespace sitecrafter.editor
+
+/// Detect the first line ending in a document, defaulting to LF.
+pub fn document_line_ending(text: str) -> str {
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 13u8 {
+            if i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8 { return "\r\n" }
+            return "\r"
+        }
+        if b == 10u8 { return "\n" }
+        i += 1u64
+    }
+    "\n"
+}
+
+/// Insert a block at the start of the line containing offset, separated from
+/// neighboring content by blank lines and normalized to the document line ending.
+pub fn insert_block(text: str, offset: u64, block: str) -> Option<EditPlan> {
+    if offset > text.len() || !is_utf8_boundary(text, offset) { return .None }
+    let ending = document_line_ending(text)
+    let normalized = bc_normalize_block(block, ending)
+    if normalized.is_empty() { return .None }
+
+    let append = offset == text.len() && text.len() > 0u64
+        && text.byte(text.len() - 1u64) != 10u8 && text.byte(text.len() - 1u64) != 13u8
+    let at = if append { text.len() } else { bc_line_start(text, offset) }
+    let line_blank = if append { bc_line_is_blank_at(text, bc_line_start(text, offset - 1u64)) } else { bc_line_is_blank_at(text, at) }
+    let blank_before = at > 0u64 && bc_previous_line_is_blank(text, at)
+    let prefix = if append {
+        if line_blank { ending.clone() } else { "${ending}${ending}" }
+    } else if at > 0u64 && !blank_before {
+        ending.clone()
+    } else {
+        ""
+    }
+    let suffix = if append || line_blank { ending.clone() } else { "${ending}${ending}" }
+    let inserted = "${prefix}${normalized}${suffix}"
+    let block_start = at + prefix.len()
+    let block_end = block_start + normalized.len()
+    .Some(EditPlan {
+        edits: [Edit.insert(at, inserted)],
+        selection: Span.new(block_start, block_end),
+    })
+}
+
+/// Insert a Bouze custom container block (note, tip, caution, danger, tabs, tab).
+pub fn insert_container(text: str, offset: u64, kind: ContainerKind, title: str, body: str) -> Option<EditPlan> {
+    let name = bc_container_name(kind)
+    if name.is_empty() { return .None }
+    let opener = if title.is_empty() { ":::${name}" } else { ":::${name}[${title}]" }
+    let block = if body.is_empty() { "${opener}\n:::" } else { "${opener}\n${body}\n:::" }
+    insert_block(text, offset, block)
+}
+
+/// Insert a GitHub alert blockquote with each body line quoted.
+pub fn insert_alert(text: str, offset: u64, kind: AlertKind, body: str) -> Option<EditPlan> {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+    out.push_str("> [!")
+    out.push_str(bc_alert_name(kind))
+    out.push_str("]")
+    let start = 0u64
+    let end_at = bc_trim_trailing_newlines_end(body)
+    let line = start
+    while line < end_at {
+        let line_end = bc_line_content_end_limited(body, line, end_at)
+        out.push_str("\n> ")
+        out.push_str(body[line..line_end])
+        let next = bc_next_line_start_limited(body, line, end_at)
+        if next <= line { break }
+        line = next
+    }
+    let block = out.to_str() ?? ""
+    insert_block(text, offset, block)
+}
+
+/// Toggle a triple-backtick fence around the selected lines, or remove the
+/// fence containing the selection when one is already present.
+pub fn toggle_fence(text: str, selection: Span, info: str) -> Option<EditPlan> {
+    if !bc_valid_selection(text, selection) { return .None }
+    let protection = scan_markdown_protection(text)
+    for i in 0..protection.ranges.len() {
+        let range = protection.ranges[i]
+        if range.kind == .CodeFence && range.span.start <= selection.start && selection.start < range.span.end {
+            return bc_unwrap_fence(text, range.span, selection)
+        }
+    }
+    bc_wrap_fence(text, selection, info)
+}
+
+priv fn bc_wrap_fence(text: str, selection: Span, info: str) -> Option<EditPlan> {
+    let first_line = bc_line_start(text, selection.start)
+    let scan_offset = if selection.end > selection.start { selection.end - 1u64 } else { selection.start }
+    let last_line = bc_line_start(text, scan_offset)
+    let block_end = bc_line_content_end(text, last_line)
+    let ending = document_line_ending(text)
+    let opener = if info.is_empty() { "```" } else { "```${info}" }
+    let open_insert = "${opener}${ending}"
+    let edits: Vec<Edit> = [
+        Edit.insert(first_line, open_insert),
+        Edit.insert(block_end, "${ending}```"),
+    ]
+    let shift = open_insert.len()
+    .Some(EditPlan {
+        edits,
+        selection: Span.new(first_line + shift, block_end + shift),
+    })
+}
+
+priv fn bc_unwrap_fence(text: str, fence_span: Span, selection: Span) -> Option<EditPlan> {
+    let open_start = fence_span.start
+    let open_end = bc_fence_opener(text, open_start)
+    if open_end is .None { return .None }
+    let chars = if open_end is .Some(pos) { pos } else { return .None }
+    let fence_char = chars.0
+    let fence_run = chars.1
+    let open_next = bc_next_line_start(text, open_start)
+    if open_next >= fence_span.end { return .None }
+
+    let cursor = open_next
+    let last_line = open_next
+    while cursor < fence_span.end {
+        last_line = cursor
+        let next = bc_next_line_start(text, cursor)
+        if next <= cursor || next >= fence_span.end { break }
+        cursor = next
+    }
+    if last_line == open_start || !bc_fence_closes(text, last_line, fence_char, fence_run) { return .None }
+    let edits: Vec<Edit> = [
+        Edit.delete(Span.new(open_start, open_next)),
+        Edit.delete(Span.new(last_line, fence_span.end)),
+    ]
+    let mapped_start = map_offset(selection.start, edits)
+    let mapped_end = map_offset(selection.end, edits)
+    .Some(EditPlan { edits, selection: Span.new(mapped_start, mapped_end) })
+}
+
+priv fn bc_fence_opener(text: str, line_start: u64) -> Option<(u8, u64)> {
+    let line_end = bc_line_content_end(text, line_start)
+    let i = line_start
+    let spaces = 0u64
+    while i < line_end && spaces < 3u64 && text.byte(i) == 32u8 {
+        i += 1u64
+        spaces += 1u64
+    }
+    if i >= line_end { return .None }
+    let fence_char = text.byte(i)
+    if fence_char != 96u8 && fence_char != 126u8 { return .None }
+    let run = bc_run_len(text, i, line_end, fence_char)
+    if run < 3u64 { return .None }
+    .Some((fence_char, run))
+}
+
+priv fn bc_fence_closes(text: str, line_start: u64, fence_char: u8, min_run: u64) -> bool {
+    let line_end = bc_line_content_end(text, line_start)
+    let i = line_start
+    let spaces = 0u64
+    while i < line_end && spaces < 3u64 && text.byte(i) == 32u8 {
+        i += 1u64
+        spaces += 1u64
+    }
+    let run = bc_run_len(text, i, line_end, fence_char)
+    if run < min_run { return false }
+    i += run
+    while i < line_end {
+        let b = text.byte(i)
+        if b != 32u8 && b != 9u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bc_normalize_block(block: str, ending: str) -> str {
+    let end = bc_trim_trailing_newlines_end(block)
+    let out = std.bytes.Bytes.with_capacity(end + ending.len() * 4u64)
+    let i = 0u64
+    while i < end {
+        let b = block.byte(i)
+        if b == 13u8 && i + 1u64 < end && block.byte(i + 1u64) == 10u8 {
+            out.push_str(ending)
+            i += 2u64
+            continue
+        }
+        if b == 10u8 || b == 13u8 {
+            out.push_str(ending)
+            i += 1u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn bc_trim_trailing_newlines_end(text: str) -> u64 {
+    let end = text.len()
+    while end > 0u64 {
+        let b = text.byte(end - 1u64)
+        if b != 10u8 && b != 13u8 { break }
+        end -= 1u64
+    }
+    end
+}
+
+priv fn bc_container_name(kind: ContainerKind) -> str {
+    match kind {
+        .Note => "note",
+        .Tip => "tip",
+        .Caution => "caution",
+        .Danger => "danger",
+        .Tabs => "tabs",
+        .Tab => "tab",
+        .Unknown => "",
+    }
+}
+
+priv fn bc_alert_name(kind: AlertKind) -> str {
+    match kind {
+        .Note => "NOTE",
+        .Tip => "TIP",
+        .Important => "IMPORTANT",
+        .Warning => "WARNING",
+        .Caution => "CAUTION",
+    }
+}
+
+priv fn bc_line_start(text: str, offset: u64) -> u64 {
+    let i = offset
+    while i > 0u64 {
+        let b = text.byte(i - 1u64)
+        if b == 10u8 || b == 13u8 { return i }
+        i -= 1u64
+    }
+    0u64
+}
+
+priv fn bc_line_content_end(text: str, line_start: u64) -> u64 {
+    bc_line_content_end_limited(text, line_start, text.len())
+}
+
+priv fn bc_line_content_end_limited(text: str, line_start: u64, limit: u64) -> u64 {
+    let i = line_start
+    while i < limit {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return i }
+        i += 1u64
+    }
+    i
+}
+
+priv fn bc_next_line_start(text: str, line_start: u64) -> u64 {
+    bc_next_line_start_limited(text, line_start, text.len())
+}
+
+priv fn bc_next_line_start_limited(text: str, line_start: u64, limit: u64) -> u64 {
+    let end = bc_line_content_end_limited(text, line_start, limit)
+    if end >= limit { return end }
+    if text.byte(end) == 10u8 { return end + 1u64 }
+    if end + 1u64 < limit && text.byte(end + 1u64) == 10u8 { end + 2u64 } else { end + 1u64 }
+}
+
+priv fn bc_line_is_blank_at(text: str, line_start: u64) -> bool {
+    if line_start >= text.len() { return true }
+    let line_end = bc_line_content_end(text, line_start)
+    let i = line_start
+    while i < line_end {
+        let b = text.byte(i)
+        if b != 32u8 && b != 9u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bc_previous_line_is_blank(text: str, line_start: u64) -> bool {
+    if line_start == 0u64 { return true }
+    let mut_end = line_start - 1u64
+    if text.byte(mut_end) == 10u8 && mut_end > 0u64 && text.byte(mut_end - 1u64) == 13u8 {
+        mut_end -= 1u64
+    }
+    let content_end = mut_end
+    let start = content_end
+    while start > 0u64 {
+        let b = text.byte(start - 1u64)
+        if b == 10u8 || b == 13u8 { break }
+        start -= 1u64
+    }
+    let i = start
+    while i < content_end {
+        let b = text.byte(i)
+        if b != 32u8 && b != 9u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bc_valid_selection(text: str, selection: Span) -> bool {
+    selection.start <= selection.end
+        && selection.end <= text.len()
+        && is_utf8_boundary(text, selection.start)
+        && is_utf8_boundary(text, selection.end)
+}
+
+priv fn bc_run_len(text: str, start: u64, limit: u64, marker: u8) -> u64 {
+    let i = start
+    while i < limit && text.byte(i) == marker { i += 1u64 }
+    i - start
+}

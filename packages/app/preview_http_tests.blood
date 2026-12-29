@@ -1,0 +1,107 @@
+namespace sitecrafter.app
+
+priv fn ph_files() -> Vec<str> {
+    ["index.html", "about/index.html", "guide/intro/index.html", "assets/site.css", "app.js", "data.json", "404.html"]
+}
+
+test "preview resolver serves root directory clean URLs and redirects trailing slash" {
+    let files = ph_files()
+    assert resolve_preview_request("", "/", files) is .Serve { relative_path: "index.html", status: 200u16 }
+    assert resolve_preview_request("", "/about", files) is .Redirect { location: "/about/" }
+    assert resolve_preview_request("", "/about/", files) is .Serve { relative_path: "about/index.html", status: 200u16 }
+    assert resolve_preview_request("", "/guide/intro", files) is .Redirect { location: "/guide/intro/" }
+    assert resolve_preview_request("", "/assets/site.css", files) is .Serve { relative_path: "assets/site.css", status: 200u16 }
+    assert resolve_preview_request("", "/about?x=1", files) is .Redirect { location: "/about/?x=1" }
+}
+
+test "preview resolver handles 404 fallback mount subpaths and traversal" {
+    let files = ph_files()
+    assert resolve_preview_request("", "/missing", files) is .Serve { relative_path: "404.html", status: 404u16 }
+    let no404: Vec<str> = ["index.html", "about/index.html"]
+    assert resolve_preview_request("", "/missing", no404) is .NotFound
+    assert resolve_preview_request("/docs", "/docs/about/", files) is .Serve { relative_path: "about/index.html", status: 200u16 }
+    assert resolve_preview_request("/docs/", "/docs/about", files) is .Redirect { location: "/docs/about/" }
+    assert resolve_preview_request("/docs", "/", files) is .NotFound
+    assert resolve_preview_request("", "/../site.txt", files) is .NotFound
+    assert resolve_preview_request("", "/assets/../index.html", files) is .NotFound
+}
+
+test "preview content types HTML check and live reload injection" {
+    assert preview_content_type("index.html") == "text/html; charset=utf-8"
+    assert preview_content_type("assets/site.CSS") == "text/css; charset=utf-8"
+    assert preview_content_type("app.js") == "text/javascript; charset=utf-8"
+    assert preview_content_type("data.json") == "application/json; charset=utf-8"
+    assert preview_content_type("image.svg") == "image/svg+xml"
+    assert preview_content_type("font.woff2") == "font/woff2"
+    assert preview_content_type("blob.bin") == "application/octet-stream"
+    assert preview_is_html("about/index.html")
+    assert !preview_is_html("assets/site.css")
+
+    let injected = inject_live_reload("<html><body>Hi</body></html>", "/__sitecrafter/reload")
+    assert injected.contains("fetch(\"/__sitecrafter/reload\"")
+    assert injected.ends_with("</body></html>")
+    let appended = inject_live_reload("<p>Hi</p>", "/events")
+    assert appended.ends_with("</script>")
+    assert appended.starts_with("<p>Hi</p>")
+}
+
+test "preview handler serves staged files injects reload and serializes wire responses" {
+    provide { std.sys.MemFs } {
+        let files: Vec<str> = ["index.html", "about/index.html", "assets/site.css", "404.html"]
+        assert write_text_atomic("index.html", "<html><body>Home</body></html>")
+        std.sys.Fs.create_dir("about")?
+        std.sys.Fs.create_dir("assets")?
+        assert write_text_atomic("about/index.html", "<html><body>About</body></html>")
+        assert write_text_atomic("assets/site.css", "body{color:red}")
+        assert write_text_atomic("404.html", "<html><body>Missing</body></html>")
+
+        let home = handle_preview_request("", files, "", "GET", "/", 4u64)
+        assert home.status == 200u16
+        let home_text = std.bytes.Bytes.from_vec(home.body.clone()).into_str_lossy()
+        assert home_text.contains("Home")
+        assert home_text.contains("fetch(\"/__sitecrafter/reload\"")
+
+        let css = handle_preview_request("", files, "", "GET", "/assets/site.css", 4u64)
+        assert css.status == 200u16
+        let css_text = std.bytes.Bytes.from_vec(css.body).into_str_lossy()
+        assert css_text == "body{color:red}"
+
+        let redirect = handle_preview_request("", files, "", "GET", "/about", 4u64)
+        assert redirect.status == 301u16
+        assert redirect.location == "/about/"
+
+        let missing = handle_preview_request("", files, "", "GET", "/nope", 4u64)
+        assert missing.status == 404u16
+        assert std.bytes.Bytes.from_vec(missing.body).into_str_lossy().contains("Missing")
+
+        let reload = handle_preview_request("", files, "", "GET", "/__sitecrafter/reload", 4u64)
+        assert reload.status == 200u16
+        assert std.bytes.Bytes.from_vec(reload.body).into_str_lossy() == "4"
+
+        let mounted = handle_preview_request("", files, "/docs", "GET", "/docs/", 7u64)
+        assert std.bytes.Bytes.from_vec(mounted.body).into_str_lossy().contains("fetch(\"/docs/__sitecrafter/reload\"")
+
+        let post = handle_preview_request("", files, "", "POST", "/", 4u64)
+        assert post.status == 405u16
+
+        let wire = preview_response_bytes(PreviewHttpResponse { status: 200u16, content_type: "text/html; charset=utf-8", location: "", body: std.bytes.of_str("hi") }, false)
+        let wire_text = std.bytes.Bytes.from_vec(wire).into_str_lossy()
+        assert wire_text.starts_with("HTTP/1.1 200 OK\r\n")
+        assert wire_text.contains("Content-Length: 2\r\n")
+        assert wire_text.ends_with("\r\n\r\nhi")
+
+        let head = preview_response_bytes(PreviewHttpResponse { status: 200u16, content_type: "text/html; charset=utf-8", location: "", body: std.bytes.of_str("hi") }, true)
+        let head_text = std.bytes.Bytes.from_vec(head).into_str_lossy()
+        assert head_text.contains("Content-Length: 2\r\n")
+        assert head_text.ends_with("\r\n\r\n")
+    }
+}
+
+test "preview resolver and handler reject control characters in targets" {
+    let files = ph_files()
+    assert resolve_preview_request("", "/about\r\nX-Injected: 1", files) is .NotFound
+    provide { std.sys.MemFs } {
+        let response = handle_preview_request("", files, "", "GET", "/\r\n", 1u64)
+        assert response.status == 404u16
+    }
+}

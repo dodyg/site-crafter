@@ -1,0 +1,334 @@
+namespace sitecrafter.app
+
+@derive(Copy, Eq, Show)
+pub enum OpenOutcome {
+    Opened { id: u64 }
+    Existing { id: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SessionEditOutcome {
+    Applied { id: u64, revision: u64 }
+    Rejected(sitecrafter.editor.EditError)
+    MissingTab
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExternalChange {
+    Unchanged
+    Reloaded { revision: u64 }
+    Conflict
+    Missing
+}
+
+pub struct SourceTab {
+    pub id: u64
+    pub path: str
+    pub document: sitecrafter.editor.TextDocument
+    priv saved_text: str
+    priv saved_revision: u64
+    priv undo: Vec<Vec<sitecrafter.editor.Edit>> = []
+    priv redo: Vec<Vec<sitecrafter.editor.Edit>> = []
+}
+
+pub struct TabSession {
+    priv tabs: Vec<SourceTab>
+    priv active: Option<u64>
+    priv next_id: u64 = 1u64
+}
+
+pub struct SaveRequest {
+    pub id: u64
+    pub path: str
+    pub revision: u64
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub enum HostMessage {
+    Open { path: str }
+    Changed { id: u64, revision: u64 }
+    SaveRequested { id: u64, revision: u64 }
+    ExternalReload { id: u64, revision: u64 }
+    PreviewResult { ok: bool, generation: u64 }
+    SelectDiagnostic { path: str, line: u64, column: u64 }
+}
+
+pub fn TabSession.new() -> TabSession {
+    TabSession { tabs: [], active: .None, next_id: 1u64 }
+}
+
+pub fn TabSession.open(mut session: TabSession, path: str, disk_text: str) -> OpenOutcome {
+    for i in 0..session.tabs.len() {
+        if session.tabs[i].path == path {
+            let id = session.tabs[i].id
+            session.active = .Some(id)
+            return .Existing { id }
+        }
+    }
+    let id = session.next_id
+    session.next_id += 1u64
+    session.tabs.push(SourceTab {
+        id,
+        path: path.clone(),
+        document: sitecrafter.editor.TextDocument.new(disk_text),
+        saved_text: disk_text.clone(),
+        saved_revision: 0u64,
+    })
+    session.active = .Some(id)
+    .Opened { id }
+}
+
+pub fn TabSession.activate(mut session: TabSession, id: u64) -> bool {
+    let index_opt = st_find_index(session.tabs, id)
+    if index_opt is .None { return false }
+    session.active = .Some(id)
+    true
+}
+
+pub fn TabSession.close(mut session: TabSession, id: u64) -> bool {
+    let index_opt = st_find_index(session.tabs, id)
+    if index_opt is .None { return false }
+    let index = index_opt ?? 0u64
+    let was_active = session.active == .Some(id)
+    let _ = session.tabs.try_remove(index)
+    if was_active {
+        if session.tabs.len() == 0u64 {
+            session.active = .None
+        } else if index < session.tabs.len() {
+            session.active = .Some(session.tabs[index].id)
+        } else {
+            session.active = .Some(session.tabs[session.tabs.len() - 1u64].id)
+        }
+    }
+    true
+}
+
+pub fn TabSession.active_id(session: TabSession) -> Option<u64> { session.active }
+
+pub fn TabSession.count(session: TabSession) -> u64 { session.tabs.len() }
+
+/// Tab ids in open order for the tab strip and host polling.
+pub fn TabSession.tab_ids(session: TabSession) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..session.tabs.len() {
+        out.push(session.tabs[i].id)
+    }
+    out
+}
+
+/// Open a tab whose document holds recovered text while the disk baseline stays at disk_text.
+/// A recovered buffer differs from disk, so it starts dirty with a fresh revision.
+pub fn TabSession.open_recovered(mut session: TabSession, path: str, disk_text: str, recovered_text: str) -> OpenOutcome {
+    match TabSession.open(mut session, path, disk_text) {
+        .Opened { id } => {
+            if recovered_text != disk_text {
+                let index = st_find_index(session.tabs, id) ?? 0u64
+                let next = sitecrafter.editor.TextDocument.reloaded(session.tabs[index].document, recovered_text)
+                session.tabs[index].document = next
+            }
+            .Opened { id }
+        },
+        .Existing { id } => {
+            if recovered_text != disk_text {
+                let index = st_find_index(session.tabs, id) ?? 0u64
+                let next = sitecrafter.editor.TextDocument.reloaded(session.tabs[index].document, recovered_text)
+                session.tabs[index].document = next
+            }
+            .Existing { id }
+        },
+    }
+}
+
+/// Match a resolved path against open buffers, including Windows spelling variants.
+pub fn TabSession.find_path(session: TabSession, path: str) -> Option<u64> {
+    let target = production_normalize_path(path)
+    for i in 0..session.tabs.len() {
+        if prod_path_eq(production_normalize_path(session.tabs[i].path), target) {
+            return .Some(session.tabs[i].id)
+        }
+    }
+    .None
+}
+
+pub fn TabSession.tab_path(session: TabSession, id: u64) -> Option<str> {
+    let index_opt = st_find_index(session.tabs, id)
+    if index_opt is .None { return .None }
+    .Some(session.tabs[index_opt ?? 0u64].path.clone())
+}
+
+pub fn TabSession.tab_text(session: TabSession, id: u64) -> Option<str> {
+    let index_opt = st_find_index(session.tabs, id)
+    if index_opt is .None { return .None }
+    let index = index_opt ?? 0u64
+    .Some(sitecrafter.editor.TextDocument.text(session.tabs[index].document))
+}
+
+pub fn TabSession.tab_revision(session: TabSession, id: u64) -> Option<u64> {
+    let index_opt = st_find_index(session.tabs, id)
+    if index_opt is .None { return .None }
+    let index = index_opt ?? 0u64
+    .Some(sitecrafter.editor.TextDocument.revision(session.tabs[index].document))
+}
+
+pub fn TabSession.tab_is_dirty(session: TabSession, id: u64) -> Option<bool> {
+    let index_opt = st_find_index(session.tabs, id)
+    if index_opt is .None { return .None }
+    let index = index_opt ?? 0u64
+    let revision = sitecrafter.editor.TextDocument.revision(session.tabs[index].document)
+    .Some(revision != session.tabs[index].saved_revision)
+}
+
+pub fn TabSession.tab_language(session: TabSession, id: u64) -> Option<sitecrafter.editor.Language> {
+    let index_opt = st_find_index(session.tabs, id)
+    if index_opt is .None { return .None }
+    let index = index_opt ?? 0u64
+    .Some(sitecrafter.editor.language_for_path(session.tabs[index].path))
+}
+
+pub fn TabSession.apply_edits(mut session: TabSession, id: u64, expected_revision: u64, edits: Vec<sitecrafter.editor.Edit>) -> SessionEditOutcome {
+    let index_opt = st_find_index(session.tabs, id)
+    if index_opt is .None { return .MissingTab }
+    let index = index_opt ?? 0u64
+    let outcome = sitecrafter.editor.TextDocument.apply(session.tabs[index].document, expected_revision, edits)
+    match move outcome {
+        .Applied(next) => {
+            let revision = sitecrafter.editor.TextDocument.revision(next)
+            if !edits.is_empty() {
+                let inverse = st_inverse(session.tabs[index].document, edits)
+                st_push_history(mut session.tabs[index].undo, move inverse)
+                session.tabs[index].redo = []
+            }
+            session.tabs[index].document = next
+            .Applied { id, revision }
+        },
+        .Rejected(error) => .Rejected(error),
+    }
+}
+
+// Invert one validated transaction in the coordinate space after all its
+// splices. Store only replaced bytes, never a snapshot per keystroke.
+priv fn st_inverse(doc: sitecrafter.editor.TextDocument, edits: Vec<sitecrafter.editor.Edit>) -> Vec<sitecrafter.editor.Edit> {
+    let source = sitecrafter.editor.TextDocument.text(doc)
+    let inverse: Vec<sitecrafter.editor.Edit> = []
+    let before = 0u64
+    let after = 0u64
+    for i in 0..edits.len() {
+        let span = edits[i].span
+        let start = after + (span.start - before)
+        after = start + edits[i].text.len()
+        before = span.end
+        inverse.push(sitecrafter.editor.Edit { span: sitecrafter.editor.Span.new(start, after), text: source[span.start..span.end].clone() })
+    }
+    inverse
+}
+
+priv fn st_push_history(mut stack: Vec<Vec<sitecrafter.editor.Edit>>, move edits: Vec<sitecrafter.editor.Edit>) {
+    if stack.len() >= 128u64 { let _ = stack.try_remove(0u64) }
+    stack.push(move edits)
+}
+
+priv fn st_history(mut session: TabSession, id: u64, redo: bool) -> CommandOutcome {
+    let index = match st_find_index(session.tabs, id) {
+        Option.Some(found) => found,
+        Option.None => return .MissingTab,
+    }
+    let edits = if redo { session.tabs[index].redo.pop() ?? [] } else { session.tabs[index].undo.pop() ?? [] }
+    if edits.is_empty() { return .NotApplicable }
+    let current = sitecrafter.editor.TextDocument.revision(session.tabs[index].document)
+    match sitecrafter.editor.TextDocument.apply(session.tabs[index].document, current, edits) {
+        .Rejected(error) => .Rejected(error),
+        .Applied(next) => {
+            let inverse = st_inverse(session.tabs[index].document, edits)
+            let caret = inverse[inverse.len() - 1u64].span.end
+            if redo { st_push_history(mut session.tabs[index].undo, move inverse) }
+            else { st_push_history(mut session.tabs[index].redo, move inverse) }
+            let revision = sitecrafter.editor.TextDocument.revision(next)
+            if sitecrafter.editor.TextDocument.text(next) == session.tabs[index].saved_text {
+                session.tabs[index].saved_revision = revision
+            }
+            session.tabs[index].document = next
+            .Applied { revision, selection: sitecrafter.editor.Span.new(caret, caret) }
+        },
+    }
+}
+
+pub fn TabSession.prepare_save(session: TabSession, id: u64) -> Option<SaveRequest> {
+    let index_opt = st_find_index(session.tabs, id)
+    if index_opt is .None { return .None }
+    let index = index_opt ?? 0u64
+    let document = session.tabs[index].document
+    .Some(SaveRequest {
+        id,
+        path: session.tabs[index].path.clone(),
+        revision: sitecrafter.editor.TextDocument.revision(document),
+        text: sitecrafter.editor.TextDocument.text(document),
+    })
+}
+
+pub fn TabSession.mark_saved(mut session: TabSession, id: u64, revision: u64) -> bool {
+    let index_opt = st_find_index(session.tabs, id)
+    if index_opt is .None { return false }
+    let index = index_opt ?? 0u64
+    let current = sitecrafter.editor.TextDocument.revision(session.tabs[index].document)
+    if current != revision { return false }
+    session.tabs[index].saved_text = sitecrafter.editor.TextDocument.text(session.tabs[index].document)
+    session.tabs[index].saved_revision = revision
+    true
+}
+
+pub fn TabSession.external_changed(mut session: TabSession, id: u64, disk_text: str) -> ExternalChange {
+    let index_opt = st_find_index(session.tabs, id)
+    if index_opt is .None { return .Missing }
+    let index = index_opt ?? 0u64
+    if disk_text == session.tabs[index].saved_text { return .Unchanged }
+    let revision = sitecrafter.editor.TextDocument.revision(session.tabs[index].document)
+    if revision != session.tabs[index].saved_revision { return .Conflict }
+    match TabSession.resolve_reload(mut session, id, disk_text) {
+        Option.Some(updated) => .Reloaded { revision: updated },
+        Option.None => .Missing,
+    }
+}
+
+pub fn TabSession.resolve_reload(mut session: TabSession, id: u64, disk_text: str) -> Option<u64> {
+    let index_opt = st_find_index(session.tabs, id)
+    if index_opt is .None { return .None }
+    let index = index_opt ?? 0u64
+    let next = sitecrafter.editor.TextDocument.reloaded(session.tabs[index].document, disk_text)
+    let revision = sitecrafter.editor.TextDocument.revision(next)
+    session.tabs[index].document = next
+    session.tabs[index].undo = []
+    session.tabs[index].redo = []
+    session.tabs[index].saved_text = disk_text.clone()
+    session.tabs[index].saved_revision = revision
+    .Some(revision)
+}
+
+pub fn TabSession.resolve_keep_local(mut session: TabSession, id: u64, disk_text: str) -> bool {
+    let index_opt = st_find_index(session.tabs, id)
+    if index_opt is .None { return false }
+    let index = index_opt ?? 0u64
+    session.tabs[index].saved_text = disk_text.clone()
+    true
+}
+
+priv fn st_find_index(tabs: Vec<SourceTab>, id: u64) -> Option<u64> {
+    for i in 0..tabs.len() {
+        if tabs[i].id == id { return .Some(i) }
+    }
+    .None
+}
+pub fn TabSession.recovery_tabs(session: TabSession) -> Vec<RecoveryTab> {
+    let out: Vec<RecoveryTab> = []
+    for i in 0..session.tabs.len() {
+        let revision = sitecrafter.editor.TextDocument.revision(session.tabs[i].document)
+        if revision != session.tabs[i].saved_revision {
+            out.push(RecoveryTab {
+                path: session.tabs[i].path.clone(),
+                text: sitecrafter.editor.TextDocument.text(session.tabs[i].document),
+                revision,
+            })
+        }
+    }
+    out
+}

@@ -1,0 +1,211 @@
+namespace sitecrafter.app
+
+priv fn pr_test_read_all(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let data = std.bytes.Bytes.with_capacity(1024u64)
+    let reading = true
+    while reading {
+        let read_opt: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(fd, mut data, 4096u64)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let n = match read_opt {
+            Option.Some(n) => n,
+            Option.None => 0u64,
+        }
+        if n == 0u64 { reading = false }
+    }
+    data.into_str_lossy()
+}
+
+priv fn pr_test_get(mut runtime: PreviewRuntime, target: str, now_ms: u64) -> Option<str> needs { std.sys.Net, std.sys.Fs, std.sys.Poll } {
+    let client_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(runtime.server.port), Option.None)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let client = match client_opt {
+        Option.Some(fd) => fd,
+        Option.None => return Option.None,
+    }
+    defer { std.sys.Net.close_quiet(move client) }
+    let request = "GET ${target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    let sent = try {
+        std.sys.Net.send(client, request)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !sent { return Option.None }
+    let _ = PreviewRuntime.pump(mut runtime, now_ms)
+    Option.Some(pr_test_read_all(client))
+}
+
+test "preview stage file scan lists nested output files and skips hidden roots" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("stage")?
+        std.sys.Fs.create_dir("stage/about")?
+        assert write_text_atomic("stage/index.html", "home")
+        assert write_text_atomic("stage/about/index.html", "about")
+        assert write_text_atomic("stage/style.css", "css")
+        let files_opt = preview_stage_files("stage")
+        assert files_opt is .Some(_)
+        let files = files_opt ?? Vec<str>.new()
+        assert files.len() == 3u64
+        assert files.contains("index.html")
+        assert files.contains("about/index.html")
+        assert files.contains("style.css")
+        assert preview_stage_files("missing") is .None
+    }
+}
+
+test "preview runtime pumps loopback requests and publishes only successful builds" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live } {
+        std.sys.Fs.create_dir("site")?
+        std.sys.Fs.create_dir("site/stage")?
+        std.sys.Fs.create_dir("site/stage/gen-1")?
+        std.sys.Fs.create_dir("site/stage/gen-1/about")?
+        std.sys.Fs.create_dir("site/stage/gen-2")?
+        std.sys.Fs.create_dir("site/stage/gen-3")?
+        assert write_text_atomic("site/stage/gen-1/index.html", "<html><body>One</body></html>")
+        assert write_text_atomic("site/stage/gen-1/about/index.html", "<html><body>About</body></html>")
+        assert write_text_atomic("site/stage/gen-2/index.html", "<html><body>Two</body></html>")
+        assert write_text_atomic("site/stage/gen-3/index.html", "<html><body>Three</body></html>")
+
+        let started = PreviewRuntime.start(PreviewRuntimeConfig {
+            project_root: "site",
+            source_root: "_content",
+            staging_root: "site/stage",
+            output_root: "site/public",
+            workflow_path: "bouze.yml",
+            base_path: "",
+            port: 0u16,
+            debounce_ms: 300u64,
+        })
+        let runtime = match started {
+            Option.Some(runtime) => runtime,
+            Option.None => {
+                assert false
+                return
+            },
+        }
+        assert PreviewRuntime.url(runtime).starts_with("http://127.0.0.1:")
+
+        let initial = pr_test_get(mut runtime, "/", 0u64) ?? ""
+        assert initial.starts_with("HTTP/1.1 404 Not Found\r\n")
+
+        assert PreviewRuntime.on_file_change(mut runtime, "site/_content/post.md", 100u64)
+        assert PreviewRuntime.pump(mut runtime, 399u64) is .None
+        let gen1 = PreviewRuntime.pump(mut runtime, 400u64) ?? 0u64
+        assert gen1 == 1u64
+        let root1 = preview_generation_staging_root("site/stage", gen1)
+        assert root1 == "site/stage/gen-1"
+        assert PreviewRuntime.finish_build(mut runtime, 1u64, true, root1) is .Published { generation: 1u64 }
+
+        let home = pr_test_get(mut runtime, "/", 400u64) ?? ""
+        assert home.starts_with("HTTP/1.1 200 OK\r\n")
+        assert home.contains("One")
+        assert home.contains("fetch(\"/__sitecrafter/reload\"")
+        assert PreviewRuntime.viewport_url(runtime).ends_with("/__sitecrafter/preview")
+        assert runtime.viewport == .Desktop
+        for preset in preview_viewport_presets() {
+            runtime.viewport = preset
+            let size = preview_viewport_size(preset)
+            let page = pr_test_get(mut runtime, "/__sitecrafter/preview", 400u64) ?? ""
+            assert page.contains("<iframe title='Site preview' src='../' width='${size.width}' height='${size.height}'")
+            let dimensions = pr_test_get(mut runtime, "/__sitecrafter/viewport", 400u64) ?? ""
+            assert dimensions.ends_with("\r\n\r\n[${size.width},${size.height}]")
+            assert PreviewRuntime.reload_generation(runtime) == gen1
+            assert (std.sys.Fs.read_text("site/stage/gen-1/index.html") ?? "") == "<html><body>One</body></html>"
+            assert (pr_test_get(mut runtime, "/", 400u64) ?? "") == home
+        }
+        let about = pr_test_get(mut runtime, "/about", 400u64) ?? ""
+        assert about.starts_with("HTTP/1.1 301 Moved Permanently\r\n")
+        assert about.contains("Location: /about/\r\n")
+        let about_page = pr_test_get(mut runtime, "/about/", 400u64) ?? ""
+        assert about_page.starts_with("HTTP/1.1 200 OK\r\n")
+        assert about_page.contains("About")
+        assert PreviewRuntime.reload_generation(runtime) == 1u64
+
+        assert PreviewRuntime.on_file_change(mut runtime, "site/_content/post.md", 500u64)
+        let gen2 = PreviewRuntime.pump(mut runtime, 800u64) ?? 0u64
+        assert gen2 == 2u64
+        let root2 = preview_generation_staging_root("site/stage", gen2)
+        assert PreviewRuntime.finish_build(mut runtime, 2u64, false, root2) is .Failed { generation: 2u64, last_good: .Some(1u64) }
+        assert PreviewRuntime.reload_generation(runtime) == 1u64
+        let still_one = pr_test_get(mut runtime, "/", 800u64) ?? ""
+        assert still_one.starts_with("HTTP/1.1 200 OK\r\n")
+        assert still_one.contains("One")
+        assert !still_one.contains("Two")
+
+        assert PreviewRuntime.on_file_change(mut runtime, "site/_content/post.md", 900u64)
+        let gen3 = PreviewRuntime.pump(mut runtime, 1200u64) ?? 0u64
+        assert gen3 == 3u64
+        let root3 = preview_generation_staging_root("site/stage", gen3)
+        assert PreviewRuntime.finish_build(mut runtime, 3u64, true, root3) is .Published { generation: 3u64 }
+        assert PreviewRuntime.reload_generation(runtime) == 3u64
+        let three = pr_test_get(mut runtime, "/", 1200u64) ?? ""
+        assert three.contains("Three")
+        assert !three.contains("One")
+        let reload = pr_test_get(mut runtime, "/__sitecrafter/reload", 1200u64) ?? ""
+        assert reload.contains("\r\n\r\n3")
+
+        PreviewRuntime.stop(move runtime)
+    }
+}
+test "preview runtime tick wires debounced builds into published snapshots" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live } {
+        std.sys.Fs.create_dir("site")?
+        std.sys.Fs.create_dir("site/stage")?
+        std.sys.Fs.create_dir("site/stage/gen-1")?
+        assert write_text_atomic("site/stage/gen-1/stale.html", "stale")
+        let started = PreviewRuntime.start(PreviewRuntimeConfig {
+            project_root: "site",
+            source_root: "_content",
+            staging_root: "site/stage",
+            output_root: "site/public",
+            workflow_path: "bouze.yml",
+            base_path: "",
+            port: 0u16,
+            debounce_ms: 300u64,
+        })
+        let runtime = match started {
+            Option.Some(runtime) => runtime,
+            Option.None => {
+                assert false
+                return
+            },
+        }
+        PreviewRuntime.request_initial_build(mut runtime, 0u64)
+        let finish1 = PreviewRuntime.tick(mut runtime, 0u64, |_generation: u64, generation_root: str| -> bool {
+            write_text_atomic("${generation_root}/index.html", "<html><body>Built</body></html>")
+        }) ?? .Stale
+        assert finish1 is .Published { generation: 1u64 }
+        let built = pr_test_get(mut runtime, "/", 0u64) ?? ""
+        assert built.contains("Built")
+        let stale = pr_test_get(mut runtime, "/stale.html", 400u64) ?? ""
+        assert stale.starts_with("HTTP/1.1 404 Not Found\r\n")
+
+        assert PreviewRuntime.on_file_change(mut runtime, "site/_content/page.md", 500u64)
+        let finish2 = PreviewRuntime.tick(mut runtime, 800u64, |_generation: u64, generation_root: str| -> bool {
+            let _ = write_text_atomic("${generation_root}/index.html", "<html><body>Partial</body></html>")
+            false
+        }) ?? .Stale
+        assert finish2 is .Failed { generation: 2u64, last_good: .Some(1u64) }
+        let still_built = pr_test_get(mut runtime, "/", 800u64) ?? ""
+        assert still_built.contains("Built")
+        assert !still_built.contains("Partial")
+
+        assert PreviewRuntime.on_file_change(mut runtime, "site/_content/page.md", 900u64)
+        let finish3 = PreviewRuntime.tick(mut runtime, 1200u64, |_generation: u64, generation_root: str| -> bool {
+            write_text_atomic("${generation_root}/index.html", "<html><body>Recovered</body></html>")
+        }) ?? .Stale
+        assert finish3 is .Published { generation: 3u64 }
+        let recovered = pr_test_get(mut runtime, "/", 1200u64) ?? ""
+        assert recovered.contains("Recovered")
+        assert !recovered.contains("Partial")
+
+        PreviewRuntime.stop(move runtime)
+    }
+}
+

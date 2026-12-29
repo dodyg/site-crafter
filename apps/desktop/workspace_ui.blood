@@ -1,0 +1,778 @@
+namespace sitecrafter.desktop
+
+/// Environment variables copied to a freshly spawned Site Crafter instance.
+const SHELL_SPAWN_ENV_NAMES: [str; 20] = [
+    "SystemRoot", "windir", "SystemDrive", "PATH", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE",
+    "HOMEPATH", "APPDATA", "LOCALAPPDATA", "ProgramData", "ProgramFiles", "ProgramFiles(x86)",
+    "ComSpec", "PATHEXT", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "USERNAME", "USERDOMAIN",
+]
+
+pub fn shell_workspace_env() -> sitecrafter.app.PreferencesEnv needs { std.sys.Env } {
+    sitecrafter.app.PreferencesEnv {
+        appdata: std.sys.Env.var_non_empty("APPDATA") ?? ""
+        local_appdata: std.sys.Env.var_non_empty("LOCALAPPDATA") ?? ""
+        home: std.sys.Env.var_non_empty("USERPROFILE") ?? std.sys.Env.var_non_empty("HOME") ?? ""
+        xdg_config_home: std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? ""
+        xdg_data_home: std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? ""
+        xdg_cache_home: std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? ""
+    }
+}
+
+/// Machine-local app data directory for recovery, recent projects, and preferences.
+pub fn shell_workspace_data_dir() -> str needs { std.sys.Env } {
+    let override = std.sys.Env.var_non_empty("SITECRAFTER_DATA")
+    if override is .Some(path) {
+        let trimmed = path.trim()
+        if !trimmed.is_empty() { return sitecrafter.app.preferences_normalize_path(trimmed) }
+    }
+    let env = shell_workspace_env()
+    let dir_opt = sitecrafter.app.preferences_data_dir(.Windows, env)
+    match dir_opt {
+        .Some(dir) => dir,
+        .None => "SiteCrafter",
+    }
+}
+
+pub fn shell_workspace_recent_path(data_dir: str) -> str {
+    sitecrafter.app.preferences_join_path(data_dir, "recent_projects.json")
+}
+
+pub fn shell_workspace_recent_load(data_dir: str) -> sitecrafter.app.PreferencesRecentState needs { std.sys.Fs } {
+    sitecrafter.app.preferences_recent_load(shell_workspace_recent_path(data_dir))
+}
+
+pub fn shell_workspace_recent_save(data_dir: str, state: sitecrafter.app.PreferencesRecentState) -> bool needs { std.sys.Fs } {
+    if data_dir.trim().is_empty() { return false }
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(data_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made { return false }
+    sitecrafter.app.preferences_recent_save(shell_workspace_recent_path(data_dir), state)
+}
+
+pub fn shell_workspace_record_recent(data_dir: str, path: str) -> sitecrafter.app.PreferencesRecentState needs { std.sys.Fs } {
+    let state = shell_workspace_recent_load(data_dir)
+    let now_ms = std.perf.now_ns() / 1_000_000u64
+    let updated = sitecrafter.app.preferences_recent_record(state, path, "", now_ms, 8u64)
+    let _ = shell_workspace_recent_save(data_dir, updated)
+    updated
+}
+
+priv fn shell_workspace_env_push(name: str, mut entries: Vec<str>) needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(name) is .Some(value) {
+        entries.push("${name}=${value}")
+    }
+}
+
+/// Build the child environment for a new window bound to another project.
+/// The full environment is replaced, so only safe inherited values are copied.
+priv fn shell_workspace_child_env(project_root: str, data_dir: str) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for i in 0..SHELL_SPAWN_ENV_NAMES.len() {
+        shell_workspace_env_push(SHELL_SPAWN_ENV_NAMES[i], mut entries)
+    }
+    shell_workspace_env_push("SITECRAFTER_BOUZE", mut entries)
+    shell_workspace_env_push("SITECRAFTER_BOUZE_LOCAL", mut entries)
+    entries.push("SITECRAFTER_PROJECT=${project_root}")
+    if !data_dir.trim().is_empty() {
+        entries.push("SITECRAFTER_DATA=${data_dir}")
+    }
+    entries
+}
+
+priv fn shell_workspace_spawn_detached(move cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: false
+        reset_sigpipe: false
+        detached: true
+    }
+    let child_opt: Option<std.sys.IoChild> = try {
+        Option.Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match child_opt {
+        Option.None => false,
+        Option.Some(child) => {
+            match child.detach() {
+                .Ok { value: _ } => true,
+                .Err { error } => {
+                    let std.sys.IoDetachError { child, error: _ } = error
+                    std.sys.IoChild.abort(move child)
+                    false
+                },
+            }
+        },
+    }
+}
+
+/// Start a new Site Crafter window for another project, then the caller may quit this one.
+pub fn shell_workspace_spawn_project(project_root: str, data_dir: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let self_opt: Option<str> = try {
+        Option.Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let self_path = match self_opt {
+        Option.Some(path) => path,
+        Option.None => return false,
+    }
+    let cmd = std.sys.command(self_path)
+    cmd.cwd = project_root.clone()
+    cmd.env = Option.Some(shell_workspace_child_env(project_root, data_dir))
+    shell_workspace_spawn_detached(cmd)
+}
+
+/// Reveal a folder in the OS file manager. Never waits for explorer.
+pub fn shell_workspace_reveal(path: str) -> bool needs { std.sys.Process } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return false }
+    let cmd = std.sys.command("explorer.exe")
+    cmd.args = [trimmed.clone()]
+    shell_workspace_spawn_detached(cmd)
+}
+
+/// Open an http URL in the user's default browser.
+pub fn shell_workspace_open_url(url: str) -> bool needs { std.sys.Process } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() { return false }
+    let cmd = std.sys.command("cmd.exe")
+    cmd.args = ["/c", "start", "", trimmed.clone()]
+    shell_workspace_spawn_detached(cmd)
+}
+
+/// Show the native Windows folder picker. Empty when cancelled.
+pub fn shell_workspace_pick_folder(title: str) -> Option<str> needs { std.sys.Process } {
+    let safe_title = title.replace("'", "''")
+    shell_workspace_run_picker("Add-Type -AssemblyName System.Windows.Forms; $$f = New-Object System.Windows.Forms.FolderBrowserDialog; $$f.Description = '${safe_title}'; if ($$f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Out.Write($$f.SelectedPath) }")
+}
+
+/// Show the native Windows file picker with a title and filter. Empty when cancelled.
+pub fn shell_workspace_pick_file(title: str, filter: str) -> Option<str> needs { std.sys.Process } {
+    let safe_title = title.replace("'", "''")
+    let safe_filter = filter.replace("'", "''")
+    let script = "Add-Type -AssemblyName System.Windows.Forms; $$f = New-Object System.Windows.Forms.OpenFileDialog; $$f.Title = '${safe_title}'; $$f.Filter = '${safe_filter}'; if ($$f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Out.Write($$f.FileName) }"
+    shell_workspace_run_picker(script)
+}
+
+priv fn shell_workspace_run_picker(script: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("powershell.exe")
+    cmd.args = ["-NoProfile", "-STA", "-Command", script.clone()]
+    let output_opt: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.Nonzero { output } => Option.Some(output),
+        std.sys.IoError { .. } => Option.None,
+    }
+    match output_opt {
+        Option.None => Option.None,
+        Option.Some(output) => {
+            let chosen = output.stdout.trim()
+            if chosen.is_empty() { Option.None } else { Option.Some(chosen.clone()) }
+        },
+    }
+}
+
+/// Show the native Windows file picker for an image or asset. Empty when cancelled.
+pub fn shell_workspace_pick_asset() -> Option<str> needs { std.sys.Process } {
+    shell_workspace_pick_file("Import asset", "Images and assets|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.svg;*.ico;*.bmp;*.avif;*.pdf|All files|*.*")
+}
+
+/// Atomically write a UTF-8 file, creating missing parent directories first.
+pub fn shell_workspace_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let parent = shell_workspace_dirname(path)
+    if !parent.is_empty() {
+        let made = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !made { return false }
+    }
+    sitecrafter.app.write_text_atomic(path, text)
+}
+
+/// Download an explicit URL to a local file with PowerShell; returns an error message on failure.
+pub fn shell_workspace_http_download(url: str, dest_path: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let dest = dest_path.trim()
+    if dest.is_empty() { return "No download destination was provided." }
+    let parent = shell_workspace_dirname(dest)
+    if !parent.is_empty() {
+        let made = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !made { return "Could not create the download folder '${parent}'." }
+    }
+    let safe_url = url.trim().replace("'", "''")
+    let safe_dest = dest.replace("'", "''")
+    let script = "$$ProgressPreference = 'SilentlyContinue'; try { Invoke-WebRequest -Uri '${safe_url}' -OutFile '${safe_dest}' -UseBasicParsing -ErrorAction Stop } catch { [Console]::Error.Write($$_.Exception.Message); exit 1 }"
+    let cmd = std.sys.command("powershell.exe")
+    cmd.args = ["-NoProfile", "-Command", script]
+    let output_opt: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.Nonzero { output } => {
+            if !output.stderr.trim().is_empty() { return output.stderr.trim().clone() }
+            return "The download failed."
+        },
+        std.sys.IoError { kind, .. } => return "Could not start the download: ${std.sys.IoKind.message(kind)}.",
+    }
+    match output_opt {
+        Option.Some(_) => "",
+        Option.None => "The download failed.",
+    }
+}
+
+/// Extract a ZIP archive into dest_dir and return the path of bouze.exe inside it.
+pub fn shell_workspace_extract_bouze_zip(zip_path: str, dest_dir: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let target = dest_dir.trim()
+    if target.is_empty() { return Option.None }
+    let made = try {
+        std.sys.Fs.make_dir_all(target)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made { return Option.None }
+    let safe_zip = zip_path.trim().replace("'", "''")
+    let safe_dest = target.replace("'", "''")
+    // Use .NET ZipFile rather than Expand-Archive: Windows PowerShell module autoloading is not reliable in the desktop host environment.
+    let script = "$$ErrorActionPreference = 'Stop'; $$ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.IO.Compression.FileSystem; $$stage = Join-Path '${safe_dest}' '.extract'; if (Test-Path -LiteralPath $$stage) { Remove-Item -LiteralPath $$stage -Recurse -Force }; [System.IO.Compression.ZipFile]::ExtractToDirectory('${safe_zip}', $$stage); $$found = Get-ChildItem -LiteralPath $$stage -Recurse -Filter 'bouze.exe' | Select-Object -First 1; if (-not $$found) { throw 'bouze.exe not found in archive' }; $$target = Join-Path '${safe_dest}' 'bouze.exe'; Move-Item -LiteralPath $$found.FullName -Destination $$target -Force; Remove-Item -LiteralPath $$stage -Recurse -Force; exit 0"
+    let cmd = std.sys.command("powershell.exe")
+    cmd.args = ["-NoProfile", "-Command", script]
+    let ran: bool = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.Nonzero { output: _ } => false,
+        std.sys.IoError { .. } => false,
+    }
+    if !ran { return Option.None }
+    let program = "${target}/bouze.exe"
+    let stat_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(program)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match stat_opt {
+        Option.Some(stat) => if stat.kind is .File { Option.Some(program) } else { Option.None },
+        Option.None => Option.None,
+    }
+}
+
+/// Open a file with the user's default application for previewing common image formats.
+pub fn shell_workspace_open_file(path: str) -> bool needs { std.sys.Process } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return false }
+    let safe = trimmed.replace("'", "''")
+    let script = "Invoke-Item -LiteralPath '${safe}'"
+    let cmd = std.sys.command("powershell.exe")
+    cmd.args = ["-NoProfile", "-Command", script]
+    shell_workspace_spawn_detached(cmd)
+}
+
+pub enum ShellWorkspaceMsg {
+    OpenProjects
+    CloseProjects
+    ProjectsPath(str)
+    OpenProjectPath
+    BrowseProject
+    OpenRecent(u64)
+    ProjectsStarter(str)
+    ProjectsDestination(str)
+    BrowseDestination
+    CreateStarter
+    RestoreRecovery
+    DiscardRecovery
+    ConflictKeepLocal
+    ConflictReload
+    CloseTabConfirm
+    CloseTabCancel
+}
+
+pub struct ShellWorkspaceState {
+    pub projects_open: bool = false
+    pub projects_recent: sitecrafter.app.PreferencesRecentState = sitecrafter.app.PreferencesRecentState.default()
+    pub projects_path: str = ""
+    pub projects_starter: str = "landing"
+    pub projects_destination: str = ""
+    pub projects_note: str = ""
+    pub projects_error: str = ""
+    pub recovery_open: bool = false
+    pub recovery: sitecrafter.app.StartupStateRecoverySummary = sitecrafter.app.startup_state_empty_recovery_summary()
+    pub recovery_note: str = ""
+    pub conflict_open: bool = false
+    pub conflict_tab: u64 = 0u64
+    pub conflict_path: str = ""
+    pub conflict_disk: str = ""
+    pub conflict_note: str = ""
+    pub close_tab: Option<u64> = .None
+    pub close_path: str = ""
+}
+
+pub fn shell_workspace_starter_label(id: str) -> str {
+    match id {
+        "landing" => "Landing page",
+        "blog" => "Blog",
+        "docs" => "Documentation",
+        _ => id.clone(),
+    }
+}
+
+pub fn shell_workspace_starter_ids() -> Vec<str> {
+    ["landing", "blog", "docs"]
+}
+
+priv fn shell_workspace_dialog_props(size: blood_ui.components.dialog.DialogSize) -> blood_ui.components.dialog.DialogProps {
+    blood_ui.components.dialog.DialogProps {
+        open: true
+        variant: .Default
+        size
+        modal: true
+        show_close_button: true
+        dismiss_on_escape: true
+        dismiss_on_outside: true
+    }
+}
+
+pub fn shell_workspace_draw(mut v: ui.View<Msg>, s: ShellWorkspaceState) needs { serum.Appearance } {
+    if s.recovery_open {
+        shell_workspace_draw_recovery(mut v, s)
+        return
+    }
+    if s.conflict_open {
+        shell_workspace_draw_conflict(mut v, s)
+        return
+    }
+    if s.close_tab is .Some(_) {
+        shell_workspace_draw_close_tab(mut v, s)
+        return
+    }
+    if s.projects_open {
+        shell_workspace_draw_projects(mut v, s)
+    }
+}
+
+priv fn shell_workspace_draw_recovery(mut v: ui.View<Msg>, s: ShellWorkspaceState) needs { serum.Appearance } {
+    let theme = shell_ui_theme()
+    let props = shell_workspace_dialog_props(.Md)
+    blood_ui.components.dialog.dialog(mut v, "shell_recovery_dialog", props, theme,
+        Msg.Workspace(ShellWorkspaceMsg.DiscardRecovery),
+        |mut v| {
+            blood_ui.components.dialog.dialog_header(mut v, "header", "Recover unsaved work",
+                "Site Crafter found unsaved buffers from the previous session.", theme)
+            for i in 0..s.recovery.drafts.len() {
+                let draft = s.recovery.drafts[i]
+                v.text("recovery_draft_${i}", "${draft.path} (${draft.text_len} bytes)", serum.body(mut v))
+            }
+            if !s.recovery_note.is_empty() {
+                v.text("recovery_note", s.recovery_note, serum.body(mut v))
+            }
+            v.row("recovery_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+                let outline = blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }
+                blood_ui.components.button.button(mut v, "recovery_discard", "Discard recovery", outline, theme,
+                    Msg.Workspace(ShellWorkspaceMsg.DiscardRecovery))
+                blood_ui.components.button.button(mut v, "recovery_restore", "Restore buffers",
+                    blood_ui.components.button.ButtonProps { size: .Sm }, theme,
+                    Msg.Workspace(ShellWorkspaceMsg.RestoreRecovery))
+            })
+        })
+}
+
+priv fn shell_workspace_draw_conflict(mut v: ui.View<Msg>, s: ShellWorkspaceState) needs { serum.Appearance } {
+    let theme = shell_ui_theme()
+    let props = shell_workspace_dialog_props(.Md)
+    blood_ui.components.dialog.dialog(mut v, "shell_conflict_dialog", props, theme,
+        Msg.Workspace(ShellWorkspaceMsg.ConflictKeepLocal),
+        |mut v| {
+            blood_ui.components.dialog.dialog_header(mut v, "header", "File changed on disk",
+                "This tab has unsaved edits and the file changed in another program. Nothing has been overwritten.", theme)
+            v.text("conflict_path", s.conflict_path, serum.body(mut v))
+            if !s.conflict_note.is_empty() {
+                v.text("conflict_note", s.conflict_note, serum.body(mut v))
+            }
+            v.row("conflict_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+                let outline = blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }
+                blood_ui.components.button.button(mut v, "conflict_reload", "Reload from disk", outline, theme,
+                    Msg.Workspace(ShellWorkspaceMsg.ConflictReload))
+                blood_ui.components.button.button(mut v, "conflict_keep", "Keep my edits",
+                    blood_ui.components.button.ButtonProps { size: .Sm }, theme,
+                    Msg.Workspace(ShellWorkspaceMsg.ConflictKeepLocal))
+            })
+        })
+}
+
+priv fn shell_workspace_draw_close_tab(mut v: ui.View<Msg>, s: ShellWorkspaceState) needs { serum.Appearance } {
+    let theme = shell_ui_theme()
+    let props = shell_workspace_dialog_props(.Sm)
+    blood_ui.components.dialog.dialog(mut v, "shell_close_tab_dialog", props, theme,
+        Msg.Workspace(ShellWorkspaceMsg.CloseTabCancel),
+        |mut v| {
+            blood_ui.components.dialog.dialog_header(mut v, "header", "Close unsaved tab?",
+                "This tab has unsaved changes. Closing it discards those edits.", theme)
+            v.text("close_tab_path", s.close_path, serum.body(mut v))
+            v.row("close_tab_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+                let outline = blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }
+                blood_ui.components.button.button(mut v, "close_tab_cancel", "Cancel", outline, theme,
+                    Msg.Workspace(ShellWorkspaceMsg.CloseTabCancel))
+                blood_ui.components.button.button(mut v, "close_tab_confirm", "Close without saving",
+                    blood_ui.components.button.ButtonProps { size: .Sm, variant: .Destructive }, theme,
+                    Msg.Workspace(ShellWorkspaceMsg.CloseTabConfirm))
+            })
+        })
+}
+
+priv fn shell_workspace_draw_projects(mut v: ui.View<Msg>, s: ShellWorkspaceState) needs { serum.Appearance } {
+    let theme = shell_ui_theme()
+    let props = shell_workspace_dialog_props(.Lg)
+    blood_ui.components.dialog.dialog(mut v, "shell_projects_dialog", props, theme,
+        Msg.Workspace(ShellWorkspaceMsg.CloseProjects),
+        |mut v| {
+            let label = v.style(ui.Style { font: serum.font(12.0, ui.FACE_MEDIUM), color: .Some(theme.muted_foreground) })
+            blood_ui.components.dialog.dialog_header(mut v, "header", "Switch site",
+                "The site opens in a new window and this one closes.", theme)
+            v.text("projects_recent_title", "Recent", label)
+            if shell_recent_count(s.projects_recent) == 0u64 {
+                serum.components.hint(mut v, "projects_recent_empty", "Sites you open will be listed here.")
+            } else {
+                v.scroll("recents", ui.Box { w: .Fill, max_h: 168.0, gap: 6.0 }, |mut v| {
+                    shell_recent_rows(mut v, "projects_recent", s.projects_recent, 480.0,
+                        |i| Msg.Workspace(ShellWorkspaceMsg.OpenRecent(i)))
+                })
+            }
+            v.row("projects_open_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                serum.components.field(mut v, "projects_path", "Site folder path", s.projects_path,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: serum.scaled(32.0) } },
+                    |move value| Msg.Workspace(ShellWorkspaceMsg.ProjectsPath(move value)))
+                serum.components.action(mut v, "projects_browse", "Browse...", .Secondary,
+                    Msg.Workspace(ShellWorkspaceMsg.BrowseProject))
+                serum.components.action(mut v, "projects_open", "Open", .Secondary,
+                    Msg.Workspace(ShellWorkspaceMsg.OpenProjectPath))
+            })
+            v.text("projects_create_title", "Create a new site", label)
+            v.row("projects_starters", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                let ids = shell_workspace_starter_ids()
+                for i in 0..ids.len() {
+                    let id = ids[i].clone()
+                    serum.components.choice_row(mut v, "projects_starter_${id}", shell_workspace_starter_label(id), "",
+                        id == s.projects_starter, Msg.Workspace(ShellWorkspaceMsg.ProjectsStarter(id)))
+                }
+            })
+            v.row("projects_create_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                serum.components.field(mut v, "projects_destination", "New, empty folder", s.projects_destination,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: serum.scaled(32.0) } },
+                    |move value| Msg.Workspace(ShellWorkspaceMsg.ProjectsDestination(move value)))
+                serum.components.action(mut v, "projects_browse_destination", "Browse...", .Secondary,
+                    Msg.Workspace(ShellWorkspaceMsg.BrowseDestination))
+                serum.components.action(mut v, "projects_create", "Create", .Secondary,
+                    Msg.Workspace(ShellWorkspaceMsg.CreateStarter))
+            })
+            if !s.projects_note.is_empty() {
+                v.text("projects_note", s.projects_note, serum.body(mut v))
+            }
+            if !s.projects_error.is_empty() {
+                v.text("projects_error", s.projects_error, serum.body(mut v))
+            }
+            v.row("projects_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+                blood_ui.components.button.button(mut v, "projects_close", "Close",
+                    blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
+                    Msg.Workspace(ShellWorkspaceMsg.CloseProjects))
+            })
+        })
+}
+
+priv fn shell_workspace_valid_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    let normalized = sitecrafter.app.preferences_normalize_path(path)
+    if normalized.is_empty() { return .None }
+    let stat_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(normalized)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match stat_opt {
+        Option.Some(stat) => if stat.kind is .Dir { Option.Some(shell_workspace_absolute(normalized)) } else { Option.None },
+        Option.None => Option.None,
+    }
+}
+
+/// Name relative folders in full, so titles and recent projects never read ".".
+priv fn shell_workspace_absolute(path: str) -> str needs { std.sys.Fs } {
+    if shell_recent_is_absolute(path) { return path.clone() }
+    try {
+        sitecrafter.app.preferences_normalize_path(std.path.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => path.clone(),
+    }
+}
+
+/// Whether a folder already holds a Bouze workflow or a content folder.
+priv fn shell_workspace_is_site(root: str) -> bool needs { std.sys.Fs } {
+    for name in ["bouze.yml", "douze.yml", "_content"] {
+        let found = try {
+            std.sys.Fs.exists("${root}/${name}")?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if found { return true }
+    }
+    false
+}
+
+priv fn shell_workspace_clear_recovery_file(data_dir: str, project_root: str) -> bool needs { std.sys.Fs } {
+    let path = sitecrafter.app.startup_state_recovery_file(data_dir, project_root)
+    if path.is_empty() { return true }
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn shell_workspace_open_target(
+    mut s: ShellState,
+    raw: str,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let path_opt = shell_workspace_valid_dir(raw)
+    if path_opt is .None {
+        s.workspace.projects_error = "Folder '${raw.trim()}' was not found or is not a directory."
+        return
+    }
+    let root = path_opt ?? ""
+    let updated = shell_workspace_record_recent(s.data_dir, root)
+    s.workspace.projects_recent = updated
+    shell_quit(mut s, root, mut cmds)
+}
+
+priv fn shell_workspace_restore_recovery(mut s: ShellState) needs { std.sys.Fs, std.sys.Clock } {
+    let tabs_opt = sitecrafter.app.startup_state_load_project_recovery(s.data_dir, s.project_root)
+    let tabs: Vec<sitecrafter.app.RecoveryTab> = match tabs_opt {
+        Option.Some(found) => found,
+        Option.None => [],
+    }
+    let restored = 0u64
+    let last = 0u64
+    for i in 0..tabs.len() {
+        let tab = tabs[i]
+        let disk = sitecrafter.app.read_text_file(tab.path) ?? ""
+        match sitecrafter.app.TabSession.open_recovered(mut s.session, tab.path, disk, tab.text) {
+            .Opened { id } => { restored += 1u64; last = id },
+            .Existing { id } => { restored += 1u64; last = id },
+        }
+    }
+    if restored > 0u64 {
+        s.active_id = last
+        let _ = sitecrafter.app.TabSession.activate(mut s.session, last)
+        let path = sitecrafter.app.TabSession.tab_path(s.session, last) ?? ""
+        let lang = sitecrafter.editor.language_for_path(path)
+        s.mode = shell_opening_mode(s, lang)
+        s.selection_anchor = 0u64
+        s.selection_caret = 0u64
+        if shell_reload_editor(mut s, s.editor_generation + 1u64) {
+            s.editor_note = "Recovered ${restored} unsaved buffer(s). Save writes them to disk."
+        }
+    }
+    let _ = shell_workspace_clear_recovery_file(s.data_dir, s.project_root)
+    s.recovery_payload = ""
+    s.workspace.recovery_open = false
+    s.workspace.recovery_note = ""
+    shell_refresh_content_tree(mut s)
+}
+
+
+priv fn shell_workspace_dirname(path: str) -> str {
+    let normalized = sitecrafter.app.preferences_normalize_path(path)
+    let i = normalized.len()
+    while i > 0u64 {
+        i -= 1u64
+        if normalized.byte(i) == 47u8 { return normalized[0u64..i].clone() }
+    }
+    ""
+}
+
+/// Locate the bundled starter templates directory from the environment or beside the executable.
+pub fn shell_workspace_templates_root() -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("SITECRAFTER_TEMPLATES") is .Some(raw) {
+        if shell_workspace_valid_dir(raw) is .Some(found) { return Option.Some(found) }
+    }
+    let candidates: Vec<str> = ["templates"]
+    let self_opt: Option<str> = try {
+        Option.Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match self_opt {
+        Option.Some(self_path) => {
+            let dir = shell_workspace_dirname(self_path)
+            if !dir.is_empty() {
+                candidates.push("${dir}/templates")
+                let parent = shell_workspace_dirname(dir)
+                if !parent.is_empty() {
+                    candidates.push("${parent}/templates")
+                    let grand = shell_workspace_dirname(parent)
+                    if !grand.is_empty() {
+                        candidates.push("${grand}/templates")
+                    }
+                }
+            }
+        },
+        Option.None => (),
+    }
+    for i in 0..candidates.len() {
+        if shell_workspace_valid_dir(candidates[i].clone()) is .Some(found) {
+            if shell_workspace_valid_dir("${found}/landing") is .Some(_) {
+                return Option.Some(found)
+            }
+        }
+    }
+    Option.None
+}
+
+/// Create a starter project at the dialog destination and open it in a new window.
+pub fn shell_workspace_create_starter(
+    mut s: ShellState,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let destination = s.workspace.projects_destination.trim().clone()
+    if destination.is_empty() {
+        s.workspace.projects_error = "Choose a folder for the new site first."
+        return
+    }
+    let templates_root = match shell_workspace_templates_root() {
+        Option.Some(found) => found,
+        Option.None => {
+            s.workspace.projects_error = "Starter templates were not found. Set SITECRAFTER_TEMPLATES to the templates folder."
+            return
+        },
+    }
+    let template_root = match sitecrafter.app.starter_resolve_template_root(templates_root, s.workspace.projects_starter) {
+        Option.Some(found) => found,
+        Option.None => {
+            s.workspace.projects_error = "Unknown starter template '${s.workspace.projects_starter}'."
+            return
+        },
+    }
+    let result = sitecrafter.app.starter_create(template_root, destination)
+    if !result.ok {
+        let message = if result.diagnostics.len() > 0u64 {
+            result.diagnostics[0u64].message.clone()
+        } else {
+            "Could not create the site."
+        }
+        s.workspace.projects_error = message
+        return
+    }
+    s.workspace.projects_error = ""
+    s.workspace.projects_note = "Created ${result.file_count} files in ${result.destination_root}."
+    let updated = shell_workspace_record_recent(s.data_dir, result.destination_root)
+    s.workspace.projects_recent = updated
+    shell_quit(mut s, result.destination_root, mut cmds)
+}
+
+pub fn shell_workspace_handle(
+    mut s: ShellState,
+    move message: ShellWorkspaceMsg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    match move message {
+        ShellWorkspaceMsg.OpenProjects => {
+            s.authoring.dialog = ShellAuthoringDialog.None
+            s.production.dialog = ShellProductionDialog.None
+            s.workspace.projects_open = true
+            s.workspace.projects_recent = shell_workspace_recent_load(s.data_dir)
+            s.workspace.projects_note = ""
+            s.workspace.projects_error = ""
+        },
+        ShellWorkspaceMsg.CloseProjects => s.workspace.projects_open = false,
+        ShellWorkspaceMsg.ProjectsPath(value) => {
+            s.workspace.projects_path = value.clone()
+            s.workspace.projects_error = ""
+        },
+        ShellWorkspaceMsg.OpenProjectPath => shell_workspace_open_target(mut s, s.workspace.projects_path.clone(), mut cmds),
+        ShellWorkspaceMsg.BrowseProject => {
+            if shell_workspace_pick_folder("Open a site folder") is .Some(path) {
+                s.workspace.projects_path = path
+                s.workspace.projects_error = ""
+            }
+        },
+        ShellWorkspaceMsg.BrowseDestination => {
+            if shell_workspace_pick_folder("Choose where to create the site") is .Some(path) {
+                s.workspace.projects_destination = shell_new_site_destination(path)
+                s.workspace.projects_error = ""
+            }
+        },
+        ShellWorkspaceMsg.OpenRecent(index) => {
+            if index < s.workspace.projects_recent.entries.len() {
+                let path = s.workspace.projects_recent.entries[index].path.clone()
+                shell_workspace_open_target(mut s, path, mut cmds)
+            }
+        },
+        ShellWorkspaceMsg.ProjectsStarter(id) => {
+            s.workspace.projects_starter = id.clone()
+            s.workspace.projects_error = ""
+        },
+        ShellWorkspaceMsg.ProjectsDestination(value) => {
+            s.workspace.projects_destination = value.clone()
+            s.workspace.projects_error = ""
+        },
+        ShellWorkspaceMsg.CreateStarter => shell_workspace_create_starter(mut s, mut cmds),
+        ShellWorkspaceMsg.RestoreRecovery => shell_workspace_restore_recovery(mut s),
+        ShellWorkspaceMsg.DiscardRecovery => {
+            let _ = shell_workspace_clear_recovery_file(s.data_dir, s.project_root)
+            s.recovery_payload = ""
+            s.workspace.recovery_open = false
+            s.workspace.recovery_note = ""
+            s.editor_note = "Recovery buffers discarded."
+        },
+        ShellWorkspaceMsg.ConflictKeepLocal => {
+            if s.workspace.conflict_open {
+                let id = s.workspace.conflict_tab
+                if sitecrafter.app.TabSession.resolve_keep_local(mut s.session, id, s.workspace.conflict_disk.clone()) {
+                    s.editor_note = "Kept local edits; the external change is ignored until you save."
+                }
+            }
+            s.workspace.conflict_open = false
+            s.workspace.conflict_note = ""
+        },
+        ShellWorkspaceMsg.ConflictReload => {
+            if s.workspace.conflict_open {
+                let id = s.workspace.conflict_tab
+                let disk = s.workspace.conflict_disk.clone()
+                if sitecrafter.app.TabSession.resolve_reload(mut s.session, id, disk) is Option.Some(_) {
+                    if id == s.active_id {
+                        let _ = shell_reload_editor(mut s, s.editor_generation + 1u64)
+                    }
+                    s.editor_note = "Reloaded the file from disk."
+                    shell_refresh_content_tree(mut s)
+                }
+            }
+            s.workspace.conflict_open = false
+            s.workspace.conflict_note = ""
+        },
+        ShellWorkspaceMsg.CloseTabConfirm => {
+            let pending = s.workspace.close_tab
+            s.workspace.close_tab = Option.None
+            s.workspace.close_path = ""
+            match pending {
+                Option.Some(id) => shell_close_tab(mut s, id, mut cmds),
+                Option.None => (),
+            }
+        },
+        ShellWorkspaceMsg.CloseTabCancel => {
+            s.workspace.close_tab = Option.None
+            s.workspace.close_path = ""
+        },
+    }
+}
+

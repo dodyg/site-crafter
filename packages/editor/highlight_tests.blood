@@ -1,0 +1,73 @@
+namespace sitecrafter.editor
+
+priv fn hl_has(tokens: Vec<Token>, style: TokenStyle) -> bool {
+    for i in 0..tokens.len() { if tokens[i].style == style { return true } }
+    false
+}
+
+test "tokenize_line carries html css and liquid states across lines" {
+    let html_spec = language_spec_for_path("page.html")
+    let first = tokenize_line(html_spec, "<style>a {", initial_lex_state(.Html, false))
+    assert hl_has(first.0, .Tag)
+    assert first.1 is .Markup { .. }
+    let second = tokenize_line(html_spec, "color: red; }</style>", first.1)
+    assert hl_has(second.0, .Property)
+    assert hl_has(second.0, .Value)
+    assert hl_has(second.0, .Tag)
+
+    let md_spec = language_spec_for_path("post.md")
+    let liquid_first = tokenize_line(md_spec, "{% if x", initial_lex_state(.Markdown, true))
+    assert hl_has(liquid_first.0, .Keyword)
+    let liquid_second = tokenize_line(md_spec, "and y %}", liquid_first.1)
+    assert hl_has(liquid_second.0, .Operator)
+    assert hl_has(liquid_second.0, .Variable)
+}
+
+test "tokenize_line carries syntax state and overlays liquid" {
+    let js_spec = language_spec(.JavaScript)
+    let first = tokenize_line(js_spec, "/* note", initial_lex_state(.JavaScript, false))
+    assert hl_has(first.0, .Comment)
+    let second = tokenize_line(js_spec, "more */ const x = 1;", first.1)
+    assert hl_has(second.0, .Comment)
+    assert hl_has(second.0, .Keyword)
+    assert hl_has(second.0, .Number)
+
+    let liquid_spec = language_spec_for_path("app.js.liquid")
+    let scanned = tokenize_line(liquid_spec, "const x = {{ value }};", initial_lex_state(.JavaScript, true))
+    assert hl_has(scanned.0, .Keyword)
+    assert hl_has(scanned.0, .Variable)
+    assert hl_has(scanned.0, .Delimiter)
+}
+
+test "highlight cache tokenizes lines lazily and maps document offsets" {
+    let source = "<p>{{ title }}</p>\n<style>a { color: red; }</style>\n"
+    let doc = TextDocument.new(source)
+    let cache = HighlightCache.new(doc, "page.html.liquid")
+    assert HighlightCache.is_current(cache, doc)
+    assert HighlightCache.cached_lines(cache) == 0u64
+
+    let first = HighlightCache.tokens_for_line(mut cache, 0u64)
+    assert HighlightCache.cached_lines(cache) == 1u64
+    assert hl_has(first, .Tag)
+    assert hl_has(first, .Variable)
+    let tag = ""
+    for i in 0..first.len() {
+        if first[i].style == .Tag { tag = slice_text(source, first[i].span) ?? "" }
+    }
+    assert tag == "p"
+
+    let second = HighlightCache.tokens_for_line(mut cache, 1u64)
+    assert HighlightCache.cached_lines(cache) == 2u64
+    assert hl_has(second, .Property)
+    assert hl_has(second, .Value)
+
+    let window = HighlightCache.tokens_in_range(mut cache, 0u64, source.len())
+    assert hl_has(window, .Variable)
+    assert hl_has(window, .Tag)
+
+    let updated = match TextDocument.apply(doc, 0u64, [Edit.insert(0u64, "\n")]) {
+        .Applied(next) => next,
+        .Rejected(_) => { assert false; TextDocument.new("") },
+    }
+    assert !HighlightCache.is_current(cache, updated)
+}

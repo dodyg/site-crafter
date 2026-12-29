@@ -1,0 +1,414 @@
+namespace sitecrafter.editor
+
+/// Source-span inline kinds in the Markdown editing model.
+@derive(Copy, Eq, Show)
+pub enum InlineKind {
+    Emphasis
+    Strong
+    Strike
+    Highlight
+    InlineCode
+    Link
+    Image
+    FootnoteReference
+    HardBreak
+    SoftBreak
+    MathInline
+    MathDisplay
+}
+
+/// One inline construct with original-document byte spans.
+/// content_span is the inner text; aux_span is a link/image destination or reference.
+@derive(Copy, Eq, Show)
+pub struct MarkdownInline {
+    pub kind: InlineKind
+    pub span: Span
+    pub content_span: Span
+    pub aux_span: Span
+}
+
+/// Scan inline Markdown inside a block range while leaving protected ranges opaque.
+pub fn scan_markdown_inlines(text: str, from: u64, to: u64, protection: MarkdownProtection) -> Vec<MarkdownInline> {
+    let out: Vec<MarkdownInline> = []
+    if from > to || to > text.len() || !is_utf8_boundary(text, from) || !is_utf8_boundary(text, to) {
+        return out
+    }
+    let i = from
+    while i < to {
+        let jump = inl_protected_jump(protection, i, to)
+        if jump > i {
+            i = jump
+            continue
+        }
+        let b = text.byte(i)
+        if b == 92u8 {
+            if i + 1u64 < to && (text.byte(i + 1u64) == 10u8 || text.byte(i + 1u64) == 13u8) {
+                let end = inl_newline_end(text, i + 1u64, to)
+                out.push(inl_inline(.HardBreak, Span.new(i, end), Span.new(i, i), Span.new(i, i)))
+                i = end
+                continue
+            }
+            i += if i + 1u64 < to { 2u64 } else { 1u64 }
+            continue
+        }
+        if b == 10u8 || b == 13u8 {
+            let end = inl_newline_end(text, i, to)
+            let hard = i > from && inl_hard_break_before(text, i, from)
+            out.push(inl_inline(if hard { .HardBreak } else { .SoftBreak }, Span.new(i, end), Span.new(i, i), Span.new(i, i)))
+            i = end
+            continue
+        }
+        if b == 91u8 && i + 1u64 < to && text.byte(i + 1u64) == 94u8 {
+            match inl_parse_footnote_ref(text, i, to) {
+                .Some(found) => {
+                    i = found.span.end
+                    out.push(found)
+                    continue
+                },
+                .None => (),
+            }
+        }
+        if b == 33u8 && i + 1u64 < to && text.byte(i + 1u64) == 91u8 {
+            match inl_parse_link_like(text, i, to, true) {
+                .Some(found) => {
+                    i = found.span.end
+                    out.push(found)
+                    continue
+                },
+                .None => (),
+            }
+            i += 1u64
+            continue
+        }
+        if b == 91u8 {
+            match inl_parse_link_like(text, i, to, false) {
+                .Some(found) => {
+                    i = found.span.end
+                    out.push(found)
+                    continue
+                },
+                .None => (),
+            }
+        }
+        if b == 96u8 {
+            match inl_parse_code(text, i, to) {
+                .Some(found) => {
+                    i = found.span.end
+                    out.push(found)
+                    continue
+                },
+                .None => (),
+            }
+            i += 1u64
+            continue
+        }
+        if b == 36u8 {
+            let run = inl_run_len(text, i, to, 36u8)
+            if run >= 2u64 {
+                match inl_find_math_display_close(text, i + run, to) {
+                    .Some(close) => {
+                        out.push(inl_inline(.MathDisplay, Span.new(i, close + 2u64), Span.new(i + run, close), Span.new(0u64, 0u64)))
+                        i = close + 2u64
+                        continue
+                    },
+                    .None => (),
+                }
+                i += run
+                continue
+            }
+            if i + 1u64 < to && !inl_space(text.byte(i + 1u64)) {
+                match inl_find_math_inline_close(text, i + 1u64, to) {
+                    .Some(close) => {
+                        if close > i + 1u64 && !inl_space(text.byte(close - 1u64)) {
+                            out.push(inl_inline(.MathInline, Span.new(i, close + 1u64), Span.new(i + 1u64, close), Span.new(0u64, 0u64)))
+                            i = close + 1u64
+                            continue
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            i += 1u64
+            continue
+        }
+        if b == 42u8 || b == 95u8 {
+            let word_boundary = b == 95u8
+            let run = inl_run_len(text, i, to, b)
+            if run >= 2u64 {
+                match inl_parse_format(text, from, i, to, b, 2u64, .Strong, word_boundary) {
+                    .Some(found) => {
+                        i = found.span.end
+                        out.push(found)
+                        continue
+                    },
+                    .None => (),
+                }
+                i += run
+                continue
+            }
+            match inl_parse_format(text, from, i, to, b, 1u64, .Emphasis, word_boundary) {
+                .Some(found) => {
+                    i = found.span.end
+                    out.push(found)
+                    continue
+                },
+                .None => (),
+            }
+            i += 1u64
+            continue
+        }
+        if b == 126u8 || b == 61u8 {
+            let run = inl_run_len(text, i, to, b)
+            if run >= 2u64 {
+                let kind: InlineKind = if b == 126u8 { .Strike } else { .Highlight }
+                match inl_parse_format(text, from, i, to, b, 2u64, kind, false) {
+                    .Some(found) => {
+                        i = found.span.end
+                        out.push(found)
+                        continue
+                    },
+                    .None => (),
+                }
+            }
+            i += run
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn inl_inline(kind: InlineKind, span: Span, content_span: Span, aux_span: Span) -> MarkdownInline {
+    MarkdownInline { kind, span, content_span, aux_span }
+}
+
+priv fn inl_protected_jump(protection: MarkdownProtection, at: u64, limit: u64) -> u64 {
+    for i in 0..protection.ranges.len() {
+        let span = protection.ranges[i].span
+        if span.contains(at) {
+            return if span.end < limit { span.end } else { limit }
+        }
+    }
+    at
+}
+
+priv fn inl_newline_end(text: str, at: u64, limit: u64) -> u64 {
+    if at < limit && text.byte(at) == 13u8 && at + 1u64 < limit && text.byte(at + 1u64) == 10u8 {
+        return at + 2u64
+    }
+    if at < limit { at + 1u64 } else { at }
+}
+
+priv fn inl_hard_break_before(text: str, newline_at: u64, floor: u64) -> bool {
+    if newline_at <= floor { return false }
+    if text.byte(newline_at - 1u64) == 92u8 { return true }
+    newline_at >= floor + 2u64
+        && text.byte(newline_at - 1u64) == 32u8
+        && text.byte(newline_at - 2u64) == 32u8
+}
+
+priv fn inl_parse_footnote_ref(text: str, start: u64, limit: u64) -> Option<MarkdownInline> {
+    let label_start = start + 2u64
+    let i = label_start
+    while i < limit {
+        let b = text.byte(i)
+        if b == 93u8 {
+            if i == label_start { return .None }
+            if i + 1u64 < limit && text.byte(i + 1u64) == 58u8 { return .None }
+            return .Some(inl_inline(
+                .FootnoteReference,
+                Span.new(start, i + 1u64),
+                Span.new(label_start, i),
+                Span.new(0u64, 0u64),
+            ))
+        }
+        if b == 10u8 || b == 13u8 || b == 32u8 || b == 9u8 { return .None }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn inl_parse_link_like(text: str, start: u64, limit: u64, image: bool) -> Option<MarkdownInline> {
+    let bracket = if image { start + 1u64 } else { start }
+    if bracket >= limit || text.byte(bracket) != 91u8 { return .None }
+    let close_bracket = inl_find_bracket_close(text, bracket, limit)
+    if close_bracket is .None { return .None }
+    let bracket_end = if close_bracket is .Some(pos) { pos } else { return .None }
+    if bracket_end + 1u64 >= limit { return .None }
+    let next = text.byte(bracket_end + 1u64)
+    let kind: InlineKind = if image { .Image } else { .Link }
+    if next == 40u8 {
+        let close_paren = inl_find_paren_close(text, bracket_end + 1u64, limit)
+        if close_paren is .None { return .None }
+        let paren_end = if close_paren is .Some(pos) { pos } else { return .None }
+        return .Some(inl_inline(
+            kind,
+            Span.new(start, paren_end + 1u64),
+            Span.new(bracket + 1u64, bracket_end),
+            Span.new(bracket_end + 2u64, paren_end),
+        ))
+    }
+    if next == 91u8 {
+        let close_ref = inl_find_bracket_close(text, bracket_end + 1u64, limit)
+        if close_ref is .None { return .None }
+        let ref_end = if close_ref is .Some(pos) { pos } else { return .None }
+        return .Some(inl_inline(
+            kind,
+            Span.new(start, ref_end + 1u64),
+            Span.new(bracket + 1u64, bracket_end),
+            Span.new(bracket_end + 2u64, ref_end),
+        ))
+    }
+    .None
+}
+
+priv fn inl_find_bracket_close(text: str, open_at: u64, limit: u64) -> Option<u64> {
+    let depth = 1u64
+    let i = open_at + 1u64
+    while i < limit {
+        let b = text.byte(i)
+        if b == 92u8 {
+            i += if i + 1u64 < limit { 2u64 } else { 1u64 }
+            continue
+        }
+        if b == 91u8 { depth += 1u64 }
+        if b == 93u8 {
+            depth -= 1u64
+            if depth == 0u64 { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn inl_find_paren_close(text: str, open_at: u64, limit: u64) -> Option<u64> {
+    let depth = 1u64
+    let i = open_at + 1u64
+    while i < limit {
+        let b = text.byte(i)
+        if b == 92u8 {
+            i += if i + 1u64 < limit { 2u64 } else { 1u64 }
+            continue
+        }
+        if b == 40u8 { depth += 1u64 }
+        if b == 41u8 {
+            depth -= 1u64
+            if depth == 0u64 { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn inl_parse_code(text: str, start: u64, limit: u64) -> Option<MarkdownInline> {
+    let run = inl_run_len(text, start, limit, 96u8)
+    let i = start + run
+    while i < limit {
+        if text.byte(i) == 96u8 {
+            let close_run = inl_run_len(text, i, limit, 96u8)
+            if close_run == run {
+                return .Some(inl_inline(
+                    .InlineCode,
+                    Span.new(start, i + close_run),
+                    Span.new(start + run, i),
+                    Span.new(0u64, 0u64),
+                ))
+            }
+            i += close_run
+            continue
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn inl_find_math_inline_close(text: str, from: u64, limit: u64) -> Option<u64> {
+    let i = from
+    while i < limit {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return .None }
+        if b == 92u8 {
+            i += if i + 1u64 < limit { 2u64 } else { 1u64 }
+            continue
+        }
+        if b == 36u8 {
+            if i + 1u64 < limit && text.byte(i + 1u64) == 36u8 {
+                i += 2u64
+                continue
+            }
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn inl_find_math_display_close(text: str, from: u64, limit: u64) -> Option<u64> {
+    let i = from
+    while i + 1u64 < limit {
+        let b = text.byte(i)
+        if b == 92u8 {
+            i += if i + 1u64 < limit { 2u64 } else { 1u64 }
+            continue
+        }
+        if b == 36u8 && text.byte(i + 1u64) == 36u8 { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn inl_parse_format(
+    text: str,
+    floor: u64,
+    start: u64,
+    limit: u64,
+    marker: u8,
+    open_len: u64,
+    kind: InlineKind,
+    word_boundary: bool,
+) -> Option<MarkdownInline> {
+    if start + open_len >= limit { return .None }
+    if inl_space(text.byte(start + open_len)) { return .None }
+    if word_boundary && start > floor && inl_word(text.byte(start - 1u64)) { return .None }
+    let i = start + open_len
+    while i < limit {
+        let b = text.byte(i)
+        if b == 92u8 {
+            i += if i + 1u64 < limit { 2u64 } else { 1u64 }
+            continue
+        }
+        if b == marker {
+            let run = inl_run_len(text, i, limit, marker)
+            let matches = if open_len == 1u64 { run == 1u64 } else { run >= open_len }
+            if matches && i > start + open_len && !inl_space(text.byte(i - 1u64)) {
+                let after = i + open_len
+                if !(word_boundary && after < limit && inl_word(text.byte(after))) {
+                    return .Some(inl_inline(
+                        kind,
+                        Span.new(start, after),
+                        Span.new(start + open_len, i),
+                        Span.new(0u64, 0u64),
+                    ))
+                }
+            }
+            i += run
+            continue
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn inl_run_len(text: str, start: u64, limit: u64, marker: u8) -> u64 {
+    let i = start
+    while i < limit && text.byte(i) == marker { i += 1u64 }
+    i - start
+}
+
+priv fn inl_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn inl_word(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}

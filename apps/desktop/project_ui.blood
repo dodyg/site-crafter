@@ -1,0 +1,224 @@
+namespace sitecrafter.desktop
+
+// Runtime and explicit-workflow selection (PRJ-02 / PRJ-04), a section of the settings page.
+// Machine-local choices live in app data via sitecrafter.app.local_settings.
+
+pub enum ShellProjectMsg {
+    Open
+    BouzePath(str)
+    WorkflowPath(str)
+    BrowseBouze
+    BrowseWorkflow
+    Apply
+    UseBundled
+    RuntimeUpdate
+}
+
+pub struct ShellProjectState {
+    pub bouze_path: str = ""
+    pub workflow_path: str = ""
+    /// The choices in use, to tell whether the fields hold changes.
+    pub saved_bouze: str = ""
+    pub saved_workflow: str = ""
+    pub note: str = ""
+    pub error: str = ""
+}
+
+pub fn shell_project_apply_runtime(mut s: ShellState, raw_path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let trimmed = raw_path.trim()
+    let local = if trimmed.is_empty() { "" } else { trimmed.clone() }
+    let probe_program = sitecrafter.app.bouze_runtime_effective_program(s.bundled_program, local)
+    let probe_output = shell_bouze_version_probe(probe_program)
+    let runtime = sitecrafter.app.bouze_runtime_select(s.bundled_program, local, probe_output)
+    if !(runtime.status is .Ready) {
+        return runtime.message.clone()
+    }
+    s.bouze_runtime = runtime
+    s.local_bouze_override = local.clone()
+    s.project.bouze_path = local.clone()
+    s.project.saved_bouze = local.clone()
+    let _ = sitecrafter.app.local_runtime_settings_save(s.data_dir, sitecrafter.app.LocalRuntimeSettings { local_bouze_path: local })
+    s.rebuild_requested = true
+    ""
+}
+
+pub fn shell_project_apply_workflow(mut s: ShellState, raw_path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let trimmed = raw_path.trim()
+    let explicit = ""
+    if !trimmed.is_empty() {
+        let resolved = sitecrafter.app.project_workflow_path(s.project_root, trimmed, .ExplicitWorkflow)
+        if resolved.is_empty() { return "Enter a workflow file path inside the project or an absolute path." }
+        let stat_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.lstat(resolved)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match stat_opt {
+            Option.Some(stat) => if !(stat.kind is .File) {
+                return "Workflow path '${trimmed}' is not a file."
+            },
+            Option.None => return "Workflow file '${trimmed}' was not found.",
+        }
+        explicit = resolved
+    }
+    let detection = sitecrafter.app.project_detect(s.project_root, explicit)
+    let workflow_arg = match detection.config_kind {
+        .BouzeYml => "bouze.yml"
+        .DouzeYml => "douze.yml"
+        .ExplicitWorkflow => detection.workflow_path.clone()
+        .InferredDefault => ""
+    }
+    s.config_kind = detection.config_kind
+    s.workflow_display = detection.workflow_path.clone()
+    s.workflow_arg = workflow_arg.clone()
+    s.preview.workflow_path = workflow_arg
+    s.content_roots = sitecrafter.editor.ContentRoots {
+        content: detection.site.content
+        data: detection.site.data
+        includes: detection.site.includes
+    }
+    s.content_rules.workflow_path = if detection.config_kind == .InferredDefault { "" } else { detection.workflow_path.clone() }
+    s.local_workflow_override = explicit.clone()
+    s.project.saved_workflow = explicit.clone()
+    let _ = sitecrafter.app.local_project_settings_save(s.data_dir, s.project_root, sitecrafter.app.LocalProjectSettings { workflow_path: explicit })
+    s.rebuild_requested = true
+    shell_refresh_content_tree(mut s)
+    ""
+}
+
+/// Fill the fields from the saved choices, unless there are edits that were not applied yet.
+priv fn shell_project_seed(mut s: ShellState) {
+    s.project.note = ""
+    s.project.error = ""
+    if shell_project_changed(s.project) { return }
+    s.project.bouze_path = s.local_bouze_override.clone()
+    s.project.workflow_path = s.local_workflow_override.clone()
+    s.project.saved_bouze = s.local_bouze_override.clone()
+    s.project.saved_workflow = s.local_workflow_override.clone()
+}
+
+priv fn shell_project_changed(s: ShellProjectState) -> bool {
+    s.bouze_path.trim() != s.saved_bouze.trim() || s.workflow_path.trim() != s.saved_workflow.trim()
+}
+
+priv fn shell_project_path_row(
+    mut v: ui.View<Msg>, key: str, label: str, value: str, help: str, move browse: Msg, send: |move str| -> Msg,
+) needs { serum.Appearance } {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 5.0, max_w: 640.0 }) { mut v =>
+        v.row("row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End }) { mut v =>
+            serum.components.labeled_field(mut v, "path", label, value, .Fill, |move next| send(move next))
+            serum.components.action(mut v, "browse", "Browse…", .Secondary, move browse)
+        }
+        serum.components.hint(mut v, "help", help)
+    }
+}
+
+/// The Runtime section of the settings page. `status` describes the Bouze program in use.
+pub fn shell_project_draw(mut v: ui.View<Msg>, s: ShellProjectState, status: str) needs { serum.Appearance } {
+    let theme = shell_ui_theme()
+    shell_page_heading(mut v, "project_heading", "Runtime")
+    serum.components.hint(mut v, "project_scope",
+        "The Bouze program and workflow file that build this site.")
+    if !status.is_empty() { shell_page_fact(mut v, "project_status", "In use", status) }
+    shell_page_error(mut v, "project_error", "Not applied", s.error)
+    shell_project_path_row(mut v, "project_bouze", "Bouze program", s.bouze_path,
+        "Leave empty to use the Bouze program that comes with Site Crafter.",
+        Msg.Project(.BrowseBouze), |move value| Msg.Project(.BouzePath(move value)))
+    shell_project_path_row(mut v, "project_workflow", "Workflow file", s.workflow_path,
+        "Leave empty to find it automatically: douze.yml, then bouze.yml, then the default workflow.",
+        Msg.Project(.BrowseWorkflow), |move value| Msg.Project(.WorkflowPath(move value)))
+    v.row("project_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        blood_ui.components.button.button(mut v, "project_apply", "Apply",
+            blood_ui.components.button.ButtonProps { size: .Sm, disabled: !shell_project_changed(s) }, theme,
+            Msg.Project(.Apply))
+        if !s.bouze_path.trim().is_empty() {
+            serum.components.action(mut v, "project_use_bundled", "Use bundled program", .Secondary, Msg.Project(.UseBundled))
+        }
+        serum.components.action(mut v, "project_runtime_update", "Download or update…", .Secondary, Msg.Project(.RuntimeUpdate))
+        if !s.note.is_empty() { serum.components.hint(mut v, "project_note", s.note) }
+    }
+}
+
+pub fn shell_project_handle(
+    mut s: ShellState,
+    move message: ShellProjectMsg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match move message {
+        ShellProjectMsg.Open => {
+            shell_site_settings_open(mut s)
+            s.site_settings.section = .Runtime
+        },
+        ShellProjectMsg.BouzePath(value) => {
+            s.project.bouze_path = value.clone()
+            s.project.error = ""
+        },
+        ShellProjectMsg.WorkflowPath(value) => {
+            s.project.workflow_path = value.clone()
+            s.project.error = ""
+        },
+        ShellProjectMsg.BrowseBouze => {
+            match shell_workspace_pick_file("Choose Bouze executable", "Executables|*.exe|All files|*.*") {
+                Option.Some(path) => {
+                    s.project.bouze_path = path.clone()
+                    s.project.error = ""
+                },
+                Option.None => (),
+            }
+        },
+        ShellProjectMsg.BrowseWorkflow => {
+            match shell_workspace_pick_file("Choose workflow file", "Workflow files|*.yml;*.yaml|All files|*.*") {
+                Option.Some(path) => {
+                    s.project.workflow_path = path.clone()
+                    s.project.error = ""
+                },
+                Option.None => (),
+            }
+        },
+        ShellProjectMsg.UseBundled => {
+            s.project.bouze_path = ""
+            s.project.error = ""
+            s.project.note = "Choose Apply to switch."
+        },
+        ShellProjectMsg.RuntimeUpdate => {
+            shell_runtime_update_open(mut s)
+        },
+        ShellProjectMsg.Apply => {
+            let runtime_error = shell_project_apply_runtime(mut s, s.project.bouze_path.clone())
+            if !runtime_error.is_empty() {
+                s.project.error = runtime_error
+                s.project.note = ""
+                return
+            }
+            let workflow_error = shell_project_apply_workflow(mut s, s.project.workflow_path.clone())
+            if !workflow_error.is_empty() {
+                s.project.error = workflow_error
+                s.project.note = ""
+                return
+            }
+            s.project.bouze_path = s.local_bouze_override.clone()
+            s.project.workflow_path = s.local_workflow_override.clone()
+            s.project.note = "Applied."
+            // The settings above come from the workflow file, which may be another one now.
+            shell_site_settings_sync(mut s)
+            s.editor_note = s.bouze_runtime.message.clone()
+            shell_ui_show_toast(mut s.ui, .Success, "Runtime and workflow applied", s.bouze_runtime.message.clone())
+            let _ = cmds
+        },
+    }
+}
+
+/// The Bouze program shipped beside Site Crafter, or the one on PATH.
+pub fn shell_bundled_bouze() -> str needs { std.sys.Fs, std.sys.Process } {
+    let beside = try {
+        "${shell_workspace_dirname(std.sys.Process.self_path()?)}/bouze.exe"
+    } catch {
+        std.sys.IoError { .. } => return "bouze",
+    }
+    let found = try {
+        std.sys.Fs.exists(beside)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if found { beside } else { "bouze" }
+}

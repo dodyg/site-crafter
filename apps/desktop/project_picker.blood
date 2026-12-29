@@ -1,0 +1,51 @@
+namespace sitecrafter.desktop
+
+// Recent-project and starter lists shared by the launcher and the Projects dialog.
+
+/// Older versions stored the working directory as ".", which no longer says which folder it was.
+priv fn shell_recent_is_absolute(path: str) -> bool {
+    path.starts_with("//") || (path.len() >= 3u64 && path.byte(1u64) == ':') || path.starts_with("/")
+}
+
+priv fn shell_recent_count(recent: sitecrafter.app.PreferencesRecentState) -> u64 {
+    let count = 0u64
+    for i in 0..recent.entries.len() {
+        if shell_recent_is_absolute(recent.entries[i].path) { count += 1u64 }
+    }
+    count
+}
+
+/// Last segment of a project path, for titles.
+pub fn shell_project_name(root: str) -> str {
+    let path = sitecrafter.app.preferences_normalize_path(root)
+    let start = path.len()
+    while start > 0u64 && path.byte(start - 1u64) != '/' { start -= 1u64 }
+    let name = path[start..path.len()].clone()
+    if name.is_empty() || name == "." { "Current folder" } else { name }
+}
+
+priv fn shell_recent_rows<Msg>(
+    mut v: ui.View<Msg>, prefix: str, recent: sitecrafter.app.PreferencesRecentState, width: f32, pick: |u64| -> Msg,
+) needs { serum.Appearance } {
+    for i in 0..recent.entries.len() {
+        let entry = recent.entries[i]
+        if !shell_recent_is_absolute(entry.path) { continue }
+        serum.components.choice_row(mut v, "${prefix}_${i}", entry.name,
+            serum.components.one_line(entry.path, width, 6.4), false, pick(i))
+    }
+}
+
+priv fn shell_starter_rows<Msg>(mut v: ui.View<Msg>, prefix: str, selected: str, pick: |str| -> Msg) needs { serum.Appearance } {
+    let catalog = sitecrafter.app.starter_catalog()
+    for i in 0..catalog.len() {
+        let starter = catalog[i]
+        serum.components.choice_row(mut v, "${prefix}_${starter.id}", starter.label, starter.description,
+            starter.id == selected, pick(starter.id))
+    }
+}
+
+/// Suggest a new folder inside the one the user picked, since a starter needs an empty destination.
+priv fn shell_new_site_destination(parent: str) -> str {
+    let root = sitecrafter.app.preferences_normalize_path(parent)
+    if root.ends_with("/") { "${root}my-site" } else { "${root}/my-site" }
+}

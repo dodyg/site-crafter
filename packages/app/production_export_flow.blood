@@ -1,0 +1,2096 @@
+namespace sitecrafter.app
+
+// Pure shell-facing flow controller for the desktop production/export slice.
+// It composes existing production, export, and ZIP models without duplicating
+// path validation, planning, copying, archive construction, or publish logic.
+// State transitions only mutate the in-memory flow state; Fs helpers read
+// existing files through the host APIs and never write, copy, or delete.
+
+/// Current step of the production-to-export flow.
+@derive(Copy, Eq, Show)
+pub enum ProductionExportFlowPhase {
+    ProductionBuild
+    Cleanup
+    ExportSetup
+    ExportPlan
+    ExportResult
+    ZipArchive
+}
+
+/// Ordered flow steps that a shell can list and highlight.
+@derive(Copy, Eq, Show)
+pub enum ProductionExportFlowStep {
+    ProductionBuild
+    BuildSummary
+    Cleanup
+    ExportDestination
+    ExportPolicy
+    ExportPlan
+    ExportResult
+    ZipArchive
+    ExportedActions
+}
+
+/// Presentation status for one flow step.
+@derive(Copy, Eq, Show)
+pub enum ProductionExportFlowStepStatus {
+    Pending
+    Current
+    Complete
+    Blocked
+    Skipped
+}
+
+/// Primary action suggested by the flow controller.
+@derive(Copy, Eq, Show)
+pub enum ProductionExportFlowActionKind {
+    FixProductionConfig
+    RunProductionBuild
+    ConfirmUnmanagedOverwrite
+    ConfirmCleanup
+    RunCleanup
+    ChooseExportDestination
+    ChooseExportPolicy
+    PlanExport
+    ResolveExportProblem
+    RunExport
+    BuildZip
+    SaveZip
+    PreviewExportedSite
+    Complete
+}
+
+/// Cleanup phase status derived from the build result and confirmation gate.
+@derive(Copy, Eq, Show)
+pub enum ProductionExportFlowCleanupStatus {
+    Pending
+    NoRecord
+    NothingToRemove
+    ConfirmationRequired
+    ReadyToClean
+    Complete
+    Blocked
+}
+
+/// ZIP archive availability and save readiness.
+@derive(Copy, Eq, Show)
+pub enum ProductionExportFlowZipStatus {
+    Unavailable
+    Available
+    Blocked
+    SavePathRequired
+    Ready
+    Saved
+}
+
+/// Category of a flow blocking reason.
+@derive(Copy, Eq, Show)
+pub enum ProductionExportFlowBlockingKind {
+    ProductionConfig
+    ProductionBuild
+    PublishConfirmation
+    CleanupConfirmation
+    Cleanup
+    ExportDestination
+    ExportPolicy
+    ExportPlan
+    ExportResult
+    ZipArchive
+    ZipSave
+}
+
+/// Suggested next action with its blocking reason when unavailable.
+@derive(Eq, Show)
+pub struct ProductionExportFlowAction {
+    pub kind: ProductionExportFlowActionKind
+    pub label: str
+    pub enabled: bool
+    pub blocking_reason: str
+}
+
+/// One blocking problem with guidance for the shell.
+@derive(Eq, Show)
+pub struct ProductionExportFlowBlocking {
+    pub kind: ProductionExportFlowBlockingKind
+    pub message: str
+    pub guidance: str
+    pub path: str
+}
+
+/// UI-ready presentation of one flow step.
+@derive(Eq, Show)
+pub struct ProductionExportFlowStepView {
+    pub step: ProductionExportFlowStep
+    pub label: str
+    pub status: ProductionExportFlowStepStatus
+    pub detail: str
+}
+
+/// One selectable existing-file policy option.
+@derive(Eq, Show)
+pub struct ProductionExportFlowPolicyOption {
+    pub policy: ExportHostExistingPolicy
+    pub label: str
+    pub description: str
+    pub selected: bool
+}
+
+/// Cleanup confirmation and outcome presentation.
+@derive(Eq, Show)
+pub struct ProductionExportFlowCleanupState {
+    pub status: ProductionExportFlowCleanupStatus
+    pub summary: str
+    pub removable: Vec<str>
+    pub has_record: bool
+    pub requires_confirmation: bool
+    pub confirmed: bool
+    pub blocking_reason: str
+}
+
+/// Export destination validation presentation.
+@derive(Eq, Show)
+pub struct ProductionExportFlowDestinationState {
+    pub checked: bool
+    pub valid: bool
+    pub destination: str
+    pub problem: Option<ExportHostDestinationProblem>
+    pub problem_label: str
+    pub message: str
+    pub guidance: str
+    pub summary: str
+    pub blocking_reason: str
+}
+
+/// ZIP archive readiness, build result, and save state.
+@derive(Eq, Show)
+pub struct ProductionExportFlowZipState {
+    pub status: ProductionExportFlowZipStatus
+    pub available: bool
+    pub ready: bool
+    pub saved: bool
+    pub action_label: str
+    pub summary: str
+    pub blocking_reason: str
+    pub archive_size: u64
+    pub file_count: u64
+    pub total_size: u64
+    pub saved_path: str
+}
+
+/// Reveal/Preview action state for the exported site or production output.
+@derive(Eq, Show)
+pub struct ProductionExportFlowSiteAction {
+    pub available: bool
+    pub label: str
+    pub path: str
+    pub blocking_reason: str
+}
+
+/// Exported-site preview action state over loopback HTTP.
+@derive(Eq, Show)
+pub struct ProductionExportFlowPreviewState {
+    pub available: bool
+    pub label: str
+    pub url: str
+    pub entry_path: str
+    pub base_path: str
+    pub blocking_reason: str
+}
+
+/// Complete deterministic presentation snapshot for BloodUI binding.
+@derive(Eq, Show)
+pub struct ProductionExportFlowView {
+    pub phase: ProductionExportFlowPhase
+    pub phase_label: str
+    pub status_summary: str
+    pub steps: Vec<ProductionExportFlowStepView>
+    pub next_action: ProductionExportFlowAction
+    pub blocking: Vec<ProductionExportFlowBlocking>
+    pub build_summary: str
+    pub record_summary: str
+    pub cleanup: ProductionExportFlowCleanupState
+    pub destination: ProductionExportFlowDestinationState
+    pub policies: Vec<ProductionExportFlowPolicyOption>
+    pub export_plan_summary: str
+    pub export_result_summary: str
+    pub zip: ProductionExportFlowZipState
+    pub reveal_output: ProductionExportFlowSiteAction
+    pub reveal_exported: ProductionExportFlowSiteAction
+    pub preview: ProductionExportFlowPreviewState
+}
+
+/// Flow controller state. Applies host results and non-mutating plans; it never
+/// runs builds, cleanups, exports, or ZIP writes itself.
+pub struct ProductionExportFlowState {
+    pub host_config: ProductionHostConfig
+    pub export_config: ExportHostConfig
+    pub preview_base_path: str = ""
+    pub preview_port: u16 = 0u16
+    pub zip_path: str = ""
+    pub confirm_cleanup: bool = false
+    pub build_result: Option<ProductionHostResult> = .None
+    pub cleanup_result: Option<ProductionHostCleanupResult> = .None
+    pub destination_check: Option<ExportHostDestinationCheck> = .None
+    pub export_plan: Option<ExportHostPlan> = .None
+    pub export_result: Option<ExportHostResult> = .None
+    pub zip_outcome: Option<ExportHostZipOutcome> = .None
+    pub zip_file_result: Option<ExportHostZipFileResult> = .None
+    pub preview_plan: Option<ExportHostPreviewPlan> = .None
+}
+
+/// Start a flow from production host configuration and default export settings.
+pub fn ProductionExportFlowState.new(config: ProductionHostConfig) -> ProductionExportFlowState {
+    let export_config = ExportHostConfig {
+        project_root: config.project_root.clone(),
+        source_root: config.source_root.clone(),
+        output_root: config.output_root.clone(),
+        destination_root: "",
+        published: Option.None,
+        stale: Vec<str>.new(),
+        existing_policy: .Merge,
+    }
+    ProductionExportFlowState {
+        host_config: config.clone(),
+        export_config,
+        preview_base_path: "",
+        preview_port: 0u16,
+        zip_path: "",
+        confirm_cleanup: false,
+        build_result: Option.None,
+        cleanup_result: Option.None,
+        destination_check: Option.None,
+        export_plan: Option.None,
+        export_result: Option.None,
+        zip_outcome: Option.None,
+        zip_file_result: Option.None,
+        preview_plan: Option.None,
+    }
+}
+
+/// Update the output folder and clear results computed for the previous output.
+pub fn ProductionExportFlowState.set_output_root(mut state: ProductionExportFlowState, output_root: str) -> bool {
+    if state.host_config.output_root == output_root { return false }
+    state.host_config.output_root = output_root.clone()
+    state.export_config.output_root = output_root.clone()
+    state.build_result = Option.None
+    state.cleanup_result = Option.None
+    state.destination_check = Option.None
+    state.export_plan = Option.None
+    state.export_result = Option.None
+    state.zip_outcome = Option.None
+    state.zip_file_result = Option.None
+    state.preview_plan = Option.None
+    state.confirm_cleanup = false
+    state.export_config.published = Option.None
+    state.export_config.stale = Vec<str>.new()
+    true
+}
+
+/// Update the staging folder and clear the previous build and export state.
+pub fn ProductionExportFlowState.set_staging_root(mut state: ProductionExportFlowState, staging_root: str) -> bool {
+    if state.host_config.staging_root == staging_root { return false }
+    state.host_config.staging_root = staging_root.clone()
+    state.build_result = Option.None
+    state.cleanup_result = Option.None
+    state.destination_check = Option.None
+    state.export_plan = Option.None
+    state.export_result = Option.None
+    state.zip_outcome = Option.None
+    state.zip_file_result = Option.None
+    state.preview_plan = Option.None
+    state.confirm_cleanup = false
+    state.export_config.published = Option.None
+    state.export_config.stale = Vec<str>.new()
+    true
+}
+
+/// Update the export destination and invalidate destination-dependent results.
+/// Returns false and leaves the state unchanged when the text is identical.
+pub fn ProductionExportFlowState.set_destination(mut state: ProductionExportFlowState, destination_root: str) -> bool {
+    if state.export_config.destination_root == destination_root { return false }
+    state.export_config.destination_root = destination_root.clone()
+    state.destination_check = Option.None
+    state.export_plan = Option.None
+    state.export_result = Option.None
+    state.zip_outcome = Option.None
+    state.zip_file_result = Option.None
+    state.preview_plan = Option.None
+    true
+}
+
+/// Choose Empty, Merge, or Overwrite and invalidate the previous export plan.
+/// Returns false when the policy is already selected.
+pub fn ProductionExportFlowState.set_policy(mut state: ProductionExportFlowState, policy: ExportHostExistingPolicy) -> bool {
+    if state.export_config.existing_policy == policy { return false }
+    state.export_config.existing_policy = policy
+    state.export_plan = Option.None
+    state.export_result = Option.None
+    state.zip_outcome = Option.None
+    state.zip_file_result = Option.None
+    state.preview_plan = Option.None
+    true
+}
+
+/// Set the cleanup confirmation gate for the current cleanup plan.
+pub fn ProductionExportFlowState.set_cleanup_confirmed(mut state: ProductionExportFlowState, confirmed: bool) -> bool {
+    if state.confirm_cleanup == confirmed { return false }
+    state.confirm_cleanup = confirmed
+    true
+}
+
+/// Set or clear the production publish confirmation for unmanaged collisions.
+pub fn ProductionExportFlowState.set_unmanaged_overwrite_confirmed(mut state: ProductionExportFlowState, confirmed: bool) -> bool {
+    if state.host_config.confirm_unmanaged_overwrite == confirmed { return false }
+    state.host_config.confirm_unmanaged_overwrite = confirmed
+    true
+}
+
+/// Choose the ZIP file path; changes clear a previous save result only.
+pub fn ProductionExportFlowState.set_zip_path(mut state: ProductionExportFlowState, path: str) -> bool {
+    if state.zip_path == path { return false }
+    state.zip_path = path.clone()
+    state.zip_file_result = Option.None
+    true
+}
+
+/// Set the preview base path and clear the previous preview plan.
+pub fn ProductionExportFlowState.set_preview_base_path(mut state: ProductionExportFlowState, base_path: str) -> bool {
+    if state.preview_base_path == base_path { return false }
+    state.preview_base_path = base_path.clone()
+    state.preview_plan = Option.None
+    true
+}
+
+/// Set the loopback preview port used to render the preview URL.
+pub fn ProductionExportFlowState.set_preview_port(mut state: ProductionExportFlowState, port: u16) -> bool {
+    if state.preview_port == port { return false }
+    state.preview_port = port
+    true
+}
+
+/// Apply a completed production host result and prepare export defaults from it.
+pub fn ProductionExportFlowState.apply_build_result(mut state: ProductionExportFlowState, result: ProductionHostResult) -> bool {
+    let published = result.published.clone()
+    let preserve_stale = result.preserved_stale_generated.clone()
+    let cleanup_opt = result.cleanup_plan.clone()
+    let ok = result.ok
+    state.build_result = Option.Some(result.clone())
+    state.cleanup_result = Option.None
+    state.destination_check = Option.None
+    state.export_plan = Option.None
+    state.export_result = Option.None
+    state.zip_outcome = Option.None
+    state.zip_file_result = Option.None
+    state.preview_plan = Option.None
+    state.confirm_cleanup = false
+    if ok {
+        let stale_input = Vec<str>.new()
+        for i in 0..preserve_stale.len() {
+            stale_input.push(preserve_stale[i].clone())
+        }
+        match cleanup_opt {
+            Option.Some(plan) => {
+                for i in 0..plan.removable.len() {
+                    stale_input.push(plan.removable[i].clone())
+                }
+            },
+            Option.None => (),
+        }
+        state.export_config.output_root = state.host_config.output_root.clone()
+        state.export_config.published = Option.Some(production_host_normalize_list(published))
+        state.export_config.stale = production_host_normalize_list(stale_input)
+    }
+    true
+}
+
+/// Apply a cleanup result when a cleanup plan exists.
+/// Returns false and leaves state unchanged when there is no plan to clean.
+pub fn ProductionExportFlowState.apply_cleanup_result(mut state: ProductionExportFlowState, result: ProductionHostCleanupResult) -> bool {
+    if production_export_flow_cleanup_plan_opt(state) is .None { return false }
+    let removed_count = result.removed.len()
+    let ok = result.ok
+    state.cleanup_result = Option.Some(result.clone())
+    if ok && removed_count > 0u64 {
+        state.export_plan = Option.None
+        state.export_result = Option.None
+        state.zip_outcome = Option.None
+        state.zip_file_result = Option.None
+        state.preview_plan = Option.None
+    }
+    true
+}
+
+/// Apply a destination validation check and clear export results when it fails.
+/// Returns false when the same check is already stored.
+pub fn ProductionExportFlowState.apply_destination_check(mut state: ProductionExportFlowState, check: ExportHostDestinationCheck) -> bool {
+    let existing = state.destination_check.clone()
+    match existing {
+        Option.Some(previous) => {
+            if previous == check { return false }
+        },
+        Option.None => (),
+    }
+    let ok = check.ok
+    state.destination_check = Option.Some(check.clone())
+    if !ok {
+        state.export_plan = Option.None
+        state.export_result = Option.None
+        state.zip_outcome = Option.None
+        state.zip_file_result = Option.None
+        state.preview_plan = Option.None
+    }
+    true
+}
+
+/// Apply a non-mutating export plan after a successful production build.
+pub fn ProductionExportFlowState.apply_export_plan(mut state: ProductionExportFlowState, plan: ExportHostPlan) -> bool {
+    if !production_export_flow_build_ok(state) { return false }
+    state.export_plan = Option.Some(plan.clone())
+    state.export_result = Option.None
+    state.zip_outcome = Option.None
+    state.zip_file_result = Option.None
+    state.preview_plan = Option.None
+    true
+}
+
+/// Apply a completed export result after a successful production build.
+pub fn ProductionExportFlowState.apply_export_result(mut state: ProductionExportFlowState, result: ExportHostResult) -> bool {
+    if !production_export_flow_build_ok(state) { return false }
+    state.export_result = Option.Some(result.clone())
+    state.zip_outcome = Option.None
+    state.zip_file_result = Option.None
+    state.preview_plan = Option.None
+    true
+}
+
+/// Apply a ZIP archive outcome after a successful export.
+pub fn ProductionExportFlowState.apply_zip_outcome(mut state: ProductionExportFlowState, outcome: ExportHostZipOutcome) -> bool {
+    if !production_export_flow_export_ok(state) { return false }
+    state.zip_outcome = Option.Some(outcome.clone())
+    state.zip_file_result = Option.None
+    true
+}
+
+/// Apply a ZIP file write result after a ZIP archive was built.
+pub fn ProductionExportFlowState.apply_zip_file_result(mut state: ProductionExportFlowState, result: ExportHostZipFileResult) -> bool {
+    match state.zip_outcome.clone() {
+        Option.Some(outcome) => {
+            if !outcome.ok { return false }
+        },
+        Option.None => return false,
+    }
+    state.zip_file_result = Option.Some(result.clone())
+    true
+}
+
+/// Apply a preview plan after a successful export.
+pub fn ProductionExportFlowState.apply_preview_plan(mut state: ProductionExportFlowState, plan: ExportHostPreviewPlan) -> bool {
+    if !production_export_flow_export_ok(state) { return false }
+    state.preview_plan = Option.Some(plan.clone())
+    true
+}
+
+/// Validate the current export destination through the existing export host
+/// check, store it in state, and return the check.
+pub fn ProductionExportFlowState.validate_destination(mut state: ProductionExportFlowState) -> ExportHostDestinationCheck needs { std.sys.Fs } {
+    let check = export_host_validate_destination(
+        state.host_config.project_root,
+        state.host_config.source_root,
+        state.host_config.output_root,
+        state.export_config.destination_root,
+    )
+    ProductionExportFlowState.apply_destination_check(mut state, check)
+    check
+}
+
+/// Validate the destination and build a non-mutating export plan, storing both.
+pub fn ProductionExportFlowState.plan_export(mut state: ProductionExportFlowState) -> ExportHostPlan needs { std.sys.Fs } {
+    let check = export_host_validate_destination(
+        state.host_config.project_root,
+        state.host_config.source_root,
+        state.host_config.output_root,
+        state.export_config.destination_root,
+    )
+    ProductionExportFlowState.apply_destination_check(mut state, check)
+    let plan = export_host_plan(production_export_flow_export_config(state))
+    ProductionExportFlowState.apply_export_plan(mut state, plan)
+    plan
+}
+
+/// Build an in-memory ZIP archive from the successful export result.
+/// Returns None and leaves state unchanged when no successful export exists.
+pub fn ProductionExportFlowState.generate_zip(mut state: ProductionExportFlowState) -> Option<ExportHostZipOutcome> needs { std.sys.Fs } {
+    match state.export_result.clone() {
+        Option.Some(result) => {
+            if !result.ok { return Option.None }
+            let outcome = export_host_build_zip_for_result(result, export_zip_default_limits())
+            ProductionExportFlowState.apply_zip_outcome(mut state, outcome)
+            Option.Some(outcome)
+        },
+        Option.None => Option.None,
+    }
+}
+
+/// Build a non-mutating preview plan for the exported folder.
+/// Returns None and leaves state unchanged when no successful export exists.
+pub fn ProductionExportFlowState.prepare_preview(mut state: ProductionExportFlowState) -> Option<ExportHostPreviewPlan> needs { std.sys.Fs } {
+    match state.export_result.clone() {
+        Option.Some(result) => {
+            if !result.ok { return Option.None }
+            let plan = export_host_preview_plan(result, state.preview_base_path)
+            ProductionExportFlowState.apply_preview_plan(mut state, plan)
+            Option.Some(plan)
+        },
+        Option.None => Option.None,
+    }
+}
+
+/// Export configuration composed from the flow's host roots and export choices.
+pub fn production_export_flow_export_config(state: ProductionExportFlowState) -> ExportHostConfig {
+    ExportHostConfig {
+        project_root: state.host_config.project_root.clone(),
+        source_root: state.host_config.source_root.clone(),
+        output_root: state.host_config.output_root.clone(),
+        destination_root: state.export_config.destination_root.clone(),
+        published: state.export_config.published.clone(),
+        stale: state.export_config.stale.clone(),
+        existing_policy: state.export_config.existing_policy,
+    }
+}
+
+/// Validate the production configuration through the existing host validator.
+pub fn production_export_flow_validate_config(state: ProductionExportFlowState) -> Vec<ProductionHostDiagnostic> {
+    production_host_validate_config(state.host_config)
+}
+
+/// Deterministic current phase derived from the applied results and gates.
+pub fn production_export_flow_phase(state: ProductionExportFlowState) -> ProductionExportFlowPhase {
+    if !production_export_flow_build_ok(state) {
+        return .ProductionBuild
+    }
+    let cleanup = production_export_flow_cleanup_state(state)
+    if production_export_flow_cleanup_is_gate(cleanup.status) {
+        return .Cleanup
+    }
+    match state.export_result {
+        Option.Some(_) => {
+            match state.zip_outcome {
+                Option.Some(_) => return .ZipArchive,
+                Option.None => (),
+            }
+            match state.zip_file_result {
+                Option.Some(_) => return .ZipArchive,
+                Option.None => (),
+            }
+            return .ExportResult
+        },
+        Option.None => (),
+    }
+    match state.export_plan {
+        Option.Some(_) => .ExportPlan,
+        Option.None => .ExportSetup,
+    }
+}
+
+/// Human-readable phase label for the flow header.
+pub fn production_export_flow_phase_label(phase: ProductionExportFlowPhase) -> str {
+    match phase {
+        .ProductionBuild => "Production build"
+        .Cleanup => "Clean up stale output"
+        .ExportSetup => "Export setup"
+        .ExportPlan => "Review export plan"
+        .ExportResult => "Export result"
+        .ZipArchive => "ZIP archive"
+    }
+}
+
+/// Human-readable step label.
+pub fn production_export_flow_step_label(step: ProductionExportFlowStep) -> str {
+    match step {
+        .ProductionBuild => "Production build"
+        .BuildSummary => "Build result"
+        .Cleanup => "Clean up stale files"
+        .ExportDestination => "Export folder"
+        .ExportPolicy => "Existing-file policy"
+        .ExportPlan => "Export plan"
+        .ExportResult => "Export result"
+        .ZipArchive => "ZIP archive"
+        .ExportedActions => "Reveal and preview"
+    }
+}
+
+/// One-line summary of a production host result.
+pub fn production_export_flow_build_result_summary(result: ProductionHostResult) -> str {
+    if !result.ok {
+        let idx_opt = production_export_flow_first_host_error(result.diagnostics)
+        match idx_opt {
+            Option.Some(idx) => return "Production build failed: ${result.diagnostics[idx].message}",
+            Option.None => return "Production build failed.",
+        }
+    }
+    let published = production_export_flow_file_count(result.published.len())
+    let summary = "Published ${published} to '${result.output_root}' (${result.created.len()} new, ${result.overwritten_generated.len()} generated overwritten, ${result.overwritten_unmanaged.len()} unmanaged overwritten; ${result.preserved_unmanaged.len()} unmanaged and ${result.preserved_stale_generated.len()} stale preserved)."
+    if result.record_written {
+        return "${summary} Build record saved."
+    }
+    summary
+}
+
+/// Summary of the applied build result, or a pending message before building.
+pub fn production_export_flow_build_summary(state: ProductionExportFlowState) -> str {
+    match state.build_result {
+        Option.Some(result) => production_export_flow_build_result_summary(result),
+        Option.None => "No production build has run yet.",
+    }
+}
+
+/// Summary of a stored production build record for the given output folder.
+pub fn production_export_flow_record_summary(record: Option<ProductionHostBuildRecord>, output_root: str) -> str {
+    let output = production_normalize_path(output_root.trim())
+    if output.is_empty() {
+        return "No production output folder is configured."
+    }
+    match record {
+        Option.None => "No production build record exists for '${output}'.",
+        Option.Some(item) => {
+            if !production_host_record_matches_output(item, output) {
+                let stored = production_normalize_path(item.output_root)
+                return "The production build record belongs to '${stored}' and does not match '${output}'."
+            }
+            let current = production_export_flow_file_count(item.current.len())
+            let generated = production_export_flow_path_count(item.generated.len())
+            "Production build record for '${output}' tracks ${current} and ${generated}."
+        },
+    }
+}
+
+/// Build record summary for the applied production result.
+pub fn production_export_flow_build_record_summary(state: ProductionExportFlowState) -> str {
+    match state.build_result {
+        Option.Some(result) => production_export_flow_record_summary(
+            result.record,
+            state.host_config.output_root,
+        ),
+        Option.None => production_export_flow_record_summary(Option.None, state.host_config.output_root),
+    }
+}
+
+/// Cleanup status, confirmation gate, and outcome presentation.
+pub fn production_export_flow_cleanup_state(state: ProductionExportFlowState) -> ProductionExportFlowCleanupState {
+    if !production_export_flow_build_ok(state) {
+        return ProductionExportFlowCleanupState {
+            status: .Pending,
+            summary: "Cleanup becomes available after a successful production build.",
+            removable: Vec<str>.new(),
+            has_record: false,
+            requires_confirmation: false,
+            confirmed: state.confirm_cleanup,
+            blocking_reason: "",
+        }
+    }
+    let output = production_normalize_path(state.host_config.output_root)
+    match state.cleanup_result {
+        Option.Some(result) => {
+            let plan = result.cleanup_plan.clone()
+            if !result.ok {
+                let message = production_export_flow_cleanup_error_message(result.diagnostics)
+                let summary = if message.is_empty() {
+                    "Cleanup failed."
+                } else {
+                    "Cleanup failed: ${message}"
+                }
+                return ProductionExportFlowCleanupState {
+                    status: .Blocked,
+                    summary,
+                    removable: plan.removable.clone(),
+                    has_record: plan.has_record,
+                    requires_confirmation: plan.requires_confirmation,
+                    confirmed: state.confirm_cleanup,
+                    blocking_reason: if message.is_empty() { "Cleanup failed." } else { message },
+                }
+            }
+            if result.removed.len() > 0u64 {
+                let removed = production_export_flow_stale_file_count(result.removed.len())
+                return ProductionExportFlowCleanupState {
+                    status: .Complete,
+                    summary: "Removed ${removed} from '${result.output_root}'.",
+                    removable: plan.removable.clone(),
+                    has_record: plan.has_record,
+                    requires_confirmation: plan.requires_confirmation,
+                    confirmed: state.confirm_cleanup,
+                    blocking_reason: "",
+                }
+            }
+            if !plan.has_record {
+                return ProductionExportFlowCleanupState {
+                    status: .NoRecord,
+                    summary: "No production build record exists for '${output}'; existing files are treated as unmanaged and left unchanged.",
+                    removable: plan.removable.clone(),
+                    has_record: false,
+                    requires_confirmation: plan.requires_confirmation,
+                    confirmed: state.confirm_cleanup,
+                    blocking_reason: "",
+                }
+            }
+            if plan.removable.is_empty() {
+                return ProductionExportFlowCleanupState {
+                    status: .NothingToRemove,
+                    summary: "No stale generated files need cleanup.",
+                    removable: Vec<str>.new(),
+                    has_record: plan.has_record,
+                    requires_confirmation: plan.requires_confirmation,
+                    confirmed: state.confirm_cleanup,
+                    blocking_reason: "",
+                }
+            }
+            return ProductionExportFlowCleanupState {
+                status: .Complete,
+                summary: "Cleanup completed with no files removed.",
+                removable: plan.removable.clone(),
+                has_record: plan.has_record,
+                requires_confirmation: plan.requires_confirmation,
+                confirmed: state.confirm_cleanup,
+                blocking_reason: "",
+            }
+        },
+        Option.None => (),
+    }
+    match production_export_flow_cleanup_plan_opt(state) {
+        Option.None => ProductionExportFlowCleanupState {
+            status: .Pending,
+            summary: "No cleanup plan is available.",
+            removable: Vec<str>.new(),
+            has_record: false,
+            requires_confirmation: false,
+            confirmed: state.confirm_cleanup,
+            blocking_reason: "",
+        },
+        Option.Some(plan) => {
+            if !plan.has_record {
+                return ProductionExportFlowCleanupState {
+                    status: .NoRecord,
+                    summary: "No production build record exists for '${output}'; existing files are treated as unmanaged and left unchanged.",
+                    removable: plan.removable.clone(),
+                    has_record: false,
+                    requires_confirmation: plan.requires_confirmation,
+                    confirmed: state.confirm_cleanup,
+                    blocking_reason: "",
+                }
+            }
+            if plan.removable.is_empty() {
+                return ProductionExportFlowCleanupState {
+                    status: .NothingToRemove,
+                    summary: "No stale generated files need cleanup.",
+                    removable: Vec<str>.new(),
+                    has_record: plan.has_record,
+                    requires_confirmation: plan.requires_confirmation,
+                    confirmed: state.confirm_cleanup,
+                    blocking_reason: "",
+                }
+            }
+            let files = production_export_flow_stale_file_count(plan.removable.len())
+            let list = std.text.join(plan.removable, ", ")
+            if plan.requires_confirmation && !state.confirm_cleanup {
+                return ProductionExportFlowCleanupState {
+                    status: .ConfirmationRequired,
+                    summary: "Removing ${files} requires confirmation: ${list}.",
+                    removable: plan.removable.clone(),
+                    has_record: plan.has_record,
+                    requires_confirmation: true,
+                    confirmed: false,
+                    blocking_reason: "Confirm removing ${files} before cleanup.",
+                }
+            }
+            ProductionExportFlowCleanupState {
+                status: .ReadyToClean,
+                summary: "Confirmed cleanup will remove ${files}: ${list}.",
+                removable: plan.removable.clone(),
+                has_record: plan.has_record,
+                requires_confirmation: plan.requires_confirmation,
+                confirmed: state.confirm_cleanup,
+                blocking_reason: "",
+            }
+        },
+    }
+}
+
+/// Human-readable label for a rejected export destination problem.
+pub fn production_export_flow_destination_problem_label(problem: ExportHostDestinationProblem) -> str {
+    match problem {
+        .Empty => "is empty",
+        .NotAbsolute => "must be an absolute path",
+        .ParentEscape => "contains a parent-directory ('..') segment",
+        .FilesystemRoot => "is a filesystem root",
+        .ProjectRoot => "is the project root",
+        .SourceRoot => "is the source root",
+        .InsideProject => "is inside the project folder",
+        .InsideSource => "is inside the source folder",
+        .AncestorOfProject => "contains the project folder",
+        .AncestorOfSource => "contains the source folder",
+        .InsideOutput => "is inside the configured output folder",
+        .OutputInsideDestination => "contains the configured output folder",
+        .NotADirectory => "is not a folder",
+    }
+}
+
+/// Export destination validation presentation composed from the stored check.
+pub fn production_export_flow_destination_state(state: ProductionExportFlowState) -> ProductionExportFlowDestinationState {
+    match state.destination_check {
+        Option.Some(check) => {
+            let problem_label = match check.problem {
+                Option.Some(problem) => production_export_flow_destination_problem_label(problem),
+                Option.None => "",
+            }
+            let summary = if check.ok {
+                check.message.clone()
+            } else if check.guidance.is_empty() {
+                check.message.clone()
+            } else {
+                "${check.message} ${check.guidance}"
+            }
+            ProductionExportFlowDestinationState {
+                checked: true,
+                valid: check.ok,
+                destination: check.destination.clone(),
+                problem: check.problem,
+                problem_label,
+                message: check.message.clone(),
+                guidance: check.guidance.clone(),
+                summary,
+                blocking_reason: if check.ok { "" } else { check.message.clone() },
+            }
+        },
+        Option.None => production_export_flow_destination_inferred(state),
+    }
+}
+
+/// Label and description for Empty, Merge, and Overwrite choices.
+pub fn production_export_flow_policy_description(policy: ExportHostExistingPolicy) -> str {
+    match policy {
+        .Empty => "Requires an empty export folder; any existing file or folder stops the export."
+        .Merge => "Keeps existing files; stops when an exported file would replace an existing one."
+        .Overwrite => "Keeps unrelated existing files; replaces exported files that already exist."
+    }
+}
+
+/// Selectable policy options with the current selection marked.
+pub fn production_export_flow_policy_options(state: ProductionExportFlowState) -> Vec<ProductionExportFlowPolicyOption> {
+    let options = Vec<ProductionExportFlowPolicyOption>.new()
+    let policies: Vec<ExportHostExistingPolicy> = [.Empty, .Merge, .Overwrite]
+    for i in 0..policies.len() {
+        let policy = policies[i]
+        options.push(ProductionExportFlowPolicyOption {
+            policy,
+            label: export_host_existing_policy_label(policy),
+            description: production_export_flow_policy_description(policy),
+            selected: policy == state.export_config.existing_policy,
+        })
+    }
+    options
+}
+
+/// One-line export plan presentation using existing size and file counts.
+pub fn production_export_flow_export_plan_summary(plan: ExportHostPlan) -> str {
+    if !plan.ok {
+        let idx_opt = production_export_flow_first_export_error(plan.diagnostics)
+        match idx_opt {
+            Option.Some(idx) => return "Export plan blocked: ${plan.diagnostics[idx].message}",
+            Option.None => return "Export plan is not ready.",
+        }
+    }
+    let base = "Export plan: ${production_export_flow_file_count(plan.file_count)} (${export_host_size_label(plan.total_size)}) to '${plan.destination_root}'."
+    let parts = Vec<str>.new()
+    if plan.collisions.len() > 0u64 {
+        parts.push("${production_export_flow_file_count(plan.collisions.len())} will be overwritten")
+    }
+    if plan.preserved_existing.len() > 0u64 {
+        parts.push("${production_export_flow_file_count(plan.preserved_existing.len())} preserved")
+    }
+    if plan.excluded.len() > 0u64 {
+        parts.push("${production_export_flow_path_count(plan.excluded.len())} excluded")
+    }
+    if parts.is_empty() {
+        return base
+    }
+    let joined = std.text.join(parts, ", ")
+    "${base} ${joined}."
+}
+
+/// One-line export result presentation building on export_host_result_summary.
+pub fn production_export_flow_export_result_summary(result: ExportHostResult) -> str {
+    let base = export_host_result_summary(result)
+    if !result.ok {
+        return base
+    }
+    let parts = Vec<str>.new()
+    if result.overwritten.len() > 0u64 {
+        parts.push("${production_export_flow_file_count(result.overwritten.len())} overwritten")
+    }
+    if result.preserved_existing.len() > 0u64 {
+        parts.push("${production_export_flow_file_count(result.preserved_existing.len())} preserved")
+    }
+    if result.excluded.len() > 0u64 {
+        parts.push("${production_export_flow_path_count(result.excluded.len())} excluded")
+    }
+    if parts.is_empty() {
+        return base
+    }
+    let joined = std.text.join(parts, ", ")
+    "${base} ${joined}."
+}
+
+/// ZIP archive availability, build summary, and save readiness.
+pub fn production_export_flow_zip_state(state: ProductionExportFlowState) -> ProductionExportFlowZipState {
+    match state.export_result {
+        Option.None => ProductionExportFlowZipState {
+            status: .Unavailable,
+            available: false,
+            ready: false,
+            saved: false,
+            action_label: "ZIP archive unavailable",
+            summary: "ZIP archive becomes available after a successful export.",
+            blocking_reason: "Export the site before creating a ZIP archive.",
+            archive_size: 0u64,
+            file_count: 0u64,
+            total_size: 0u64,
+            saved_path: "",
+        },
+        Option.Some(result) => {
+            if !result.ok {
+                return ProductionExportFlowZipState {
+                    status: .Unavailable,
+                    available: false,
+                    ready: false,
+                    saved: false,
+                    action_label: "ZIP archive unavailable",
+                    summary: "ZIP archive becomes available after a successful export.",
+                    blocking_reason: "The export did not complete successfully, so no ZIP archive is available.",
+                    archive_size: 0u64,
+                    file_count: 0u64,
+                    total_size: 0u64,
+                    saved_path: "",
+                }
+            }
+            let exported_files = result.file_count
+            let exported_size = result.total_size
+            match state.zip_outcome {
+                Option.None => ProductionExportFlowZipState {
+                    status: .Available,
+                    available: true,
+                    ready: false,
+                    saved: false,
+                    action_label: "Create ZIP archive",
+                    summary: "Ready to create a ZIP archive from ${production_export_flow_file_count(exported_files)} (${export_host_size_label(exported_size)}).",
+                    blocking_reason: "",
+                    archive_size: 0u64,
+                    file_count: exported_files,
+                    total_size: exported_size,
+                    saved_path: "",
+                },
+                Option.Some(outcome) => {
+                    if !outcome.ok {
+                        let message = production_export_flow_export_error_message(outcome.diagnostics)
+                        let reason = if message.is_empty() {
+                            "The ZIP archive could not be created."
+                        } else {
+                            message.clone()
+                        }
+                        return ProductionExportFlowZipState {
+                            status: .Blocked,
+                            available: true,
+                            ready: false,
+                            saved: false,
+                            action_label: "Retry ZIP archive",
+                            summary: "ZIP archive failed: ${reason}",
+                            blocking_reason: reason,
+                            archive_size: 0u64,
+                            file_count: outcome.file_count,
+                            total_size: outcome.total_size,
+                            saved_path: "",
+                        }
+                    }
+                    let encoded = match outcome.archive {
+                        Option.Some(archive) => archive.metadata.encoded_size,
+                        Option.None => 0u64,
+                    }
+                    match state.zip_file_result {
+                        Option.Some(saved) => {
+                            if !saved.ok {
+                                let message = production_export_flow_export_error_message(saved.diagnostics)
+                                let reason = if message.is_empty() {
+                                    "The ZIP archive could not be saved."
+                                } else {
+                                    message.clone()
+                                }
+                                return ProductionExportFlowZipState {
+                                    status: .Blocked,
+                                    available: true,
+                                    ready: true,
+                                    saved: false,
+                                    action_label: "Retry saving ZIP archive",
+                                    summary: "Saving ZIP archive failed: ${reason}",
+                                    blocking_reason: reason,
+                                    archive_size: encoded,
+                                    file_count: outcome.file_count,
+                                    total_size: outcome.total_size,
+                                    saved_path: "",
+                                }
+                            }
+                            return ProductionExportFlowZipState {
+                                status: .Saved,
+                                available: true,
+                                ready: true,
+                                saved: true,
+                                action_label: "ZIP archive saved",
+                                summary: "Saved ZIP archive '${saved.path}' (${export_host_size_label(saved.size)}).",
+                                blocking_reason: "",
+                                archive_size: encoded,
+                                file_count: outcome.file_count,
+                                total_size: outcome.total_size,
+                                saved_path: saved.path.clone(),
+                            }
+                        },
+                        Option.None => {
+                            let size_label = export_host_size_label(encoded)
+                            if state.zip_path.trim().is_empty() {
+                                return ProductionExportFlowZipState {
+                                    status: .SavePathRequired,
+                                    available: true,
+                                    ready: true,
+                                    saved: false,
+                                    action_label: "Save ZIP archive",
+                                    summary: "ZIP archive ready (${production_export_flow_file_count(outcome.file_count)}, ${size_label}). Choose a ZIP file path to save it.",
+                                    blocking_reason: "Choose a ZIP file path before saving the archive.",
+                                    archive_size: encoded,
+                                    file_count: outcome.file_count,
+                                    total_size: outcome.total_size,
+                                    saved_path: "",
+                                }
+                            }
+                            ProductionExportFlowZipState {
+                                status: .Ready,
+                                available: true,
+                                ready: true,
+                                saved: false,
+                                action_label: "Save ZIP archive",
+                                summary: "ZIP archive ready (${production_export_flow_file_count(outcome.file_count)}, ${size_label}) for '${state.zip_path.trim()}'.",
+                                blocking_reason: "",
+                                archive_size: encoded,
+                                file_count: outcome.file_count,
+                                total_size: outcome.total_size,
+                                saved_path: "",
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Reveal action state for the configured production output folder.
+pub fn production_export_flow_reveal_output_action(state: ProductionExportFlowState) -> ProductionExportFlowSiteAction {
+    let action = export_host_reveal_output(state.host_config.output_root)
+    ProductionExportFlowSiteAction {
+        available: action.available,
+        label: action.label.clone(),
+        path: action.path.clone(),
+        blocking_reason: if action.available {
+            ""
+        } else {
+            "No production output folder is available to reveal."
+        },
+    }
+}
+
+/// Reveal action state for the exported site folder.
+pub fn production_export_flow_reveal_exported_action(state: ProductionExportFlowState) -> ProductionExportFlowSiteAction {
+    match state.export_result {
+        Option.None => ProductionExportFlowSiteAction {
+            available: false,
+            label: "Reveal exported site",
+            path: "",
+            blocking_reason: "Export the site before revealing the exported folder.",
+        },
+        Option.Some(result) => {
+            let action = export_host_reveal_export(result)
+            let reason = if action.available {
+                ""
+            } else if !result.ok {
+                "Reveal is available only after a successful export."
+            } else {
+                "No export folder is available to reveal."
+            }
+            ProductionExportFlowSiteAction {
+                available: action.available,
+                label: action.label.clone(),
+                path: action.path.clone(),
+                blocking_reason: reason,
+            }
+        },
+    }
+}
+
+/// Preview action state for the exported site over loopback HTTP.
+pub fn production_export_flow_preview_action(state: ProductionExportFlowState) -> ProductionExportFlowPreviewState {
+    let base_path_raw = state.preview_base_path.clone()
+    match state.export_result {
+        Option.None => ProductionExportFlowPreviewState {
+            available: false,
+            label: "Preview exported site",
+            url: "",
+            entry_path: "",
+            base_path: base_path_raw,
+            blocking_reason: "Export the site before previewing it.",
+        },
+        Option.Some(result) => {
+            if !result.ok {
+                return ProductionExportFlowPreviewState {
+                    available: false,
+                    label: "Preview exported site",
+                    url: "",
+                    entry_path: "",
+                    base_path: base_path_raw,
+                    blocking_reason: "Preview is available only after a successful export.",
+                }
+            }
+            match state.preview_plan {
+                Option.None => ProductionExportFlowPreviewState {
+                    available: true,
+                    label: "Preview exported site",
+                    url: "",
+                    entry_path: "",
+                    base_path: base_path_raw,
+                    blocking_reason: "",
+                },
+                Option.Some(plan) => {
+                    if !plan.ok {
+                        let message = production_export_flow_export_error_message(plan.diagnostics)
+                        let reason = if message.is_empty() {
+                            "The exported folder cannot be previewed."
+                        } else {
+                            message
+                        }
+                        return ProductionExportFlowPreviewState {
+                            available: false,
+                            label: "Preview exported site",
+                            url: "",
+                            entry_path: "",
+                            base_path: base_path_raw,
+                            blocking_reason: reason,
+                        }
+                    }
+                    let url = export_host_preview_url(plan, state.preview_port)
+                    ProductionExportFlowPreviewState {
+                        available: true,
+                        label: "Preview exported site",
+                        url,
+                        entry_path: plan.entry_path.clone(),
+                        base_path: plan.base_path.clone(),
+                        blocking_reason: "",
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Suggest the single next action and its blocking reason when unavailable.
+pub fn production_export_flow_next_action(state: ProductionExportFlowState) -> ProductionExportFlowAction {
+    let config_errors = production_export_flow_config_errors(state)
+    if config_errors.len() > 0u64 {
+        let message = config_errors[0u64].message.clone()
+        return production_export_flow_action(.FixProductionConfig, "Fix production settings", false, message)
+    }
+    match state.build_result {
+        Option.None => return production_export_flow_action(.RunProductionBuild, "Run production build", true, ""),
+        Option.Some(result) => {
+            if !result.ok {
+                let blocked_by_collision = production_export_flow_has_host_kind(result.diagnostics, .UnmanagedCollision)
+                if blocked_by_collision && !state.host_config.confirm_unmanaged_overwrite {
+                    return production_export_flow_action(.ConfirmUnmanagedOverwrite, "Confirm overwriting unmanaged output files", true, "")
+                }
+                return production_export_flow_action(.RunProductionBuild, "Run production build again", true, "")
+            }
+        },
+    }
+    let cleanup = production_export_flow_cleanup_state(state)
+    match cleanup.status {
+        .ConfirmationRequired => {
+            let files = production_export_flow_stale_file_count(cleanup.removable.len())
+            return production_export_flow_action(.ConfirmCleanup, "Confirm cleanup of ${files}", true, "")
+        },
+        .ReadyToClean => {
+            let files = production_export_flow_stale_file_count(cleanup.removable.len())
+            return production_export_flow_action(.RunCleanup, "Remove ${files}", true, "")
+        },
+        .Blocked => return production_export_flow_action(.RunCleanup, "Retry cleanup", true, ""),
+        _ => (),
+    }
+    match state.export_result {
+        Option.Some(result) => {
+            if !result.ok {
+                return production_export_flow_result_action(result.diagnostics)
+            }
+            match state.zip_outcome {
+                Option.None => return production_export_flow_action(.BuildZip, "Create ZIP archive", true, ""),
+                Option.Some(outcome) => {
+                    if !outcome.ok {
+                        return production_export_flow_action(.BuildZip, "Retry ZIP archive", true, "")
+                    }
+                },
+            }
+            match state.zip_file_result {
+                Option.Some(saved) => {
+                    if !saved.ok {
+                        return production_export_flow_action(.SaveZip, "Retry saving ZIP archive", true, "")
+                    }
+                    let preview = production_export_flow_preview_action(state)
+                    return production_export_flow_action(.PreviewExportedSite, "Preview exported site", preview.available, preview.blocking_reason)
+                },
+                Option.None => (),
+            }
+            if state.zip_path.trim().is_empty() {
+                return production_export_flow_action(.SaveZip, "Save ZIP archive", false, "Choose a ZIP file path before saving the archive.")
+            }
+            return production_export_flow_action(.SaveZip, "Save ZIP archive", true, "")
+        },
+        Option.None => (),
+    }
+    match state.export_plan {
+        Option.Some(plan) => {
+            if plan.ok {
+                return production_export_flow_action(.RunExport, "Export site", true, "")
+            }
+            return production_export_flow_plan_action(plan)
+        },
+        Option.None => (),
+    }
+    let destination = production_export_flow_destination_state(state)
+    if destination.valid {
+        return production_export_flow_action(.PlanExport, "Review export plan", true, "")
+    }
+    if destination.checked || state.export_config.destination_root.trim().is_empty() {
+        return production_export_flow_action(.ChooseExportDestination, "Choose export folder", true, "")
+    }
+    production_export_flow_action(.PlanExport, "Review export plan", true, "")
+}
+
+/// Current blocking problems with actionable guidance.
+pub fn production_export_flow_blocking(state: ProductionExportFlowState) -> Vec<ProductionExportFlowBlocking> {
+    let out = Vec<ProductionExportFlowBlocking>.new()
+    let config_errors = production_export_flow_config_errors(state)
+    for i in 0..config_errors.len() {
+        let item = config_errors[i]
+        out.push(production_export_flow_blocking_item(
+            .ProductionConfig,
+            item.message,
+            item.guidance,
+            item.path,
+        ))
+    }
+    match state.build_result {
+        Option.Some(result) => {
+            if !result.ok {
+                let had_error = false
+                for i in 0..result.diagnostics.len() {
+                    let item = result.diagnostics[i]
+                    if item.severity is .Error {
+                        had_error = true
+                        if item.kind == .UnmanagedCollision {
+                            if !state.host_config.confirm_unmanaged_overwrite {
+                                out.push(production_export_flow_blocking_item(
+                                    .PublishConfirmation,
+                                    item.message,
+                                    item.guidance,
+                                    item.path,
+                                ))
+                            }
+                        } else {
+                            out.push(production_export_flow_blocking_item(
+                                .ProductionBuild,
+                                item.message,
+                                item.guidance,
+                                item.path,
+                            ))
+                        }
+                    }
+                }
+                if !had_error {
+                    out.push(production_export_flow_blocking_item(
+                        .ProductionBuild,
+                        "The production build did not complete.",
+                        "Review the build output and run the production build again.",
+                        "",
+                    ))
+                }
+            }
+        },
+        Option.None => (),
+    }
+    let build_ok = production_export_flow_build_ok(state)
+    let cleanup = production_export_flow_cleanup_state(state)
+    if build_ok {
+        match cleanup.status {
+            .ConfirmationRequired => {
+                let path = if cleanup.removable.len() > 0u64 { cleanup.removable[0u64].clone() } else { "" }
+                out.push(production_export_flow_blocking_item(
+                    .CleanupConfirmation,
+                    cleanup.blocking_reason,
+                    "Review the cleanup preview and confirm before removing stale files.",
+                    path,
+                ))
+            },
+            .Blocked => {
+                let added = false
+                match state.cleanup_result {
+                    Option.Some(result) => {
+                        for i in 0..result.diagnostics.len() {
+                            let item = result.diagnostics[i]
+                            if item.severity is .Error {
+                                out.push(production_export_flow_blocking_item(
+                                    .Cleanup,
+                                    item.message,
+                                    item.guidance,
+                                    item.path,
+                                ))
+                                added = true
+                            }
+                        }
+                    },
+                    Option.None => (),
+                }
+                if !added {
+                    out.push(production_export_flow_blocking_item(
+                        .Cleanup,
+                        cleanup.blocking_reason,
+                        "Review the cleanup result and retry cleanup.",
+                        "",
+                    ))
+                }
+            },
+            _ => (),
+        }
+    }
+    let cleanup_gate = production_export_flow_cleanup_is_gate(cleanup.status)
+    if build_ok && !cleanup_gate {
+        let destination = production_export_flow_destination_state(state)
+        let destination_blocked = !destination.valid && destination.checked && !destination.blocking_reason.is_empty()
+        if destination_blocked {
+            out.push(production_export_flow_blocking_item(
+                .ExportDestination,
+                destination.blocking_reason,
+                destination.guidance,
+                destination.destination,
+            ))
+        }
+        match state.export_result {
+            Option.Some(result) => {
+                if !result.ok {
+                    production_export_flow_push_export_blockers(
+                        mut out,
+                        result.diagnostics,
+                        destination_blocked,
+                        .ExportResult,
+                    )
+                }
+            },
+            Option.None => {
+                match state.export_plan {
+                    Option.Some(plan) => {
+                        if !plan.ok {
+                            production_export_flow_push_export_blockers(
+                                mut out,
+                                plan.diagnostics,
+                                destination_blocked,
+                                .ExportPlan,
+                            )
+                        }
+                    },
+                    Option.None => (),
+                }
+            },
+        }
+        if production_export_flow_export_ok(state) {
+            match state.zip_outcome {
+                Option.Some(outcome) => {
+                    if !outcome.ok {
+                        let added = false
+                        for i in 0..outcome.diagnostics.len() {
+                            let item = outcome.diagnostics[i]
+                            if item.severity is .Error {
+                                out.push(production_export_flow_blocking_item(
+                                    .ZipArchive,
+                                    item.message,
+                                    item.guidance,
+                                    item.path,
+                                ))
+                                added = true
+                            }
+                        }
+                        if !added {
+                            let zip = production_export_flow_zip_state(state)
+                            out.push(production_export_flow_blocking_item(
+                                .ZipArchive,
+                                zip.blocking_reason,
+                                "Review the ZIP archive problem and try again.",
+                                "",
+                            ))
+                        }
+                    } else {
+                        match state.zip_file_result {
+                            Option.Some(saved) => {
+                                if !saved.ok {
+                                    let added = false
+                                    for i in 0..saved.diagnostics.len() {
+                                        let item = saved.diagnostics[i]
+                                        if item.severity is .Error {
+                                            out.push(production_export_flow_blocking_item(
+                                                .ZipSave,
+                                                item.message,
+                                                item.guidance,
+                                                item.path,
+                                            ))
+                                            added = true
+                                        }
+                                    }
+                                    if !added {
+                                        let zip = production_export_flow_zip_state(state)
+                                        out.push(production_export_flow_blocking_item(
+                                            .ZipSave,
+                                            zip.blocking_reason,
+                                            "Choose a writable ZIP file path and try again.",
+                                            "",
+                                        ))
+                                    }
+                                }
+                            },
+                            Option.None => {
+                                if state.zip_path.trim().is_empty() {
+                                    out.push(production_export_flow_blocking_item(
+                                        .ZipSave,
+                                        "Choose a ZIP file path before saving the archive.",
+                                        "Pick a folder and file name for the ZIP archive.",
+                                        "",
+                                    ))
+                                }
+                            },
+                        }
+                    }
+                },
+                Option.None => (),
+            }
+        }
+    }
+    out
+}
+
+/// Ordered step views with labels, statuses, and concise details.
+pub fn production_export_flow_steps(state: ProductionExportFlowState) -> Vec<ProductionExportFlowStepView> {
+    let steps = Vec<ProductionExportFlowStepView>.new()
+    let config_errors = production_export_flow_config_errors(state)
+    let build_ok = production_export_flow_build_ok(state)
+    let export_ok = production_export_flow_export_ok(state)
+    let cleanup = production_export_flow_cleanup_state(state)
+    let cleanup_gate = production_export_flow_cleanup_is_gate(cleanup.status)
+    let export_ready = build_ok && !cleanup_gate
+    let destination = production_export_flow_destination_state(state)
+
+    let build_status: ProductionExportFlowStepStatus = .Current
+    let build_detail = "Run the production build to publish the site."
+    if config_errors.len() > 0u64 {
+        build_status = .Blocked
+        build_detail = config_errors[0u64].message.clone()
+    } else {
+        match state.build_result {
+            Option.None => (),
+            Option.Some(result) => {
+                if result.ok {
+                    build_status = .Complete
+                    build_detail = "Production output is ready at '${result.output_root}'."
+                } else if production_export_flow_has_host_kind(result.diagnostics, .UnmanagedCollision)
+                    && state.host_config.confirm_unmanaged_overwrite {
+                    build_status = .Current
+                    build_detail = "Overwrite of unmanaged output files is confirmed; run the production build again."
+                } else {
+                    build_status = .Blocked
+                    build_detail = production_export_flow_build_result_summary(result)
+                }
+            },
+        }
+    }
+    steps.push(production_export_flow_step_view(.ProductionBuild, build_status, build_detail))
+
+    let summary_status: ProductionExportFlowStepStatus = .Pending
+    let summary_detail = "Build result appears after a production build."
+    match state.build_result {
+        Option.None => (),
+        Option.Some(result) => {
+            summary_detail = production_export_flow_build_result_summary(result)
+            if result.ok {
+                summary_status = .Complete
+            } else if production_export_flow_has_host_kind(result.diagnostics, .UnmanagedCollision)
+                && state.host_config.confirm_unmanaged_overwrite {
+                summary_status = .Current
+            } else {
+                summary_status = .Blocked
+            }
+        },
+    }
+    steps.push(production_export_flow_step_view(.BuildSummary, summary_status, summary_detail))
+
+    let cleanup_status: ProductionExportFlowStepStatus = .Pending
+    let cleanup_detail = "Cleanup becomes available after a successful production build."
+    if build_ok {
+        cleanup_detail = cleanup.summary.clone()
+        match cleanup.status {
+            .Pending => cleanup_status = .Pending,
+            .NoRecord => cleanup_status = .Skipped,
+            .NothingToRemove => cleanup_status = .Skipped,
+            .ConfirmationRequired => cleanup_status = .Blocked,
+            .ReadyToClean => cleanup_status = .Current,
+            .Complete => cleanup_status = .Complete,
+            .Blocked => cleanup_status = .Blocked,
+        }
+    }
+    steps.push(production_export_flow_step_view(.Cleanup, cleanup_status, cleanup_detail))
+
+    let destination_status: ProductionExportFlowStepStatus = .Pending
+    let destination_detail = "Choose the export folder after the production build and cleanup are complete."
+    if export_ready {
+        if destination.valid {
+            destination_status = .Complete
+            destination_detail = destination.summary.clone()
+        } else if destination.checked {
+            destination_status = .Blocked
+            destination_detail = destination.blocking_reason.clone()
+        } else if state.export_config.destination_root.trim().is_empty() {
+            destination_status = .Current
+            destination_detail = "Choose an export folder outside the project and output."
+        } else {
+            destination_status = .Current
+            destination_detail = "Validate the export folder before exporting."
+        }
+    }
+    steps.push(production_export_flow_step_view(.ExportDestination, destination_status, destination_detail))
+
+    let policy_status: ProductionExportFlowStepStatus = .Pending
+    let policy_detail = "Existing-file policy applies after an export folder is selected."
+    if export_ready {
+        let label = export_host_existing_policy_label(state.export_config.existing_policy)
+        if !destination.valid {
+            policy_detail = "Select a valid export folder first."
+        } else {
+            let policy_problem = production_export_flow_policy_problem_message(state)
+            if !policy_problem.is_empty() {
+                policy_status = .Blocked
+                policy_detail = "${label} - ${policy_problem}"
+            } else {
+                let plan_ok = match state.export_plan {
+                    Option.Some(plan) => plan.ok,
+                    Option.None => false,
+                }
+                if export_ok || plan_ok {
+                    policy_status = .Complete
+                } else {
+                    policy_status = .Current
+                }
+                policy_detail = "Policy: ${label}."
+            }
+        }
+    }
+    steps.push(production_export_flow_step_view(.ExportPolicy, policy_status, policy_detail))
+
+    let plan_status: ProductionExportFlowStepStatus = .Pending
+    let plan_detail = "The export plan appears after the production build and cleanup are complete."
+    if export_ready {
+        let plan_summary = match state.export_plan {
+            Option.Some(plan) => production_export_flow_export_plan_summary(plan),
+            Option.None => "No export plan yet.",
+        }
+        let plan_ok = match state.export_plan {
+            Option.Some(plan) => plan.ok,
+            Option.None => false,
+        }
+        match state.export_result {
+            Option.Some(result) => {
+                if result.ok {
+                    plan_status = .Complete
+                    if plan_ok {
+                        plan_detail = plan_summary
+                    } else {
+                        plan_detail = "Export completed."
+                    }
+                } else {
+                    plan_status = .Blocked
+                    if plan_ok {
+                        plan_detail = production_export_flow_export_result_summary(result)
+                    } else {
+                        plan_detail = plan_summary
+                    }
+                }
+            },
+            Option.None => {
+                match state.export_plan {
+                    Option.Some(_) => {
+                        plan_detail = plan_summary
+                        if plan_ok {
+                            plan_status = .Current
+                        } else {
+                            plan_status = .Blocked
+                        }
+                    },
+                    Option.None => {
+                        if !destination.valid {
+                            plan_status = .Pending
+                            plan_detail = "Choose and validate an export folder first."
+                        } else {
+                            plan_status = .Current
+                            plan_detail = "Review the export plan before exporting."
+                        }
+                    },
+                }
+            },
+        }
+    }
+    steps.push(production_export_flow_step_view(.ExportPlan, plan_status, plan_detail))
+
+    let result_status: ProductionExportFlowStepStatus = .Pending
+    let result_detail = "The export result appears after the export runs."
+    if export_ready {
+        match state.export_result {
+            Option.Some(result) => {
+                result_detail = production_export_flow_export_result_summary(result)
+                if result.ok {
+                    result_status = .Complete
+                } else {
+                    result_status = .Blocked
+                }
+            },
+            Option.None => {
+                result_detail = "No export has run yet."
+            },
+        }
+    }
+    steps.push(production_export_flow_step_view(.ExportResult, result_status, result_detail))
+
+    let zip_status: ProductionExportFlowStepStatus = .Pending
+    let zip_detail = "ZIP archive becomes available after a successful export."
+    if export_ok {
+        let zip = production_export_flow_zip_state(state)
+        zip_detail = zip.summary.clone()
+        match zip.status {
+            .Unavailable => zip_status = .Pending,
+            .Available => zip_status = .Current,
+            .Blocked => zip_status = .Blocked,
+            .SavePathRequired => zip_status = .Current,
+            .Ready => zip_status = .Current,
+            .Saved => zip_status = .Complete,
+        }
+    }
+    steps.push(production_export_flow_step_view(.ZipArchive, zip_status, zip_detail))
+
+    let actions_status: ProductionExportFlowStepStatus = .Pending
+    let actions_detail = "Exported-site actions become available after a successful export."
+    if export_ok {
+        actions_status = .Complete
+        match state.export_result {
+            Option.Some(result) => {
+                let preview = production_export_flow_preview_action(state)
+                if preview.available && !preview.url.is_empty() {
+                    actions_detail = "Reveal or preview the exported site at '${result.destination_root}' (${preview.url})."
+                } else {
+                    actions_detail = "Reveal or preview the exported site at '${result.destination_root}'."
+                }
+            },
+            Option.None => (),
+        }
+    }
+    steps.push(production_export_flow_step_view(.ExportedActions, actions_status, actions_detail))
+    steps
+}
+
+/// Complete view snapshot for shell binding.
+pub fn production_export_flow_view(state: ProductionExportFlowState) -> ProductionExportFlowView {
+    let phase = production_export_flow_phase(state)
+    let action = production_export_flow_next_action(state)
+    let phase_label = production_export_flow_phase_label(phase)
+    let status_summary = if action.blocking_reason.is_empty() {
+        "${phase_label}: ${action.label}"
+    } else {
+        "${phase_label}: ${action.blocking_reason}"
+    }
+    let export_plan_summary = match state.export_plan {
+        Option.Some(plan) => production_export_flow_export_plan_summary(plan),
+        Option.None => "No export plan yet.",
+    }
+    let export_result_summary = match state.export_result {
+        Option.Some(result) => production_export_flow_export_result_summary(result),
+        Option.None => "No export result yet.",
+    }
+    ProductionExportFlowView {
+        phase,
+        phase_label,
+        status_summary,
+        steps: production_export_flow_steps(state),
+        next_action: action,
+        blocking: production_export_flow_blocking(state),
+        build_summary: production_export_flow_build_summary(state),
+        record_summary: production_export_flow_build_record_summary(state),
+        cleanup: production_export_flow_cleanup_state(state),
+        destination: production_export_flow_destination_state(state),
+        policies: production_export_flow_policy_options(state),
+        export_plan_summary,
+        export_result_summary,
+        zip: production_export_flow_zip_state(state),
+        reveal_output: production_export_flow_reveal_output_action(state),
+        reveal_exported: production_export_flow_reveal_exported_action(state),
+        preview: production_export_flow_preview_action(state),
+    }
+}
+
+priv fn production_export_flow_build_ok(state: ProductionExportFlowState) -> bool {
+    match state.build_result {
+        Option.Some(result) => result.ok,
+        Option.None => false,
+    }
+}
+
+priv fn production_export_flow_export_ok(state: ProductionExportFlowState) -> bool {
+    match state.export_result {
+        Option.Some(result) => result.ok,
+        Option.None => false,
+    }
+}
+
+priv fn production_export_flow_cleanup_is_gate(status: ProductionExportFlowCleanupStatus) -> bool {
+    status == .ConfirmationRequired || status == .ReadyToClean || status == .Blocked
+}
+
+priv fn production_export_flow_cleanup_plan_opt(state: ProductionExportFlowState) -> Option<ProductionCleanupPlan> {
+    match state.build_result {
+        Option.Some(result) => match result.cleanup_plan {
+            Option.Some(plan) => Option.Some(plan.clone()),
+            Option.None => Option.None,
+        },
+        Option.None => Option.None,
+    }
+}
+
+priv fn production_export_flow_config_errors(state: ProductionExportFlowState) -> Vec<ProductionHostDiagnostic> {
+    let errors = Vec<ProductionHostDiagnostic>.new()
+    let diagnostics = production_export_flow_validate_config(state)
+    for i in 0..diagnostics.len() {
+        if diagnostics[i].severity is .Error {
+            errors.push(diagnostics[i].clone())
+        }
+    }
+    errors
+}
+
+priv fn production_export_flow_first_host_error(diagnostics: Vec<ProductionHostDiagnostic>) -> Option<u64> {
+    for i in 0..diagnostics.len() {
+        if diagnostics[i].severity is .Error {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn production_export_flow_first_export_error(diagnostics: Vec<ExportHostDiagnostic>) -> Option<u64> {
+    for i in 0..diagnostics.len() {
+        if diagnostics[i].severity is .Error {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn production_export_flow_cleanup_error_message(diagnostics: Vec<ProductionHostDiagnostic>) -> str {
+    let idx_opt = production_export_flow_first_host_error(diagnostics)
+    match idx_opt {
+        Option.Some(idx) => diagnostics[idx].message.clone(),
+        Option.None => "",
+    }
+}
+
+priv fn production_export_flow_export_error_message(diagnostics: Vec<ExportHostDiagnostic>) -> str {
+    let idx_opt = production_export_flow_first_export_error(diagnostics)
+    match idx_opt {
+        Option.Some(idx) => diagnostics[idx].message.clone(),
+        Option.None => "",
+    }
+}
+
+priv fn production_export_flow_has_host_kind(diagnostics: Vec<ProductionHostDiagnostic>, kind: ProductionHostIssueKind) -> bool {
+    for i in 0..diagnostics.len() {
+        if diagnostics[i].severity is .Error && diagnostics[i].kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+priv fn production_export_flow_has_export_kind(diagnostics: Vec<ExportHostDiagnostic>, kind: ExportHostIssueKind) -> bool {
+    for i in 0..diagnostics.len() {
+        if diagnostics[i].severity is .Error && diagnostics[i].kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+priv fn production_export_flow_export_kind_message(diagnostics: Vec<ExportHostDiagnostic>, kind: ExportHostIssueKind) -> str {
+    for i in 0..diagnostics.len() {
+        if diagnostics[i].severity is .Error && diagnostics[i].kind == kind {
+            return diagnostics[i].message.clone()
+        }
+    }
+    ""
+}
+
+priv fn production_export_flow_policy_problem_message(state: ProductionExportFlowState) -> str {
+    match state.export_result {
+        Option.Some(result) => {
+            if !result.ok {
+                let collision = production_export_flow_export_kind_message(result.diagnostics, .Collision)
+                if !collision.is_empty() { return collision }
+                return production_export_flow_export_kind_message(result.diagnostics, .DestinationNotEmpty)
+            }
+        },
+        Option.None => (),
+    }
+    match state.export_plan {
+        Option.Some(plan) => {
+            if !plan.ok {
+                let collision = production_export_flow_export_kind_message(plan.diagnostics, .Collision)
+                if !collision.is_empty() { return collision }
+                return production_export_flow_export_kind_message(plan.diagnostics, .DestinationNotEmpty)
+            }
+        },
+        Option.None => (),
+    }
+    ""
+}
+
+priv fn production_export_flow_destination_inferred(state: ProductionExportFlowState) -> ProductionExportFlowDestinationState {
+    match state.export_result {
+        Option.Some(result) => {
+            if result.ok {
+                let dest = result.destination_root.clone()
+                return production_export_flow_destination_ready(dest)
+            }
+            let diagnostic = production_export_flow_export_kind_diagnostic(result.diagnostics, .DestinationInvalid)
+            match diagnostic {
+                Option.Some(item) => return production_export_flow_destination_blocked(state, item),
+                Option.None => (),
+            }
+        },
+        Option.None => (),
+    }
+    match state.export_plan {
+        Option.Some(plan) => {
+            if plan.ok {
+                return production_export_flow_destination_ready(plan.destination_root)
+            }
+            let diagnostic = production_export_flow_export_kind_diagnostic(plan.diagnostics, .DestinationInvalid)
+            match diagnostic {
+                Option.Some(item) => return production_export_flow_destination_blocked(state, item),
+                Option.None => (),
+            }
+        },
+        Option.None => (),
+    }
+    let raw = state.export_config.destination_root.trim()
+    if raw.is_empty() {
+        return ProductionExportFlowDestinationState {
+            checked: false,
+            valid: false,
+            destination: "",
+            problem: Option.None,
+            problem_label: "",
+            message: "Choose an export folder.",
+            guidance: "Select a folder for the exported static site.",
+            summary: "Choose an export folder.",
+            blocking_reason: "Choose an export folder.",
+        }
+    }
+    let dest = production_normalize_path(raw)
+    ProductionExportFlowDestinationState {
+        checked: false,
+        valid: false,
+        destination: dest.clone(),
+        problem: Option.None,
+        problem_label: "",
+        message: "Export folder '${dest}' has not been validated yet.".clone(),
+        guidance: "Validate the export folder before exporting.",
+        summary: "Export folder '${dest}' is not validated.".clone(),
+        blocking_reason: "Validate the export folder before exporting.",
+    }
+}
+
+priv fn production_export_flow_destination_ready(dest: str) -> ProductionExportFlowDestinationState {
+    let summary = "Export folder '${dest}' is ready.".clone()
+    ProductionExportFlowDestinationState {
+        checked: true,
+        valid: true,
+        destination: dest.clone(),
+        problem: Option.None,
+        problem_label: "",
+        message: summary.clone(),
+        guidance: "",
+        summary,
+        blocking_reason: "",
+    }
+}
+
+priv fn production_export_flow_destination_blocked(state: ProductionExportFlowState, item: ExportHostDiagnostic) -> ProductionExportFlowDestinationState {
+    let dest = production_normalize_path(state.export_config.destination_root.trim())
+    let summary = if item.guidance.is_empty() {
+        item.message.clone()
+    } else {
+        "${item.message} ${item.guidance}".clone()
+    }
+    ProductionExportFlowDestinationState {
+        checked: true,
+        valid: false,
+        destination: dest,
+        problem: Option.None,
+        problem_label: "",
+        message: item.message.clone(),
+        guidance: item.guidance.clone(),
+        summary,
+        blocking_reason: item.message.clone(),
+    }
+}
+
+priv fn production_export_flow_export_kind_diagnostic(diagnostics: Vec<ExportHostDiagnostic>, kind: ExportHostIssueKind) -> Option<ExportHostDiagnostic> {
+    for i in 0..diagnostics.len() {
+        if diagnostics[i].severity is .Error && diagnostics[i].kind == kind {
+            return Option.Some(diagnostics[i].clone())
+        }
+    }
+    Option.None
+}
+
+priv fn production_export_flow_action(
+    kind: ProductionExportFlowActionKind,
+    label: str,
+    enabled: bool,
+    blocking_reason: str,
+) -> ProductionExportFlowAction {
+    ProductionExportFlowAction {
+        kind,
+        label: label.clone(),
+        enabled,
+        blocking_reason: blocking_reason.clone(),
+    }
+}
+
+priv fn production_export_flow_result_action(diagnostics: Vec<ExportHostDiagnostic>) -> ProductionExportFlowAction {
+    if production_export_flow_has_export_kind(diagnostics, .DestinationInvalid) {
+        return production_export_flow_action(.ChooseExportDestination, "Choose export folder", true, "")
+    }
+    if production_export_flow_has_export_kind(diagnostics, .DestinationNotEmpty)
+        || production_export_flow_has_export_kind(diagnostics, .Collision) {
+        return production_export_flow_action(.ChooseExportPolicy, "Change the existing-file policy or choose another folder", true, "")
+    }
+    if production_export_flow_has_export_kind(diagnostics, .OutputInvalid) {
+        let message = production_export_flow_export_error_message(diagnostics)
+        return production_export_flow_action(.FixProductionConfig, "Fix production settings", false, message)
+    }
+    production_export_flow_action(.RunExport, "Retry export", true, "")
+}
+
+priv fn production_export_flow_plan_action(plan: ExportHostPlan) -> ProductionExportFlowAction {
+    let diagnostics = plan.diagnostics.clone()
+    if production_export_flow_has_export_kind(diagnostics, .DestinationInvalid) {
+        return production_export_flow_action(.ChooseExportDestination, "Choose export folder", true, "")
+    }
+    if production_export_flow_has_export_kind(diagnostics, .DestinationNotEmpty)
+        || production_export_flow_has_export_kind(diagnostics, .Collision) {
+        return production_export_flow_action(.ChooseExportPolicy, "Change the existing-file policy or choose another folder", true, "")
+    }
+    if production_export_flow_has_export_kind(diagnostics, .OutputInvalid) {
+        let message = production_export_flow_export_error_message(diagnostics)
+        return production_export_flow_action(.FixProductionConfig, "Fix production settings", false, message)
+    }
+    if production_export_flow_has_export_kind(diagnostics, .NothingToExport) {
+        return production_export_flow_action(.RunProductionBuild, "Run production build again", true, "")
+    }
+    let message = production_export_flow_export_error_message(diagnostics)
+    let reason = if message.is_empty() {
+        "Review the export plan before exporting."
+    } else {
+        message
+    }
+    production_export_flow_action(.ResolveExportProblem, "Resolve the export problem", false, reason)
+}
+
+priv fn production_export_flow_blocking_item(
+    kind: ProductionExportFlowBlockingKind,
+    message: str,
+    guidance: str,
+    path: str,
+) -> ProductionExportFlowBlocking {
+    ProductionExportFlowBlocking {
+        kind,
+        message: message.clone(),
+        guidance: guidance.clone(),
+        path: path.clone(),
+    }
+}
+
+priv fn production_export_flow_push_export_blockers(
+    mut out: Vec<ProductionExportFlowBlocking>,
+    diagnostics: Vec<ExportHostDiagnostic>,
+    destination_blocked: bool,
+    fallback: ProductionExportFlowBlockingKind,
+) {
+    for i in 0..diagnostics.len() {
+        let item = diagnostics[i]
+        if item.severity is .Error {
+            if item.kind == .DestinationInvalid && destination_blocked { continue }
+            let kind = match item.kind {
+                .DestinationInvalid => ProductionExportFlowBlockingKind.ExportDestination,
+                .DestinationNotEmpty => ProductionExportFlowBlockingKind.ExportPolicy,
+                .Collision => ProductionExportFlowBlockingKind.ExportPolicy,
+                _ => fallback,
+            }
+            out.push(production_export_flow_blocking_item(
+                kind,
+                item.message,
+                item.guidance,
+                item.path,
+            ))
+        }
+    }
+}
+
+priv fn production_export_flow_step_view(
+    step: ProductionExportFlowStep,
+    status: ProductionExportFlowStepStatus,
+    detail: str,
+) -> ProductionExportFlowStepView {
+    ProductionExportFlowStepView {
+        step,
+        label: production_export_flow_step_label(step),
+        status,
+        detail: detail.clone(),
+    }
+}
+
+priv fn production_export_flow_file_count(count: u64) -> str {
+    if count == 1u64 { return "1 file" }
+    "${count} files"
+}
+
+priv fn production_export_flow_path_count(count: u64) -> str {
+    if count == 1u64 { return "1 path" }
+    "${count} paths"
+}
+
+priv fn production_export_flow_stale_file_count(count: u64) -> str {
+    if count == 1u64 { return "1 stale generated file" }
+    "${count} stale generated files"
+}

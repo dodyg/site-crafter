@@ -1,0 +1,66 @@
+namespace sitecrafter.editor
+
+priv fn prot_text(text: str, range: ProtectedRange) -> str {
+    text[range.span.start..range.span.end].clone()
+}
+
+test "markdown protection scans body liquid but treats front matter as its own region" {
+    let text = "---\ntitle: {{ title }}\n---\n# Hello {{ name }}\n{% if x %}ok{% endif %}\n"
+    let protection = scan_markdown_protection(text)
+    assert protection.front_matter is .Some
+    assert protection.ranges.len() == 3u64
+    assert protection.ranges[0u64] == ProtectedRange { span: Span.new(35u64, 45u64), kind: .LiquidOutput }
+    assert protection.ranges[1u64] == ProtectedRange { span: Span.new(46u64, 56u64), kind: .LiquidTag }
+    assert protection.ranges[2u64] == ProtectedRange { span: Span.new(58u64, 69u64), kind: .LiquidTag }
+    assert prot_text(text, protection.ranges[0u64]) == "{{ name }}"
+    assert protected_at(protection, 36u64) == .Some(protection.ranges[0u64])
+    assert protected_at(protection, 0u64) is .None
+}
+
+test "markdown protection groups raw and comment blocks and keeps inner liquid untouched" {
+    let text = "A {% raw %}{{ not_liquid }}{% endraw %} B {% comment %}{{ hidden }} {% if x %}{% endcomment %} C {{ visible }}"
+    let protection = scan_markdown_protection(text)
+    assert protection.ranges.len() == 3u64
+    assert protection.ranges[0u64].kind == .LiquidRaw
+    assert prot_text(text, protection.ranges[0u64]) == "{% raw %}{{ not_liquid }}{% endraw %}"
+    assert protection.ranges[1u64].kind == .LiquidRaw
+    assert prot_text(text, protection.ranges[1u64]) == "{% comment %}{{ hidden }} {% if x %}{% endcomment %}"
+    assert protection.ranges[2u64].kind == .LiquidOutput
+    assert prot_text(text, protection.ranges[2u64]) == "{{ visible }}"
+}
+
+test "markdown protection covers code fences before liquid scanning" {
+    let text = "```liquid\n{{ hidden }}\n```\nAfter {{ shown }}\n"
+    let protection = scan_markdown_protection(text)
+    assert protection.ranges.len() == 2u64
+    assert protection.ranges[0u64] == ProtectedRange { span: Span.new(0u64, 27u64), kind: .CodeFence }
+    assert protection.ranges[1u64] == ProtectedRange { span: Span.new(33u64, 44u64), kind: .LiquidOutput }
+
+    let tilde = "~~~\n{{ hidden }}\n~~~\n{{ shown }}"
+    let tilde_protection = scan_markdown_protection(tilde)
+    assert tilde_protection.ranges.len() == 2u64
+    assert tilde_protection.ranges[0u64].span == Span.new(0u64, 21u64)
+    assert tilde_protection.ranges[1u64].kind == .LiquidOutput
+}
+
+test "markdown protection covers raw html tags and comments without inner liquid tokens" {
+    let text = "before <!-- {{ x }} --> <div class=\"a > b\">text</div> after"
+    let protection = scan_markdown_protection(text)
+    assert protection.ranges.len() == 3u64
+    assert protection.ranges[0u64].kind == .Html
+    assert prot_text(text, protection.ranges[0u64]) == "<!-- {{ x }} -->"
+    assert protection.ranges[1u64].kind == .Html
+    assert prot_text(text, protection.ranges[1u64]) == "<div class=\"a > b\">"
+    assert protection.ranges[2u64].kind == .Html
+    assert prot_text(text, protection.ranges[2u64]) == "</div>"
+}
+
+test "markdown protection marks unclosed liquid and html comments to the end" {
+    let liquid = scan_markdown_protection("a {{ unclosed")
+    assert liquid.ranges.len() == 1u64
+    assert liquid.ranges[0u64] == ProtectedRange { span: Span.new(2u64, 13u64), kind: .LiquidOutput }
+
+    let comment = scan_markdown_protection("a <!-- open")
+    assert comment.ranges.len() == 1u64
+    assert comment.ranges[0u64] == ProtectedRange { span: Span.new(2u64, 11u64), kind: .Html }
+}

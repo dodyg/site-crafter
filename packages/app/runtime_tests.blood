@@ -1,0 +1,95 @@
+namespace sitecrafter.app
+
+test "runtime parses bouze version output forms" {
+    let basic = bouze_parse_version_output("bouze 0.1.0\n") ?? BouzeVersion { major: 0u64, minor: 0u64, patch: 0u64 }
+    assert basic == BouzeVersion { major: 0u64, minor: 1u64, patch: 0u64 }
+    assert bouze_version_text(basic) == "0.1.0"
+    assert bouze_parse_version_output("Bouze version 0.2.3\r\n") == .Some(BouzeVersion { major: 0u64, minor: 2u64, patch: 3u64 })
+    assert bouze_parse_version_output("  bouze v0.4.5  \n") == .Some(BouzeVersion { major: 0u64, minor: 4u64, patch: 5u64 })
+    assert bouze_parse_version_output("bouze 0.3.0-beta.1") == .Some(BouzeVersion { major: 0u64, minor: 3u64, patch: 0u64 })
+    assert bouze_parse_version_output("bouze 0.1.0 (build 123)") == .Some(BouzeVersion { major: 0u64, minor: 1u64, patch: 0u64 })
+    assert bouze_parse_version_output("noise\nbouze 1.2.3\nmore\n") == .Some(BouzeVersion { major: 1u64, minor: 2u64, patch: 3u64 })
+    assert bouze_parse_version_output("") is .None
+    assert bouze_parse_version_output("error: unknown command\n") is .None
+    assert bouze_parse_version_output("bouze\n") is .None
+    assert bouze_parse_version_output("bouze 0.1\n") is .None
+    assert bouze_parse_version_output("bouze 0.1.0.4\n") is .None
+    assert bouze_parse_version_output("bouze a.b.c\n") is .None
+    assert bouze_parse_version_output("bouze 1..0\n") is .None
+    assert bouze_parse_version_output("bouze 9999999999999999999.0.0\n") is .None
+}
+
+test "runtime validates compatibility against the minimum baseline" {
+    let minimum = bouze_minimum_version()
+    assert bouze_version_text(minimum) == "0.1.0"
+    assert bouze_version_supported(BouzeVersion { major: 0u64, minor: 1u64, patch: 0u64 })
+    assert bouze_version_supported(BouzeVersion { major: 0u64, minor: 1u64, patch: 1u64 })
+    assert bouze_version_supported(BouzeVersion { major: 0u64, minor: 2u64, patch: 0u64 })
+    assert bouze_version_supported(BouzeVersion { major: 1u64, minor: 0u64, patch: 0u64 })
+    assert !bouze_version_supported(BouzeVersion { major: 0u64, minor: 0u64, patch: 9u64 })
+
+    let higher = BouzeVersion { major: 0u64, minor: 2u64, patch: 0u64 }
+    assert bouze_version_compatible(higher, higher)
+    assert bouze_version_compatible(BouzeVersion { major: 0u64, minor: 2u64, patch: 1u64 }, higher)
+    assert bouze_version_compatible(BouzeVersion { major: 1u64, minor: 0u64, patch: 0u64 }, higher)
+    assert !bouze_version_compatible(BouzeVersion { major: 0u64, minor: 1u64, patch: 9u64 }, higher)
+    assert !bouze_version_compatible(BouzeVersion { major: 0u64, minor: 3u64, patch: 0u64 }, BouzeVersion { major: 1u64, minor: 0u64, patch: 0u64 })
+}
+
+test "runtime selection reports ready bundled and local override programs" {
+    let bundled = bouze_runtime_select("C:\\App\\bouze.exe", "", .Some("bouze 0.1.0\n"))
+    assert bundled.program == "C:\\App\\bouze.exe"
+    assert bundled.source is .Bundled
+    assert bundled.status is .Ready
+    assert bundled.version == .Some(BouzeVersion { major: 0u64, minor: 1u64, patch: 0u64 })
+    assert bundled.message.contains("0.1.0")
+    assert bundled.message.contains("C:\\App\\bouze.exe")
+
+    let override_program = bouze_runtime_select("C:\\App\\bouze.exe", "  D:\\Tools\\bouze.exe  ", .Some("Bouze version 0.2.0\n"))
+    assert override_program.program == "D:\\Tools\\bouze.exe"
+    assert override_program.source is .LocalOverride
+    assert override_program.status is .Ready
+    assert override_program.version == .Some(BouzeVersion { major: 0u64, minor: 2u64, patch: 0u64 })
+    assert override_program.message.contains("0.2.0")
+    assert override_program.message.contains("D:\\Tools\\bouze.exe")
+
+    let blank_override = bouze_runtime_select("bouze", "   ", .Some("bouze 0.1.0"))
+    assert blank_override.program == "bouze"
+    assert blank_override.source is .Bundled
+    assert blank_override.status is .Ready
+    assert bouze_runtime_effective_program("bundled-bouze", "local-bouze") == "local-bouze"
+    assert bouze_runtime_effective_program("bundled-bouze", "") == "bundled-bouze"
+    assert bouze_runtime_effective_source("local-bouze") is .LocalOverride
+    assert bouze_runtime_effective_source("") is .Bundled
+}
+
+test "runtime selection reports actionable missing unrecognized and incompatible states" {
+    let no_program = bouze_runtime_select("", "", .Some("bouze 0.1.0"))
+    assert no_program.status is .Missing
+    assert no_program.version is .None
+    assert no_program.message.contains("Choose")
+
+    let unstartable = bouze_runtime_select("C:\\App\\bouze.exe", "", .None)
+    assert unstartable.status is .Missing
+    assert unstartable.program == "C:\\App\\bouze.exe"
+    assert unstartable.source is .Bundled
+    assert unstartable.message.contains("C:\\App\\bouze.exe")
+    assert unstartable.message.contains("Choose")
+
+    let invalid = bouze_runtime_select("bouze", "", .Some("error: unknown flag\n"))
+    assert invalid.status is .UnrecognizedVersion
+    assert invalid.version is .None
+    assert invalid.message.contains("0.1.0")
+    assert invalid.message.contains("Choose")
+
+    let old = bouze_runtime_select("bouze", "", .Some("bouze 0.0.9\n"))
+    assert old.status is .Incompatible
+    assert old.version == .Some(BouzeVersion { major: 0u64, minor: 0u64, patch: 9u64 })
+    assert old.message.contains("0.0.9")
+    assert old.message.contains("0.1.0")
+    assert old.message.contains("Choose")
+
+    let exact = bouze_runtime_select("bouze", "", .Some("bouze 0.1.0\n"))
+    assert exact.status is .Ready
+    assert exact.version == .Some(BouzeVersion { major: 0u64, minor: 1u64, patch: 0u64 })
+}

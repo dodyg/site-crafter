@@ -1,0 +1,346 @@
+namespace sitecrafter.app
+
+priv fn media_test_planned(move outcome: MediaImportOutcome) -> MediaImportPlan {
+    match move outcome {
+        .Planned(plan) => plan,
+        .Rejected(_) => {
+            assert false
+            MediaImportPlan {
+                source_path: "",
+                destination_path: "",
+                file_name: "",
+                renamed: false,
+                reference_path: "",
+                kind: .Image,
+            }
+        },
+    }
+}
+
+priv fn media_test_rejection(move outcome: MediaImportOutcome) -> MediaImportError {
+    match move outcome {
+        .Planned(_) => {
+            assert false
+            MediaImportError.EmptySource
+        },
+        .Rejected(err) => err,
+    }
+}
+
+priv fn media_test_destination(move option: Option<MediaDestination>) -> MediaDestination {
+    match move option {
+        .Some(destination) => destination,
+        .None => {
+            assert false
+            MediaDestination { relative_path: "", file_name: "", renamed: false }
+        },
+    }
+}
+
+priv fn media_test_edit_plan(move option: Option<sitecrafter.editor.EditPlan>) -> sitecrafter.editor.EditPlan {
+    match move option {
+        .Some(plan) => plan,
+        .None => {
+            assert false
+            sitecrafter.editor.EditPlan { edits: [], selection: sitecrafter.editor.Span.new(0u64, 0u64) }
+        },
+    }
+}
+
+test "media classifies supported image and static asset extensions case insensitively" {
+    assert media_classify_extension("png") == .Some(.Image)
+    assert media_classify_extension(".PNG") == .Some(.Image)
+    assert media_classify_extension("jpg") == .Some(.Image)
+    assert media_classify_extension("jpeg") == .Some(.Image)
+    assert media_classify_extension("gif") == .Some(.Image)
+    assert media_classify_extension("webp") == .Some(.Image)
+    assert media_classify_extension("svg") == .Some(.Image)
+    assert media_classify_extension("avif") == .Some(.Image)
+    assert media_classify_extension("ico") == .Some(.Image)
+    assert media_classify_extension("bmp") == .Some(.Image)
+    assert media_classify_extension("tif") == .Some(.Image)
+    assert media_classify_extension("tiff") == .Some(.Image)
+    assert media_classify_extension("woff") == .Some(.Font)
+    assert media_classify_extension("woff2") == .Some(.Font)
+    assert media_classify_extension("ttf") == .Some(.Font)
+    assert media_classify_extension("mp3") == .Some(.Audio)
+    assert media_classify_extension("ogg") == .Some(.Audio)
+    assert media_classify_extension("mp4") == .Some(.Video)
+    assert media_classify_extension("webm") == .Some(.Video)
+    assert media_classify_extension("pdf") == .Some(.Document)
+    assert media_classify_extension("css") == .Some(.Static)
+    assert media_classify_extension("JS") == .Some(.Static)
+    assert media_classify_extension("json") == .Some(.Static)
+    assert media_classify_extension("wasm") == .Some(.Static)
+    assert media_classify_extension("exe") is .None
+    assert media_classify_extension("html") is .None
+    assert media_classify_extension("md") is .None
+    assert media_classify_extension("") is .None
+    assert media_classify_extension(".") is .None
+    assert media_classify_path("C:\\Users\\Ana\\Pictures\\café photo.PNG") == .Some(.Image)
+    assert media_classify_path("_content/assets/site.css") == .Some(.Static)
+    assert media_classify_path("_content/assets/tool.exe") is .None
+    assert media_classify_path("assets/readme") is .None
+}
+
+test "media normalizes project relative paths and rejects traversal or outside project paths" {
+    assert media_normalize_relative_path("_content\\assets\\photo.png") == .Some("_content/assets/photo.png")
+    assert media_normalize_relative_path("./_content//assets/./café photo.png") == .Some("_content/assets/café photo.png")
+    assert media_normalize_relative_path("_content/assets/") == .Some("_content/assets")
+    assert media_normalize_relative_path("assets/my photo 1.png") == .Some("assets/my photo 1.png")
+    assert media_normalize_relative_path("assets/café.png") == .Some("assets/café.png")
+    assert media_normalize_relative_path("") is .None
+    assert media_normalize_relative_path("   ") is .None
+    assert media_normalize_relative_path(".") is .None
+    assert media_normalize_relative_path("./.") is .None
+    assert media_normalize_relative_path("/_content/assets") is .None
+    assert media_normalize_relative_path("\\_content\\assets") is .None
+    assert media_normalize_relative_path("C:\\site\\_content") is .None
+    assert media_normalize_relative_path("c:/site/_content") is .None
+    assert media_normalize_relative_path("../outside") is .None
+    assert media_normalize_relative_path("_content/../../outside") is .None
+    assert media_normalize_relative_path("_content/assets/..") is .None
+    assert media_normalize_relative_path("_content/../assets") is .None
+    assert media_normalize_relative_path("assets/bad:name.png") is .None
+    assert media_normalize_relative_path("assets/bad?name.png") is .None
+    assert media_normalize_relative_path("assets/trailing ") is .None
+    assert media_normalize_relative_path("assets/trailing.") is .None
+}
+
+test "media chooses collision safe destinations without overwriting existing paths" {
+    let empty: Vec<str> = []
+    let first = media_test_destination(media_choose_destination("_content\\assets\\", "photo.png", empty))
+    assert first.relative_path == "_content/assets/photo.png"
+    assert first.file_name == "photo.png"
+    assert !first.renamed
+
+    let one: Vec<str> = ["_content/assets/photo.png"]
+    let second = media_test_destination(media_choose_destination("_content/assets", "photo.png", one))
+    assert second.relative_path == "_content/assets/photo-1.png"
+    assert second.file_name == "photo-1.png"
+    assert second.renamed
+
+    let two: Vec<str> = ["_content/assets/photo.png", "_content/assets/photo-1.png"]
+    let third = media_test_destination(media_choose_destination("_content/assets", "photo.png", two))
+    assert third.relative_path == "_content/assets/photo-2.png"
+    assert third.file_name == "photo-2.png"
+    assert third.renamed
+
+    let gap: Vec<str> = ["_content/assets/photo-1.png", "_content/assets/photo-2.png"]
+    let gap_choice = media_test_destination(media_choose_destination("_content/assets", "photo.png", gap))
+    assert gap_choice.relative_path == "_content/assets/photo.png"
+    assert !gap_choice.renamed
+
+    let unrelated: Vec<str> = ["_content/assets/photo-2.png", "_content/other/photo.png"]
+    let unrelated_choice = media_test_destination(media_choose_destination("_content/assets", "photo.png", unrelated))
+    assert unrelated_choice.relative_path == "_content/assets/photo.png"
+    assert !unrelated_choice.renamed
+
+    let case_variant: Vec<str> = ["_content/assets/PHOTO.PNG"]
+    let case_choice = media_test_destination(media_choose_destination("_content/assets", "Photo.PNG", case_variant))
+    assert case_choice.relative_path == "_content/assets/Photo-1.PNG"
+    assert case_choice.file_name == "Photo-1.PNG"
+    assert case_choice.renamed
+
+    let messy: Vec<str> = [
+        "_content/assets/photo.png",
+        "_content\\assets\\photo.png",
+        "./_content/assets/PHOTO.PNG",
+        "_content/assets/photo-0.png",
+        "_content/assets/photo-1.png",
+        "_content/assets/PHOTO-1.png",
+        "_content/assets/photo-1.png",
+    ]
+    let deduped = media_test_destination(media_choose_destination("_content/assets", "photo.png", messy))
+    assert deduped.relative_path == "_content/assets/photo-2.png"
+    assert deduped.renamed
+
+    let multi_dot: Vec<str> = ["_content/assets/my.photo.png"]
+    let multi_choice = media_test_destination(media_choose_destination("_content/assets", "my.photo.png", multi_dot))
+    assert multi_choice.relative_path == "_content/assets/my.photo-1.png"
+
+    let already_suffixed: Vec<str> = ["_content/assets/photo-1.png"]
+    let suffixed_choice = media_test_destination(media_choose_destination("_content/assets", "photo-1.png", already_suffixed))
+    assert suffixed_choice.relative_path == "_content/assets/photo-1-1.png"
+
+    let ignored_invalid: Vec<str> = ["../outside/photo.png", "C:/other/photo.png", ""]
+    let ignored_choice = media_test_destination(media_choose_destination("_content/assets", "photo.png", ignored_invalid))
+    assert ignored_choice.relative_path == "_content/assets/photo.png"
+    assert !ignored_choice.renamed
+
+    let invalid_empty: Vec<str> = []
+    assert media_choose_destination("../assets", "photo.png", invalid_empty) is .None
+    assert media_choose_destination("/assets", "photo.png", invalid_empty) is .None
+    assert media_choose_destination("_content/assets", "../photo.png", invalid_empty) is .None
+    assert media_choose_destination("_content/assets", "sub/photo.png", invalid_empty) is .None
+    assert media_choose_destination("_content/assets", "photo", invalid_empty) is .None
+    assert media_choose_destination("_content/assets", ".png", invalid_empty) is .None
+    assert media_choose_destination("_content/assets", "photo.", invalid_empty) is .None
+}
+
+test "media import plans preserve source names and compute unicode space references" {
+    let empty: Vec<str> = []
+    let plan = media_test_planned(media_plan_import(
+        "C:\\Users\\Ana\\Pictures\\café photo.png",
+        "_content\\assets\\",
+        "_content/blog/post.md",
+        empty,
+    ))
+    assert plan.source_path == "C:\\Users\\Ana\\Pictures\\café photo.png"
+    assert plan.destination_path == "_content/assets/café photo.png"
+    assert plan.file_name == "café photo.png"
+    assert !plan.renamed
+    assert plan.reference_path == "../assets/café photo.png"
+    assert plan.kind == .Image
+
+    let existing: Vec<str> = ["_content/assets/café photo.png"]
+    let renamed_plan = media_test_planned(media_plan_import(
+        "/home/ana/café photo.png",
+        "_content/assets",
+        "_content/blog/post.md",
+        existing,
+    ))
+    assert renamed_plan.destination_path == "_content/assets/café photo-1.png"
+    assert renamed_plan.file_name == "café photo-1.png"
+    assert renamed_plan.renamed
+    assert renamed_plan.reference_path == "../assets/café photo-1.png"
+    assert renamed_plan.kind == .Image
+
+    let partial_plan = media_test_planned(media_plan_import(
+        "C:\\Users\\Ana\\logo.svg",
+        "_content/assets",
+        "_content/blog/post.md",
+        existing,
+    ))
+    assert partial_plan.source_path == "C:\\Users\\Ana\\logo.svg"
+    assert partial_plan.destination_path == "_content/assets/logo.svg"
+    assert !partial_plan.renamed
+    assert partial_plan.reference_path == "../assets/logo.svg"
+    assert partial_plan.kind == .Image
+
+    let css_plan = media_test_planned(media_plan_import(
+        "C:\\tmp\\theme.css",
+        "_content/assets",
+        "_content/post.md",
+        empty,
+    ))
+    assert css_plan.destination_path == "_content/assets/theme.css"
+    assert css_plan.reference_path == "assets/theme.css"
+    assert css_plan.kind == .Static
+}
+
+test "media relative references cross folders using POSIX separators" {
+    assert media_relative_reference("_content/blog/post.md", "_content/blog/photo.png") == .Some("photo.png")
+    assert media_relative_reference("_content/blog/2026/post.md", "_content/assets/photo.png") == .Some("../../assets/photo.png")
+    assert media_relative_reference("_content/post.md", "_content/assets/photo.png") == .Some("assets/photo.png")
+    assert media_relative_reference("index.md", "_content/assets/photo.png") == .Some("_content/assets/photo.png")
+    assert media_relative_reference("index.md", "photo.png") == .Some("photo.png")
+    assert media_relative_reference("_content/blog/post.md", "photo.png") == .Some("../../photo.png")
+    assert media_relative_reference("_content\\blog\\post.md", "_content\\assets\\my photo.png") == .Some("../assets/my photo.png")
+    assert media_relative_reference("_content/blog/", "_content/blog/photo.png") == .Some("photo.png")
+    assert media_relative_reference("assets/page.md", "assets/photo.png") == .Some("photo.png")
+    assert media_relative_reference("_content/blog/post.md", "../assets/photo.png") is .None
+    assert media_relative_reference("../outside/page.md", "_content/assets/photo.png") is .None
+    assert media_relative_reference("", "assets/photo.png") is .None
+    assert media_relative_reference("_content/blog/post.md", "/assets/photo.png") is .None
+}
+
+test "media escapes markdown alt text and reference paths safely" {
+    assert media_escape_markdown_alt("Cats & Dogs") == "Cats & Dogs"
+    assert media_escape_markdown_alt("Draft [v2] *final* \\ path") == "Draft \\[v2\\] \\*final\\* \\\\ path"
+    assert media_escape_markdown_alt("a\nb\r\nc\td") == "a b c d"
+    assert media_escape_markdown_alt("snake_case _em_ `code` <tag> ~x~") == "snake\\_case \\_em\\_ \\`code\\` \\<tag\\> \\~x\\~"
+
+    assert media_escape_markdown_reference("assets/photo.png") == "assets/photo.png"
+    assert media_escape_markdown_reference("../assets/my photo.png") == "../assets/my%20photo.png"
+    assert media_escape_markdown_reference("assets/café photo (1).png") == "assets/caf%C3%A9%20photo%20%281%29.png"
+    assert media_escape_markdown_reference("assets/a&b#c?d%20.png") == "assets/a%26b%23c%3Fd%2520.png"
+
+    assert media_markdown_image("Cats & Dogs [1]", "assets/cats photo.png") == "![Cats & Dogs \\[1\\]](assets/cats%20photo.png)"
+    assert media_markdown_image("line\none", "p.png") == "![line one](p.png)"
+
+    assert media_escape_html_attribute("a&b\"c<d>e") == "a&amp;b&quot;c&lt;d&gt;e"
+    assert media_html_image("Cats & \"Dogs\" <1>", "assets/cats&dogs.png") == "<img src=\"assets/cats%26dogs.png\" alt=\"Cats &amp; &quot;Dogs&quot; &lt;1&gt;\">"
+    assert media_html_image("line\none", "p.png") == "<img src=\"p.png\" alt=\"line one\">"
+}
+
+test "media rejects unsupported extensions and invalid import targets" {
+    let none: Vec<str> = []
+    match media_test_rejection(media_plan_import("C:\\tmp\\evil.exe", "_content/assets", "_content/post.md", none)) {
+        .UnsupportedExtension { extension } => assert extension == "exe",
+        _ => assert false,
+    }
+    match media_test_rejection(media_plan_import("C:\\tmp\\TOOL.EXE", "_content/assets", "_content/post.md", none)) {
+        .UnsupportedExtension { extension } => assert extension == "exe",
+        _ => assert false,
+    }
+    match media_test_rejection(media_plan_import("C:\\tmp\\README", "_content/assets", "_content/post.md", none)) {
+        .UnsupportedExtension { extension } => assert extension == "",
+        _ => assert false,
+    }
+    match media_test_rejection(media_plan_import("C:\\tmp\\notes.md", "_content/assets", "_content/post.md", none)) {
+        .UnsupportedExtension { extension } => assert extension == "md",
+        _ => assert false,
+    }
+    match media_test_rejection(media_plan_import("C:\\tmp\\page.html", "_content/assets", "_content/post.md", none)) {
+        .UnsupportedExtension { extension } => assert extension == "html",
+        _ => assert false,
+    }
+    match media_test_rejection(media_plan_import("C:\\tmp\\archive.zip", "_content/assets", "_content/post.md", none)) {
+        .UnsupportedExtension { extension } => assert extension == "zip",
+        _ => assert false,
+    }
+
+    assert media_test_rejection(media_plan_import("", "_content/assets", "_content/post.md", none)) == .EmptySource
+    assert media_test_rejection(media_plan_import("   ", "_content/assets", "_content/post.md", none)) == .EmptySource
+    assert media_test_rejection(media_plan_import("C:\\tmp\\", "_content/assets", "_content/post.md", none)) == .InvalidFileName
+    assert media_test_rejection(media_plan_import("C:\\tmp\\photo?.png", "_content/assets", "_content/post.md", none)) == .InvalidFileName
+
+    assert media_test_rejection(media_plan_import("C:\\tmp\\photo.png", "../assets", "_content/post.md", none)) == .InvalidAssetFolder
+    assert media_test_rejection(media_plan_import("C:\\tmp\\photo.png", "/abs/assets", "_content/post.md", none)) == .InvalidAssetFolder
+    assert media_test_rejection(media_plan_import("C:\\tmp\\photo.png", "C:\\assets", "_content/post.md", none)) == .InvalidAssetFolder
+    assert media_test_rejection(media_plan_import("C:\\tmp\\photo.png", ".", "_content/post.md", none)) == .InvalidAssetFolder
+
+    assert media_test_rejection(media_plan_import("C:\\tmp\\photo.png", "_content/assets", "../post.md", none)) == .InvalidPagePath
+    assert media_test_rejection(media_plan_import("C:\\tmp\\photo.png", "_content/assets", "C:\\site\\post.md", none)) == .InvalidPagePath
+    assert media_test_rejection(media_plan_import("C:\\tmp\\photo.png", "_content/assets", "", none)) == .InvalidPagePath
+}
+
+test "media markdown image insertion builds editor edit plans and validates selection bounds" {
+    let source = "Hello\n\nWorld\n"
+    let plan = media_test_edit_plan(media_insert_markdown_image_at(source, 7u64, "A cat", "assets/cat photo.png"))
+    let image = "![A cat](assets/cat%20photo.png)"
+    let updated = sitecrafter.editor.apply_edits(source, plan.edits) ?? ""
+    assert updated == "Hello\n\n${image}World\n"
+    assert plan.selection.start == 7u64 + image.len()
+    assert plan.selection.end == plan.selection.start
+
+    let text = "TODO image here"
+    let replacement = media_test_edit_plan(media_insert_markdown_image(
+        text,
+        sitecrafter.editor.Span.new(0u64, 4u64),
+        "Photo [1]",
+        "../assets/my photo.png",
+    ))
+    let replacement_image = "![Photo \\[1\\]](../assets/my%20photo.png)"
+    let replaced = sitecrafter.editor.apply_edits(text, replacement.edits) ?? ""
+    assert replaced == "${replacement_image} image here"
+    assert replacement.selection.start == replacement_image.len()
+    assert replacement.selection.end == replacement.selection.start
+
+    let unicode = "😀x"
+    assert media_insert_markdown_image(unicode, sitecrafter.editor.Span.new(0u64, 4u64), "emoji", "assets/e.png") is .Some
+    assert media_insert_markdown_image(unicode, sitecrafter.editor.Span.new(1u64, 2u64), "emoji", "assets/e.png") is .None
+    assert media_insert_markdown_image(unicode, sitecrafter.editor.Span.new(3u64, 2u64), "emoji", "assets/e.png") is .None
+    assert media_insert_markdown_image(unicode, sitecrafter.editor.Span.new(0u64, 10u64), "emoji", "assets/e.png") is .None
+    assert media_insert_markdown_image("text", sitecrafter.editor.Span.new(0u64, 4u64), "a", "") is .None
+    assert media_insert_markdown_image("text", sitecrafter.editor.Span.new(0u64, 4u64), "a", "   ") is .None
+    assert media_insert_markdown_image_at("text", 5u64, "a", "a.png") is .None
+
+    let doc = sitecrafter.editor.TextDocument.new("Hello")
+    let doc_plan = media_test_edit_plan(media_insert_markdown_image_at("Hello", 5u64, "Alt", "a.png"))
+    match sitecrafter.editor.EditPlan.apply(doc_plan, doc, 0u64) {
+        .Applied(next) => assert sitecrafter.editor.TextDocument.text(next) == "Hello![Alt](a.png)",
+        .Rejected(_) => assert false,
+    }
+}

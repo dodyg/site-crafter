@@ -1,0 +1,183 @@
+namespace sitecrafter.app
+
+/// One watched regular file fingerprint used by the polling file-watcher backend.
+@derive(Eq, Show)
+pub struct PreviewFileStamp {
+    pub path: str
+    pub len: u64
+    pub modified_ns: i64
+    pub changed_ns: i64
+    pub inode: u64
+    pub inode_hi: u64
+}
+
+/// Polling file watcher over effective preview inputs and active workflow/config files.
+/// Works through std.sys.Fs so it runs on Windows ARM64 and under MemFs tests.
+pub struct PreviewFileWatcher {
+    pub rules: PreviewWatchRules
+    priv stamps: Vec<PreviewFileStamp> = []
+    priv initialized: bool = false
+}
+
+pub fn PreviewFileWatcher.new(move rules: PreviewWatchRules) -> PreviewFileWatcher {
+    PreviewFileWatcher {
+        rules,
+        stamps: Vec<PreviewFileStamp>.new(),
+        initialized: false,
+    }
+}
+
+/// Poll the filesystem and return paths added, changed, or deleted since the previous poll.
+/// The first poll establishes a baseline and returns no changes.
+pub fn PreviewFileWatcher.poll(mut watcher: PreviewFileWatcher) -> Vec<str> needs { std.sys.Fs } {
+    let scanned = Vec<PreviewFileStamp>.new()
+    preview_file_watch_scan(watcher.rules, mut scanned)
+    scanned.sort_by(|a: PreviewFileStamp, b: PreviewFileStamp| -> std.Ordering {
+        preview_file_watch_path_order(a.path, b.path)
+    })
+    let current_stamps = Vec<PreviewFileStamp>.new()
+    for i in 0..scanned.len() {
+        let stamp = scanned[i]
+        if current_stamps.len() == 0u64 || current_stamps[current_stamps.len() - 1u64].path != stamp.path {
+            current_stamps.push(PreviewFileStamp {
+                path: stamp.path.clone(),
+                len: stamp.len,
+                modified_ns: stamp.modified_ns,
+                changed_ns: stamp.changed_ns,
+                inode: stamp.inode,
+                inode_hi: stamp.inode_hi,
+            })
+        }
+    }
+    if !watcher.initialized {
+        watcher.stamps = current_stamps
+        watcher.initialized = true
+        return Vec<str>.new()
+    }
+    watcher.stamps.sort_by(|a: PreviewFileStamp, b: PreviewFileStamp| -> std.Ordering {
+        preview_file_watch_path_order(a.path, b.path)
+    })
+    let changes = Vec<str>.new()
+    let i = 0u64
+    let j = 0u64
+    while i < current_stamps.len() && j < watcher.stamps.len() {
+        let current = current_stamps[i]
+        let previous = watcher.stamps[j]
+        if preview_file_watch_path_less(current.path, previous.path) {
+            changes.push(current.path.clone())
+            i += 1u64
+        } else if preview_file_watch_path_less(previous.path, current.path) {
+            changes.push(previous.path.clone())
+            j += 1u64
+        } else {
+            if !preview_file_watch_equal(previous, current) { changes.push(current.path.clone()) }
+            i += 1u64
+            j += 1u64
+        }
+    }
+    while i < current_stamps.len() {
+        changes.push(current_stamps[i].path.clone())
+        i += 1u64
+    }
+    while j < watcher.stamps.len() {
+        changes.push(watcher.stamps[j].path.clone())
+        j += 1u64
+    }
+    watcher.stamps = current_stamps
+    changes
+}
+
+priv fn preview_file_watch_scan(rules: PreviewWatchRules, mut out: Vec<PreviewFileStamp>) needs { std.sys.Fs } {
+    if !rules.workflow_path.is_empty() {
+        preview_file_watch_add_file(rules, rules.workflow_path, mut out)
+    }
+    if !rules.project_root.is_empty() {
+        let config_path = preview_file_watch_join(rules.project_root, "bouze.yml")
+        preview_file_watch_add_file(rules, config_path, mut out)
+        let alt_path = preview_file_watch_join(rules.project_root, "douze.yml")
+        preview_file_watch_add_file(rules, alt_path, mut out)
+    }
+    let source_root = if rules.source_root.is_empty() { rules.project_root.clone() } else { rules.source_root.clone() }
+    if source_root.is_empty() { return }
+    preview_file_watch_walk(rules, source_root, mut out)
+}
+
+priv fn preview_file_watch_walk(
+    rules: PreviewWatchRules,
+    dir: str,
+    mut out: Vec<PreviewFileStamp>,
+) needs { std.sys.Fs } {
+    let list_opt: Option<Vec<std.sys.DirEntry>> = try {
+        Option.Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let entries = match list_opt {
+        Option.Some(entries) => entries,
+        Option.None => return,
+    }
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let child = preview_file_watch_join(dir, entry.name)
+        if !preview_should_watch(rules, child) { continue }
+        match entry.kind {
+            .Dir => preview_file_watch_walk(rules, child, mut out),
+            .File => preview_file_watch_push_stamp(child, mut out),
+            .Symlink | .Other => (),
+        }
+    }
+}
+
+priv fn preview_file_watch_add_file(rules: PreviewWatchRules, path: str, mut out: Vec<PreviewFileStamp>) needs { std.sys.Fs } {
+    if path.is_empty() || !preview_should_watch(rules, path) { return }
+    preview_file_watch_push_stamp(path, mut out)
+}
+
+priv fn preview_file_watch_push_stamp(path: str, mut out: Vec<PreviewFileStamp>) needs { std.sys.Fs } {
+    let stat_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let stat = match stat_opt {
+        Option.Some(stat) => stat,
+        Option.None => return,
+    }
+    if !(stat.kind is .File) { return }
+    out.push(PreviewFileStamp {
+        path: path.clone(),
+        len: stat.len,
+        modified_ns: stat.modified.ns,
+        changed_ns: stat.changed.ns,
+        inode: stat.inode,
+        inode_hi: stat.inode_hi,
+    })
+}
+
+priv fn preview_file_watch_path_order(a: str, b: str) -> std.Ordering {
+    if preview_file_watch_path_less(a, b) { return .Less }
+    if preview_file_watch_path_less(b, a) { return .Greater }
+    .Equal
+}
+
+priv fn preview_file_watch_path_less(a: str, b: str) -> bool {
+    let len = if a.len() < b.len() { a.len() } else { b.len() }
+    let i = 0u64
+    while i < len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb { return ab < bb }
+        i += 1u64
+    }
+    a.len() < b.len()
+}
+
+priv fn preview_file_watch_equal(a: PreviewFileStamp, b: PreviewFileStamp) -> bool {
+    a.path == b.path && a.len == b.len && a.modified_ns == b.modified_ns && a.changed_ns == b.changed_ns && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+priv fn preview_file_watch_join(dir: str, name: str) -> str {
+    if dir.is_empty() { return name.clone() }
+    if dir.ends_with("/") || dir.ends_with("\\") { return "${dir}${name}" }
+    "${dir}/${name}"
+}

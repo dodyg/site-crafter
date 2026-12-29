@@ -1,0 +1,186 @@
+namespace sitecrafter.editor
+
+// Commands that act on whole lines: headings, lists and quotes.
+
+/// Step the line at the start of the selection through heading 2, heading 3 and plain text.
+/// Heading 1 becomes heading 2, because a page's title is usually its heading 1.
+pub fn cycle_heading(text: str, selection: Span) -> Option<EditPlan> {
+    if !lf_prose(text, selection) { return .None }
+    let start = mdc_line_start(text, selection.start)
+    let end = mdc_line_content_end(text, start)
+    let i = start
+    while i < end && text.byte(i) == 35u8 { i += 1u64 }
+    let level = i - start
+    let marked = level > 0u64 && level <= 6u64 && (i == end || mdc_hspace(text.byte(i)))
+    if marked { while i < end && mdc_hspace(text.byte(i)) { i += 1u64 } }
+    let next = if !marked || level == 1u64 { "## " } else if level == 2u64 { "### " } else { "" }
+    lf_plan([Edit.replace(Span.new(start, if marked { i } else { start }), next)], selection)
+}
+
+/// Make every selected line a bullet, or take the bullets away when all lines have one.
+pub fn toggle_bullets(text: str, selection: Span) -> Option<EditPlan> {
+    if !lf_prose(text, selection) { return .None }
+    let lines = lf_lines(text, selection)
+    let all = true
+    for line in lines {
+        let (from, to, bullet) = lf_marker(text, line)
+        if from < line.end && !(bullet && to > from) { all = false }
+        // One empty line has no bullet to take away.
+        if from == line.end && lines.len() == 1u64 { all = false }
+    }
+    let edits: Vec<Edit> = []
+    for line in lines {
+        let (from, to, bullet) = lf_marker(text, line)
+        if from == line.end && lines.len() > 1u64 { continue }
+        if all {
+            edits.push(Edit.delete(Span.new(from, to)))
+        } else if !bullet {
+            // A numbered item swaps its number for the bullet.
+            edits.push(Edit.replace(Span.new(from, to), "- "))
+        }
+    }
+    lf_plan(move edits, selection)
+}
+
+/// Quote every selected line, or take one level of quoting away when all lines are quoted.
+pub fn toggle_quote(text: str, selection: Span) -> Option<EditPlan> {
+    if !lf_prose(text, selection) { return .None }
+    let lines = lf_lines(text, selection)
+    let all = for line in lines {
+        if line.start == line.end || text.byte(line.start) != 62u8 { break false }
+    } else { true }
+    let edits: Vec<Edit> = []
+    for line in lines {
+        if all {
+            let to = line.start + 1u64
+            edits.push(Edit.delete(Span.new(line.start, if to < line.end && text.byte(to) == 32u8 { to + 1u64 } else { to })))
+        } else {
+            edits.push(Edit.insert(line.start, if line.start == line.end && lines.len() > 1u64 { ">" } else { "> " }))
+        }
+    }
+    lf_plan(move edits, selection)
+}
+
+/// Words a reader sees. Front matter, code and raw HTML or Liquid blocks are left out.
+pub fn visual_word_count(text: str, blocks: Vec<VisualBlock>) -> u64 {
+    let total = 0u64
+    for block in blocks {
+        if block.kind is .FrontMatter { .. } || block.kind is .Code { .. } || block.kind is .Protected { .. } { continue }
+        total += count_words(slice_text(text, block.span) ?? "")
+    }
+    total
+}
+
+/// Runs of text with at least one letter or digit, so markers such as `##` and `-` do not count.
+pub fn count_words(text: str) -> u64 {
+    let words = 0u64
+    let counted = false
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 32u8 || (b >= 9u8 && b <= 13u8) {
+            counted = false
+            i += 1u64
+            continue
+        }
+        // Dashes, curly quotes and ellipses share these first two bytes.
+        if b == 226u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 128u8 {
+            i += 3u64
+            continue
+        }
+        let letter = b >= 128u8 || (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if letter && !counted {
+            words += 1u64
+            counted = true
+        }
+        i += 1u64
+    }
+    words
+}
+
+/// One-based line and column of `offset`, counting characters as a reader does.
+pub fn line_and_column(text: str, offset: u64) -> (u64, u64) {
+    let at = if offset > text.len() { text.len() } else { offset }
+    let line = 1u64
+    let start = 0u64
+    for i in 0..at {
+        if text.byte(i) == 10u8 {
+            line += 1u64
+            start = i + 1u64
+        }
+    }
+    let column = 1u64
+    while start < at {
+        start = text.next_grapheme(start)
+        column += 1u64
+    }
+    (line, column)
+}
+
+/// Front matter and code are not prose; a marker there would change what the file means.
+priv fn lf_prose(text: str, selection: Span) -> bool {
+    if !valid_selection(text, selection) { return false }
+    let from = mdc_line_start(text, selection.start)
+    for block in parse_visual(text).blocks {
+        if !(block.kind is .FrontMatter { .. } || block.kind is .Code { .. }) { continue }
+        if block.span.start <= selection.end && from < block.span.end { return false }
+    }
+    true
+}
+
+/// The content of each line the selection touches. A selection that ends at the start of a
+/// line does not take that line in.
+priv fn lf_lines(text: str, selection: Span) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let start = mdc_line_start(text, selection.start)
+    while true {
+        let end = mdc_line_content_end(text, start)
+        out.push(Span.new(start, end))
+        let next = end
+        if next < text.len() && text.byte(next) == 13u8 { next += 1u64 }
+        if next < text.len() && text.byte(next) == 10u8 { next += 1u64 }
+        if next == end || next >= selection.end { break }
+        start = next
+    }
+    out
+}
+
+/// Where a line's list marker starts and ends, and whether it is a bullet. Both ends are the
+/// start of the text when there is no marker.
+priv fn lf_marker(text: str, line: Span) -> (u64, u64, bool) {
+    let from = line.start
+    while from < line.end && mdc_hspace(text.byte(from)) { from += 1u64 }
+    if from == line.end { return (from, from, false) }
+    let i = from
+    let b = text.byte(i)
+    let bullet = b == 45u8 || b == 42u8 || b == 43u8
+    if bullet {
+        i += 1u64
+    } else {
+        while i < line.end && mdc_digit(text.byte(i)) { i += 1u64 }
+        if i == from || i == line.end || !(text.byte(i) == 46u8 || text.byte(i) == 41u8) { return (from, from, false) }
+        i += 1u64
+    }
+    if i < line.end && !mdc_hspace(text.byte(i)) { return (from, from, false) }
+    if i < line.end { i += 1u64 }
+    (from, i, bullet)
+}
+
+priv fn lf_plan(move edits: Vec<Edit>, selection: Span) -> Option<EditPlan> {
+    if edits.is_empty() { return .None }
+    let start = lf_moved(selection.start, edits)
+    let end = lf_moved(selection.end, edits)
+    .Some(EditPlan { edits: move edits, selection: Span.new(start, if end < start { start } else { end }) })
+}
+
+/// Like `map_offset`, but text put in at the caret goes before it.
+priv fn lf_moved(offset: u64, edits: Vec<Edit>) -> u64 {
+    let added = 0u64
+    let removed = 0u64
+    for edit in edits {
+        if offset < edit.span.start { break }
+        added += edit.text.len()
+        removed += (if offset < edit.span.end { offset } else { edit.span.end }) - edit.span.start
+    }
+    offset + added - removed
+}

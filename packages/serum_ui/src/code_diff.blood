@@ -1,0 +1,123 @@
+// Adapted from SerumUI's code_diff (MIT). See ../LICENSE.
+namespace serum.components
+
+@derive(Copy, Eq)
+pub enum CodeDiffKind { Context, Added, Removed, Header }
+
+pub struct CodeDiffRow {
+    pub kind: CodeDiffKind
+    pub text: str
+    pub old_number: str
+    pub new_number: str
+}
+
+pub struct CodeDiff {
+    pub rows: Vec<CodeDiffRow> = []
+    pub additions: u64 = 0u64
+    pub deletions: u64 = 0u64
+    old_lines: u64 = 0u64
+    new_lines: u64 = 0u64
+}
+
+/// Append an already marked line. Only lines present in a file advance its gutter.
+pub fn CodeDiff.push(mut diff: CodeDiff, kind: CodeDiffKind, move text: str) {
+    let old_number = ""
+    let new_number = ""
+    if kind is .Context | .Removed {
+        diff.old_lines += 1u64
+        old_number = "${diff.old_lines}"
+    }
+    if kind is .Context | .Added {
+        diff.new_lines += 1u64
+        new_number = "${diff.new_lines}"
+    }
+    if kind is .Added { diff.additions += 1u64 }
+    if kind is .Removed { diff.deletions += 1u64 }
+    diff.rows.push(CodeDiffRow { kind, text, old_number, new_number })
+}
+
+pub fn code_diff<Msg>(mut v: ui.View<Msg>, key: str, path: str, diff: CodeDiff, max_height: f32, p: serum.Palette) needs { serum.Appearance } {
+    let shell_sid = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border: .Some(p.border.with_alpha(0.65))
+        border_w: p.border_w
+        radius: 12.0
+        clip_children: true
+        shadow_blur: 14.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.2
+    })
+    let head_sid = v.style(ui.Style {
+        bg: .Some(p.raised)
+        border: .Some(p.border.with_alpha(0.6))
+        border_w: 1.0
+        pad: ui.Insets.xy(12.0, 7.0)
+    })
+    let file_sid = v.style(ui.Style {
+        font: serum.font(12.0, ui.FACE_TABULAR_MONO)
+        color: .Some(p.text)
+    })
+    let add_badge = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(p.raised, p.ok, 0.15))
+        font: serum.font(11.0, ui.FACE_SEMIBOLD)
+        color: .Some(p.ok)
+        radius: 5.0
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    let del_badge = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(p.raised, p.danger, 0.15))
+        font: serum.font(11.0, ui.FACE_SEMIBOLD)
+        color: .Some(p.danger)
+        radius: 5.0
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    let num_sid = v.style(ui.Style {
+        font: serum.font_aligned(11.0, ui.FACE_TABULAR_MONO, .Right)
+        color: .Some(p.faint)
+    })
+
+    let plain = diff_styles(mut v, ui.Color.clear(), p.text)
+    let added = diff_styles(mut v, ui.Color.over_srgb(p.surface, p.ok, 0.14), p.ok)
+    let removed = diff_styles(mut v, ui.Color.over_srgb(p.surface, p.danger, 0.12), p.danger)
+    let header = diff_styles(mut v, ui.Color.over_srgb(p.surface, p.link, 0.11), p.link)
+
+    v.col(key, ui.Box { style: shell_sid, w: .Fill }) { mut v =>
+        v.row("header", ui.Box { style: head_sid, align: .Center, gap: 8.0 }) { mut v =>
+            v.text_box("filename", path, .Fill, .Hug, file_sid)
+            v.text("adds", "+${diff.additions}", add_badge)
+            v.text("dels", "−${diff.deletions}", del_badge)
+        }
+        v.scroll("rows", ui.Box { w: .Fill, max_h: max_height, pad: ui.Insets.xy(0.0, 5.0) }) { mut v =>
+            if diff.rows.is_empty() {
+                v.text("empty", "No changes", v.style(ui.Style { color: .Some(p.muted) }))
+            }
+            for i in 0..diff.rows.len() {
+                let line = diff.rows[i]
+                let styles = match line.kind {
+                    .Context => plain
+                    .Added => added
+                    .Removed => removed
+                    .Header => header
+                }
+                v.row_ix(i, ui.Box { gap: 8.0, min_h: 22.0, style: styles.row }) { mut v =>
+                    v.text_box("old", line.old_number, .Fixed { pt: serum.scaled(42.0) }, .Hug, num_sid)
+                    v.text_box("new", line.new_number, .Fixed { pt: serum.scaled(42.0) }, .Hug, num_sid)
+                    v.text_box("code", line.text, .Fill, .Hug, styles.code)
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct DiffStyles { row: ui.StyleId, code: ui.StyleId }
+
+priv fn diff_styles<Msg>(mut v: ui.View<Msg>, bg: ui.Color, ink: ui.Color) -> DiffStyles needs { serum.Appearance } {
+    DiffStyles {
+        row: v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(8.0, 3.0) })
+        code: v.style(ui.Style {
+            font: serum.font(11.5, ui.FACE_TABULAR_MONO)
+            color: .Some(ink)
+        })
+    }
+}

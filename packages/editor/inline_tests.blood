@@ -1,0 +1,97 @@
+namespace sitecrafter.editor
+
+priv fn inline_has_content(inlines: Vec<MarkdownInline>, kind: InlineKind, text: str, expected: str) -> bool {
+    for i in 0..inlines.len() {
+        if inlines[i].kind == kind {
+            let content = slice_text(text, inlines[i].content_span) ?? ""
+            if content == expected { return true }
+        }
+    }
+    false
+}
+
+priv fn inline_aux(inlines: Vec<MarkdownInline>, kind: InlineKind, text: str, expected: str) -> bool {
+    for i in 0..inlines.len() {
+        if inlines[i].kind == kind {
+            let aux = slice_text(text, inlines[i].aux_span) ?? ""
+            if aux == expected { return true }
+        }
+    }
+    false
+}
+
+priv fn inline_span_text(inlines: Vec<MarkdownInline>, kind: InlineKind, text: str) -> Option<str> {
+    for i in 0..inlines.len() {
+        if inlines[i].kind == kind {
+            return slice_text(text, inlines[i].span)
+        }
+    }
+    .None
+}
+
+test "markdown inline scanner finds formatted links images code and footnotes with source spans" {
+    let text = "Hello *em* **strong** ~~strike~~ ==mark== `code` [link](https://example.com) ![alt](img.png) [^fn]."
+    let doc = parse_markdown(text)
+    assert doc.inlines.len() == 8u64
+    assert inline_has_content(doc.inlines, .Emphasis, text, "em")
+    assert inline_has_content(doc.inlines, .Strong, text, "strong")
+    assert inline_has_content(doc.inlines, .Strike, text, "strike")
+    assert inline_has_content(doc.inlines, .Highlight, text, "mark")
+    assert inline_has_content(doc.inlines, .InlineCode, text, "code")
+    assert inline_has_content(doc.inlines, .Link, text, "link")
+    assert inline_aux(doc.inlines, .Link, text, "https://example.com")
+    assert inline_has_content(doc.inlines, .Image, text, "alt")
+    assert inline_aux(doc.inlines, .Image, text, "img.png")
+    assert inline_has_content(doc.inlines, .FootnoteReference, text, "fn")
+    assert inline_span_text(doc.inlines, .Strong, text) == .Some("**strong**")
+    assert inline_span_text(doc.inlines, .Link, text) == .Some("[link](https://example.com)")
+    assert inline_span_text(doc.inlines, .FootnoteReference, text) == .Some("[^fn]")
+}
+
+test "markdown inline scanner skips protected liquid escapes code and underscore words" {
+    let text = "{{ *keep* }} \\*escaped\\* `*code*` *real* snake_case _em_"
+    let doc = parse_markdown(text)
+    assert doc.inlines.len() == 3u64
+    assert inline_has_content(doc.inlines, .InlineCode, text, "*code*")
+    assert inline_has_content(doc.inlines, .Emphasis, text, "real")
+    assert inline_has_content(doc.inlines, .Emphasis, text, "em")
+    assert !inline_has_content(doc.inlines, .Emphasis, text, "keep")
+    assert !inline_has_content(doc.inlines, .Emphasis, text, "escaped")
+    assert !inline_has_content(doc.inlines, .Emphasis, text, "code")
+    assert !inline_has_content(doc.inlines, .Emphasis, text, "case")
+}
+
+test "markdown inline scanner handles nested link labels and reference links" {
+    let text = "[inner [b]](u) and [ref][id]"
+    let protection = scan_markdown_protection(text)
+    let inlines = scan_markdown_inlines(text, 0u64, text.len(), protection)
+    assert inlines.len() == 2u64
+    assert inline_has_content(inlines, .Link, text, "inner [b]")
+    assert inline_aux(inlines, .Link, text, "u")
+    assert inline_has_content(inlines, .Link, text, "ref")
+    assert inline_aux(inlines, .Link, text, "id")
+}
+
+test "markdown inline scanner finds inline and display math but skips escaped or protected dollars" {
+    let text = "Inline $$E = mc^2$$ and $$$$a + b$$$$ and \\$$5 and {{ \"$$x$$\" }}"
+    let doc = parse_markdown(text)
+    assert inline_has_content(doc.inlines, .MathInline, text, "E = mc^2")
+    assert inline_has_content(doc.inlines, .MathDisplay, text, "a + b")
+    let math_count = 0u64
+    for i in 0..doc.inlines.len() {
+        if doc.inlines[i].kind == .MathInline || doc.inlines[i].kind == .MathDisplay { math_count += 1u64 }
+    }
+    assert math_count == 2u64
+}
+
+test "markdown inline scanner reports hard and soft line breaks for CRLF and backslashes" {
+    let text = "one  \r\ntwo\\\r\nthree\r\nfour"
+    let protection = scan_markdown_protection(text)
+    let inlines = scan_markdown_inlines(text, 0u64, text.len(), protection)
+    assert inlines.len() == 3u64
+    assert inlines[0u64].kind == .HardBreak
+    assert slice_text(text, inlines[0u64].span) == .Some("\r\n")
+    assert inlines[1u64].kind == .HardBreak
+    assert slice_text(text, inlines[1u64].span) == .Some("\\\r\n")
+    assert inlines[2u64].kind == .SoftBreak
+}

@@ -1,0 +1,163 @@
+namespace sitecrafter.app
+
+priv fn ec_test_plan(move option: Option<EditorCompletionPlan>) -> EditorCompletionPlan {
+    match option {
+        .Some(plan) => plan,
+        .None => {
+            assert false
+            EditorCompletionPlan { kind: .FrontMatterKey, start: 0u64, end: 0u64, query: "" }
+        },
+    }
+}
+
+priv fn ec_test_has(plan: EditorCompletionPlan, label: str) -> bool {
+    for item in plan.items {
+        if item.label == label { return true }
+    }
+    false
+}
+
+priv fn ec_test_files() -> Vec<sitecrafter.editor.ContentFileInput> {
+    [
+        sitecrafter.editor.ContentFileInput.new("_content/post.md", "---\ntitle: Post\ncollection: posts\ntags: [news, release]\n---\nBody\n"),
+        sitecrafter.editor.ContentFileInput.new("_includes/post.html", "<main>{{ content }}</main>\n"),
+        sitecrafter.editor.ContentFileInput.new("_includes/cards/card.html", "<article>Card</article>\n"),
+        sitecrafter.editor.ContentFileInput.new("_data/site.yml", "title: Site\n"),
+        sitecrafter.editor.ContentFileInput.new("_data/nav/menu.yml", "title: Menu\n"),
+    ]
+}
+
+test "completion offers front matter keys layouts includes data roots collections and tags" {
+    let files = ec_test_files()
+    let key_plan = ec_test_plan(editor_completions(EditorCompletionInput {
+        source_path: "_content/page.md"
+        source_text: "---\nti"
+        caret: 6u64
+        files
+    }))
+    assert key_plan.kind == .FrontMatterKey
+    assert key_plan.start == 4u64 && key_plan.end == 6u64 && key_plan.query == "ti"
+    assert ec_test_has(key_plan, "title")
+
+    let layout_plan = ec_test_plan(editor_completions(EditorCompletionInput {
+        source_path: "_content/page.md"
+        source_text: "---\nlayout: po\n---\n"
+        caret: 14u64
+        files: ec_test_files()
+    }))
+    assert layout_plan.kind == .Layout
+    assert layout_plan.start == 12u64 && layout_plan.end == 14u64
+    assert ec_test_has(layout_plan, "post.html")
+
+    let include_plan = ec_test_plan(editor_completions(EditorCompletionInput {
+        source_path: "_content/page.md"
+        source_text: "{% include \"ca"
+        caret: 14u64
+        files: ec_test_files()
+    }))
+    assert include_plan.kind == .Include
+    assert include_plan.start == 12u64 && include_plan.query == "ca"
+    assert ec_test_has(include_plan, "cards/card.html")
+
+    let data_plan = ec_test_plan(editor_completions(EditorCompletionInput {
+        source_path: "_content/page.md"
+        source_text: "{{ site.data.na"
+        caret: 15u64
+        files: ec_test_files()
+    }))
+    assert data_plan.kind == .DataRoot
+    assert data_plan.query == "na"
+    assert ec_test_has(data_plan, "nav")
+
+    let collection_plan = ec_test_plan(editor_completions(EditorCompletionInput {
+        source_path: "_content/page.md"
+        source_text: "---\ncollection: pos\n---\n"
+        caret: 19u64
+        files: ec_test_files()
+    }))
+    assert collection_plan.kind == .Collection
+    assert collection_plan.query == "pos"
+    assert ec_test_has(collection_plan, "posts")
+
+    let tag_plan = ec_test_plan(editor_completions(EditorCompletionInput {
+        source_path: "_content/page.md"
+        source_text: "---\ntags: [news, re]\n---\n"
+        caret: 19u64
+        files: ec_test_files()
+    }))
+    assert tag_plan.kind == .Tag
+    assert tag_plan.start == 17u64 && tag_plan.end == 19u64 && tag_plan.query == "re"
+    assert ec_test_has(tag_plan, "release")
+}
+
+test "completion offers documented config keys in section context" {
+    let top = ec_test_plan(editor_completions(EditorCompletionInput {
+        source_path: "bouze.yml"
+        source_text: "si"
+        caret: 2u64
+    }))
+    assert top.kind == .ConfigKey
+    assert ec_test_has(top, "site")
+
+    let site = ec_test_plan(editor_completions(EditorCompletionInput {
+        source_path: "bouze.yml"
+        source_text: "site:\n  ur"
+        caret: 10u64
+    }))
+    assert site.kind == .ConfigKey
+    assert site.start == 8u64 && site.end == 10u64 && site.query == "ur"
+    assert ec_test_has(site, "url")
+    assert !ec_test_has(site, "theme")
+
+    let aside = ec_test_plan(editor_completions(EditorCompletionInput {
+        source_path: "bouze.yml"
+        source_text: "markdown:\n  aside:\n    ti"
+        caret: 25u64
+    }))
+    assert aside.kind == .ConfigKey
+    assert ec_test_has(aside, "titles")
+}
+
+test "completion ignores plain prose and non-config files" {
+    let prose = editor_completions(EditorCompletionInput {
+        source_path: "_content/page.md"
+        source_text: "Plain paragraph text"
+        caret: 20u64
+    })
+    assert prose is .None
+    let yaml = editor_completions(EditorCompletionInput {
+        source_path: "_data/site.yml"
+        source_text: "title: Hello\n"
+        caret: 13u64
+    })
+    assert yaml is .None
+}
+
+priv fn ec_test_config(text: str) -> Option<EditorCompletionPlan> {
+    editor_completions(EditorCompletionInput { source_path: "bouze.yml", source_text: text.clone(), caret: text.len() })
+}
+
+priv fn ec_test_labels(plan: EditorCompletionPlan) -> Vec<str> { [item.label.clone() for item in plan.items] }
+
+test "completion knows the values and steps of the settings file" {
+    assert ec_test_labels(ec_test_plan(ec_test_config("markdown:\n  mermaid: "))) == ["false", "true"]
+    assert ec_test_plan(ec_test_config("markdown:\n  mermaid: ")).items[0].detail == "default"
+    let extensions = ec_test_plan(ec_test_config("markdown:\n  extensions: [alerts, foot"))
+    assert ec_test_labels(extensions) == ["footnotes"] && extensions.query == "foot"
+    assert ec_test_config("site:\n  url: h") is .None
+    assert ec_test_config("markdown:\n  mermaid: true ") is .None
+
+    let steps = "steps:\n  pages:\n    uses: frontmatter\n  render:\n    "
+    assert ec_test_labels(ec_test_plan(ec_test_config(steps))) == ["inputs", "match", "needs", "uses", "with"]
+    assert ec_test_has(ec_test_plan(ec_test_config("${steps}uses: liq")), "liquid")
+    assert ec_test_labels(ec_test_plan(ec_test_config("${steps}needs: ["))) == ["pages"]
+}
+
+test "a completed key brings its colon" {
+    let site = ec_test_plan(ec_test_config("site:\n  ur"))
+    assert site.items[0].insert == "url: "
+    assert ec_test_plan(ec_test_config("mark")).items[0].insert == "markdown:"
+    let with_colon = "site:\n  ur: x"
+    let plan = ec_test_plan(editor_completions(EditorCompletionInput { source_path: "bouze.yml", source_text: with_colon, caret: 10u64 }))
+    assert plan.items[0].insert == "url"
+}

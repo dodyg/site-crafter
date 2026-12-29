@@ -1,0 +1,136 @@
+namespace sitecrafter.desktop
+
+// BLD-07 advisory missing-page explainer, at the end of the Checks panel.
+
+@derive(Copy, Eq, Show)
+pub enum ShellMissingPageMsg {
+    Explain
+}
+
+pub struct ShellMissingPageState {
+    pub report: Option<sitecrafter.app.MissingPageReport> = Option.None
+    pub error: str = ""
+}
+
+priv fn shell_missing_page_metadata(meta: sitecrafter.editor.ContentMetadata, path: str) -> sitecrafter.app.MissingPageMetadata {
+    let title = match meta.title {
+        Option.Some(value) => value.clone(),
+        Option.None => "",
+    }
+    let date = match meta.date {
+        Option.Some(value) => value.clone(),
+        Option.None => "",
+    }
+    let permalink = match meta.permalink {
+        Option.Some(value) => value.clone(),
+        Option.None => "",
+    }
+    sitecrafter.app.MissingPageMetadata {
+        path: path.clone()
+        title
+        draft: meta.draft
+        date
+        future: meta.future
+        permalink
+        permalink_disabled: meta.permalink_disabled
+    }
+}
+
+/// The page's file in the last good preview build, or "" when it is not there.
+priv fn shell_missing_page_built(preview_root: str, status: sitecrafter.app.PreviewStatus, outputs: Vec<str>) -> str needs { std.sys.Fs } {
+    let generation = match status {
+        .Ready { generation } => generation,
+        .Failed { last_good, .. } => last_good ?? 0u64,
+        .Building { generation } => generation.saturating_sub(1u64),
+        .Idle => 0u64,
+    }
+    if generation == 0u64 || preview_root.is_empty() { return "" }
+    for output in outputs {
+        let found = try { std.sys.Fs.exists("${preview_root}/gen-${generation}/${output}")? } catch { std.sys.IoError { .. } => false }
+        if found { return output.clone() }
+    }
+    ""
+}
+
+priv fn shell_missing_page_report(mut s: ShellState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let rel = shell_auth_host_relative_page(s)
+    s.missing_page.report = Option.None
+    if rel.is_empty() {
+        s.missing_page.error = "Open a page first."
+        return
+    }
+    let text = sitecrafter.app.read_text_file(shell_project_disk_path(s.project_root, rel)) ?? ""
+    let metadata = shell_missing_page_metadata(sitecrafter.editor.content_parse_metadata(text, shell_current_date()), rel)
+    let outputs = sitecrafter.app.missing_page_outputs(rel, s.content_roots.content, metadata.permalink)
+    let workflow_result = match s.workflow.result.clone() {
+        Option.Some(found) => found,
+        Option.None => {
+            let config = sitecrafter.app.WorkflowHostConfig {
+                project_root: s.project_root.clone()
+                workflow_path: s.workflow_display.clone()
+                config_kind: s.config_kind
+                runtime: s.bouze_runtime.clone()
+                timeout_ms: sitecrafter.app.workflow_host_default_timeout_ms()
+            }
+            sitecrafter.app.workflow_host_probe(config)
+        },
+    }
+    let steps: Vec<sitecrafter.app.MissingPageWorkflowStep> = []
+    for step in workflow_result.model.steps {
+        steps.push(sitecrafter.app.MissingPageWorkflowStep {
+            name: step.name.clone()
+            uses: step.uses.clone()
+            enabled: step.enabled
+            inputs: step.inputs.clone()
+            match_globs: step.match_globs.clone()
+            needs: step.needs.clone()
+        })
+    }
+    let failed = s.status is .Failed { .. } || !(s.bouze_runtime.status is .Ready)
+    let snapshot = sitecrafter.app.MissingPageSnapshot {
+        metadata
+        workflow_steps: steps
+        build_failed: failed
+        build_error: if failed { s.diagnostics.summary.clone() } else { "" }
+        current_date: shell_current_date()
+        preview_includes_drafts: sitecrafter.app.preview_control_includes_drafts(s.preview.mode)
+        output_path: if outputs.is_empty() { "" } else { outputs[0].clone() }
+        built_output: shell_missing_page_built(s.preview_root, s.status, outputs)
+    }
+    s.missing_page.report = Option.Some(sitecrafter.app.missing_page_explain_snapshot(snapshot))
+    s.missing_page.error = ""
+}
+
+pub fn shell_missing_page_draw(mut v: ui.View<Msg>, s: ShellMissingPageState) needs { serum.Appearance } {
+    v.spacer("missing_page_gap", .Fill, .Fixed { pt: 8.0 })
+    shell_page_heading(mut v, "missing_page_heading", "Why is this page missing?")
+    if !s.error.is_empty() { serum.components.hint(mut v, "missing_page_error", s.error) }
+    if s.report is .Some(report) {
+        // The likeliest answer comes first.
+        for wanted in [true, false] {
+            for i in 0..report.explanations.len() {
+                let item = report.explanations[i]
+                let first = report.primary is .Some(primary) && primary.cause == item.cause
+                if first == wanted { shell_missing_page_answer(mut v, i, item) }
+            }
+        }
+    } else {
+        serum.components.hint(mut v, "missing_page_help", "Compares the saved page with the build workflow and the last preview.")
+    }
+    serum.components.action(mut v, "missing_page_explain", if s.report is .Some(_) { "Look again" } else { "Find out" }, .Secondary,
+        Msg.MissingPage(ShellMissingPageMsg.Explain))
+}
+
+priv fn shell_missing_page_answer(mut v: ui.View<Msg>, index: u64, item: sitecrafter.app.MissingPageExplanation) needs { serum.Appearance } {
+    // A finding about the workflow names the step, which the text alone does not.
+    let detail = if item.cause is .UnmatchedMatch | .UnmatchedInputs | .MissingNeedsWiring {
+        "${item.detail}\n${std.text.join(item.evidence, "\n")}"
+    } else { item.detail.clone() }
+    shell_panel_problem(mut v, "missing_page_answer_${index}", item.title, detail, false)
+}
+
+pub fn shell_missing_page_handle(mut s: ShellState, message: ShellMissingPageMsg) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match message {
+        ShellMissingPageMsg.Explain => shell_missing_page_report(mut s),
+    }
+}

@@ -1,0 +1,214 @@
+namespace sitecrafter.desktop
+
+// The Page details panel: the open page's front matter as a form, and where the values that
+// apply to it come from. What was typed and not applied stays with its tab.
+
+/// Fields typed for a tab that is not in the editor now.
+@derive(Eq)
+pub struct ShellKeptDetails {
+    pub tab_id: u64
+    pub initial: ShellMetadataDraft
+    pub draft: ShellMetadataDraft
+    pub custom_key: str
+    pub custom_value: str
+}
+
+/// Pages, and Markdown files elsewhere in the site, have details.
+fn shell_details_available(s: ShellState) -> bool {
+    sitecrafter.editor.supports_visual_mode(sitecrafter.editor.language_for_path(s.path)) || !shell_auth_host_relative_page(s).is_empty()
+}
+
+fn shell_details_changed(a: ShellAuthoringState) -> bool {
+    a.meta_draft != a.meta_initial || !a.meta_custom_key.is_empty() || !a.meta_custom_value.is_empty()
+}
+
+/// True while details typed for this tab have not been applied to its text.
+fn shell_details_pending(a: ShellAuthoringState, tab_id: u64) -> bool {
+    if a.meta_tab_id == tab_id { return shell_details_changed(a) }
+    for kept in a.meta_kept {
+        if kept.tab_id == tab_id { return true }
+    }
+    false
+}
+
+fn shell_details_discard(mut a: ShellAuthoringState) {
+    a.meta_draft = shell_authoring_copy_draft(a.meta_initial)
+    a.meta_custom_key = ""
+    a.meta_custom_value = ""
+    a.meta_error = ""
+}
+
+/// Drop what a tab left behind when it closes.
+fn shell_details_forget(mut a: ShellAuthoringState, tab_id: u64) {
+    if a.meta_tab_id == tab_id {
+        shell_details_discard(mut a)
+        a.meta_tab_id = 0u64
+    }
+    let _ = shell_details_take(mut a, tab_id)
+}
+
+/// Remove and return what was kept for a tab.
+priv fn shell_details_take(mut a: ShellAuthoringState, tab_id: u64) -> Option<ShellKeptDetails> {
+    let all = move a.meta_kept
+    a.meta_kept = []
+    let found: Option<ShellKeptDetails> = Option.None
+    for kept in move all {
+        if kept.tab_id == tab_id { found = Option.Some(move kept) } else { a.meta_kept.push(move kept) }
+    }
+    found
+}
+
+/// Read the form from `text`. Fields that were typed and not applied keep what was typed.
+fn shell_details_sync(mut a: ShellAuthoringState, text: str, tab_id: u64) {
+    if a.meta_tab_id != tab_id {
+        if a.meta_tab_id != 0u64 && shell_details_changed(a) {
+            a.meta_kept.push(ShellKeptDetails {
+                tab_id: a.meta_tab_id
+                initial: shell_authoring_copy_draft(a.meta_initial)
+                draft: shell_authoring_copy_draft(a.meta_draft)
+                custom_key: a.meta_custom_key.clone()
+                custom_value: a.meta_custom_value.clone()
+            })
+        }
+        a.meta_initial = ShellMetadataDraft {}
+        shell_details_discard(mut a)
+        a.meta_tab_id = tab_id
+        if shell_details_take(mut a, tab_id) is .Some(kept) {
+            a.meta_initial = shell_authoring_copy_draft(kept.initial)
+            a.meta_draft = shell_authoring_copy_draft(kept.draft)
+            a.meta_custom_key = kept.custom_key.clone()
+            a.meta_custom_value = kept.custom_value.clone()
+        }
+    }
+    let (file, status) = shell_authoring_draft_from_form(text)
+    a.meta_status = status
+    a.meta_draft = shell_details_merge(file, a.meta_initial, a.meta_draft)
+    a.meta_initial = file
+}
+
+priv fn shell_details_pick(file: str, before: str, typed: str) -> str {
+    if typed == before { file.clone() } else { typed.clone() }
+}
+
+priv fn shell_details_pick_flag(file: bool, before: bool, typed: bool) -> bool {
+    if typed == before { file } else { typed }
+}
+
+priv fn shell_details_merge(file: ShellMetadataDraft, before: ShellMetadataDraft, typed: ShellMetadataDraft) -> ShellMetadataDraft {
+    ShellMetadataDraft {
+        title: shell_details_pick(file.title, before.title, typed.title)
+        description: shell_details_pick(file.description, before.description, typed.description)
+        date: shell_details_pick(file.date, before.date, typed.date)
+        tags: shell_details_pick(file.tags, before.tags, typed.tags)
+        collection: shell_details_pick(file.collection, before.collection, typed.collection)
+        layout: shell_details_pick(file.layout, before.layout, typed.layout)
+        permalink: shell_details_pick(file.permalink, before.permalink, typed.permalink)
+        robots: shell_details_pick(file.robots, before.robots, typed.robots)
+        draft: shell_details_pick_flag(file.draft, before.draft, typed.draft)
+        future: shell_details_pick_flag(file.future, before.future, typed.future)
+        search: shell_details_pick_flag(file.search, before.search, typed.search)
+        sitemap: shell_details_pick_flag(file.sitemap, before.sitemap, typed.sitemap)
+        noindex: shell_details_pick_flag(file.noindex, before.noindex, typed.noindex)
+    }
+}
+
+fn shell_details_refresh(mut s: ShellState) needs { std.sys.Fs } {
+    let text = if shell_details_available(s) { sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? "" } else { "" }
+    shell_details_sync(mut s.authoring, text, s.active_id)
+    shell_inspector_refresh(mut s)
+}
+
+/// Write the typed fields into the open file's text. False when they could not be written.
+fn shell_details_apply(mut s: ShellState) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !shell_details_pending(s.authoring, s.active_id) { return true }
+    let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+    shell_details_sync(mut s.authoring, text, s.active_id)
+    let result = shell_authoring_apply_metadata(text, s.authoring)
+    if !result.ok {
+        s.authoring.meta_error = result.error.clone()
+        return false
+    }
+    if result.text != text {
+        let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+        let edit = sitecrafter.editor.Edit.replace(sitecrafter.editor.Span.new(0u64, text.len()), result.text)
+        if !(sitecrafter.app.TabSession.apply_edits(mut s.session, s.active_id, revision, [edit]) is .Applied { .. }) {
+            s.authoring.meta_error = "The page changed at the same moment. Apply again."
+            return false
+        }
+        let _ = shell_reload_editor(mut s, s.editor_generation + 1u64)
+        shell_refresh_content_tree(mut s)
+    }
+    shell_details_discard(mut s.authoring)
+    shell_details_refresh(mut s)
+    s.editor_note = "Page details applied. Save to keep them."
+    true
+}
+
+priv fn shell_details_field(mut v: ui.View<Msg>, key: str, label: str, value: str, field: ShellMetaField) needs { serum.Appearance } {
+    serum.components.labeled_field(mut v, key, label, value, .Fill,
+        |move next| Msg.Authoring(ShellAuthoringMsg.MetaText { field, value: move next }))
+}
+
+priv fn shell_details_flag(mut v: ui.View<Msg>, key: str, label: str, value: bool, field: ShellMetaField) needs { serum.Appearance } {
+    blood_ui.components.checkbox.checkbox_row(mut v, key, label, "", blood_ui.components.checkbox.from_bool(value), false,
+        shell_ui_theme(), Msg.Authoring(ShellAuthoringMsg.MetaBool { field, value: !value }))
+}
+
+fn shell_details_draw(mut v: ui.View<Msg>, a: ShellAuthoringState, inspector: ShellInspectorState, available: bool) needs { serum.Appearance } {
+    shell_panel_head(mut v, "Page details", "", false)
+    if !available {
+        shell_panel_scroll(mut v, "details_none", 8.0) { mut v =>
+            serum.components.hint(mut v, "details_empty", "The open file is not a page, so it has no details.")
+        }
+        return
+    }
+    shell_panel_scroll(mut v, "details_body", 12.0) { mut v =>
+        if shell_authoring_metadata_editable(a.meta_status) {
+            shell_details_fields(mut v, a)
+        } else {
+            blood_ui.components.alert.alert(mut v, "metadata_read_only", "Edit these details in Source",
+                shell_authoring_metadata_status_message(a.meta_status), .Info, shell_ui_theme())
+        }
+        if inspector.inspection is .Some(info) {
+            v.spacer("details_gap", .Fill, .Fixed { pt: 4.0 })
+            v.col("inspector", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v => shell_inspector_draw(mut v, info) }
+        }
+    }
+    if !shell_details_changed(a) && a.meta_error.is_empty() { return }
+    let bar = v.style(ui.Style { pad: ui.Insets.xy(16.0, 10.0) })
+    shell_rule("details_bar_rule", mut v)
+    v.col("details_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: bar }) { mut v =>
+        shell_page_error(mut v, "details_error", "Not applied", a.meta_error)
+        v.row("details_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            serum.components.hint(mut v, "details_status", "Not applied yet")
+            serum.components.action(mut v, "details_discard", "Discard", .Secondary, Msg.Authoring(ShellAuthoringMsg.MetaDiscard))
+            serum.components.action(mut v, "details_apply", "Apply", .Primary, Msg.Authoring(ShellAuthoringMsg.MetaApply))
+        }
+    }
+}
+
+priv fn shell_details_fields(mut v: ui.View<Msg>, a: ShellAuthoringState) needs { serum.Appearance } {
+    let d = a.meta_draft
+    if a.meta_status is sitecrafter.editor.MetadataFormStatus.NoFrontMatter {
+        serum.components.hint(mut v, "details_new", "This page has no front matter yet. Applying a field adds it.")
+    }
+    shell_details_field(mut v, "meta_title", "Title", d.title, .Title)
+    shell_details_field(mut v, "meta_description", "Description", d.description, .Description)
+    shell_details_field(mut v, "meta_date", "Date (YYYY-MM-DD)", d.date, .Date)
+    shell_details_field(mut v, "meta_layout", "Layout", d.layout, .Layout)
+    shell_details_field(mut v, "meta_collection", "Collection", d.collection, .Collection)
+    shell_details_field(mut v, "meta_tags", "Tags (comma separated)", d.tags, .Tags)
+    shell_details_field(mut v, "meta_permalink", "Permalink", d.permalink, .Permalink)
+    shell_details_field(mut v, "meta_robots", "Robots", d.robots, .Robots)
+    v.col("meta_flags", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        shell_details_flag(mut v, "meta_draft", "Draft", d.draft, .Draft)
+        shell_details_flag(mut v, "meta_future", "Future", d.future, .Future)
+        shell_details_flag(mut v, "meta_search", "Search", d.search, .Search)
+        shell_details_flag(mut v, "meta_sitemap", "Sitemap", d.sitemap, .Sitemap)
+        shell_details_flag(mut v, "meta_noindex", "Noindex", d.noindex, .Noindex)
+    }
+    v.row("meta_custom", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        shell_details_field(mut v, "meta_custom_key", "Another field", a.meta_custom_key, .CustomKey)
+        shell_details_field(mut v, "meta_custom_value", "Value", a.meta_custom_value, .CustomValue)
+    }
+}

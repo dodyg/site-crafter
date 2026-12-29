@@ -1,0 +1,453 @@
+namespace sitecrafter.app
+
+priv fn frt_has_issue(issues: Vec<WorkflowModelIssue>, kind: WorkflowModelIssueKind) -> bool {
+    for issue in issues {
+        if issue.kind == kind { return true }
+    }
+    false
+}
+
+priv fn frt_step_by_name(model: WorkflowModel, name: str) -> Option<WorkflowModelStep> {
+    for step in model.steps {
+        if step.name == name { return .Some(step.clone()) }
+    }
+    .None
+}
+
+priv fn frt_step_by_uses(model: WorkflowModel, uses: str) -> Option<WorkflowModelStep> {
+    for step in model.steps {
+        if step.uses == uses { return .Some(step.clone()) }
+    }
+    .None
+}
+
+priv fn frt_file_paths(files: Vec<FeatureRecipeFile>) -> Vec<str> {
+    let paths: Vec<str> = []
+    for file in files {
+        paths.push(file.path.clone())
+    }
+    paths
+}
+
+priv fn frt_context_with_files(base: FeatureRecipeContext, files: Vec<str>) -> FeatureRecipeContext {
+    let merged: Vec<str> = []
+    for item in base.existing_files {
+        if !frt_has_path(merged, item) { merged.push(item.clone()) }
+    }
+    for item in files {
+        if !frt_has_path(merged, item) { merged.push(item.clone()) }
+    }
+    FeatureRecipeContext {
+        site: base.site.clone(),
+        site_url: base.site_url.clone(),
+        sitemap_enabled: base.sitemap_enabled,
+        existing_files: merged,
+        workflow_path: base.workflow_path.clone(),
+    }
+}
+
+priv fn frt_has_path(paths: Vec<str>, path: str) -> bool {
+    for item in paths {
+        if item == path { return true }
+    }
+    false
+}
+
+priv fn frt_minimal_config() -> str {
+    "# Minimal project\nsite:\n  url: https://example.com\n"
+}
+
+priv fn frt_minimal_context(existing_files: Vec<str>) -> FeatureRecipeContext {
+    feature_recipe_context_from_config(frt_minimal_config(), existing_files, "bouze.yml")
+}
+
+priv fn frt_custom_config() -> str {
+    "# Custom site config\nsite:\n  url: https://custom.example/docs\nmarkdown:\n  extensions: [pipetables, footnotes]\n# Keep this steps comment\nsteps:\n  site-data:\n    inputs: \"_data/**/*.{yml,yaml,json}\"\n    uses: data\n    with:\n      scope: site\n  folder-data:\n    inputs: \"_content/**/*.{yml,yaml,json}\"\n    uses: data\n    with:\n      scope: folder\n      root: _content\n  pages:\n    inputs: [\"_content/**\", \"!_content/**/*.{yml,yaml,json}\"]\n    needs: [site-data, folder-data]\n    uses: frontmatter\n    custom-keep: true\n  permalink:\n    needs: pages\n    uses: permalink\n    with:\n      root: _content\n  collections:\n    needs: permalink\n    uses: collect\n  paginate:\n    needs: [permalink, collections]\n    uses: paginate\n  render:\n    needs: paginate\n    uses: liquid\n  markdown:\n    needs: render\n    uses: markdown\n  layout:\n    needs: markdown\n    uses: layout\n  write:\n    needs: layout\n    uses: write # keep write comment\n"
+}
+
+priv fn frt_custom_context(existing_files: Vec<str>) -> FeatureRecipeContext {
+    feature_recipe_context_from_config(frt_custom_config(), existing_files, "custom.yml")
+}
+
+priv fn frt_custom_folders_config() -> str {
+    "site:\n  url: https://example.com\n  content: pages\n  data: data\nsteps:\n  folder-data:\n    inputs: \"pages/**/*.{yml,yaml,json}\"\n    uses: data\n    with:\n      scope: folder\n      root: pages\n  pages:\n    inputs: [\"pages/**\", \"!pages/**/*.{yml,yaml,json}\"]\n    needs: folder-data\n    uses: frontmatter\n  permalink:\n    needs: pages\n    uses: permalink\n    with:\n      root: pages\n  collections:\n    needs: permalink\n    uses: collect\n  paginate:\n    needs: [permalink, collections]\n    uses: paginate\n  render:\n    needs: paginate\n    uses: liquid\n  markdown:\n    needs: render\n    uses: markdown\n  layout:\n    needs: markdown\n    uses: layout\n  write:\n    needs: layout\n    uses: write\n"
+}
+
+priv fn frt_missing_collect_config() -> str {
+    "site:\n  url: https://example.com\nsteps:\n  pages:\n    inputs: \"_content/**\"\n    uses: frontmatter\n  markdown:\n    needs: pages\n    uses: markdown\n  layout:\n    needs: markdown\n    uses: layout\n  write:\n    needs: layout\n    uses: write\n"
+}
+
+priv fn frt_no_url_config() -> str {
+    "site:\n  content: _content\nsteps:\n  pages:\n    inputs: \"_content/**\"\n    uses: frontmatter\n  permalink:\n    needs: pages\n    uses: permalink\n    with:\n      root: _content\n  collections:\n    needs: permalink\n    uses: collect\n  render:\n    needs: collections\n    uses: liquid\n  markdown:\n    needs: render\n    uses: markdown\n  layout:\n    needs: markdown\n    uses: layout\n  write:\n    needs: layout\n    uses: write\n"
+}
+
+test "feature recipe catalog exposes documented recipes requirements and standard files" {
+    let ids = feature_recipe_ids()
+    assert ids == [
+        "check-markdown",
+        "check-code",
+        "check-links",
+        "search",
+        "redirects",
+        "sitemap-robots",
+        "feeds",
+        "syntax-highlighting",
+        "taxonomies",
+    ]
+    let recipes = feature_recipes()
+    assert recipes.len() == 9u64
+    for recipe in recipes {
+        assert !recipe.id.is_empty()
+        assert !recipe.label.is_empty()
+        assert !recipe.description.is_empty()
+        assert !recipe.effect.is_empty()
+        assert recipe.files.len() > 0u64
+        assert recipe.required_uses.len() > 0u64
+        assert recipe.required_needs.len() > 0u64
+        for uses in recipe.required_uses {
+            assert workflow_model_is_documented_uses(uses)
+        }
+        for file in recipe.new_files {
+            assert !file.path.is_empty()
+            assert !file.content.is_empty()
+        }
+    }
+
+    let markdown = feature_recipe("check-markdown") ?? recipes[0].clone()
+    assert markdown.id == "check-markdown"
+    assert markdown.required_uses == ["check-markdown", "markdown"]
+    let code = feature_recipe("check-code") ?? recipes[0].clone()
+    assert code.required_uses == ["check-code", "markdown"]
+    let links = feature_recipe("check-links") ?? recipes[0].clone()
+    assert links.required_uses == ["links", "check-links", "layout"]
+
+    let search = feature_recipe("search") ?? recipes[0].clone()
+    assert search.required_uses == ["headings", "minisearch", "markdown", "layout"]
+    assert search.new_files.len() == 0u64
+
+    let redirects = feature_recipe("redirects") ?? recipes[0].clone()
+    assert redirects.new_files.len() == 1u64
+    assert redirects.new_files[0].path == "_data/redirects.yml"
+    assert redirects.new_files[0].content.contains("# Redirect rules for Bouze's redirects step.")
+    assert redirects.new_files[0].content.ends_with("[]\n")
+
+    let sitemap = feature_recipe("sitemap-robots") ?? recipes[0].clone()
+    assert !sitemap.requires_site_url == false
+    assert sitemap.new_files.len() == 0u64
+    assert sitemap.files == ["bouze.yml"]
+    assert feature_recipe("sitemap") is .Some
+
+    let feeds = feature_recipe("feeds") ?? recipes[0].clone()
+    assert feeds.requires_site_url
+    assert feeds.new_files.len() == 1u64
+    assert feeds.new_files[0].path == "_content/feed.xml.liquid"
+    assert feeds.new_files[0].content == "{{ collections.post | feed: \"rss\" }}\n"
+    assert feeds.required_uses == ["collect", "liquid"]
+
+    let highlight = feature_recipe("syntax-highlighting") ?? recipes[0].clone()
+    assert highlight.required_uses == ["highlight", "markdown"]
+    assert highlight.new_files.len() == 0u64
+    assert feature_recipe("highlight") is .Some
+
+    let taxonomies = feature_recipe("taxonomies") ?? recipes[0].clone()
+    assert taxonomies.required_uses == ["collect"]
+    assert taxonomies.new_files.len() == 1u64
+    assert taxonomies.new_files[0].path == "_data/taxonomies.yml"
+    assert taxonomies.new_files[0].content.contains("{}")
+    assert feature_recipe("taxonomy") is .Some
+    assert feature_recipe("does-not-exist") is .None
+}
+
+test "feature recipes apply to a minimal inferred project and validate with stock workflow model" {
+    for id in feature_recipe_ids() {
+        let config = frt_minimal_config()
+        let context = frt_minimal_context([])
+        let plan = feature_recipe_plan(id, config, context)
+        assert plan.ok
+        assert plan.changed
+        assert plan.recipe_id == id
+        assert plan.workflow_path == "bouze.yml"
+        assert plan.reason == ""
+        assert plan.issues.len() == 0u64
+        assert plan.config_text.starts_with(config)
+        assert plan.config_text.contains("# Minimal project\nsite:\n  url: https://example.com\n")
+        let final_model = frt_final_model(plan.config_text)
+        assert workflow_model_validate(final_model).len() == 0u64
+        if id == "redirects" {
+            assert plan.file_changes.len() == 1u64
+            assert plan.file_changes[0].path == "_data/redirects.yml"
+        } else if id == "feeds" {
+            assert plan.file_changes.len() == 1u64
+            assert plan.file_changes[0].path == "_content/feed.xml.liquid"
+        } else if id == "taxonomies" {
+            assert plan.file_changes.len() == 1u64
+            assert plan.file_changes[0].path == "_data/taxonomies.yml"
+        } else {
+            assert plan.file_changes.len() == 0u64
+        }
+    }
+}
+
+priv fn frt_final_model(config_text: str) -> WorkflowModel {
+    if workflow_edit_has_steps_section(config_text) {
+        return workflow_model_parse_source_steps(config_text)
+    }
+    workflow_model_inferred_default(BouzeSitePaths.default(), "https://example.com", true)
+}
+
+test "feature recipes apply to an explicit custom workflow preserving site comments and unknown keys" {
+    for id in feature_recipe_ids() {
+        let config = frt_custom_config()
+        let context = frt_custom_context([])
+        let plan = feature_recipe_plan(id, config, context)
+        assert plan.ok
+        assert plan.changed
+        assert plan.recipe_id == id
+        assert plan.workflow_path == "custom.yml"
+        assert plan.reason == ""
+        assert plan.issues.len() == 0u64
+        assert plan.config_text.starts_with("# Custom site config\nsite:\n  url: https://custom.example/docs\nmarkdown:\n  extensions: [pipetables, footnotes]\n# Keep this steps comment\nsteps:\n")
+        assert plan.config_text.contains("    custom-keep: true\n")
+        assert plan.config_text.contains("    uses: write # keep write comment\n")
+        let model = workflow_model_parse_source_steps(plan.config_text)
+        assert workflow_model_validate(model).len() == 0u64
+    }
+}
+
+test "feature recipes produce reviewable workflow diffs and expected wiring" {
+    let custom = frt_custom_config()
+    let custom_ctx = frt_custom_context([])
+
+    let search_plan = feature_recipe_plan("search", custom, custom_ctx)
+    assert search_plan.ok
+    assert search_plan.changed
+    assert search_plan.issues.len() == 0u64
+    assert search_plan.diff_preview.contains("+  headings:\n")
+    assert search_plan.diff_preview.contains("+    uses: headings\n")
+    assert search_plan.diff_preview.contains("+    needs: markdown\n")
+    assert search_plan.diff_preview.contains("+    with: {\"anchors\":true}\n")
+    assert search_plan.diff_preview.contains("+  search:\n")
+    assert search_plan.diff_preview.contains("+    uses: minisearch\n")
+    assert search_plan.diff_preview.contains("+    with: {\"output\":\"search\",\"skip\":[\"index.html\",\"404.html\"]}\n")
+    assert search_plan.diff_preview.contains("-    needs: markdown\n")
+    assert search_plan.diff_preview.contains("+    needs: headings\n")
+    assert search_plan.diff_preview.contains("-    needs: layout\n")
+    assert search_plan.diff_preview.contains("+    needs: [layout, search]\n")
+    let search_model = workflow_model_parse_source_steps(search_plan.config_text)
+    assert (frt_step_by_uses(search_model, "headings") ?? search_model.steps[0].clone()).needs == ["markdown"]
+    assert (frt_step_by_name(search_model, "layout") ?? search_model.steps[0].clone()).needs == ["headings"]
+    assert (frt_step_by_name(search_model, "search") ?? search_model.steps[0].clone()).uses == "minisearch"
+    assert (frt_step_by_name(search_model, "search") ?? search_model.steps[0].clone()).needs == ["layout"]
+    assert (frt_step_by_name(search_model, "write") ?? search_model.steps[0].clone()).needs == ["layout", "search"]
+
+    let redirects_plan = feature_recipe_plan("redirects", custom, custom_ctx)
+    assert redirects_plan.ok
+    assert redirects_plan.file_changes.len() == 1u64
+    assert redirects_plan.file_changes[0].path == "_data/redirects.yml"
+    assert redirects_plan.file_changes[0].content == "# Redirect rules for Bouze's redirects step.\n# Each entry maps an old path (from) to a new path (to), for example:\n# - from: /old-page/\n#   to: /new-page/\n[]\n"
+    assert redirects_plan.config_text.contains("  redirects:\n    uses: redirects\n    needs: layout\n    with: {\"data\":\"_data/redirects.yml\",\"manifest\":\"redirects.json\"}\n")
+    let redirects_model = workflow_model_parse_source_steps(redirects_plan.config_text)
+    assert (frt_step_by_name(redirects_model, "write") ?? redirects_model.steps[0].clone()).needs == ["layout", "redirects"]
+
+    let sitemap_plan = feature_recipe_plan("sitemap-robots", custom, custom_ctx)
+    assert sitemap_plan.ok
+    assert sitemap_plan.file_changes.len() == 0u64
+    assert sitemap_plan.config_text.contains("  sitemap:\n    uses: sitemap\n    needs: layout\n    with: {\"output\":\"sitemap.xml\",\"robots\":true}\n")
+    let sitemap_model = workflow_model_parse_source_steps(sitemap_plan.config_text)
+    assert (frt_step_by_name(sitemap_model, "write") ?? sitemap_model.steps[0].clone()).needs == ["layout", "sitemap"]
+
+    let highlight_plan = feature_recipe_plan("syntax-highlighting", custom, custom_ctx)
+    assert highlight_plan.ok
+    assert highlight_plan.config_text.contains("  highlight:\n    uses: highlight\n    needs: markdown\n    with: {\"themes\":[\"github-light\",\"github-dark\"],\"stylesheet\":\"assets/code.css\"}\n")
+    let highlight_model = workflow_model_parse_source_steps(highlight_plan.config_text)
+    assert (frt_step_by_name(highlight_model, "layout") ?? highlight_model.steps[0].clone()).needs == ["highlight"]
+    assert highlight_plan.notes.len() > 0u64
+
+    let markdown_plan = feature_recipe_plan("check-markdown", custom, custom_ctx)
+    assert markdown_plan.ok
+    let markdown_model = workflow_model_parse_source_steps(markdown_plan.config_text)
+    assert (frt_step_by_uses(markdown_model, "check-markdown") ?? markdown_model.steps[0].clone()).needs == ["render"]
+    assert (frt_step_by_uses(markdown_model, "markdown") ?? markdown_model.steps[0].clone()).needs == ["check-markdown"]
+
+    let code_plan = feature_recipe_plan("check-code", custom, custom_ctx)
+    assert code_plan.ok
+    let code_model = workflow_model_parse_source_steps(code_plan.config_text)
+    assert (frt_step_by_uses(code_model, "check-code") ?? code_model.steps[0].clone()).needs == ["markdown"]
+    assert (frt_step_by_name(code_model, "layout") ?? code_model.steps[0].clone()).needs == ["check-code"]
+
+    let links_plan = feature_recipe_plan("check-links", custom, custom_ctx)
+    assert links_plan.ok
+    let links_model = workflow_model_parse_source_steps(links_plan.config_text)
+    assert (frt_step_by_uses(links_model, "links") ?? links_model.steps[0].clone()).needs == ["layout"]
+    assert (frt_step_by_name(links_model, "write") ?? links_model.steps[0].clone()).needs == ["links"]
+    assert (frt_step_by_uses(links_model, "check-links") ?? links_model.steps[0].clone()).needs == ["links"]
+
+    let feeds_plan = feature_recipe_plan("feeds", custom, custom_ctx)
+    assert feeds_plan.ok
+    assert feeds_plan.changed
+    assert feeds_plan.config_text == custom
+    assert feeds_plan.diff_preview == ""
+    assert feeds_plan.file_changes.len() == 1u64
+    assert feeds_plan.file_changes[0].path == "_content/feed.xml.liquid"
+    assert feeds_plan.file_changes[0].content == "{{ collections.post | feed: \"rss\" }}\n"
+
+    let taxonomies_plan = feature_recipe_plan("taxonomies", custom, custom_ctx)
+    assert taxonomies_plan.ok
+    assert taxonomies_plan.changed
+    assert taxonomies_plan.config_text == custom
+    assert taxonomies_plan.diff_preview == ""
+    assert taxonomies_plan.file_changes.len() == 1u64
+    assert taxonomies_plan.file_changes[0].path == "_data/taxonomies.yml"
+    assert taxonomies_plan.file_changes[0].content.contains("{}")
+}
+
+test "feature recipes are idempotent on second apply and do not overwrite existing files" {
+    for id in feature_recipe_ids() {
+        let minimal_config = frt_minimal_config()
+        let minimal_context = frt_minimal_context([])
+        let first_minimal = feature_recipe_plan(id, minimal_config, minimal_context)
+        assert first_minimal.ok
+        let minimal_context_two = frt_context_with_files(minimal_context, frt_file_paths(first_minimal.file_changes))
+        let second_minimal = feature_recipe_plan(id, first_minimal.config_text, minimal_context_two)
+        assert second_minimal.ok
+        assert !second_minimal.changed
+        assert second_minimal.config_text == first_minimal.config_text
+        assert second_minimal.diff_preview == ""
+        assert second_minimal.file_changes.len() == 0u64
+        assert second_minimal.issues.len() == 0u64
+
+        let custom_config = frt_custom_config()
+        let custom_context = frt_custom_context([])
+        let first_custom = feature_recipe_plan(id, custom_config, custom_context)
+        assert first_custom.ok
+        let custom_context_two = frt_context_with_files(custom_context, frt_file_paths(first_custom.file_changes))
+        let second_custom = feature_recipe_plan(id, first_custom.config_text, custom_context_two)
+        assert second_custom.ok
+        assert !second_custom.changed
+        assert second_custom.config_text == first_custom.config_text
+        assert second_custom.diff_preview == ""
+        assert second_custom.file_changes.len() == 0u64
+        assert second_custom.issues.len() == 0u64
+    }
+}
+
+test "feature recipes respect custom site folders and leave existing new files unchanged" {
+    let folders_config = frt_custom_folders_config()
+    let folders_context = feature_recipe_context_from_config(folders_config, [], "bouze.yml")
+    assert folders_context.site.content == "pages"
+    assert folders_context.site.data == "data"
+
+    let redirects_plan = feature_recipe_plan("redirects", folders_config, folders_context)
+    assert redirects_plan.ok
+    assert redirects_plan.file_changes.len() == 1u64
+    assert redirects_plan.file_changes[0].path == "data/redirects.yml"
+    assert redirects_plan.config_text.contains("\"data\":\"data/redirects.yml\"")
+
+    let feeds_plan = feature_recipe_plan("feeds", folders_config, folders_context)
+    assert feeds_plan.ok
+    assert feeds_plan.file_changes.len() == 1u64
+    assert feeds_plan.file_changes[0].path == "pages/feed.xml.liquid"
+
+    let taxonomies_plan = feature_recipe_plan("taxonomies", folders_config, folders_context)
+    assert taxonomies_plan.ok
+    assert taxonomies_plan.file_changes.len() == 1u64
+    assert taxonomies_plan.file_changes[0].path == "data/taxonomies.yml"
+
+    let existing_redirects = feature_recipe_plan("redirects", folders_config, feature_recipe_context_from_config(folders_config, ["data/redirects.yml"], "bouze.yml"))
+    assert existing_redirects.ok
+    assert existing_redirects.file_changes.len() == 0u64
+    assert existing_redirects.changed
+    assert existing_redirects.notes.len() > 0u64
+
+    let existing_feeds = feature_recipe_plan("feeds", folders_config, feature_recipe_context_from_config(folders_config, ["pages/feed.xml.liquid"], "bouze.yml"))
+    assert existing_feeds.ok
+    assert !existing_feeds.changed
+    assert existing_feeds.file_changes.len() == 0u64
+
+    let existing_taxonomies = feature_recipe_plan("taxonomies", folders_config, feature_recipe_context_from_config(folders_config, ["data/taxonomies.yml"], "bouze.yml"))
+    assert existing_taxonomies.ok
+    assert !existing_taxonomies.changed
+    assert existing_taxonomies.file_changes.len() == 0u64
+}
+
+test "feature recipe refusals leave config files and context unchanged with clear reasons" {
+    let unknown = feature_recipe_plan("nope", frt_custom_config(), frt_custom_context([]))
+    assert !unknown.ok
+    assert !unknown.changed
+    assert unknown.config_text == frt_custom_config()
+    assert unknown.reason.contains("Unknown feature recipe")
+    assert unknown.file_changes.len() == 0u64
+    assert unknown.diff_preview == ""
+
+    let no_collect = frt_missing_collect_config()
+    let no_collect_ctx = feature_recipe_context_from_config(no_collect, [], "bouze.yml")
+    let feeds_refused = feature_recipe_plan("feeds", no_collect, no_collect_ctx)
+    assert !feeds_refused.ok
+    assert !feeds_refused.changed
+    assert feeds_refused.config_text == no_collect
+    assert feeds_refused.file_changes.len() == 0u64
+    assert feeds_refused.reason.contains("collect")
+    assert feeds_refused.issues.len() == 0u64
+
+    let taxonomies_refused = feature_recipe_plan("taxonomies", no_collect, no_collect_ctx)
+    assert !taxonomies_refused.ok
+    assert taxonomies_refused.config_text == no_collect
+    assert taxonomies_refused.reason.contains("collect")
+    assert taxonomies_refused.file_changes.len() == 0u64
+
+    let no_url = frt_no_url_config()
+    let no_url_ctx = feature_recipe_context_from_config(no_url, [], "bouze.yml")
+    assert no_url_ctx.site_url == ""
+    let sitemap_refused = feature_recipe_plan("sitemap-robots", no_url, no_url_ctx)
+    assert !sitemap_refused.ok
+    assert !sitemap_refused.changed
+    assert sitemap_refused.config_text == no_url
+    assert sitemap_refused.reason.contains("site.url")
+    assert sitemap_refused.file_changes.len() == 0u64
+
+    let feeds_url_refused = feature_recipe_plan("feeds", no_url, no_url_ctx)
+    assert !feeds_url_refused.ok
+    assert feeds_url_refused.config_text == no_url
+    assert feeds_url_refused.reason.contains("site.url")
+    assert feeds_url_refused.file_changes.len() == 0u64
+
+    let invalid_config = "site:\n  url: https://example.com\nsteps:\n  pages:\n    uses: frobnicate\n  write:\n    uses: write\n    needs: pages\n"
+    let invalid_ctx = feature_recipe_context_from_config(invalid_config, [], "bouze.yml")
+    let invalid_feeds = feature_recipe_plan("feeds", invalid_config, invalid_ctx)
+    assert !invalid_feeds.ok
+    assert !invalid_feeds.changed
+    assert invalid_feeds.config_text == invalid_config
+    assert frt_has_issue(invalid_feeds.issues, .UnknownUses)
+    assert invalid_feeds.file_changes.len() == 0u64
+    let invalid_taxonomies = feature_recipe_plan("taxonomies", invalid_config, invalid_ctx)
+    assert !invalid_taxonomies.ok
+    assert invalid_taxonomies.config_text == invalid_config
+    assert frt_has_issue(invalid_taxonomies.issues, .UnknownUses)
+    let invalid_search = feature_recipe_plan("search", invalid_config, invalid_ctx)
+    assert !invalid_search.ok
+    assert invalid_search.config_text == invalid_config
+    assert invalid_search.file_changes.len() == 0u64
+}
+
+test "feature recipe plans are pure previews so cancelling changes nothing" {
+    let config = frt_custom_config()
+    let existing: Vec<str> = ["_data/redirects.yml"]
+    let context = FeatureRecipeContext {
+        site: BouzeSitePaths.default(),
+        site_url: "https://example.com",
+        sitemap_enabled: true,
+        existing_files: existing.clone(),
+        workflow_path: "bouze.yml",
+    }
+    let plan = feature_recipe_plan("redirects", config, context)
+    assert plan.ok
+    assert plan.changed
+    assert plan.config_text != config
+    assert plan.diff_preview.contains("+  redirects:\n")
+    // The caller may cancel by discarding the plan; no input or project state changed.
+    assert config == frt_custom_config()
+    assert existing.len() == 1u64
+    assert existing[0] == "_data/redirects.yml"
+    assert context.existing_files == existing
+    assert context.workflow_path == "bouze.yml"
+}

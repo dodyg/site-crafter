@@ -1,0 +1,51 @@
+namespace sitecrafter.editor
+
+priv fn search_apply(text: str, result: ReplaceResult) -> str {
+    apply_edits(text, result.edits) ?? ""
+}
+
+test "find_matches handles literal case sensitive insensitive and whole word search" {
+    let text = "Hello hello HELLO shell"
+    let sensitive = find_matches(text, "hello", SearchOptions { match_case: true, regex: false, whole_word: false }) ?? []
+    assert sensitive.len() == 1u64
+    assert sensitive[0u64] == Span.new(6u64, 11u64)
+
+    let insensitive = find_matches(text, "hello", SearchOptions { match_case: false, regex: false, whole_word: false }) ?? []
+    assert insensitive.len() == 3u64
+    assert insensitive[1u64] == Span.new(6u64, 11u64)
+
+    let word = find_matches(text, "hello", SearchOptions { match_case: false, regex: false, whole_word: true }) ?? []
+    assert word.len() == 3u64
+    assert find_next(text, "hello", 7u64, SearchOptions { match_case: false, regex: false, whole_word: false }) == .Some(Span.new(12u64, 17u64))
+}
+
+test "find_matches supports regex invalid pattern and unicode case folding" {
+    let text = "one 12 two 345"
+    let numbers = find_matches(text, "[0-9]+", SearchOptions { match_case: true, regex: true, whole_word: false }) ?? []
+    assert numbers.len() == 2u64
+    assert slice_text(text, numbers[0u64]) == .Some("12")
+    assert slice_text(text, numbers[1u64]) == .Some("345")
+    assert find_matches(text, "(", SearchOptions { match_case: true, regex: true, whole_word: false }) is .None
+
+    let unicode = "Café CAFÉ café"
+    let folded = find_matches(unicode, "café", SearchOptions { match_case: false, regex: false, whole_word: false }) ?? []
+    assert folded.len() == 3u64
+}
+
+test "replace_all preserves untouched bytes CRLF and emoji" {
+    let text = "Café 😀 hello\r\nhello\r\n"
+    let result = replace_all(text, "hello", "hi", SearchOptions { match_case: true, regex: false, whole_word: false }) ?? ReplaceResult { edits: [], count: 0u64 }
+    assert result.count == 2u64
+    let updated = search_apply(text, result)
+    assert updated == "Café 😀 hi\r\nhi\r\n"
+}
+
+test "replace_all expands regex capture templates" {
+    let text = "Name: Ann, Age: 30"
+    let result = replace_all(text, "([A-Za-z]+): ([A-Za-z0-9]+)", "$$2=$$1", SearchOptions { match_case: true, regex: true, whole_word: false }) ?? ReplaceResult { edits: [], count: 0u64 }
+    assert result.count == 2u64
+    assert search_apply(text, result) == "Ann=Name, 30=Age"
+    assert replace_all(text, "(", "x", SearchOptions { match_case: true, regex: true, whole_word: false }) is .None
+    let empty = replace_all(text, "missing", "x", SearchOptions { match_case: true, regex: false, whole_word: false }) ?? ReplaceResult { edits: [], count: 0u64 }
+    assert empty.count == 0u64
+}

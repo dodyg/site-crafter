@@ -1,0 +1,352 @@
+namespace sitecrafter.editor.ui
+
+/// One visual line of source text. `start` and `end` are UTF-8 byte offsets in
+/// the source document; `cells` is the measured monospace column width.
+@derive(Copy)
+pub struct SourceLine {
+    pub start: u64
+    pub end: u64
+    pub cells: u64
+}
+
+/// A painted rectangle in source viewport coordinates.
+@derive(Copy)
+pub struct SourceRect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// Caret geometry for a source byte offset.
+@derive(Copy)
+pub struct SourceCaret {
+    pub row: u64
+    pub x: f32
+    pub y: f32
+    pub height: f32
+}
+
+/// Wrapped, monospaced geometry shared by source painting, pointer hit testing,
+/// selection rectangles, and IME placement.
+pub struct SourceSurface {
+    pub lines: Vec<SourceLine>
+    pub cell_width: f32
+    pub line_height: f32
+    pub pad_x: f32
+    pub pad_y: f32
+}
+
+/// Where the Source view is scrolled. The host stores the value sent with each input
+/// and passes it back, because only an input event reports the height of the pane.
+@derive(Copy)
+pub struct SourceViewport {
+    pub top: f32 = 0.0
+    /// Pane height from the last input event; `0.0` until one arrives.
+    pub height: f32 = 0.0
+    /// The caret and text length that were already on screen (or deliberately scrolled
+    /// away from). Any other caret is brought into view.
+    pub seen_caret: Option<u64> = .None
+    pub seen_len: u64 = 0u64
+    /// Column kept while moving up or down through shorter rows; negative when unset.
+    pub goal_x: f32 = -1.0
+}
+
+priv fn source_next_grapheme(text: str, at: u64, end: u64) -> u64 {
+    if at >= end { return end }
+    let next = text.next_grapheme(at)
+    if next <= at {
+        return if at + 1u64 < end { at + 1u64 } else { end }
+    }
+    if next > end { end } else { next }
+}
+
+priv fn source_cluster_cells(text: str, at: u64, end: u64) -> u64 {
+    if at >= end { return 1u64 }
+    let cells = std.text.grapheme_width(text[at..end])
+    if cells == 0u64 { 1u64 } else { cells }
+}
+
+priv fn source_is_wrap_space(text: str, at: u64, end: u64) -> bool {
+    if at >= end { return false }
+    let b = text.byte(at)
+    b == 32u8 || b == 9u8
+}
+
+/// Cell width of `text[start..end]` in the fixed-width source font.
+pub fn source_cells_between(text: str, start: u64, end: u64) -> u64 {
+    if start >= end || end > text.len() { return 0u64 }
+    let at = start
+    let cells = 0u64
+    while at < end {
+        let next = source_next_grapheme(text, at, end)
+        cells += source_cluster_cells(text, at, next)
+        at = next
+    }
+    cells
+}
+
+/// X offset inside one visual line, snapped down to a grapheme boundary.
+pub fn source_x_in_line(text: str, start: u64, end: u64, offset: u64, cell_width: f32) -> f32 {
+    let target = if offset < start { start } else if offset > end { end } else { offset }
+    let at = start
+    let cells = 0u64
+    while at < target {
+        let next = source_next_grapheme(text, at, end)
+        if next > target { break }
+        cells += source_cluster_cells(text, at, next)
+        at = next
+    }
+    cells.to_f32() * cell_width
+}
+
+priv fn source_push_wrapped(
+    mut lines: Vec<SourceLine>,
+    text: str,
+    start: u64,
+    end: u64,
+    max_cols: u64,
+) {
+    let total = source_cells_between(text, start, end)
+    if start >= end || total <= max_cols {
+        lines.push(SourceLine { start: start, end: end, cells: total })
+        return
+    }
+    let cursor = start
+    while cursor < end {
+        let line_start = cursor
+        let cells = 0u64
+        let last_break = cursor
+        let i = cursor
+        while i < end {
+            let next = source_next_grapheme(text, i, end)
+            let w = source_cluster_cells(text, i, next)
+            if cells > 0u64 && cells + w > max_cols { break }
+            let was_space = source_is_wrap_space(text, i, next)
+            cells += w
+            i = next
+            if was_space { last_break = i }
+            if cells > max_cols { break }
+        }
+        if i >= end {
+            lines.push(SourceLine { start: line_start, end: end, cells: cells })
+            break
+        }
+        let cut = if last_break > line_start && last_break <= i { last_break } else { i }
+        let safe_cut = if cut > line_start { cut } else { i }
+        lines.push(SourceLine {
+            start: line_start
+            end: safe_cut
+            cells: source_cells_between(text, line_start, safe_cut)
+        })
+        // A breaking space belongs to neither visual line; advance past one
+        // so the next row starts with its word instead of an empty space row.
+        let after = if safe_cut == i && i < end {
+            let next = source_next_grapheme(text, i, end)
+            if source_is_wrap_space(text, i, next) { next } else { i }
+        } else {
+            safe_cut
+        }
+        cursor = if after <= line_start {
+            source_next_grapheme(text, line_start, end)
+        } else {
+            after
+        }
+    }
+}
+
+/// Build wrapped source geometry from UTF-8 source text and a monospace cell width.
+pub fn source_surface_new(
+    text: str,
+    max_width: f32,
+    cell_width: f32,
+    line_height: f32,
+    pad_x: f32,
+    pad_y: f32,
+) -> SourceSurface {
+    let cw = if cell_width > 0.0 && std.f32.is_finite(cell_width) { cell_width } else { 8.0 }
+    let lh = if line_height > 0.0 && std.f32.is_finite(line_height) { line_height } else { 20.0 }
+    let px = if pad_x >= 0.0 && std.f32.is_finite(pad_x) { pad_x } else { 0.0 }
+    let py = if pad_y >= 0.0 && std.f32.is_finite(pad_y) { pad_y } else { 0.0 }
+    let available = if max_width > px * 2.0 { max_width - px * 2.0 } else { cw }
+    let cols_f = available / cw
+    let max_cols = if cols_f < 1.0 { 1u64 } else { cols_f.to_u64() }
+    let lines = Vec<SourceLine>.new()
+    let len = text.len()
+    let start = 0u64
+    let i = 0u64
+    while i <= len {
+        let at_end = i == len
+        let at_newline = !at_end && text.byte(i) == 10u8
+        if at_end || at_newline {
+            let mut_end = i
+            if mut_end > start && text.byte(mut_end - 1u64) == 13u8 { mut_end -= 1u64 }
+            source_push_wrapped(mut lines, text, start, mut_end, max_cols)
+            start = i + 1u64
+        }
+        if at_end { break }
+        i += 1u64
+    }
+    SourceSurface {
+        lines: move lines
+        cell_width: cw
+        line_height: lh
+        pad_x: px
+        pad_y: py
+    }
+}
+
+/// Total height of the wrapped text.
+pub fn source_content_height(surface: SourceSurface) -> f32 {
+    surface.lines.len().to_f32() * surface.line_height + surface.pad_y * 2.0
+}
+
+/// Keep a scroll offset inside the content.
+pub fn source_clamp_top(surface: SourceSurface, top: f32, height: f32) -> f32 {
+    let most = (source_content_height(surface) - height).max(0.0)
+    if !std.f32.is_finite(top) { return 0.0 }
+    top.max(0.0).min(most)
+}
+
+/// The scroll offset to draw with. A caret that moved since `view` is brought into view:
+/// by the smallest step when it is near, or with context above it after a jump.
+pub fn source_scroll_top(surface: SourceSurface, text: str, caret: u64, view: SourceViewport, height: f32) -> f32 {
+    let top = source_clamp_top(surface, view.top, height)
+    if view.seen_caret == .Some(caret) && view.seen_len == text.len() { return top }
+    let at = source_caret(surface, text, caret)
+    let above = at.y - surface.pad_y
+    let below = at.y + at.height + surface.pad_y - height
+    if above >= top && below <= top { return top }
+    let distance = if above < top { top - above } else { below - top }
+    let next = if distance > height { above - height / 3.0 } else if above < top { above } else { below }
+    source_clamp_top(surface, next, height)
+}
+
+/// Offset reached by moving `rows` visual rows from `caret`, keeping column `goal_x`.
+/// Moving past the first or last row goes to the start or end of the text.
+pub fn source_move_rows(surface: SourceSurface, text: str, caret: u64, goal_x: f32, rows: i64) -> u64 {
+    let count = surface.lines.len()
+    if count == 0u64 { return 0u64 }
+    let target = source_line_index(surface, caret).to_i64() + rows
+    if target < 0i64 { return 0u64 }
+    if target >= count.to_i64() { return text.len() }
+    source_hit_offset(surface, text, goal_x, surface.pad_y + (target.to_f32() + 0.5) * surface.line_height)
+}
+
+/// The last caret position on visual row `row`. At a soft wrap the row's end offset
+/// belongs to the next row, so this stops one grapheme earlier.
+priv fn source_row_end(surface: SourceSurface, text: str, row: u64) -> u64 {
+    let line = surface.lines[row]
+    if row + 1u64 >= surface.lines.len() || surface.lines[row + 1u64].start != line.end { return line.end }
+    let at = line.start
+    while at < line.end {
+        let next = source_next_grapheme(text, at, line.end)
+        if next >= line.end { break }
+        at = next
+    }
+    at
+}
+
+/// Visual row containing `offset`, preferring the next row at a soft-wrap seam.
+pub fn source_line_index(surface: SourceSurface, offset: u64) -> u64 {
+    let n = surface.lines.len()
+    if n == 0u64 { return 0u64 }
+    for i in 0..n {
+        let line = surface.lines[i]
+        if offset < line.start {
+            if i > 0u64 { return i - 1u64 }
+            return 0u64
+        }
+        if offset < line.end { return i }
+        if offset == line.end {
+            if i + 1u64 < n && surface.lines[i + 1u64].start <= offset { continue }
+            return i
+        }
+    }
+    n - 1u64
+}
+
+/// Caret rectangle for a UTF-8 source byte offset.
+pub fn source_caret(surface: SourceSurface, text: str, offset: u64) -> SourceCaret {
+    let row = source_line_index(surface, offset)
+    if surface.lines.len() == 0u64 {
+        return SourceCaret { row: 0u64, x: surface.pad_x, y: surface.pad_y, height: surface.line_height }
+    }
+    let line = surface.lines[row]
+    let at = if offset < line.start { line.start } else if offset > line.end { line.end } else { offset }
+    SourceCaret {
+        row: row
+        x: surface.pad_x + source_x_in_line(text, line.start, line.end, at, surface.cell_width)
+        y: surface.pad_y + row.to_f32() * surface.line_height
+        height: surface.line_height
+    }
+}
+
+/// Selection rectangles for the source byte range, split across visual lines.
+pub fn source_selection_rects(
+    surface: SourceSurface,
+    text: str,
+    selection: ui.doc.Selection,
+) -> Vec<SourceRect> {
+    let rects = Vec<SourceRect>.new()
+    let lo_raw = if selection.anchor < selection.caret { selection.anchor } else { selection.caret }
+    let hi_raw = if selection.anchor < selection.caret { selection.caret } else { selection.anchor }
+    let limit = text.len()
+    let lo = if lo_raw > limit { limit } else { lo_raw }
+    let hi = if hi_raw > limit { limit } else { hi_raw }
+    if lo >= hi || surface.lines.len() == 0u64 { return rects }
+    for row in 0..surface.lines.len() {
+        let line = surface.lines[row]
+        if hi <= line.start || lo >= line.end { continue }
+        let a = if lo < line.start { line.start } else if lo > line.end { line.end } else { lo }
+        let b = if hi < line.start { line.start } else if hi > line.end { line.end } else { hi }
+        if b <= a { continue }
+        let x0 = surface.pad_x + source_x_in_line(text, line.start, line.end, a, surface.cell_width)
+        let x1 = surface.pad_x + source_x_in_line(text, line.start, line.end, b, surface.cell_width)
+        if x1 > x0 {
+            rects.push(SourceRect {
+                x: x0
+                y: surface.pad_y + row.to_f32() * surface.line_height
+                w: x1 - x0
+                h: surface.line_height
+            })
+        }
+    }
+    rects
+}
+
+/// Nearest UTF-8 grapheme boundary for a pointer position in source coordinates.
+pub fn source_hit_offset(surface: SourceSurface, text: str, x: f32, y: f32) -> u64 {
+    let count = surface.lines.len()
+    if count == 0u64 { return 0u64 }
+    let local_y = y - surface.pad_y
+    let row_raw = if local_y <= 0.0 { 0u64 } else { (local_y / surface.line_height).to_u64() }
+    let row = if row_raw >= count { count - 1u64 } else { row_raw }
+    let line = surface.lines[row]
+    let local_x = x - surface.pad_x
+    if local_x <= 0.0 { return line.start }
+    let target_cells = local_x / surface.cell_width
+    if target_cells >= line.cells.to_f32() { return source_row_end(surface, text, row) }
+    let at = line.start
+    let cells = 0u64
+    while at < line.end {
+        let next = source_next_grapheme(text, at, line.end)
+        let w = source_cluster_cells(text, at, next)
+        let boundary = cells.to_f32() + w.to_f32() * 0.5
+        if target_cells < boundary { return at }
+        cells += w
+        at = next
+    }
+    source_row_end(surface, text, row)
+}
+
+/// Keep a caret offset inside the available source text without splitting UTF-8.
+pub fn source_clamp_offset(text: str, offset: u64) -> u64 {
+    let limit = text.len()
+    let bounded = if offset > limit { limit } else { offset }
+    let at = bounded
+    while at > 0u64 && !sitecrafter.editor.is_utf8_boundary(text, at) {
+        at -= 1u64
+    }
+    at
+}

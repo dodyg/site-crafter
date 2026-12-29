@@ -1,0 +1,100 @@
+namespace sitecrafter.editor
+
+priv fn has_code_role(blocks: Vec<MdBlock>, role: FenceRole) -> bool {
+    for i in 0..blocks.len() {
+        match blocks[i].kind {
+            .Code { role: found } => if found == role { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn has_protected_kind(ranges: Vec<ProtectedRange>, kind: ProtectedKind) -> bool {
+    for i in 0..ranges.len() {
+        if ranges[i].kind == kind { return true }
+    }
+    false
+}
+
+test "fence role classifies Bouze diagram chart and math info tokens" {
+    assert fence_role("mermaid") == .Mermaid
+    assert fence_role(" mermaid title=\"x\"") == .Mermaid
+    assert fence_role("dot") == .Graphviz
+    assert fence_role("graphviz rankdir=LR") == .Graphviz
+    assert fence_role("chart") == .Chart
+    assert fence_role("math") == .Math
+    assert fence_role("rust") == .Code
+    assert fence_role("") == .Code
+}
+
+test "bouze alerts recognize marker kinds and blockquote spans" {
+    let text = "> [!NOTE]\n> Body\n\n> [!WARNING]\n> Danger\n"
+    let ext = scan_bouze_extensions(text, scan_markdown_protection(text))
+    assert ext.alerts.len() == 2u64
+    assert ext.alerts[0u64].kind == .Note
+    assert slice_text(text, ext.alerts[0u64].marker_span) == .Some("[!NOTE]")
+    assert slice_text(text, ext.alerts[0u64].span) == .Some("> [!NOTE]\n> Body\n")
+    assert ext.alerts[1u64].kind == .Warning
+    assert slice_text(text, ext.alerts[1u64].marker_span) == .Some("[!WARNING]")
+    assert slice_text(text, ext.alerts[1u64].span) == .Some("> [!WARNING]\n> Danger\n")
+    assert ext.unsupported.len() == 0u64
+}
+
+test "bouze containers parse nested tabs asides titles and colon counts" {
+    let text = "::::tabs[Group]\n:::tab[One]\nContent\n:::\n:::tab[Two]\n:::\n::::\n:::note[Title]\nBody\n:::\n"
+    let ext = scan_bouze_extensions(text, scan_markdown_protection(text))
+    assert ext.containers.len() == 4u64
+    assert ext.containers[0u64].kind == .Tabs
+    assert ext.containers[0u64].colons == 4u64
+    assert ext.containers[0u64].closed
+    assert slice_text(text, ext.containers[0u64].title_span) == .Some("Group")
+    assert ext.containers[1u64].kind == .Tab
+    assert slice_text(text, ext.containers[1u64].title_span) == .Some("One")
+    assert ext.containers[2u64].kind == .Tab
+    assert slice_text(text, ext.containers[2u64].title_span) == .Some("Two")
+    assert ext.containers[3u64].kind == .Note
+    assert ext.containers[3u64].colons == 3u64
+    assert slice_text(text, ext.containers[3u64].title_span) == .Some("Title")
+    assert ext.unsupported.len() == 0u64
+}
+
+test "bouze containers mark unknown and unclosed syntax as protected" {
+    let text = ":::mystery\nbody\n:::\n\n:::note\nunclosed"
+    let ext = scan_bouze_extensions(text, scan_markdown_protection(text))
+    assert ext.containers.len() == 2u64
+    assert ext.containers[0u64].kind == .Unknown
+    assert ext.containers[0u64].closed
+    assert ext.containers[1u64].kind == .Note
+    assert !ext.containers[1u64].closed
+    assert ext.containers[1u64].span.end == text.len()
+    assert ext.unsupported.len() == 2u64
+
+    let doc = parse_markdown(text)
+    assert has_protected_kind(doc.protected, .BouzeSyntax)
+    assert doc.extensions.unsupported.len() == 2u64
+}
+
+test "bouze footnotes collect definitions continuations and references" {
+    let text = "Text[^a] more[^b].\n\n[^a]: First note\n    continued\n[^b]: Second\n"
+    let ext = scan_bouze_extensions(text, scan_markdown_protection(text))
+    assert ext.footnotes.len() == 2u64
+    assert slice_text(text, ext.footnotes[0u64].label_span) == .Some("a")
+    assert slice_text(text, ext.footnotes[0u64].span) == .Some("[^a]: First note\n    continued\n")
+    assert slice_text(text, ext.footnotes[1u64].label_span) == .Some("b")
+    assert slice_text(text, ext.footnotes[1u64].span) == .Some("[^b]: Second\n")
+    assert ext.footnote_refs.len() == 2u64
+    assert slice_text(text, ext.footnote_refs[0u64].span) == .Some("[^a]")
+    assert slice_text(text, ext.footnote_refs[1u64].span) == .Some("[^b]")
+}
+
+test "markdown parser exposes typed bouze fences and protects unknown containers" {
+    let text = "```mermaid\nflowchart LR\n```\n\n```chart\ntype: bar\n```\n\n:::mystery\nbody\n:::\n"
+    let doc = parse_markdown(text)
+    assert has_code_role(doc.blocks, .Mermaid)
+    assert has_code_role(doc.blocks, .Chart)
+    assert doc.extensions.containers.len() == 1u64
+    assert doc.extensions.containers[0u64].kind == .Unknown
+    assert has_protected_kind(doc.protected, .BouzeSyntax)
+    assert has_protected_kind(doc.protected, .CodeFence)
+}

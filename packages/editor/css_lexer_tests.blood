@@ -1,0 +1,45 @@
+namespace sitecrafter.editor
+
+priv fn css_has(tokens: Vec<Token>, style: TokenStyle) -> bool {
+    for t in tokens { if t.style == style { return true } }
+    false
+}
+
+test "css lexer styles comments selectors declarations values and units" {
+    let text = "/* c */ .btn:hover { color: #fff; font-size: 16px; }"
+    let tokens = tokenize_css(text)
+    assert tokens[0u64] == Token.new(0u64, 7u64, .Comment)
+    assert css_has(tokens, .Selector)
+    assert css_has(tokens, .Punctuation)
+    assert css_has(tokens, .Delimiter)
+    assert css_has(tokens, .Property)
+    assert css_has(tokens, .Value)
+    assert css_has(tokens, .Number)
+    assert css_has(tokens, .Unit)
+    assert !css_has(tokens, .Keyword)
+}
+
+test "css lexer handles at-rules strings custom properties and unclosed comments" {
+    let media = tokenize_css("@media (max-width: 600px) { .card { border: 1px solid \"red\"; --gap: 2rem; } }")
+    assert media[0u64].style == .Keyword
+    assert css_has(media, .String)
+    assert css_has(media, .Unit)
+    assert css_has(media, .Property)
+
+    let unclosed = tokenize_css("a { color: red; /* never closes")
+    let last = unclosed[unclosed.len() - 1u64]
+    assert last.style == .Comment
+    assert last.span.end == "a { color: red; /* never closes".len()
+}
+
+test "css lexer overlays liquid tokens without disturbing css state" {
+    let text = "a { color: {{ theme.color | default: '#fff' }}; }"
+    let tokens = tokenize_css_with_liquid(text, true)
+    assert css_has(tokens, .Property)
+    assert css_has(tokens, .Variable)
+    assert css_has(tokens, .Filter)
+    assert css_has(tokens, .Delimiter)
+    let plain = tokenize_css_with_liquid(text, false)
+    assert !css_has(plain, .Variable)
+    assert !css_has(plain, .Filter)
+}

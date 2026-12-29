@@ -1,0 +1,51 @@
+namespace serum
+
+priv fn channel(rgb: u32, shift: u32) -> f32 {
+    let v = ((rgb >> shift) & 255u32).to_f32() / 255.0
+    if v <= 0.04045 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+priv fn luminance(rgb: u32) -> f32 {
+    0.2126 * channel(rgb, 16u32) + 0.7152 * channel(rgb, 8u32) + 0.0722 * channel(rgb, 0u32)
+}
+
+priv fn contrast(a: u32, b: u32) -> f32 {
+    let x = luminance(a)
+    let y = luminance(b)
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+test "every preset is readable in light and dark" {
+    for preset in presets() {
+        for dark in [false, true] {
+            let t = Preset.tones(preset, dark)
+            assert (luminance(t.bg) < luminance(t.text)) == dark
+            assert contrast(t.on_accent, t.accent) >= 4.5
+            let words = [
+                t.text, t.muted, t.link, t.ok, t.warn, t.danger, t.comment, t.keyword, t.string,
+                t.number, t.tag, t.attribute, t.variable, t.invalid, t.punctuation,
+            ]
+            for word in words { assert contrast(word, t.bg) >= 4.5 && contrast(word, t.surface) >= 4.5 }
+            assert contrast(t.accent, t.bg) >= 3.0
+        }
+    }
+}
+
+test "presets are found by their saved name" {
+    for preset in presets() { assert preset_from_id(Preset.id(preset)) == preset }
+    assert preset_from_id("gone") == .Crafter
+}
+
+test "fonts follow the look" {
+    provide { Appearance.Standard } {
+        assert font(12.5, ui.FACE_MEDIUM) == ui.Font.sized(12.5, ui.FACE_MEDIUM)
+        assert scaled(30.0) == 30.0 && code_line_height() == 20.0
+    }
+    provide { Appearance.Of(Look { app_size: 26.0, page_size: 28.0, code_size: 26.0, app_font: true, code_font: true }) } {
+        assert font(10.0, ui.FACE_SEMIBOLD) == ui.Font.sized(20.0, APP_FACES + 2u8)
+        assert font(10.0, ui.FACE_MONO).face == CODE_FACES
+        assert page_font(10.0, ui.FACE_BOLD) == ui.Font.sized(20.0, ui.FACE_BOLD)
+        assert code_font() == ui.Font.sized(26.0, CODE_FACES)
+        assert scaled(30.0) == 60.0 && code_line_height() == 40.0
+    }
+}

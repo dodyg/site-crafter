@@ -1,0 +1,1240 @@
+namespace sitecrafter.app
+
+// Pure lossless editing layer for CFG-03 workflow mutations.
+//
+// This module is the single owner for changes to `steps` in Bouze configuration text
+// (`bouze.yml`, `douze.yml`, or an explicit workflow file). It never reads, writes, or
+// rewrites project files: every API returns a reviewable plan containing the proposed
+// text, a diff preview, validation issues, and change/refusal state. SiteCrafter hosts
+// write the returned `config_text` only after the user confirms the plan; cancelling a
+// plan therefore changes nothing.
+//
+// Editing is deliberately line-oriented and surgical:
+// - `site:`, `markdown:`, `vars:`, comments, blank lines, unknown keys, other steps,
+//   and untouched bytes outside the edited step are preserved verbatim.
+// - Updating a step replaces only the requested fields (for example `needs`), so
+//   comments, unknown step fields, and field ordering on that step remain intact.
+// - Adding a step appends a canonical block inside the existing `steps:` section.
+// - Removing a step deletes only that step's definition/field lines.
+// - Materializing an inferred workflow delegates to workflow_model's documented,
+//   diff-first materialization plan and refuses when an explicit `steps:` section
+//   already exists.
+//
+// Validation always uses `workflow_model_validate` (the documented 19-step baseline):
+// invalid step names, duplicate names, unknown `uses` values, missing/unknown `needs`,
+// self-dependencies, cycles, and missing `write` are returned as issues and the edit is
+// refused (the original text is returned unchanged). Shell `run:` steps are never
+// generated. Flow-style step definitions (`name: { ... }`) and flows-style `steps: { ... }`
+// mappings are refused for updates/edits because editing them losslessly would require a
+// full YAML round-trip; block-style configuration (what Bouze's own examples and
+// templates use) is supported.
+
+/// What kind of workflow mutation a plan describes.
+@derive(Copy, Eq, Show)
+pub enum WorkflowEditKind {
+    AddStep
+    UpdateStep
+    RemoveStep
+    Materialize
+}
+
+/// Requested field changes for one existing block-style step. `Option` fields are
+/// optional updates: `.None` leaves the field's existing lines untouched, `.Some(...)`
+/// replaces or inserts that field. An empty list clears `inputs`/`needs`/`match`; an
+/// empty `with_raw` clears `with`.
+@derive(Eq, Show)
+pub struct WorkflowEditStepUpdate {
+    pub name: str
+    pub uses: Option<str> = .None
+    pub inputs: Option<Vec<str>> = .None
+    pub needs: Option<Vec<str>> = .None
+    pub match_globs: Option<Vec<str>> = .None
+    pub with_raw: Option<str> = .None
+    pub enabled: Option<bool> = .None
+}
+
+/// Reviewable result of one workflow edit request. Refused edits keep `config_text`
+/// byte-identical to the input, have `changed == false`, and have an empty
+/// `diff_preview`; `reason` explains the refusal and `issues` carries validation
+/// findings. Successful no-op updates also have `changed == false`.
+@derive(Eq, Show)
+pub struct WorkflowEditPlan {
+    pub ok: bool
+    pub kind: WorkflowEditKind
+    pub file_path: str
+    pub config_text: str
+    pub diff_preview: str
+    pub issues: Vec<WorkflowModelIssue>
+    pub changed: bool
+    pub reason: str
+}
+
+/// Construct an empty field-update request for an existing step.
+pub fn WorkflowEditStepUpdate.new(name: str) -> WorkflowEditStepUpdate {
+    WorkflowEditStepUpdate {
+        name: name.clone(),
+        uses: .None,
+        inputs: .None,
+        needs: .None,
+        match_globs: .None,
+        with_raw: .None,
+        enabled: .None,
+    }
+}
+
+/// Add a documented built-in step to an explicit `steps:` block. The step is appended
+/// inside the section; existing bytes stay in place. Refuses inferred configs (no
+/// `steps:` section) so the user materializes first with a reviewable diff, refuses
+/// duplicate/invalid steps through workflow_model validation, and never emits `run:`.
+pub fn workflow_edit_add_step(config_text: str, step: WorkflowModelStep, file_path: str) -> WorkflowEditPlan {
+    let layout = we_layout(config_text)
+    if !layout.found {
+        return we_refuse(
+            .AddStep,
+            file_path,
+            config_text,
+            [],
+            "The configuration has no explicit 'steps:' section (Bouze uses its inferred default workflow). Materialize the inferred workflow first and review the diff before adding steps.",
+        )
+    }
+    if !layout.unsupported_reason.is_empty() {
+        return we_refuse(.AddStep, file_path, config_text, [], layout.unsupported_reason)
+    }
+    if !step.run_command.trim().is_empty() {
+        let issue = WorkflowModelIssue {
+            severity: .Error,
+            kind: .UnsupportedRunCommand,
+            step: step.name.clone(),
+            line: 0u64,
+            message: "Shell-command workflow steps are not part of the documented Bouze built-in baseline. Use a documented 'uses:' step instead of 'run:'.",
+        }
+        let issues: Vec<WorkflowModelIssue> = []
+        issues.push(issue)
+        return we_refuse(.AddStep, file_path, config_text, issues, "Shell-command workflow steps are not supported; use a documented built-in 'uses' step.")
+    }
+    let newline = we_newline(config_text)
+    let lines = we_split_lines(config_text)
+    let step_indent = layout.base_indent
+    let field_indent = step_indent + 2u64
+    let rendered = we_render_step_lines(step, step_indent, field_indent, newline)
+
+    let working = if layout.inline_empty {
+        let replaced = we_replace_empty_steps_line(lines, layout.steps_line, newline)
+        we_replace_range(replaced, layout.insert_line, layout.insert_line, rendered, newline)
+    } else {
+        let at = layout.insert_line
+        we_replace_range(lines, at, at, rendered, newline)
+    }
+    let candidate = we_join_lines(working)
+    we_finish_edit(.AddStep, file_path, config_text, candidate, newline)
+}
+
+/// Update selected fields of an existing block-style step. Only specified fields change;
+/// untouched lines (comments, unknown keys, other fields and steps) remain byte-for-byte.
+/// Refuses when the step is missing, flow-style, or when the resulting workflow fails
+/// workflow_model validation (including unknown uses, unknown needs, self-dependency,
+/// cycles, and missing write).
+pub fn workflow_edit_update_step(config_text: str, update: WorkflowEditStepUpdate, file_path: str) -> WorkflowEditPlan {
+    let layout = we_layout(config_text)
+    if !layout.found {
+        return we_refuse(
+            .UpdateStep,
+            file_path,
+            config_text,
+            [],
+            "The configuration has no explicit 'steps:' section (Bouze uses its inferred default workflow). Materialize the inferred workflow before editing steps.",
+        )
+    }
+    if !layout.unsupported_reason.is_empty() {
+        return we_refuse(.UpdateStep, file_path, config_text, [], layout.unsupported_reason)
+    }
+    let span_opt = we_find_span(layout.spans, update.name)
+    if span_opt is .None {
+        return we_refuse(
+            .UpdateStep,
+            file_path,
+            config_text,
+            [],
+            "Step '${update.name}' does not exist in the explicit 'steps:' section.",
+        )
+    }
+    let span = span_opt ?? layout.spans[0].clone()
+    if span.inline {
+        return we_refuse(
+            .UpdateStep,
+            file_path,
+            config_text,
+            [],
+            "Step '${update.name}' uses a flow-style definition ('name: { ... }'). Lossless field updates require a block-style step; convert the step to block fields first.",
+        )
+    }
+
+    let newline = we_newline(config_text)
+    let current_model = workflow_model_parse_source_steps(config_text)
+    let current_idx = we_model_step_index(current_model.steps, update.name)
+    if current_idx is .None {
+        return we_refuse(
+            .UpdateStep,
+            file_path,
+            config_text,
+            [],
+            "Step '${update.name}' could not be parsed from the explicit 'steps:' section.",
+        )
+    }
+    let current_index = current_idx ?? 0u64
+    let current_step = current_model.steps[current_index]
+    let noop = we_update_is_noop(current_step, update)
+    if noop {
+        let issues = workflow_model_validate(current_model)
+        if we_has_errors(issues) {
+            return we_refuse(
+                .UpdateStep,
+                file_path,
+                config_text,
+                issues,
+                "The current workflow has validation errors; resolve them before editing.",
+            )
+        }
+        return WorkflowEditPlan {
+            ok: true,
+            kind: .UpdateStep,
+            file_path: file_path.clone(),
+            config_text: config_text.clone(),
+            diff_preview: "",
+            issues,
+            changed: false,
+            reason: "",
+        }
+    }
+
+    let mut_text = config_text.clone()
+    if update.uses is .Some(value) {
+        let applied = we_set_field(mut_text, update.name, "uses", we_yaml_scalar(value), false, newline)
+        if !applied.ok {
+            return we_refuse(.UpdateStep, file_path, config_text, applied.issues, applied.reason)
+        }
+        mut_text = applied.text
+    }
+    if update.inputs is .Some(items) {
+        let remove = items.len() == 0u64
+        let value = if remove { "" } else { we_render_scalar_or_list(items) }
+        let applied = we_set_field(mut_text, update.name, "inputs", value, remove, newline)
+        if !applied.ok {
+            return we_refuse(.UpdateStep, file_path, config_text, applied.issues, applied.reason)
+        }
+        mut_text = applied.text
+    }
+    if update.needs is .Some(items) {
+        let remove = items.len() == 0u64
+        let value = if remove { "" } else { we_render_scalar_or_list(items) }
+        let applied = we_set_field(mut_text, update.name, "needs", value, remove, newline)
+        if !applied.ok {
+            return we_refuse(.UpdateStep, file_path, config_text, applied.issues, applied.reason)
+        }
+        mut_text = applied.text
+    }
+    if update.match_globs is .Some(items) {
+        let remove = items.len() == 0u64
+        let value = if remove { "" } else { we_render_scalar_or_list(items) }
+        let applied = we_set_field(mut_text, update.name, "match", value, remove, newline)
+        if !applied.ok {
+            return we_refuse(.UpdateStep, file_path, config_text, applied.issues, applied.reason)
+        }
+        mut_text = applied.text
+    }
+    if update.with_raw is .Some(raw) {
+        let trimmed = raw.trim()
+        let remove = trimmed.is_empty()
+        let applied = we_set_field(mut_text, update.name, "with", trimmed, remove, newline)
+        if !applied.ok {
+            return we_refuse(.UpdateStep, file_path, config_text, applied.issues, applied.reason)
+        }
+        mut_text = applied.text
+    }
+    if update.enabled is .Some(flag) {
+        let value = if flag { "true" } else { "false" }
+        let applied = we_set_field(mut_text, update.name, "enabled", value, false, newline)
+        if !applied.ok {
+            return we_refuse(.UpdateStep, file_path, config_text, applied.issues, applied.reason)
+        }
+        mut_text = applied.text
+    }
+    we_finish_edit(.UpdateStep, file_path, config_text, mut_text, newline)
+}
+
+/// Remove one block-style step from an explicit `steps:` section. Validation refuses the
+/// removal when other steps still need it, when it was the only `write` step, or when the
+/// remaining graph has errors; the original text is then returned unchanged.
+pub fn workflow_edit_remove_step(config_text: str, step_name: str, file_path: str) -> WorkflowEditPlan {
+    let layout = we_layout(config_text)
+    if !layout.found {
+        return we_refuse(
+            .RemoveStep,
+            file_path,
+            config_text,
+            [],
+            "The configuration has no explicit 'steps:' section (Bouze uses its inferred default workflow), so there is no step to remove.",
+        )
+    }
+    if !layout.unsupported_reason.is_empty() {
+        return we_refuse(.RemoveStep, file_path, config_text, [], layout.unsupported_reason)
+    }
+    let span_opt = we_find_span(layout.spans, step_name)
+    if span_opt is .None {
+        return we_refuse(
+            .RemoveStep,
+            file_path,
+            config_text,
+            [],
+            "Step '${step_name}' does not exist in the explicit 'steps:' section.",
+        )
+    }
+    let span = span_opt ?? layout.spans[0].clone()
+    let newline = we_newline(config_text)
+    let lines = we_split_lines(config_text)
+    let working = we_replace_range(lines, span.start, span.end, [], newline)
+    let candidate = we_join_lines(working)
+    we_finish_edit(.RemoveStep, file_path, config_text, candidate, newline)
+}
+
+/// Materialize an inferred default workflow as an explicit `steps:` block using
+/// workflow_model's documented diff-first materialization plan. Existing `site:` /
+/// `markdown:` sections, comments, unknown keys, and disabled flags are preserved
+/// byte-for-byte in the prefix; no file is written. Refuses when an explicit `steps:`
+/// section already exists or the inferred model has validation errors.
+pub fn workflow_edit_materialize(config_text: str, inferred: WorkflowModel, file_path: str) -> WorkflowEditPlan {
+    let plan = workflow_model_materialization_plan(config_text, inferred)
+    if !plan.allowed {
+        return we_refuse(.Materialize, file_path, config_text, plan.issues, plan.reason)
+    }
+    let candidate = plan.proposed_text
+    let model = workflow_model_parse_source_steps(candidate)
+    let issues = workflow_model_validate(model)
+    if we_has_errors(issues) {
+        return we_refuse(
+            .Materialize,
+            file_path,
+            config_text,
+            issues,
+            "The materialized workflow would have validation errors; the configuration was left unchanged.",
+        )
+    }
+    WorkflowEditPlan {
+        ok: true,
+        kind: .Materialize,
+        file_path: file_path.clone(),
+        config_text: candidate.clone(),
+        diff_preview: WorkflowModelMaterializationPlan.diff_preview(plan),
+        issues,
+        changed: candidate != config_text,
+        reason: "",
+    }
+}
+
+/// True when the text defines a top-level `steps:` section (even an empty `steps:` or
+/// `steps: {}`). Used by recipe planning to decide whether inferred steps must be
+/// materialized before adding or wiring steps.
+pub fn workflow_edit_has_steps_section(config_text: str) -> bool {
+    we_layout(config_text).found
+}
+
+/// Validate the effective workflow described by configuration text: the explicit
+/// `steps:` model when a steps section is present, otherwise the supplied inferred
+/// model. Delegates to workflow_model_validate so BLD-06 recipes share CFG-03 validation.
+pub fn workflow_edit_validate_effective(config_text: str, inferred: WorkflowModel) -> Vec<WorkflowModelIssue> {
+    if workflow_edit_has_steps_section(config_text) {
+        let model = workflow_model_parse_source_steps(config_text)
+        workflow_model_validate(model)
+    } else {
+        workflow_model_validate(inferred)
+    }
+}
+
+/// Deterministic line diff preview between two configuration texts. Context lines are
+/// prefixed with a space, removed lines with `-`, and added lines with `+`; the preview
+/// uses `\n` line endings and is empty when the texts are equal.
+pub fn workflow_edit_diff_preview(old_text: str, new_text: str) -> str {
+    let a = old_text.lines()
+    let b = new_text.lines()
+    let n = a.len()
+    let m = b.len()
+    let table: Vec<Vec<u64>> = []
+    let row_count = n + 1u64
+    for _ in 0..row_count {
+        table.push(Vec.filled(m + 1u64, 0u64))
+    }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let j = m
+        while j > 0u64 {
+            j -= 1u64
+            if a[i] == b[j] {
+                table[i][j] = table[i + 1u64][j + 1u64] + 1u64
+            } else {
+                let down = table[i + 1u64][j]
+                let right = table[i][j + 1u64]
+                table[i][j] = if down >= right { down } else { right }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(old_text.len() + new_text.len() + 32u64)
+    let x = 0u64
+    let y = 0u64
+    while x < n && y < m {
+        if a[x] == b[y] {
+            out.push_byte(32u8)
+            out.push_str(a[x])
+            out.push_byte(10u8)
+            x += 1u64
+            y += 1u64
+        } else if table[x + 1u64][y] >= table[x][y + 1u64] {
+            out.push_byte(45u8)
+            out.push_str(a[x])
+            out.push_byte(10u8)
+            x += 1u64
+        } else {
+            out.push_byte(43u8)
+            out.push_str(b[y])
+            out.push_byte(10u8)
+            y += 1u64
+        }
+    }
+    while x < n {
+        out.push_byte(45u8)
+        out.push_str(a[x])
+        out.push_byte(10u8)
+        x += 1u64
+    }
+    while y < m {
+        out.push_byte(43u8)
+        out.push_str(b[y])
+        out.push_byte(10u8)
+        y += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Private implementation (we_ prefix to keep package-wide names distinct)
+// ---------------------------------------------------------------------------
+
+priv struct WeStepSpan {
+    name: str
+    start: u64
+    end: u64
+    indent: u64
+    inline: bool
+}
+
+priv struct WeLayout {
+    found: bool
+    steps_line: u64
+    insert_line: u64
+    base_indent: u64
+    spans: Vec<WeStepSpan>
+    inline_empty: bool
+    unsupported_reason: str
+}
+
+@derive(Copy)
+priv struct WeFieldSpan {
+    found: bool
+    start: u64
+    end: u64
+}
+
+priv struct WeFieldApply {
+    ok: bool
+    text: str
+    issues: Vec<WorkflowModelIssue>
+    reason: str
+}
+
+priv fn we_newline(text: str) -> str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+priv fn we_refuse(
+    kind: WorkflowEditKind,
+    file_path: str,
+    config_text: str,
+    issues: Vec<WorkflowModelIssue>,
+    reason: str,
+) -> WorkflowEditPlan {
+    WorkflowEditPlan {
+        ok: false,
+        kind,
+        file_path: file_path.clone(),
+        config_text: config_text.clone(),
+        diff_preview: "",
+        issues: issues.clone(),
+        changed: false,
+        reason: reason.clone(),
+    }
+}
+
+priv fn we_has_errors(issues: Vec<WorkflowModelIssue>) -> bool {
+    for issue in issues {
+        if issue.severity is .Error { return true }
+    }
+    false
+}
+
+priv fn we_finish_edit(
+    kind: WorkflowEditKind,
+    file_path: str,
+    original: str,
+    candidate: str,
+    newline: str,
+) -> WorkflowEditPlan {
+    if candidate == original {
+        let model = workflow_model_parse_source_steps(original)
+        let issues = workflow_model_validate(model)
+        if we_has_errors(issues) {
+            return we_refuse(
+                kind,
+                file_path,
+                original,
+                issues,
+                "The current workflow has validation errors; resolve them before editing.",
+            )
+        }
+        return WorkflowEditPlan {
+            ok: true,
+            kind,
+            file_path: file_path.clone(),
+            config_text: original.clone(),
+            diff_preview: "",
+            issues,
+            changed: false,
+            reason: "",
+        }
+    }
+    let model = workflow_model_parse_source_steps(candidate)
+    let issues = workflow_model_validate(model)
+    if we_has_errors(issues) {
+        return we_refuse(
+            kind,
+            file_path,
+            original,
+            issues,
+            "The edited workflow has validation errors; the configuration was left unchanged.",
+        )
+    }
+    let diff = workflow_edit_diff_preview(original, candidate)
+    WorkflowEditPlan {
+        ok: true,
+        kind,
+        file_path: file_path.clone(),
+        config_text: candidate.clone(),
+        diff_preview: diff,
+        issues,
+        changed: true,
+        reason: "",
+    }
+}
+
+priv fn we_split_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let len = text.len()
+    let start = 0u64
+    let i = 0u64
+    while i < len {
+        if text.byte(i) == 10u8 {
+            lines.push(text[start..i + 1u64].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < len {
+        lines.push(text[start..len].clone())
+    }
+    lines
+}
+
+priv fn we_join_lines(lines: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    for line in lines {
+        out.push_str(line)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn we_line_body(line: str) -> str {
+    let len = line.len()
+    if len == 0u64 { return "" }
+    let mut_end = len
+    if line.byte(mut_end - 1u64) == 10u8 {
+        mut_end -= 1u64
+        if mut_end > 0u64 && line.byte(mut_end - 1u64) == 13u8 {
+            mut_end -= 1u64
+        }
+    } else if line.byte(mut_end - 1u64) == 13u8 {
+        mut_end -= 1u64
+    }
+    line[0..mut_end].clone()
+}
+
+priv fn we_line_tail(line: str) -> str {
+    let body_len = we_line_body(line).len()
+    if body_len < line.len() {
+        line[body_len..line.len()].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn we_indent(body: str) -> u64 {
+    let i = 0u64
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == 32u8 || b == 9u8 { i += 1u64 } else { break }
+    }
+    i
+}
+
+priv fn we_leading_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn we_strip_comment(line: str) -> str {
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39u8 { in_single = false }
+        } else if b == 34u8 {
+            in_double = true
+        } else if b == 39u8 {
+            in_single = true
+        } else if b == 35u8 && (i == 0u64 || we_leading_space(line.byte(i - 1u64))) {
+            return line[0..i].clone()
+        }
+        i += 1u64
+    }
+    line.clone()
+}
+
+priv fn we_find_colon_top(text: str) -> Option<u64> {
+    let i = 0u64
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let square = 0u64
+    let curly = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39u8 { in_single = false }
+        } else if b == 34u8 {
+            in_double = true
+        } else if b == 39u8 {
+            in_single = true
+        } else if b == 91u8 {
+            square += 1u64
+        } else if b == 93u8 {
+            if square > 0u64 { square -= 1u64 }
+        } else if b == 123u8 {
+            curly += 1u64
+        } else if b == 125u8 {
+            if curly > 0u64 { curly -= 1u64 }
+        } else if b == 58u8 && square == 0u64 && curly == 0u64 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn we_split_kv(line: str) -> Option<(str, str)> {
+    match we_find_colon_top(line) {
+        .Some(at) => .Some((line[0..at].trim().clone(), line[at + 1u64..line.len()].trim().clone())),
+        .None => .None,
+    }
+}
+
+priv fn we_unquote_key(text: str) -> str {
+    let t = text.trim()
+    if t.len() >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(t.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return t[1u64..t.len() - 1u64].clone()
+        }
+    }
+    t.clone()
+}
+
+priv fn we_layout(config_text: str) -> WeLayout {
+    let lines = we_split_lines(config_text)
+    let n = lines.len()
+    let found = false
+    let steps_line = 0u64
+    let inline_empty = false
+    let mut_i = 0u64
+    while mut_i < n {
+        let body = we_line_body(lines[mut_i])
+        let cleaned = we_strip_comment(body)
+        let trimmed = cleaned.trim()
+        if trimmed.is_empty() {
+            mut_i += 1u64
+            continue
+        }
+        let indent = we_indent(body)
+        if indent != 0u64 {
+            mut_i += 1u64
+            continue
+        }
+        let kv = we_split_kv(trimmed)
+        if kv is .Some(pair) {
+            let (raw_key, raw_value) = pair
+            let key = we_unquote_key(raw_key)
+            if key == "steps" {
+                found = true
+                steps_line = mut_i
+                let value = raw_value.trim()
+                if value.is_empty() {
+                    inline_empty = false
+                } else if value == "{}" {
+                    inline_empty = true
+                } else {
+                    return WeLayout {
+                        found: true,
+                        steps_line,
+                        insert_line: steps_line + 1u64,
+                        base_indent: 2u64,
+                        spans: [],
+                        inline_empty: false,
+                        unsupported_reason: "The 'steps:' section uses an inline flow mapping ('steps: { ... }'). Lossless editing requires the block-style 'steps:' mapping used by Bouze's examples and templates.",
+                    }
+                }
+                break
+            }
+        }
+        mut_i += 1u64
+    }
+    if !found {
+        return WeLayout {
+            found: false,
+            steps_line: 0u64,
+            insert_line: 0u64,
+            base_indent: 2u64,
+            spans: [],
+            inline_empty: false,
+            unsupported_reason: "",
+        }
+    }
+    if inline_empty {
+        return WeLayout {
+            found: true,
+            steps_line,
+            insert_line: steps_line + 1u64,
+            base_indent: 2u64,
+            spans: [],
+            inline_empty: true,
+            unsupported_reason: "",
+        }
+    }
+
+    let section_end = we_section_end(lines, steps_line)
+    let spans: Vec<WeStepSpan> = []
+    let base_indent_opt: Option<u64> = .None
+    let active = false
+    let cur_name = ""
+    let cur_start = 0u64
+    let cur_end = 0u64
+    let cur_indent = 0u64
+    let cur_inline = false
+    let scan = steps_line + 1u64
+    while scan < section_end {
+        let body = we_line_body(lines[scan])
+        let cleaned = we_strip_comment(body)
+        let trimmed = cleaned.trim()
+        let raw_trimmed = body.trim()
+        if raw_trimmed.is_empty() {
+            scan += 1u64
+            continue
+        }
+        let indent = we_indent(body)
+        if trimmed.is_empty() {
+            if active && indent > cur_indent {
+                cur_end = scan + 1u64
+            }
+            scan += 1u64
+            continue
+        }
+        if base_indent_opt is .None {
+            base_indent_opt = .Some(indent)
+        }
+        let b_indent = base_indent_opt ?? indent
+        if indent < b_indent {
+            break
+        }
+        if indent == b_indent {
+            if active {
+                spans.push(WeStepSpan {
+                    name: cur_name.clone(),
+                    start: cur_start,
+                    end: cur_end,
+                    indent: cur_indent,
+                    inline: cur_inline,
+                })
+            }
+            active = false
+            match we_split_kv(trimmed) {
+                .Some(pair) => {
+                    let (raw_name, raw_value) = pair
+                    let name = we_unquote_key(raw_name)
+                    if !name.is_empty() {
+                        active = true
+                        cur_name = name
+                        cur_start = scan
+                        cur_indent = indent
+                        cur_inline = !raw_value.trim().is_empty()
+                        cur_end = scan + 1u64
+                    }
+                },
+                .None => {},
+            }
+        } else if active {
+            cur_end = scan + 1u64
+        }
+        scan += 1u64
+    }
+    if active {
+        spans.push(WeStepSpan {
+            name: cur_name.clone(),
+            start: cur_start,
+            end: cur_end,
+            indent: cur_indent,
+            inline: cur_inline,
+        })
+    }
+    let base_indent = base_indent_opt ?? 2u64
+    let insert_line = if spans.len() > 0u64 {
+        spans[spans.len() - 1u64].end
+    } else {
+        steps_line + 1u64
+    }
+    WeLayout {
+        found: true,
+        steps_line,
+        insert_line,
+        base_indent,
+        spans,
+        inline_empty: false,
+        unsupported_reason: "",
+    }
+}
+
+priv fn we_section_end(lines: Vec<str>, steps_line: u64) -> u64 {
+    let n = lines.len()
+    let i = steps_line + 1u64
+    while i < n {
+        let body = we_line_body(lines[i])
+        let cleaned = we_strip_comment(body)
+        let trimmed = cleaned.trim()
+        if !trimmed.is_empty() && we_indent(body) == 0u64 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn we_find_span(spans: Vec<WeStepSpan>, name: str) -> Option<WeStepSpan> {
+    for span in spans {
+        if span.name == name { return .Some(span.clone()) }
+    }
+    .None
+}
+
+priv fn we_model_step_index(steps: Vec<WorkflowModelStep>, name: str) -> Option<u64> {
+    let i = 0u64
+    for step in steps {
+        if step.name == name { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn we_update_is_noop(current: WorkflowModelStep, update: WorkflowEditStepUpdate) -> bool {
+    if update.with_raw is .Some(_) { return false }
+    if update.uses is .Some(value) && current.uses != value { return false }
+    if update.inputs is .Some(items) && current.inputs != items { return false }
+    if update.needs is .Some(items) && current.needs != items { return false }
+    if update.match_globs is .Some(items) && current.match_globs != items { return false }
+    if update.enabled is .Some(flag) {
+        if current.enabled != flag { return false }
+        if flag && !current.enabled_explicit { return false }
+    }
+    true
+}
+
+priv fn we_replace_range(lines: Vec<str>, start: u64, end: u64, insert: Vec<str>, newline: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = lines.len()
+    let i = 0u64
+    while i < start && i < n {
+        out.push(lines[i].clone())
+        i += 1u64
+    }
+    if insert.len() > 0u64 && out.len() > 0u64 {
+        let last_idx = out.len() - 1u64
+        let last = out[last_idx].clone()
+        if !last.ends_with("\n") {
+            out[last_idx] = "${last}${newline}"
+        }
+    }
+    for line in insert {
+        out.push(line.clone())
+    }
+    let from = if end > start { end } else { start }
+    let k = from
+    while k < n {
+        out.push(lines[k].clone())
+        k += 1u64
+    }
+    // Preserve any lines between `start` and `end` when this was an insertion.
+    if from == start {
+        return out
+    }
+    out
+}
+
+priv fn we_replace_empty_steps_line(lines: Vec<str>, steps_line: u64, newline: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = lines.len()
+    let i = 0u64
+    while i < n {
+        if i == steps_line {
+            let original = lines[i].clone()
+            let body = we_line_body(original)
+            let tail = we_line_tail(original)
+            let new_body = body.clone()
+            let brace = we_find_substring(body, "{}")
+            if brace is .Some(at) {
+                let pos = at
+                new_body = "${body[0..pos]}${body[pos + 2u64..body.len()]}"
+            } else {
+                new_body = "steps:"
+            }
+            if tail.is_empty() {
+                out.push("${new_body}${newline}")
+            } else {
+                out.push("${new_body}${tail}")
+            }
+        } else {
+            out.push(lines[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn we_find_substring(text: str, needle: str) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0u64 || nlen > text.len() { return .None }
+    let limit = text.len() - nlen + 1u64
+    let i = 0u64
+    while i < limit {
+        if text[i..i + nlen] == needle { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn we_set_field(
+    config_text: str,
+    step_name: str,
+    field_key: str,
+    value_text: str,
+    remove: bool,
+    newline: str,
+) -> WeFieldApply {
+    let layout = we_layout(config_text)
+    if !layout.found || !layout.unsupported_reason.is_empty() {
+        return WeFieldApply {
+            ok: false,
+            text: config_text.clone(),
+            issues: [],
+            reason: if layout.unsupported_reason.is_empty() { "The configuration has no explicit 'steps:' section." } else { layout.unsupported_reason.clone() },
+        }
+    }
+    let span_opt = we_find_span(layout.spans, step_name)
+    if span_opt is .None {
+        return WeFieldApply {
+            ok: false,
+            text: config_text.clone(),
+            issues: [],
+            reason: "Step '${step_name}' does not exist in the explicit 'steps:' section.".clone(),
+        }
+    }
+    let span = span_opt ?? layout.spans[0].clone()
+    if span.inline {
+        return WeFieldApply {
+            ok: false,
+            text: config_text.clone(),
+            issues: [],
+            reason: "Step '${step_name}' uses a flow-style definition; lossless field updates require block-style fields.".clone(),
+        }
+    }
+    let lines = we_split_lines(config_text)
+    let field_indent = we_field_indent(lines, span)
+    let field = we_find_field(lines, span, field_indent, field_key)
+    let rendered: Vec<str> = []
+    if !remove {
+        let pad = we_pad(field_indent)
+        rendered.push("${pad}${field_key}: ${value_text}${newline}")
+    }
+    let working = if field.found {
+        we_replace_range(lines, field.start, field.end, rendered, newline)
+    } else if remove {
+        return WeFieldApply {
+            ok: true,
+            text: config_text.clone(),
+            issues: [],
+            reason: "",
+        }
+    } else {
+        let at = span.end
+        we_replace_range(lines, at, at, rendered, newline)
+    }
+    WeFieldApply {
+        ok: true,
+        text: we_join_lines(working),
+        issues: [],
+        reason: "",
+    }
+}
+
+priv fn we_field_indent(lines: Vec<str>, span: WeStepSpan) -> u64 {
+    let k = span.start + 1u64
+    while k < span.end {
+        let body = we_line_body(lines[k])
+        let cleaned = we_strip_comment(body)
+        let trimmed = cleaned.trim()
+        if !trimmed.is_empty() {
+            let indent = we_indent(body)
+            if indent > span.indent { return indent }
+        }
+        k += 1u64
+    }
+    span.indent + 2u64
+}
+
+priv fn we_find_field(lines: Vec<str>, span: WeStepSpan, field_indent: u64, field_key: str) -> WeFieldSpan {
+    let k = span.start + 1u64
+    while k < span.end {
+        let body = we_line_body(lines[k])
+        let cleaned = we_strip_comment(body)
+        let trimmed = cleaned.trim()
+        if !trimmed.is_empty() && we_indent(body) == field_indent && !trimmed.starts_with("-") {
+            let kv = we_split_kv(trimmed)
+            if kv is .Some(pair) {
+                let (raw_key, raw_value) = pair
+                let key = we_unquote_key(raw_key)
+                if key == field_key {
+                    let block_list = raw_value.trim().is_empty()
+                    let end = we_field_end(lines, span, k, field_indent, block_list)
+                    return WeFieldSpan { found: true, start: k, end }
+                }
+            }
+        }
+        k += 1u64
+    }
+    WeFieldSpan { found: false, start: 0u64, end: 0u64 }
+}
+
+priv fn we_field_end(lines: Vec<str>, span: WeStepSpan, field_start: u64, field_indent: u64, block_list: bool) -> u64 {
+    let end = field_start + 1u64
+    let k = field_start + 1u64
+    while k < span.end {
+        let body = we_line_body(lines[k])
+        let cleaned = we_strip_comment(body)
+        let trimmed = cleaned.trim()
+        let raw_trimmed = body.trim()
+        if raw_trimmed.is_empty() {
+            k += 1u64
+            continue
+        }
+        let indent = we_indent(body)
+        if trimmed.is_empty() {
+            // Comments follow the same indentation ownership as content lines.
+            if indent > field_indent {
+                end = k + 1u64
+            }
+            k += 1u64
+            continue
+        }
+        if indent > field_indent {
+            end = k + 1u64
+            k += 1u64
+            continue
+        }
+        if indent == field_indent && block_list && trimmed.starts_with("-") {
+            end = k + 1u64
+            k += 1u64
+            continue
+        }
+        break
+    }
+    end
+}
+
+priv fn we_render_step_lines(step: WorkflowModelStep, step_indent: u64, field_indent: u64, newline: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let step_pad = we_pad(step_indent)
+    let field_pad = we_pad(field_indent)
+    out.push("${step_pad}${we_yaml_scalar(step.name)}:${newline}")
+    if !step.uses.is_empty() {
+        out.push("${field_pad}uses: ${we_yaml_scalar(step.uses)}${newline}")
+    }
+    if !step.inputs.is_empty() {
+        out.push("${field_pad}inputs: ${we_render_scalar_or_list(step.inputs)}${newline}")
+    }
+    if !step.needs.is_empty() {
+        out.push("${field_pad}needs: ${we_render_scalar_or_list(step.needs)}${newline}")
+    }
+    if !step.match_globs.is_empty() {
+        out.push("${field_pad}match: ${we_render_scalar_or_list(step.match_globs)}${newline}")
+    }
+    let with_value = step.with_raw.trim()
+    if !with_value.is_empty() {
+        out.push("${field_pad}with: ${with_value}${newline}")
+    }
+    if !step.enabled || step.enabled_explicit {
+        let flag = if step.enabled { "true" } else { "false" }
+        out.push("${field_pad}enabled: ${flag}${newline}")
+    }
+    out
+}
+
+priv fn we_pad(width: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(width)
+    let i = 0u64
+    while i < width {
+        out.push_byte(32u8)
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn we_render_scalar_or_list(items: Vec<str>) -> str {
+    if items.len() == 1u64 {
+        return we_yaml_scalar(items[0])
+    }
+    we_yaml_list(items)
+}
+
+priv fn we_yaml_list(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte(91u8)
+    let i = 0u64
+    for item in items {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(we_yaml_scalar(item))
+        i += 1u64
+    }
+    out.push_byte(93u8)
+    out.to_str() ?? ""
+}
+
+priv fn we_yaml_scalar(text: str) -> str {
+    if we_yaml_plain_safe(text) { return text.clone() }
+    we_quote_json(text)
+}
+
+priv fn we_yaml_plain_safe(text: str) -> bool {
+    if text.is_empty() { return false }
+    let lower = we_ascii_lower(text)
+    if lower == "true" || lower == "false" || lower == "null" || lower == "yes" || lower == "no" || lower == "on" || lower == "off" {
+        return false
+    }
+    let first = text.byte(0u64)
+    let first_ok = (first >= 65u8 && first <= 90u8)
+        || (first >= 97u8 && first <= 122u8)
+        || first == 95u8
+        || first == 46u8
+        || first == 47u8
+    if !first_ok { return false }
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8
+            || b == 46u8
+            || b == 47u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn we_ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn we_quote_json(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2u64)
+    out.push_byte(34u8)
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte(34u8)
+    out.to_str() ?? ""
+}

@@ -1,0 +1,279 @@
+namespace sitecrafter.editor.ui
+
+/// The active block uses Blood's own field for selection, clipboard and IME.
+/// Only committed changes can modify Markdown. The surrounding view is a
+/// projection and has no independent copy of the document.
+pub struct VisualInlineState {
+    pub active: Option<u64> = .None
+    pub field: ui.TextField = ui.TextField {}
+}
+
+pub enum VisualInlineMsg {
+    Begin { index: u64 }
+    Input { index: u64, change: ui.FieldChange }
+    Format { index: u64, command: sitecrafter.editor.EditorCommand }
+    Finish
+    History { redo: bool }
+}
+
+pub fn visual_inline_begin(mut state: VisualInlineState, index: u64, value: str) {
+    state.active = .Some(index)
+    state.field.set(value)
+}
+
+pub fn visual_inline_selection(state: VisualInlineState) -> sitecrafter.editor.Span {
+    sitecrafter.editor.Span.new(state.field.selection.start(), state.field.selection.end())
+}
+
+priv fn visual_inline_field<Msg>(
+    state: VisualInlineState,
+    index: u64,
+    font: ui.Font,
+    send: |move VisualInlineMsg| -> Option<Msg> from { send },
+    wrap: |VisualMsg| -> Msg from { wrap },
+    mut v: ui.View<Msg>,
+) needs { serum.Appearance } {
+    let t = serum.theme()
+    let style = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.accent)
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    let height = (38.0 * serum.page_scale()).round()
+    v.text_field("inline_field", "Edit block text", state.field,
+        ui.FieldSpec { w: .Fill, h: .Fixed { pt: height }, font: .Some(font), style },
+        |move change| send(move VisualInlineMsg.Input { index, change: move change }) ?? wrap(VisualMsg.ActivateBlock { index }))
+    v.row("inline_tools", ui.Box { h: .Hug, w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+        let commands: Vec<sitecrafter.editor.EditorCommand> = [.ToggleStrong, .ToggleEmphasis, .ToggleStrike, .ToggleHighlight, .ToggleInlineCode]
+        let names = ["Bold", "Italic", "Strike", "Mark", "Code"]
+        let icons: Vec<serum.icons.Icon> = [.Bold, .Italic, .Strike, .Highlight, .Code]
+        for i in 0..commands.len() {
+            if send(move VisualInlineMsg.Format { index, command: commands[i] }) is .Some(action) {
+                serum.components.icon_action(mut v, serum.components.IconAction { key: "format_${i}", label: names[i].clone(), icon: icons[i] }, move action)
+            }
+        }
+        v.space()
+        if send(move VisualInlineMsg.Finish) is .Some(done) { serum.components.action(mut v, "finish", "Done", .Primary, move done) }
+    }
+}
+
+priv fn visual_run_font(kind: sitecrafter.editor.InlineRunKind, size: f32, heading: bool) -> ui.Font needs { serum.Appearance } {
+    if kind == .InlineCode { return serum.page_font(size, ui.FACE_MONO) }
+    if kind == .Strong { return serum.page_font(size, ui.FACE_BOLD) }
+    if heading || kind == .Emphasis { return serum.page_font(size, ui.FACE_SEMIBOLD) }
+    serum.page_font(size, ui.FACE_REGULAR)
+}
+
+priv fn visual_run_style<Msg>(kind: sitecrafter.editor.InlineRunKind, font: ui.Font, mut v: ui.View<Msg>) -> ui.StyleId needs { serum.Appearance } {
+    let t = serum.palette()
+    let code = serum.syntax()
+    let color = match kind {
+        .Link => t.link,
+        .InlineCode => code.string,
+        .Emphasis => code.variable,
+        .Strike => t.muted,
+        _ => t.text,
+    }
+    let background = if kind == .Highlight { ui.Color.over_srgb(t.surface, t.warn, 0.28) } else { ui.Color.clear() }
+    v.style(ui.Style { font, color: .Some(color), bg: .Some(background) })
+}
+
+/// Part of a run placed on one line.
+priv struct InlineSegment {
+    kind: sitecrafter.editor.InlineRunKind
+    text: str
+    line: u64
+}
+
+/// Break runs into lines of at most `room` points at spaces, so a style change never forces
+/// a new line and never splits a word.
+priv fn visual_wrap_runs(
+    runs: Vec<sitecrafter.editor.InlineRun>,
+    room: f32,
+    measure: |sitecrafter.editor.InlineRunKind, str| -> f32,
+) -> Vec<InlineSegment> {
+    let out: Vec<InlineSegment> = []
+    // The word being collected; it can span runs, as in `**bold**,`.
+    let word: Vec<InlineSegment> = []
+    let word_w = 0.0f32
+    let used = 0.0f32
+    let line = 0u64
+    for r in 0..runs.len() {
+        let text = runs[r].text
+        let kind = runs[r].kind
+        let at = 0u64
+        while at < text.len() {
+            let end = at
+            while end < text.len() && text.byte(end) != 32u8 { end += 1u64 }
+            let next = end
+            while next < text.len() && text.byte(next) == 32u8 { next += 1u64 }
+            word_w += measure(kind, text[at..end].clone())
+            word.push(InlineSegment { kind, text: text[at..next].clone(), line: r })
+            if next > end || (r + 1u64 == runs.len() && next == text.len()) {
+                if used > 0.0 && used + word_w > room {
+                    line += 1u64
+                    used = 0.0
+                }
+                used += word_w + measure(kind, text[end..next].clone())
+                for w in 0..word.len() {
+                    let same = out.len() > 0u64 && out[out.len() - 1u64].line == line && out[out.len() - 1u64].kind == word[w].kind
+                    if same { out[out.len() - 1u64].text.push(word[w].text) }
+                    else { out.push(InlineSegment { kind: word[w].kind, text: word[w].text.clone(), line }) }
+                }
+                word = []
+                word_w = 0.0
+            }
+            at = next
+        }
+    }
+    out
+}
+
+/// Width of `text` from cached single-character advances. Measuring whole words would overflow
+/// the toolkit's measurement cache on a long page.
+priv fn visual_text_width<Msg>(text: str, font: ui.Font, mut v: ui.View<Msg>) -> f32 {
+    let total = 0.0f32
+    let at = 0u64
+    while at < text.len() {
+        let next = source_next_grapheme(text, at, text.len())
+        // East Asian characters are one em wide, and there are too many to measure.
+        total += if text.byte(at) >= 227u8 { font.effective_pt() } else { v.measure_text(text[at..next], font) }
+        at = next
+    }
+    total
+}
+
+/// Draw styled runs wrapped to `room` points. One plain run is left to native text layout.
+priv fn visual_inline_runs<Msg>(runs: Vec<sitecrafter.editor.InlineRun>, size: f32, heading: bool, room: f32, mut v: ui.View<Msg>) needs { serum.Appearance } {
+    if runs.len() == 1u64 {
+        let style = visual_run_style(runs[0u64].kind, visual_run_font(runs[0u64].kind, size, heading), mut v)
+        v.text_box("run_0", runs[0u64].text, .Fill, .Hug, style)
+        return
+    }
+    let parts = visual_wrap_runs(runs, room, |kind: sitecrafter.editor.InlineRunKind, text: str| -> f32 {
+        visual_text_width(text, visual_run_font(kind, size, heading), mut v)
+    })
+    let first = 0u64
+    while first < parts.len() {
+        let end = first
+        while end < parts.len() && parts[end].line == parts[first].line { end += 1u64 }
+        v.row("line_${parts[first].line}", ui.Box { h: .Hug, w: .Fill, align: .Baseline }) { mut v =>
+            for i in first..end {
+                let style = visual_run_style(parts[i].kind, visual_run_font(parts[i].kind, size, heading), mut v)
+                let sizing = if end == first + 1u64 { ui.Sizing.Fill } else { ui.Sizing.Hug }
+                v.text_box("run_${i}", parts[i].text, sizing, .Hug, style)
+            }
+        }
+        first = end
+    }
+}
+
+priv const VISUAL_MARKER_WIDTH: f32 = 18.0
+priv const VISUAL_MARKER_GAP: f32 = 6.0
+
+priv fn visual_check_style<Msg>(checked: bool, mut v: ui.View<Msg>) -> ui.StyleId needs { serum.Appearance } {
+    let p = serum.palette()
+    v.style(ui.Style {
+        font: serum.page_font_aligned(11.0, ui.FACE_BOLD, .Center)
+        color: .Some(serum.on_accent())
+        bg: .Some(if checked { p.accent } else { ui.Color.clear() })
+        hover_border: .Some(p.text)
+        border_w: 1.0
+        border: .Some(if checked { p.accent } else { p.muted })
+        radius: 4.0
+        pad: ui.Insets.all(0.0)
+    })
+}
+
+/// Colour that identifies a quote or a callout kind.
+priv fn visual_quote_color(kind: sitecrafter.editor.VisualBlockKind) -> ui.Color needs { serum.Appearance } {
+    let p = serum.palette()
+    match kind {
+        .Callout { kind: alert } => match alert {
+            .Tip => p.ok,
+            .Warning => p.warn,
+            .Caution => p.danger,
+            _ => p.accent,
+        },
+        _ => p.field_border,
+    }
+}
+
+/// Render a heading, paragraph, list item, task, quote or callout the way a reader sees it.
+/// `room` is the width inside the block's own padding.
+priv fn visual_prose_block<Msg>(
+    text: str,
+    block: sitecrafter.editor.VisualBlock,
+    index: u64,
+    room: f32,
+    wrap: |VisualMsg| -> Msg from { wrap },
+    mut v: ui.View<Msg>,
+) needs { serum.Appearance } {
+    let p = serum.palette()
+    let muted = v.style(ui.Style { font: serum.page_font(13.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let size = match block.kind {
+        .Heading { level } => visual_heading_size(level),
+        _ => 14.0f32,
+    }
+    let heading = block.kind is .Heading { .. }
+    let quoted = block.kind is .Quote { .. } || block.kind is .Callout { .. }
+    let item = block.kind is .ListItem { .. } || block.kind is .Task { .. }
+    let indent = if item { (sitecrafter.editor.visual_list_indent(text, block).to_f32() * 10.0).min(200.0) } else { 0.0 }
+    let grow = serum.page_scale()
+    let marker_w = grow * match block.kind {
+        .ListItem { kind: .Ordered { start } } => if start > 99u64 { 32.0 } else { VISUAL_MARKER_WIDTH + 4.0 },
+        _ => VISUAL_MARKER_WIDTH,
+    }
+    let taken = if item { indent + marker_w + VISUAL_MARKER_GAP } else if quoted { 3.0 + 10.0 } else { 0.0 }
+    let lines = sitecrafter.editor.visual_prose(text, block)
+    let key = if block.kind is .Task { .. } { "block_task_${index}" } else { "body_${index}" }
+    let bar = v.style(ui.Style { bg: .Some(visual_quote_color(block.kind)), radius: 1.5 })
+    v.row(key, ui.Box { h: .Hug, w: .Fill, gap: if quoted { 10.0 } else { VISUAL_MARKER_GAP }, align: .Start, pad: ui.Insets { left: indent } }) { mut v =>
+        if quoted { v.rect("quote_bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: bar }) }
+        if item && !sitecrafter.editor.visual_starts_item(block) {
+            v.spacer("marker_space", .Fixed { pt: marker_w }, .Fixed { pt: 1.0 })
+        } else {
+            match block.kind {
+                .Task { state, .. } => {
+                    let checked = state == .Checked
+                    v.button_box("block_task_toggle_${index}", if checked { "✓" } else { " " }, .Fixed { pt: marker_w }, .Fixed { pt: marker_w },
+                        visual_check_style(checked, mut v), wrap(VisualMsg.ToggleTask { index }))
+                    v.describe_switch(checked)
+                    v.describe_label("Done")
+                },
+                .ListItem { kind } => {
+                    let prefix = match kind {
+                        .Bullet => "•",
+                        .Ordered { start } => "${start}.",
+                    }
+                    let style = v.style(ui.Style { font: serum.page_font_aligned(size, ui.FACE_REGULAR, .Right), color: .Some(p.muted) })
+                    v.text_box("marker", prefix, .Fixed { pt: marker_w }, .Hug, style)
+                },
+                _ => (),
+            }
+        }
+        v.col("runs", ui.Box { h: .Hug, w: .Fill, gap: 4.0 }) { mut v =>
+            if block.kind is .Callout { kind } {
+                let title = v.style(ui.Style { font: serum.page_font(13.0, ui.FACE_SEMIBOLD), color: .Some(visual_quote_color(block.kind)) })
+                v.text("callout_title", sitecrafter.editor.visual_alert_name(kind), title)
+            }
+            for i in 0..lines.len() {
+                if lines[i].code {
+                    v.text("prose_${i}", lines[i].text, visual_code_style(mut v))
+                    continue
+                }
+                let runs = sitecrafter.editor.inline_display_runs(lines[i].text)
+                let marked = !lines[i].marker.is_empty()
+                let line_room = room - taken - if marked { marker_w + VISUAL_MARKER_GAP } else { 0.0 }
+                v.row("prose_${i}", ui.Box { h: .Hug, w: .Fill, gap: VISUAL_MARKER_GAP }) { mut v =>
+                    if marked { v.text_box("marker", lines[i].marker, .Fixed { pt: marker_w }, .Hug, muted) }
+                    v.col("text", ui.Box { h: .Hug, w: .Fill }) { mut v =>
+                        visual_inline_runs(runs, size, heading, line_room, mut v)
+                    }
+                }
+            }
+        }
+    }
+}

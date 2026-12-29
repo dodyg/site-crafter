@@ -1,0 +1,823 @@
+namespace sitecrafter.app
+
+priv fn wfm_test_issue_by_kind(
+    issues: Vec<WorkflowModelIssue>,
+    kind: WorkflowModelIssueKind,
+) -> Option<WorkflowModelIssue> {
+    for issue in issues {
+        if issue.kind == kind { return .Some(issue.clone()) }
+    }
+    .None
+}
+
+priv fn wfm_test_issue_by_step(
+    issues: Vec<WorkflowModelIssue>,
+    kind: WorkflowModelIssueKind,
+    step: str,
+) -> Option<WorkflowModelIssue> {
+    for issue in issues {
+        if issue.kind == kind && issue.step == step { return .Some(issue.clone()) }
+    }
+    .None
+}
+
+priv fn wfm_test_count_kind(issues: Vec<WorkflowModelIssue>, kind: WorkflowModelIssueKind) -> u64 {
+    let count = 0u64
+    for issue in issues {
+        if issue.kind == kind { count += 1u64 }
+    }
+    count
+}
+
+priv fn wfm_test_has_kind(issues: Vec<WorkflowModelIssue>, kind: WorkflowModelIssueKind) -> bool {
+    wfm_test_issue_by_kind(issues, kind) is .Some(_)
+}
+
+priv fn wfm_test_dag_edge(dag: WorkflowModelDag, from: str, to: str) -> bool {
+    for edge in dag.edges {
+        if edge.from == from && edge.to == to { return true }
+    }
+    false
+}
+
+priv fn wfm_test_default_site() -> BouzeSitePaths {
+    BouzeSitePaths {
+        content: "_content",
+        data: "_data",
+        includes: "_includes",
+        output: "_site",
+    }
+}
+
+const WFM_TEST_PRINTED_DEFAULT: str = "steps:\n  site-data: { inputs: \"_data/**/*.{yml,yaml,json,xml,toml,csv,tsv}\", uses: data, with: {\"scope\":\"site\"} }\n  folder-data: { inputs: \"_content/**/*.{yml,yaml,json,xml,toml}\", uses: data, with: {\"scope\":\"folder\",\"root\":\"_content\"} }\n  pages: { inputs: [\"_content/**\", \"!_content/**/*.{yml,yaml,json,xml,toml}\"], needs: [\"site-data\", \"folder-data\"], uses: frontmatter }\n  permalink: { needs: \"pages\", uses: permalink, with: {\"root\":\"_content\"} }\n  collections: { needs: \"permalink\", uses: collect }\n  paginate: { needs: [\"permalink\", \"collections\"], uses: paginate }\n  render: { needs: \"paginate\", uses: liquid }\n  markdown: { needs: \"render\", uses: markdown }\n  layout: { needs: \"markdown\", uses: layout }\n  write: { needs: \"layout\", uses: write }\n"
+
+test "workflow model parses real printed workflow output with all documented step fields" {
+    let model = workflow_model_parse_printed(WFM_TEST_PRINTED_DEFAULT, false)
+    assert !model.explicit
+    assert model.parse_issues.len() == 0u64
+    assert model.steps.len() == 10u64
+
+    let names: Vec<str> = []
+    for step in model.steps { names.push(step.name.clone()) }
+    assert names == ["site-data", "folder-data", "pages", "permalink", "collections", "paginate", "render", "markdown", "layout", "write"]
+
+    let site_data = model.steps[0]
+    assert site_data.name == "site-data"
+    assert site_data.uses == "data"
+    assert site_data.inputs == ["_data/**/*.{yml,yaml,json,xml,toml,csv,tsv}"]
+    assert site_data.needs.len() == 0u64
+    assert site_data.match_globs.len() == 0u64
+    assert site_data.with_raw == "{\"scope\":\"site\"}"
+    assert site_data.run_command == ""
+    assert site_data.enabled
+    assert !site_data.enabled_explicit
+    assert site_data.source_line == 0u64
+    assert !site_data.from_source
+
+    let folder_data = model.steps[1]
+    assert folder_data.uses == "data"
+    assert folder_data.inputs == ["_content/**/*.{yml,yaml,json,xml,toml}"]
+    assert folder_data.with_raw == "{\"scope\":\"folder\",\"root\":\"_content\"}"
+
+    let pages = model.steps[2]
+    assert pages.uses == "frontmatter"
+    assert pages.inputs == ["_content/**", "!_content/**/*.{yml,yaml,json,xml,toml}"]
+    assert pages.needs == ["site-data", "folder-data"]
+
+    let permalink = model.steps[3]
+    assert permalink.needs == ["pages"]
+    assert permalink.with_raw == "{\"root\":\"_content\"}"
+
+    let paginate = model.steps[5]
+    assert paginate.uses == "paginate"
+    assert paginate.needs == ["permalink", "collections"]
+
+    let write = model.steps[9]
+    assert write.uses == "write"
+    assert write.needs == ["layout"]
+
+    assert workflow_model_validate(model).len() == 0u64
+    let explicit_model = workflow_model_parse_printed(WFM_TEST_PRINTED_DEFAULT, true)
+    assert explicit_model.explicit
+}
+
+test "workflow model printed parser accepts varying order indentation block fields comments and disabled flags" {
+    let text = "# compact and block fields with comments\r\nsteps:\r\n    write: { uses: write, needs: [layout, search], match: \"**/*.html\" }\r\n    search:\r\n        # disabled step\r\n        uses: minisearch\r\n        needs: layout\r\n        match: [\"**/*.html\", \"!search/**\"]\r\n        enabled: false\r\n    layout: { needs: \"pages\", uses: layout }\r\n    pages: { uses: frontmatter, needs: [], inputs: [\"_content/**\", \"!_content/**/*.{yml,yaml}\"], with: {\"scope\":\"site\",\"root\":\"_content\"} }\r\n"
+    let model = workflow_model_parse_printed(text, true)
+    assert model.parse_issues.len() == 0u64
+    assert model.steps.len() == 4u64
+    let names: Vec<str> = []
+    for step in model.steps { names.push(step.name.clone()) }
+    assert names == ["write", "search", "layout", "pages"]
+
+    let write = model.steps[0]
+    assert write.uses == "write"
+    assert write.needs == ["layout", "search"]
+    assert write.match_globs == ["**/*.html"]
+
+    let search = model.steps[1]
+    assert search.uses == "minisearch"
+    assert search.needs == ["layout"]
+    assert search.match_globs == ["**/*.html", "!search/**"]
+    assert !search.enabled
+    assert search.enabled_explicit
+    assert search.source_line == 0u64
+    assert !search.from_source
+
+    let layout = model.steps[2]
+    assert layout.needs == ["pages"]
+    assert layout.uses == "layout"
+
+    let pages = model.steps[3]
+    assert pages.uses == "frontmatter"
+    assert pages.needs.len() == 0u64
+    assert pages.inputs == ["_content/**", "!_content/**/*.{yml,yaml}"]
+    assert pages.with_raw == "{\"scope\":\"site\",\"root\":\"_content\"}"
+
+    let flow_disabled = workflow_model_parse_printed("steps:\n  search: { uses: minisearch, enabled: false, run: \"echo hi\" }\n", true)
+    assert flow_disabled.parse_issues.len() == 0u64
+    assert !flow_disabled.steps[0].enabled
+    assert flow_disabled.steps[0].enabled_explicit
+    assert flow_disabled.steps[0].run_command == "echo hi"
+    assert wfm_test_has_kind(workflow_model_validate(flow_disabled), .UnsupportedRunCommand)
+}
+
+test "workflow model parser reports malformed printed and source input without trapping" {
+    let empty = workflow_model_parse_printed("", true)
+    assert empty.steps.len() == 0u64
+    assert empty.parse_issues.len() == 1u64
+    assert empty.parse_issues[0].kind is .ParseError
+    assert empty.parse_issues[0].severity is .Error
+    assert empty.parse_issues[0].message.contains("steps:")
+
+    let garbage = workflow_model_parse_printed("not: [valid\n", true)
+    assert garbage.steps.len() == 0u64
+    assert wfm_test_has_kind(garbage.parse_issues, .ParseError)
+
+    let unterminated = workflow_model_parse_printed("steps:\n  pages: { uses: frontmatter, needs: [site-data]\n", true)
+    assert unterminated.steps.len() == 1u64
+    assert unterminated.steps[0].name == "pages"
+    assert unterminated.steps[0].uses == "frontmatter"
+    assert unterminated.steps[0].needs == ["site-data"]
+    assert unterminated.parse_issues.len() == 1u64
+    let flow_issue = unterminated.parse_issues[0]
+    assert flow_issue.kind is .ParseError
+    assert flow_issue.step == "pages"
+    assert flow_issue.line == 2u64
+    assert flow_issue.message.contains("Malformed step 'pages'")
+    assert flow_issue.message.contains("Unterminated flow mapping")
+
+    let non_mapping = workflow_model_parse_printed("steps:\n  pages: nope\n", true)
+    assert non_mapping.steps.len() == 1u64
+    assert non_mapping.steps[0].name == "pages"
+    assert non_mapping.parse_issues.len() == 1u64
+    assert non_mapping.parse_issues[0].message.contains("must be a mapping")
+
+    let malformed_source = "steps:\n  pages:\n    uses: frontmatter\n    inputs: [\"_content/**\"\n    needs: [site-data\n    enabled: maybe\n    broken line\n"
+    let source = workflow_model_parse_source_steps(malformed_source)
+    assert source.explicit
+    assert source.steps.len() == 1u64
+    assert source.steps[0].name == "pages"
+    assert source.steps[0].uses == "frontmatter"
+    assert source.steps[0].inputs.len() == 0u64
+    assert source.steps[0].needs.len() == 0u64
+    assert source.steps[0].enabled
+    assert source.parse_issues.len() >= 4u64
+    for issue in source.parse_issues {
+        assert issue.kind is .ParseError
+        assert issue.severity is .Error
+    }
+    let inputs_issue = wfm_test_issue_by_step(source.parse_issues, .ParseError, "pages") ?? WorkflowModelIssue {
+        severity: .Error,
+        kind: .ParseError,
+        step: "",
+        line: 0u64,
+        message: "",
+    }
+    assert inputs_issue.message.len() > 0u64
+
+    let malformed_header = workflow_model_parse_source_steps("steps:\n  broken\n")
+    assert malformed_header.steps.len() == 0u64
+    assert !malformed_header.explicit
+    assert malformed_header.parse_issues.len() == 1u64
+    assert malformed_header.parse_issues[0].message.contains("Expected a step name")
+
+    let no_steps = workflow_model_parse_source_steps("site:\n  content: pages\n")
+    assert no_steps.steps.len() == 0u64
+    assert !no_steps.explicit
+    assert no_steps.parse_issues.len() == 0u64
+
+    let empty_steps = workflow_model_parse_source_steps("steps: {}\n")
+    assert empty_steps.steps.len() == 0u64
+    assert !empty_steps.explicit
+    assert empty_steps.parse_issues.len() == 0u64
+}
+
+test "workflow model source parser extracts metadata enabled flags comments and line positions" {
+    let source_text = "# Leading comment\nsite:\n  url: https://example.com\n  content: pages\nsteps: # workflow\n  pages:\n    uses: frontmatter\n    inputs: [\"pages/**\", \"!pages/**/*.{yml,yaml,json,xml,toml}\"]\n    needs:\n      - site-data\n      - folder-data\n    enabled: false\n  search:\n    needs: pages\n    uses: minisearch\n    match: \"**/*.html\"\n    with: {\"output\": \"search\"}\n  site-data:\n    uses: data\n    with:\n      scope: site\n      ignored nested: true\n  write:\n    needs: [search, pages]\n    uses: write\nmarkdown:\n  mermaid: true\n"
+    let model = workflow_model_parse_source_steps(source_text)
+    assert model.explicit
+    assert model.parse_issues.len() == 0u64
+    assert model.steps.len() == 4u64
+    let names: Vec<str> = []
+    for step in model.steps { names.push(step.name.clone()) }
+    assert names == ["pages", "search", "site-data", "write"]
+
+    let pages = model.steps[0]
+    assert pages.uses == "frontmatter"
+    assert pages.inputs == ["pages/**", "!pages/**/*.{yml,yaml,json,xml,toml}"]
+    assert pages.needs == ["site-data", "folder-data"]
+    assert !pages.enabled
+    assert pages.enabled_explicit
+    assert pages.source_line == 6u64
+    assert pages.from_source
+    assert pages.match_globs.len() == 0u64
+    assert pages.with_raw == ""
+
+    let search = model.steps[1]
+    assert search.uses == "minisearch"
+    assert search.needs == ["pages"]
+    assert search.match_globs == ["**/*.html"]
+    assert search.with_raw == "{\"output\": \"search\"}"
+    assert search.enabled
+    assert !search.enabled_explicit
+    assert search.source_line == 13u64
+    assert search.from_source
+
+    let site_data = model.steps[2]
+    assert site_data.uses == "data"
+    assert site_data.with_raw == ""
+    assert site_data.source_line == 18u64
+    assert site_data.enabled
+
+    let write = model.steps[3]
+    assert write.uses == "write"
+    assert write.needs == ["search", "pages"]
+    assert write.source_line == 23u64
+
+    let indentless_text = "steps:\n  pages:\n    uses: frontmatter\n    inputs:\n    - \"pages/**\"\n    - \"!pages/**/*.yml\"\n    needs:\n    - site-data\n  write: { uses: write, needs: pages }\n"
+    let indentless = workflow_model_parse_source_steps(indentless_text)
+    assert indentless.parse_issues.len() == 0u64
+    assert indentless.steps.len() == 2u64
+    assert indentless.steps[0].inputs == ["pages/**", "!pages/**/*.yml"]
+    assert indentless.steps[0].needs == ["site-data"]
+    assert indentless.steps[1].uses == "write"
+    assert indentless.steps[1].needs == ["pages"]
+}
+
+test "workflow model merges source metadata into printed effective steps without inventing steps" {
+    let printed = "steps:\n  pages: { uses: frontmatter, needs: [\"site-data\", \"folder-data\"], inputs: [\"_content/**\"] }\n  site-data: { uses: data, with: {\"scope\":\"site\"} }\n  folder-data: { uses: data, with: {\"scope\":\"folder\",\"root\":\"_content\"} }\n  write: { needs: \"pages\", uses: write }\n"
+    let source = "steps:\n  pages:\n    uses: frontmatter\n    needs: [site-data, folder-data]\n    enabled: false\n  site-data:\n    uses: data\n  extra:\n    uses: minisearch\n"
+    let effective = workflow_model_parse_printed(printed, true)
+    let parsed_source = workflow_model_parse_source_steps(source)
+    let merged = workflow_model_merge_source(effective, parsed_source)
+    assert merged.explicit
+    assert merged.parse_issues.len() == 0u64
+    assert merged.steps.len() == 4u64
+    let names: Vec<str> = []
+    for step in merged.steps { names.push(step.name.clone()) }
+    assert names == ["pages", "site-data", "folder-data", "write"]
+
+    let pages = merged.steps[0]
+    assert pages.uses == "frontmatter"
+    assert pages.inputs == ["_content/**"]
+    assert pages.needs == ["site-data", "folder-data"]
+    assert !pages.enabled
+    assert pages.enabled_explicit
+    assert pages.source_line == 2u64
+    assert pages.from_source
+
+    let site_data = merged.steps[1]
+    assert site_data.enabled
+    assert !site_data.enabled_explicit
+    assert site_data.source_line == 6u64
+    assert site_data.from_source
+    assert site_data.with_raw == "{\"scope\":\"site\"}"
+
+    let folder_data = merged.steps[2]
+    assert folder_data.enabled
+    assert folder_data.source_line == 0u64
+    assert !folder_data.from_source
+
+    let write = merged.steps[3]
+    assert !write.from_source
+    assert write.source_line == 0u64
+    assert write.needs == ["pages"]
+}
+
+test "workflow model builds deterministic accessible table rows with enabled and source labels" {
+    let printed = "steps:\n  pages: { uses: frontmatter, needs: [\"site-data\", \"folder-data\"], inputs: [\"_content/**\"] }\n  site-data: { uses: data, with: {\"scope\":\"site\"} }\n  folder-data: { uses: data, with: {\"scope\":\"folder\",\"root\":\"_content\"} }\n  write: { needs: \"pages\", uses: write }\n"
+    let source = "steps:\n  pages:\n    uses: frontmatter\n    needs: [site-data, folder-data]\n    enabled: false\n  site-data:\n    uses: data\n"
+    let merged = workflow_model_merge_source(
+        workflow_model_parse_printed(printed, true),
+        workflow_model_parse_source_steps(source),
+    )
+    let rows = workflow_model_table_rows(merged)
+    assert rows.len() == 4u64
+
+    let pages = rows[0]
+    assert pages.name == "pages"
+    assert pages.uses == "frontmatter"
+    assert pages.inputs == "_content/**"
+    assert pages.needs == "site-data, folder-data"
+    assert pages.match_globs == ""
+    assert !pages.enabled
+    assert pages.enabled_label == "disabled"
+    assert pages.source_label == "line 2"
+    assert pages.source_line == 2u64
+
+    let site_data = rows[1]
+    assert site_data.name == "site-data"
+    assert site_data.uses == "data"
+    assert site_data.inputs == ""
+    assert site_data.needs == ""
+    assert site_data.enabled
+    assert site_data.enabled_label == "enabled"
+    assert site_data.source_label == "line 6"
+    assert site_data.source_line == 6u64
+
+    let folder_data = rows[2]
+    assert folder_data.name == "folder-data"
+    assert folder_data.source_label == "printed"
+    assert folder_data.source_line == 0u64
+    assert folder_data.enabled_label == "enabled"
+
+    let write = rows[3]
+    assert write.name == "write"
+    assert write.needs == "pages"
+    assert write.source_label == "printed"
+
+    let again = workflow_model_table_rows(merged)
+    assert rows == again
+
+    let inferred = workflow_model_inferred_default(wfm_test_default_site(), "", true)
+    let inferred_rows = workflow_model_table_rows(inferred)
+    assert inferred_rows.len() == 10u64
+    assert inferred_rows[0].name == "site-data"
+    assert inferred_rows[0].uses == "data"
+    assert inferred_rows[0].inputs == "_data/**/*.{yml,yaml,json,xml,toml,csv,tsv}"
+    assert inferred_rows[0].source_label == "inferred"
+    assert inferred_rows[0].enabled_label == "enabled"
+}
+
+test "workflow model builds DAG edges topological order and detects dependency cycles" {
+    let branching = "steps:\n  search: { needs: [links], uses: minisearch }\n  write: { needs: [layout, search, sitemap], uses: write }\n  links: { needs: layout, uses: links }\n  layout: { needs: markdown, uses: layout }\n  markdown: { needs: render, uses: markdown }\n  render: { needs: pages, uses: liquid }\n  pages: { uses: frontmatter }\n  sitemap: { needs: layout, uses: sitemap }\n"
+    let model = workflow_model_parse_printed(branching, true)
+    let dag = workflow_model_dag(model)
+    assert !dag.has_cycle
+    assert dag.cycle.len() == 0u64
+    assert dag.nodes == ["search", "write", "links", "layout", "markdown", "render", "pages", "sitemap"]
+    assert dag.edges.len() == 9u64
+    assert dag.edges[0] == WorkflowModelEdge { from: "links", to: "search" }
+    assert wfm_test_dag_edge(dag, "pages", "render")
+    assert wfm_test_dag_edge(dag, "render", "markdown")
+    assert wfm_test_dag_edge(dag, "markdown", "layout")
+    assert wfm_test_dag_edge(dag, "layout", "write")
+    assert wfm_test_dag_edge(dag, "layout", "links")
+    assert wfm_test_dag_edge(dag, "layout", "sitemap")
+    assert wfm_test_dag_edge(dag, "links", "search")
+    assert wfm_test_dag_edge(dag, "search", "write")
+    assert wfm_test_dag_edge(dag, "sitemap", "write")
+    assert dag.order == ["pages", "render", "markdown", "layout", "links", "search", "sitemap", "write"]
+    assert workflow_model_topological_order(model) == .Some(dag.order)
+
+    let cycle_text = "steps:\n  a: { needs: b, uses: frontmatter }\n  b: { needs: c, uses: liquid }\n  c: { needs: a, uses: markdown }\n  write: { needs: a, uses: write }\n"
+    let cycle_model = workflow_model_parse_printed(cycle_text, true)
+    let cycle_dag = workflow_model_dag(cycle_model)
+    assert cycle_dag.has_cycle
+    assert cycle_dag.cycle == ["a", "b", "c", "a"]
+    assert cycle_dag.order.len() == 0u64
+    assert workflow_model_topological_order(cycle_model) is .None
+    let cycle_issues = workflow_model_validate(cycle_model)
+    assert wfm_test_has_kind(cycle_issues, .DependencyCycle)
+    let cycle_issue = wfm_test_issue_by_kind(cycle_issues, .DependencyCycle) ?? WorkflowModelIssue {
+        severity: .Error,
+        kind: .DependencyCycle,
+        step: "",
+        line: 0u64,
+        message: "",
+    }
+    assert cycle_issue.severity is .Error
+    assert cycle_issue.step == "a"
+    assert cycle_issue.message.contains("a -> b -> c -> a")
+    assert cycle_issue.message.contains("break the cycle")
+
+    let self_text = "steps:\n  a: { needs: a, uses: frontmatter }\n  write: { needs: a, uses: write }\n"
+    let self_model = workflow_model_parse_printed(self_text, true)
+    let self_dag = workflow_model_dag(self_model)
+    assert self_dag.has_cycle
+    assert self_dag.cycle == ["a", "a"]
+    assert workflow_model_topological_order(self_model) is .None
+    let self_issues = workflow_model_validate(self_model)
+    assert wfm_test_has_kind(self_issues, .SelfDependency)
+    assert !wfm_test_has_kind(self_issues, .DependencyCycle)
+    assert wfm_test_count_kind(self_issues, .SelfDependency) == 1u64
+
+    let unknown_need = workflow_model_parse_printed("steps:\n  write: { needs: [missing], uses: write }\n", true)
+    let unknown_dag = workflow_model_dag(unknown_need)
+    assert !unknown_dag.has_cycle
+    assert unknown_dag.nodes == ["write"]
+    assert unknown_dag.edges.len() == 0u64
+    assert unknown_dag.order == ["write"]
+}
+
+test "workflow model validates uses against documented baseline or supplied known set" {
+    let documented = workflow_model_documented_uses()
+    assert documented.len() == 19u64
+    assert workflow_model_is_documented_uses("data")
+    assert workflow_model_is_documented_uses("check-links")
+    assert workflow_model_is_documented_uses("minisearch")
+    assert workflow_model_is_documented_uses("write")
+    assert !workflow_model_is_documented_uses("frobnicate")
+    assert !workflow_model_is_documented_uses("run")
+
+    let valid = workflow_model_parse_printed("steps:\n  pages: { uses: frontmatter }\n  write: { needs: pages, uses: write }\n", true)
+    assert workflow_model_validate(valid).len() == 0u64
+
+    let unknown = workflow_model_parse_printed("steps:\n  cloud: { uses: frobnicate }\n  write: { needs: cloud, uses: write }\n", true)
+    let unknown_issues = workflow_model_validate(unknown)
+    assert unknown_issues.len() == 1u64
+    let unknown_issue = unknown_issues[0]
+    assert unknown_issue.kind is .UnknownUses
+    assert unknown_issue.severity is .Error
+    assert unknown_issue.step == "cloud"
+    assert unknown_issue.message.contains("frobnicate")
+    assert unknown_issue.message.contains("Allowed built-in steps")
+    assert unknown_issue.message.contains("frontmatter")
+    assert unknown_issue.message.contains("write")
+
+    let supplied: Vec<str> = ["frobnicate", "write"]
+    assert workflow_model_validate_with_uses(unknown, supplied).len() == 0u64
+    let narrower: Vec<str> = ["frobnicate"]
+    let narrower_issues = workflow_model_validate_with_uses(unknown, narrower)
+    assert wfm_test_count_kind(narrower_issues, .UnknownUses) == 1u64
+    let write_issue = wfm_test_issue_by_step(narrower_issues, .UnknownUses, "write") ?? WorkflowModelIssue {
+        severity: .Error,
+        kind: .UnknownUses,
+        step: "",
+        line: 0u64,
+        message: "",
+    }
+    assert write_issue.message.contains("'write'")
+    let different_set: Vec<str> = ["custom", "write"]
+    assert wfm_test_has_kind(workflow_model_validate_with_uses(unknown, different_set), .UnknownUses)
+}
+
+test "workflow model validation explains invalid names duplicates missing uses and run commands" {
+    let text = "steps:\n  bad_name:\n    uses: frobnicate\n  dup:\n    uses: frontmatter\n  dup:\n    uses: liquid\n  blank:\n    enabled: false\n  shell:\n    run: echo hi\n  both:\n    uses: write\n    run: echo hi\n"
+    let model = workflow_model_parse_source_steps(text)
+    assert model.parse_issues.len() == 0u64
+    let issues = workflow_model_validate(model)
+
+    let bad_name = wfm_test_issue_by_step(issues, .InvalidStepName, "bad_name") ?? WorkflowModelIssue {
+        severity: .Error,
+        kind: .InvalidStepName,
+        step: "",
+        line: 0u64,
+        message: "",
+    }
+    assert bad_name.severity is .Error
+    assert bad_name.line == 2u64
+    assert bad_name.message.contains("lowercase")
+
+    let unknown = wfm_test_issue_by_step(issues, .UnknownUses, "bad_name") ?? WorkflowModelIssue {
+        severity: .Error,
+        kind: .UnknownUses,
+        step: "",
+        line: 0u64,
+        message: "",
+    }
+    assert unknown.line == 2u64
+    assert unknown.message.contains("frobnicate")
+
+    let duplicate = wfm_test_issue_by_step(issues, .DuplicateStep, "dup") ?? WorkflowModelIssue {
+        severity: .Error,
+        kind: .DuplicateStep,
+        step: "",
+        line: 0u64,
+        message: "",
+    }
+    assert duplicate.severity is .Error
+    assert duplicate.line == 6u64
+    assert duplicate.message.contains("more than once")
+    assert duplicate.message.contains("lines 4 and 6")
+    assert wfm_test_count_kind(issues, .DuplicateStep) == 1u64
+
+    let blank = wfm_test_issue_by_step(issues, .MissingUses, "blank") ?? WorkflowModelIssue {
+        severity: .Error,
+        kind: .MissingUses,
+        step: "",
+        line: 0u64,
+        message: "",
+    }
+    assert blank.severity is .Error
+    assert blank.line == 8u64
+    assert blank.message.contains("uses:")
+
+    let shell = wfm_test_issue_by_step(issues, .UnsupportedRunCommand, "shell") ?? WorkflowModelIssue {
+        severity: .Error,
+        kind: .UnsupportedRunCommand,
+        step: "",
+        line: 0u64,
+        message: "",
+    }
+    assert shell.severity is .Error
+    assert shell.line == 10u64
+    assert shell.message.contains("run:")
+    assert shell.message.contains("documented built-in baseline")
+    assert !wfm_test_has_kind(issues, .MissingUses) || wfm_test_issue_by_step(issues, .MissingUses, "shell") is .None
+
+    let both = wfm_test_issue_by_step(issues, .UnsupportedRunCommand, "both") ?? WorkflowModelIssue {
+        severity: .Error,
+        kind: .UnsupportedRunCommand,
+        step: "",
+        line: 0u64,
+        message: "",
+    }
+    assert both.line == 12u64
+    assert both.message.contains("both")
+    assert wfm_test_count_kind(issues, .UnsupportedRunCommand) == 2u64
+
+    let missing_write_model = workflow_model_parse_printed("steps:\n  pages: { uses: frontmatter }\n", true)
+    let missing_write_issues = workflow_model_validate(missing_write_model)
+    assert missing_write_issues.len() == 1u64
+    let missing_write = missing_write_issues[0]
+    assert missing_write.kind is .MissingWrite
+    assert missing_write.severity is .Error
+    assert missing_write.message.contains("no 'write' step")
+    assert missing_write.message.contains("uses: write")
+
+    let unknown_need_model = workflow_model_parse_printed("steps:\n  pages: { uses: frontmatter, needs: ghost }\n  write: { uses: write, needs: pages }\n", true)
+    let unknown_need_issues = workflow_model_validate(unknown_need_model)
+    let unknown_need = wfm_test_issue_by_step(unknown_need_issues, .UnknownNeeds, "pages") ?? WorkflowModelIssue {
+        severity: .Error,
+        kind: .UnknownNeeds,
+        step: "",
+        line: 0u64,
+        message: "",
+    }
+    assert unknown_need.severity is .Error
+    assert unknown_need.message.contains("ghost")
+    assert unknown_need.message.contains("unknown step")
+
+    let parse_issue_model = workflow_model_parse_printed("steps:\n  pages: { uses: }\n  write: { needs: pages, uses: write }\n", true)
+    let parse_issue_validation = workflow_model_validate(parse_issue_model)
+    assert parse_issue_validation[0].kind is .ParseError
+    assert parse_issue_validation[0].message.contains("Missing value for 'uses'")
+    assert wfm_test_has_kind(parse_issue_validation, .MissingUses)
+}
+
+test "workflow model validation reports missing write wiring disabled dependencies and branches" {
+    let text = "steps:\n  pages: { uses: frontmatter }\n  layout: { needs: pages, uses: layout }\n  search: { needs: layout, uses: minisearch }\n  sitemap: { needs: layout, uses: sitemap }\n  write: { needs: layout, uses: write }\n  checks: { needs: layout, uses: check-links }\n  data: { uses: data }\n  disabled-search: { needs: layout, uses: minisearch, enabled: false }\n"
+    let model = workflow_model_parse_printed(text, true)
+    let issues = workflow_model_validate(model)
+    assert !wfm_test_has_kind(issues, .MissingWrite)
+    assert wfm_test_count_kind(issues, .UnwiredStep) == 3u64
+
+    let search = wfm_test_issue_by_step(issues, .UnwiredStep, "search") ?? WorkflowModelIssue {
+        severity: .Error,
+        kind: .UnwiredStep,
+        step: "",
+        line: 0u64,
+        message: "",
+    }
+    assert search.severity is .Warning
+    assert search.message.contains("minisearch")
+    assert search.message.contains("not connected to the 'write' step")
+    assert search.message.contains("needs")
+
+    let sitemap = wfm_test_issue_by_step(issues, .UnwiredStep, "sitemap") ?? WorkflowModelIssue {
+        severity: .Error,
+        kind: .UnwiredStep,
+        step: "",
+        line: 0u64,
+        message: "",
+    }
+    assert sitemap.severity is .Warning
+    assert sitemap.message.contains("output is not written")
+
+    let data = wfm_test_issue_by_step(issues, .UnwiredStep, "data") ?? WorkflowModelIssue {
+        severity: .Error,
+        kind: .UnwiredStep,
+        step: "",
+        line: 0u64,
+        message: "",
+    }
+    assert data.severity is .Warning
+    assert data.message.contains("publishes data or collections")
+    assert wfm_test_issue_by_step(issues, .UnwiredStep, "checks") is .None
+    assert wfm_test_issue_by_step(issues, .UnwiredStep, "disabled-search") is .None
+
+    let disabled_dep_model = workflow_model_parse_printed("steps:\n  pages: { uses: frontmatter, enabled: false }\n  write: { needs: pages, uses: write }\n", true)
+    let disabled_dep_issues = workflow_model_validate(disabled_dep_model)
+    assert disabled_dep_issues.len() == 1u64
+    let disabled_dep = disabled_dep_issues[0]
+    assert disabled_dep.kind is .DisabledDependency
+    assert disabled_dep.severity is .Warning
+    assert disabled_dep.step == "write"
+    assert disabled_dep.message.contains("disabled step 'pages'")
+    assert disabled_dep.message.contains("skipped")
+
+    let disabled_write_model = workflow_model_parse_printed("steps:\n  pages: { uses: frontmatter }\n  write: { needs: pages, uses: write, enabled: false }\n", true)
+    let disabled_write_issues = workflow_model_validate(disabled_write_model)
+    assert disabled_write_issues.len() == 1u64
+    let disabled_write = disabled_write_issues[0]
+    assert disabled_write.kind is .UnwiredStep
+    assert disabled_write.severity is .Warning
+    assert disabled_write.step == "write"
+    assert disabled_write.message.contains("disabled")
+}
+
+test "workflow model inferred default mirrors Bouze defaults and site settings" {
+    let site = wfm_test_default_site()
+    let model = workflow_model_inferred_default(site, "", true)
+    assert !model.explicit
+    assert model.parse_issues.len() == 0u64
+    assert workflow_model_validate(model).len() == 0u64
+    let names: Vec<str> = []
+    for step in model.steps { names.push(step.name.clone()) }
+    assert names == ["site-data", "folder-data", "pages", "permalink", "collections", "paginate", "render", "markdown", "layout", "write"]
+
+    let site_data = model.steps[0]
+    assert site_data.uses == "data"
+    assert site_data.inputs == ["_data/**/*.{yml,yaml,json,xml,toml,csv,tsv}"]
+    assert site_data.with_raw == "{\"scope\":\"site\"}"
+    let folder_data = model.steps[1]
+    assert folder_data.inputs == ["_content/**/*.{yml,yaml,json,xml,toml}"]
+    assert folder_data.with_raw == "{\"scope\":\"folder\",\"root\":\"_content\"}"
+    let pages = model.steps[2]
+    assert pages.inputs == ["_content/**", "!_content/**/*.{yml,yaml,json,xml,toml}"]
+    assert pages.needs == ["site-data", "folder-data"]
+    let permalink = model.steps[3]
+    assert permalink.needs == ["pages"]
+    assert permalink.with_raw == "{\"root\":\"_content\"}"
+    let write = model.steps[9]
+    assert write.needs == ["layout"]
+
+    let with_url = workflow_model_inferred_default(site, "https://example.com", true)
+    let url_names: Vec<str> = []
+    for step in with_url.steps { url_names.push(step.name.clone()) }
+    assert url_names == ["site-data", "folder-data", "pages", "permalink", "collections", "paginate", "render", "markdown", "layout", "sitemap", "write"]
+    assert with_url.steps[9].uses == "sitemap"
+    assert with_url.steps[9].needs == ["layout"]
+    assert with_url.steps[10].uses == "write"
+    assert with_url.steps[10].needs == ["layout", "sitemap"]
+    assert workflow_model_validate(with_url).len() == 0u64
+
+    let no_sitemap = workflow_model_inferred_default(site, "https://example.com", false)
+    let no_sitemap_names: Vec<str> = []
+    for step in no_sitemap.steps { no_sitemap_names.push(step.name.clone()) }
+    assert no_sitemap_names == ["site-data", "folder-data", "pages", "permalink", "collections", "paginate", "render", "markdown", "layout", "write"]
+    assert no_sitemap.steps[9].needs == ["layout"]
+    let blank_url = workflow_model_inferred_default(site, "   ", true)
+    assert blank_url.steps.len() == 10u64
+
+    let custom_site = BouzeSitePaths {
+        content: "pages",
+        data: "data",
+        includes: "layouts",
+        output: "public",
+    }
+    let custom = workflow_model_inferred_default(custom_site, "", true)
+    assert custom.steps[0].inputs == ["data/**/*.{yml,yaml,json,xml,toml,csv,tsv}"]
+    assert custom.steps[1].inputs == ["pages/**/*.{yml,yaml,json,xml,toml}"]
+    assert custom.steps[1].with_raw == "{\"scope\":\"folder\",\"root\":\"pages\"}"
+    assert custom.steps[2].inputs == ["pages/**", "!pages/**/*.{yml,yaml,json,xml,toml}"]
+    assert custom.steps[3].with_raw == "{\"root\":\"pages\"}"
+
+    let root_site = BouzeSitePaths {
+        content: "/",
+        data: "/",
+        includes: "_includes",
+        output: "_site",
+    }
+    let root_model = workflow_model_inferred_default(root_site, "", true)
+    let root_names: Vec<str> = []
+    for step in root_model.steps { root_names.push(step.name.clone()) }
+    assert root_names == ["folder-data", "pages", "permalink", "collections", "paginate", "render", "markdown", "layout", "write"]
+    assert root_model.steps[0].inputs == ["**/*.{yml,yaml,json,xml,toml}"]
+    assert root_model.steps[0].with_raw == "{\"scope\":\"folder\"}"
+    assert root_model.steps[1].inputs == ["**", "!**/*.{yml,yaml,json,xml,toml}"]
+    assert root_model.steps[1].needs == ["folder-data"]
+    assert root_model.steps[2].with_raw == ""
+    assert workflow_model_validate(root_model).len() == 0u64
+}
+
+test "workflow model materialization appends a reviewable steps block preserving existing config" {
+    let config = "# Site configuration\nsite:\n  url: https://example.com\n  content: pages\n# Keep this comment\nmarkdown:\n  mermaid: true\n"
+    let site = BouzeSitePaths {
+        content: "pages",
+        data: "_data",
+        includes: "_includes",
+        output: "_site",
+    }
+    let inferred = workflow_model_inferred_default(site, "https://example.com", true)
+    let plan = workflow_model_materialization_plan(config, inferred)
+    assert plan.allowed
+    assert plan.reason == ""
+    assert plan.issues.len() == 0u64
+    assert plan.proposed_text.starts_with(config)
+    assert plan.proposed_text == "${config}\n${plan.proposed_block}"
+    assert plan.proposed_text.contains("# Site configuration")
+    assert plan.proposed_text.contains("# Keep this comment")
+    assert plan.proposed_text.contains("site:\n  url: https://example.com\n  content: pages\n")
+    assert plan.proposed_text.contains("markdown:\n  mermaid: true\n")
+
+    let expected_block = "steps:\n  site-data:\n    uses: data\n    inputs: \"_data/**/*.{yml,yaml,json,xml,toml,csv,tsv}\"\n    with:\n      scope: site\n  folder-data:\n    uses: data\n    inputs: \"pages/**/*.{yml,yaml,json,xml,toml}\"\n    with:\n      scope: folder\n      root: pages\n  pages:\n    uses: frontmatter\n    inputs: [\"pages/**\", \"!pages/**/*.{yml,yaml,json,xml,toml}\"]\n    needs: [site-data, folder-data]\n  permalink:\n    uses: permalink\n    needs: pages\n    with:\n      root: pages\n  collections:\n    uses: collect\n    needs: permalink\n  paginate:\n    uses: paginate\n    needs: [permalink, collections]\n  render:\n    uses: liquid\n    needs: paginate\n  markdown:\n    uses: markdown\n    needs: render\n  layout:\n    uses: layout\n    needs: markdown\n  sitemap:\n    uses: sitemap\n    needs: layout\n  write:\n    uses: write\n    needs: [layout, sitemap]\n"
+    assert plan.proposed_block == expected_block
+    assert !plan.proposed_block.contains("run:")
+    assert plan.proposed_block.ends_with("\n")
+
+    assert plan.diff_lines.len() == 7u64 + 1u64 + plan.proposed_block.lines().len()
+    assert plan.diff_lines[0].kind is .Context
+    assert plan.diff_lines[0].text == "# Site configuration"
+    assert plan.diff_lines[6].kind is .Context
+    assert plan.diff_lines[6].text == "  mermaid: true"
+    assert plan.diff_lines[7].kind is .Added
+    assert plan.diff_lines[7].text == ""
+    assert plan.diff_lines[8].kind is .Added
+    assert plan.diff_lines[8].text == "steps:"
+    let preview = WorkflowModelMaterializationPlan.diff_preview(plan)
+    assert preview.contains(" # Site configuration\n")
+    assert preview.contains("   url: https://example.com\n")
+    assert preview.contains("+steps:\n")
+    assert preview.contains("+  write:\n")
+    assert preview.contains("+    needs: [layout, sitemap]\n")
+
+    let empty_plan = workflow_model_materialization_plan("", inferred)
+    assert empty_plan.allowed
+    assert empty_plan.proposed_text == empty_plan.proposed_block
+    assert empty_plan.diff_lines.len() == empty_plan.proposed_block.lines().len()
+    for line in empty_plan.diff_lines { assert line.kind is .Added }
+    assert WorkflowModelMaterializationPlan.diff_preview(empty_plan).starts_with("+steps:\n")
+}
+
+test "workflow model materialization handles CRLF preserves comments and refuses existing steps" {
+    let site = wfm_test_default_site()
+    let inferred = workflow_model_inferred_default(site, "", true)
+    let crlf = "# comment\r\nsite:\r\n  content: pages\r\n"
+    let crlf_plan = workflow_model_materialization_plan(crlf, inferred)
+    assert crlf_plan.allowed
+    assert crlf_plan.proposed_text.starts_with(crlf)
+    assert crlf_plan.proposed_text.contains("# comment\r\nsite:\r\n  content: pages\r\n\r\nsteps:\r\n")
+    assert crlf_plan.proposed_block.starts_with("steps:\r\n")
+    assert crlf_plan.proposed_block.ends_with("\r\n")
+    assert crlf_plan.proposed_text == "${crlf}\r\n${crlf_plan.proposed_block}"
+
+    let existing_steps = "site:\n  content: pages\n\nsteps:\n  write:\n    uses: write\n    needs: layout\n    enabled: false\n"
+    let refused = workflow_model_materialization_plan(existing_steps, inferred)
+    assert !refused.allowed
+    assert refused.reason.contains("already defines a 'steps:' section")
+    assert refused.reason.contains("never overwrites")
+    assert refused.proposed_block == ""
+    assert refused.proposed_text == ""
+    assert refused.diff_lines.len() == 0u64
+    assert WorkflowModelMaterializationPlan.diff_preview(refused) == ""
+
+    let empty_steps = workflow_model_materialization_plan("site:\n  content: pages\nsteps: {}\n", inferred)
+    assert !empty_steps.allowed
+    assert empty_steps.reason.contains("already defines a 'steps:' section")
+
+    let commented_steps = "site:\n  content: pages\n# steps:\n#   write:\n#     enabled: false\n"
+    let allowed_commented = workflow_model_materialization_plan(commented_steps, inferred)
+    assert allowed_commented.allowed
+    assert allowed_commented.proposed_text.starts_with(commented_steps)
+    assert allowed_commented.proposed_text.contains("# steps:\n#   write:\n#     enabled: false\n")
+    assert allowed_commented.proposed_block.starts_with("steps:\n")
+
+    let config = "site:\n  content: pages\n"
+    let unknown_model = workflow_model_parse_printed("steps:\n  cloud: { uses: frobnicate }\n  write: { needs: cloud, uses: write }\n", false)
+    let unknown_plan = workflow_model_materialization_plan(config, unknown_model)
+    assert !unknown_plan.allowed
+    assert unknown_plan.reason.contains("validation errors")
+    assert unknown_plan.proposed_block == ""
+    assert unknown_plan.proposed_text == ""
+    assert wfm_test_has_kind(unknown_plan.issues, .UnknownUses)
+
+    let run_model = workflow_model_parse_printed("steps:\n  shell: { run: \"echo hi\" }\n  write: { needs: shell, uses: write }\n", false)
+    let run_plan = workflow_model_materialization_plan(config, run_model)
+    assert !run_plan.allowed
+    assert run_plan.reason.contains("validation errors")
+    assert !run_plan.proposed_block.contains("run:")
+    assert !run_plan.proposed_text.contains("run:")
+    assert wfm_test_has_kind(run_plan.issues, .UnsupportedRunCommand)
+
+    let empty_model = WorkflowModel { steps: [], explicit: false, parse_issues: [] }
+    let empty_plan = workflow_model_materialization_plan(config, empty_model)
+    assert !empty_plan.allowed
+    assert empty_plan.reason.contains("no steps to materialize")
+}
+
+test "workflow model materialization preserves disabled flags from the inferred model and existing comments" {
+    let config = "# enabled: false\nsite:\n  content: pages\n"
+    let source = workflow_model_parse_source_steps("steps:\n  pages:\n    uses: frontmatter\n    enabled: false\n  write:\n    uses: write\n    needs: pages\n")
+    let inferred_with_disabled = WorkflowModel { steps: source.steps, explicit: false, parse_issues: [] }
+    let plan = workflow_model_materialization_plan(config, inferred_with_disabled)
+    assert plan.allowed
+    assert plan.issues.len() == 1u64
+    assert plan.issues[0].kind is .DisabledDependency
+    assert plan.proposed_text.starts_with(config)
+    assert plan.proposed_text.contains("# enabled: false\nsite:\n  content: pages\n")
+    assert plan.proposed_block.contains("  pages:\n    uses: frontmatter\n    enabled: false\n")
+    assert plan.proposed_block.contains("  write:\n    uses: write\n    needs: pages\n")
+}

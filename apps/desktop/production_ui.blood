@@ -1,0 +1,509 @@
+namespace sitecrafter.desktop
+
+// Shell production build and cleanup dialog. The pure planning, staging,
+// publishing, record, and cleanup rules live in sitecrafter.app.production_host;
+// this file only holds shell state, safe host calls, and BloodUI wiring.
+
+@derive(Copy, Eq, Show)
+pub enum ShellProductionDialog {
+    None
+    Production
+    Export
+}
+
+pub enum ShellProductionMsg {
+    Export
+    Back
+    Destination(str)
+    Policy(sitecrafter.app.ExportHostExistingPolicy)
+    Review
+    CopyFiles
+    SaveZip
+    Open
+    Close
+    Build
+    ConfirmOverwrite
+    RunCleanup
+    RevealOutput
+    RevealExport
+    TogglePreview
+    OpenPreviewUrl
+    GitHubPages
+}
+
+@derive(Eq)
+pub struct ShellProductionState {
+    pub export_note: str = ""
+    pub dialog: ShellProductionDialog = .None
+    pub output_root: str = ""
+    pub staging_root: str = ""
+    pub record_path: str = ""
+    pub status: str = "Idle"
+    pub summary: str = ""
+    pub diagnostics: Vec<sitecrafter.app.ProductionHostDiagnostic> = []
+    pub staged: Vec<str> = []
+    pub published: Vec<str> = []
+    pub overwrite_conflicts: Vec<str> = []
+    pub needs_overwrite_confirm: bool = false
+    pub cleanup_removable: Vec<str> = []
+    pub cleanup_preserved: Vec<str> = []
+    pub cleanup_has_record: bool = false
+    pub cleanup_checked: bool = false
+    pub cleanup_removed: Vec<str> = []
+    pub export_preview_plan: Option<sitecrafter.app.ExportHostPreviewPlan> = Option.None
+    pub export_preview_running: bool = false
+    pub export_preview_url: str = ""
+}
+
+pub fn shell_production_path_key(path: str) -> str {
+    let normalized = sitecrafter.app.production_normalize_path(path)
+    let out = std.bytes.Bytes.with_capacity(normalized.len() * 2u64)
+    for i in 0..normalized.len() {
+        let b = normalized.byte(i)
+        let hi = b >> 4u8
+        let lo = b & 15u8
+        out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+        out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+    }
+    out.to_str() ?? "project"
+}
+
+priv fn shell_production_base_dir() -> str needs { std.sys.Env } {
+    let local = std.sys.Env.var_non_empty("LOCALAPPDATA") ?? ""
+    if !local.trim().is_empty() { return sitecrafter.app.preferences_join_path(local.trim(), "SiteCrafter") }
+    let appdata = std.sys.Env.var_non_empty("APPDATA") ?? ""
+    if !appdata.trim().is_empty() { return sitecrafter.app.preferences_join_path(appdata.trim(), "SiteCrafter") }
+    let temp = std.sys.Env.var_non_empty("TEMP") ?? std.sys.Env.var_non_empty("TMP") ?? ""
+    if !temp.trim().is_empty() { return sitecrafter.app.preferences_join_path(temp.trim(), "SiteCrafter") }
+    let home = std.sys.Env.var_non_empty("HOME") ?? std.sys.Env.var_non_empty("USERPROFILE") ?? ""
+    if !home.trim().is_empty() { return sitecrafter.app.preferences_join_path(home.trim(), ".local/share/site-crafter") }
+    ""
+}
+
+pub fn shell_production_staging_root(project_root: str) -> str needs { std.sys.Env } {
+    let override_path = std.sys.Env.var_non_empty("SITECRAFTER_PRODUCTION_STAGING") ?? ""
+    if !override_path.trim().is_empty() { return override_path.trim().clone() }
+    let base = shell_production_base_dir()
+    if base.is_empty() { return "" }
+    let dir = sitecrafter.app.preferences_join_path(base, "production-staging")
+    sitecrafter.app.preferences_join_path(dir, shell_production_path_key(project_root))
+}
+
+pub fn shell_production_record_path(project_root: str) -> str needs { std.sys.Env } {
+    let override_path = std.sys.Env.var_non_empty("SITECRAFTER_PRODUCTION_RECORD") ?? ""
+    if !override_path.trim().is_empty() { return override_path.trim().clone() }
+    let base = shell_production_base_dir()
+    if base.is_empty() { return "" }
+    let dir = sitecrafter.app.preferences_join_path(base, "production-records")
+    sitecrafter.app.preferences_join_path(dir, "${shell_production_path_key(project_root)}.json")
+}
+
+pub fn shell_production_diagnostic_line(diagnostic: sitecrafter.app.ProductionHostDiagnostic) -> str {
+    let severity = sitecrafter.app.diagnostic_severity_label(diagnostic.severity)
+    if diagnostic.path.is_empty() {
+        "${severity}: ${diagnostic.message}"
+    } else {
+        "${severity} ${diagnostic.path}: ${diagnostic.message}"
+    }
+}
+
+pub fn shell_production_cleanup_summary(removed: Vec<str>, removable: Vec<str>, has_record: bool) -> str {
+    if !has_record {
+        return "No production build record exists yet; cleanup never infers stale files."
+    }
+    if removed.len() > 0u64 {
+        return "Removed ${removed.len()} stale generated file(s)."
+    }
+    if removable.len() > 0u64 {
+        return "${removable.len()} stale generated file(s) are ready for explicit cleanup."
+    }
+    "No stale generated files need cleanup."
+}
+
+priv fn shell_production_inputs(s: ShellState) -> Vec<str> needs { std.sys.Fs } {
+    let inputs = Vec<str>.new()
+    if s.workflow_display.is_empty() { return inputs }
+    let text_opt = sitecrafter.app.read_text_file(s.workflow_display)
+    let text = match text_opt {
+        Option.Some(found) => found.clone(),
+        Option.None => return inputs,
+    }
+    let model = sitecrafter.app.workflow_model_parse_source_steps(text)
+    for i in 0..model.steps.len() {
+        let step_inputs = model.steps[i].inputs.clone()
+        for j in 0..step_inputs.len() {
+            let item = step_inputs[j].trim()
+            if !item.is_empty() && !inputs.contains(item) {
+                inputs.push(item.clone())
+            }
+        }
+    }
+    inputs
+}
+
+priv fn shell_production_config(s: ShellState, confirm_overwrite: bool) -> sitecrafter.app.ProductionHostConfig needs { std.sys.Fs } {
+    let config = s.export_flow.host_config.clone()
+    config.inputs = shell_production_inputs(s)
+    config.confirm_unmanaged_overwrite = confirm_overwrite
+    config
+}
+
+priv fn shell_production_options(s: ShellState) -> sitecrafter.app.PreviewOptions {
+    sitecrafter.app.PreviewOptions {
+        include_drafts: false
+        parallelism: 0u64
+        workflow_path: s.workflow_arg.clone()
+    }
+}
+
+priv fn shell_production_refresh_cleanup(mut s: ShellState) needs { std.sys.Fs } {
+    let preview = sitecrafter.app.production_host_cleanup_preview_record(shell_production_config(s, false))
+    s.production.cleanup_checked = preview.ok
+    s.production.cleanup_has_record = preview.cleanup_plan.has_record
+    s.production.cleanup_removable = preview.cleanup_plan.removable.clone()
+    s.production.cleanup_preserved = preview.cleanup_plan.preserved_unmanaged.clone()
+}
+
+pub fn shell_production_open(mut s: ShellState) needs { std.sys.Fs } {
+    s.export_flow = sitecrafter.app.ProductionExportFlowState.new(shell_production_config(s, false))
+    s.authoring.dialog = .None
+    s.production.dialog = .Production
+    s.production.output_root = s.export_flow.host_config.output_root.clone()
+    s.production.staging_root = s.export_flow.host_config.staging_root.clone()
+    s.production.record_path = s.export_flow.host_config.record_path.clone()
+    s.production.staged = Vec<str>.new()
+    s.production.published = Vec<str>.new()
+    s.production.overwrite_conflicts = Vec<str>.new()
+    s.production.needs_overwrite_confirm = false
+    s.production.cleanup_removed = Vec<str>.new()
+    s.production.diagnostics = sitecrafter.app.production_host_validate_config(s.export_flow.host_config)
+    s.production.status = if s.production.diagnostics.len() > 0u64 { "Blocked" } else { "Ready" }
+    s.production.summary = if s.production.diagnostics.len() > 0u64 {
+        "Fix the target or workflow overlap diagnostics before building."
+    } else {
+        "No production build has been run from this dialog yet."
+    }
+    shell_production_refresh_cleanup(mut s)
+}
+
+pub fn shell_production_apply_result(mut state: ShellProductionState, result: sitecrafter.app.ProductionHostResult) {
+    state.diagnostics = result.diagnostics.clone()
+    state.staged = result.staged.clone()
+    state.published = result.published.clone()
+    state.overwrite_conflicts = Vec<str>.new()
+    state.needs_overwrite_confirm = false
+    let plan_opt = result.publish_plan.clone()
+    if !result.ok && result.staged.len() > 0u64 {
+        match plan_opt {
+            Option.Some(plan) => {
+                if plan.unmanaged_collisions.len() > 0u64 {
+                    state.needs_overwrite_confirm = true
+                    state.overwrite_conflicts = plan.unmanaged_collisions.clone()
+                }
+            },
+            Option.None => (),
+        }
+    }
+    if result.ok {
+        state.status = "Published"
+        state.summary = "Published ${result.published.len()} file(s) to ${result.output_root}; ${result.preserved_unmanaged.len()} unmanaged file(s) preserved."
+    } else if state.needs_overwrite_confirm {
+        state.status = "Needs confirmation"
+        state.summary = "Publishing would overwrite ${state.overwrite_conflicts.len()} unmanaged file(s). Confirm to publish the staged build."
+    } else if result.exit_code != 0i64 && result.exit_code != -1i64 {
+        state.status = "Build failed"
+        state.summary = "Production build failed with exit code ${result.exit_code}; previous output was left unchanged."
+    } else {
+        state.status = "Blocked"
+        state.summary = "Production build did not publish. Review the diagnostics below."
+    }
+}
+
+priv fn shell_production_apply_and_refresh(mut s: ShellState, result: sitecrafter.app.ProductionHostResult) needs { std.sys.Fs } {
+    let ok = result.ok
+    match result.build_output {
+        Option.Some(output) => shell_record_build_output(mut s.diagnostics, output, s.project_root),
+        Option.None => (),
+    }
+    shell_production_apply_result(mut s.production, result)
+    sitecrafter.app.ProductionExportFlowState.apply_build_result(mut s.export_flow, result)
+    s.production.export_note = ""
+    if ok {
+        shell_production_refresh_cleanup(mut s)
+        shell_ui_show_toast(mut s.ui, .Success, "Production published", s.production.summary.clone())
+    }
+}
+
+priv fn shell_production_build(mut s: ShellState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !(s.bouze_runtime.status is .Ready) {
+        s.production.status = "Runtime unavailable"
+        s.production.summary = s.bouze_runtime.message.clone()
+        s.production.diagnostics = Vec<sitecrafter.app.ProductionHostDiagnostic>.new()
+        return
+    }
+    let result = sitecrafter.app.production_host_run_export(
+        s.bouze_runtime.program,
+        shell_production_config(s, false),
+        shell_production_options(s),
+    )
+    shell_production_apply_and_refresh(mut s, result)
+}
+
+priv fn shell_production_confirm_overwrite(mut s: ShellState) needs { std.sys.Fs } {
+    if s.production.staged.len() == 0u64 {
+        s.production.status = "Blocked"
+        s.production.summary = "No staged build is waiting for overwrite confirmation."
+        return
+    }
+    let result = sitecrafter.app.production_host_publish(
+        shell_production_config(s, true),
+        s.production.staged,
+    )
+    shell_production_apply_and_refresh(mut s, result)
+}
+
+priv fn shell_production_run_cleanup(mut s: ShellState) needs { std.sys.Fs } {
+    let result = sitecrafter.app.production_host_cleanup_record(shell_production_config(s, false), true)
+    s.production.cleanup_removed = result.removed.clone()
+    s.production.diagnostics = result.diagnostics.clone()
+    s.production.overwrite_conflicts = Vec<str>.new()
+    s.production.needs_overwrite_confirm = false
+    if result.ok {
+        s.production.status = "Cleanup complete"
+        s.production.summary = shell_production_cleanup_summary(result.removed, Vec<str>.new(), result.cleanup_plan.has_record)
+    } else {
+        s.production.status = "Cleanup failed"
+        s.production.summary = "Cleanup did not complete. Review the diagnostics below."
+    }
+    shell_production_refresh_cleanup(mut s)
+    if result.ok && result.removed.len() > 0u64 {
+        shell_ui_show_toast(mut s.ui, .Success, "Stale output cleaned", s.production.summary.clone())
+    }
+}
+
+pub fn shell_production_handle(
+    mut s: ShellState,
+    move message: ShellProductionMsg,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match move message {
+        ShellProductionMsg.Export => s.production.dialog = .Export,
+        ShellProductionMsg.Back => s.production.dialog = .Production,
+        ShellProductionMsg.Destination(path) => {
+            if sitecrafter.app.ProductionExportFlowState.set_destination(mut s.export_flow, path) {
+                s.production.export_note = ""
+            }
+        },
+        ShellProductionMsg.Policy(policy) => {
+            if sitecrafter.app.ProductionExportFlowState.set_policy(mut s.export_flow, policy) {
+                s.production.export_note = ""
+            }
+        },
+        ShellProductionMsg.Review => s.production.export_note = shell_export_review(mut s.export_flow),
+        ShellProductionMsg.CopyFiles => s.production.export_note = shell_export_copy(mut s.export_flow),
+        ShellProductionMsg.SaveZip => s.production.export_note = shell_export_zip(s.export_flow),
+        ShellProductionMsg.RevealOutput => {
+            let action = sitecrafter.app.production_export_flow_reveal_output_action(s.export_flow)
+            if !action.available {
+                s.editor_note = action.blocking_reason.clone()
+            } else if shell_workspace_reveal(action.path) {
+                s.editor_note = "Revealed ${action.path}"
+            } else {
+                s.editor_note = "Could not open the file manager."
+            }
+        },
+        ShellProductionMsg.RevealExport => {
+            let action = sitecrafter.app.production_export_flow_reveal_exported_action(s.export_flow)
+            if !action.available {
+                s.production.export_note = action.blocking_reason.clone()
+            } else if shell_workspace_reveal(action.path) {
+                s.production.export_note = "Revealed ${action.path}"
+            } else {
+                s.production.export_note = "Could not open the file manager."
+            }
+        },
+        ShellProductionMsg.TogglePreview => {
+            if s.production.export_preview_running {
+                s.production.export_preview_plan = Option.None
+                s.production.export_note = "Stopping exported site preview."
+            } else {
+                match sitecrafter.app.ProductionExportFlowState.prepare_preview(mut s.export_flow) {
+                    Option.Some(plan) => {
+                        if plan.ok {
+                            s.production.export_preview_plan = Option.Some(plan.clone())
+                            s.production.export_note = "Starting exported site preview over loopback HTTP."
+                        } else {
+                            s.production.export_preview_plan = Option.None
+                            let detail = if plan.diagnostics.len() > 0u64 {
+                                plan.diagnostics[0u64].message.clone()
+                            } else { "Could not prepare the exported site preview." }
+                            s.production.export_note = detail
+                        }
+                    },
+                    Option.None => {
+                        s.production.export_preview_plan = Option.None
+                        s.production.export_note = "Export the site before previewing it."
+                    },
+                }
+            }
+        },
+        ShellProductionMsg.OpenPreviewUrl => {
+            if !s.production.export_preview_url.is_empty() {
+                let _ = shell_workspace_open_url(s.production.export_preview_url.clone())
+            }
+        },
+        ShellProductionMsg.Open => shell_production_open(mut s),
+        ShellProductionMsg.GitHubPages => shell_github_pages_open(mut s),
+        ShellProductionMsg.Close => {
+            s.production.dialog = .None
+            s.production.export_preview_plan = Option.None
+        },
+        ShellProductionMsg.Build => shell_production_build(mut s),
+        ShellProductionMsg.ConfirmOverwrite => shell_production_confirm_overwrite(mut s),
+        ShellProductionMsg.RunCleanup => shell_production_run_cleanup(mut s),
+    }
+}
+
+pub fn shell_production_draw(mut v: ui.View<Msg>, s: ShellProductionState, flow: sitecrafter.app.ProductionExportFlowState) needs { serum.Appearance } {
+    if s.dialog is ShellProductionDialog.None { return }
+    let theme = shell_ui_theme()
+    let props = blood_ui.components.dialog.DialogProps {
+        open: true
+        variant: .Default
+        size: .Lg
+        modal: true
+        show_close_button: true
+        dismiss_on_escape: true
+        dismiss_on_outside: true
+    }
+    if s.dialog is .Export {
+        blood_ui.components.dialog.dialog(mut v, "shell_export_dialog", props, theme,
+            Msg.Production(ShellProductionMsg.Close), |mut v| {
+                shell_export_draw(mut v, flow, s.export_note, s.export_preview_running, s.export_preview_url.clone())
+            })
+        return
+    }
+    blood_ui.components.dialog.dialog(
+        mut v,
+        "shell_production_dialog",
+        props,
+        theme,
+        Msg.Production(ShellProductionMsg.Close),
+        |mut v| {
+            blood_ui.components.dialog.dialog_header(
+                mut v,
+                "header",
+                "Publish site",
+                "Build the finished site into the output folder. Files Site Crafter did not create are kept unless you confirm replacing them.",
+                theme,
+            )
+            v.text("production_status", "Status: ${s.status}", serum.body(mut v))
+            serum.components.hint(mut v, "production_paths",
+                "Output folder: ${serum.components.one_line(s.output_root, 400.0, 6.4)}")
+            if !s.summary.is_empty() {
+                serum.components.hint(mut v, "production_summary", s.summary)
+            }
+            if s.needs_overwrite_confirm {
+                blood_ui.components.alert.alert(
+                    mut v,
+                    "production_overwrite_alert",
+                    "Unmanaged output files would be overwritten",
+                    "Confirm only if these files are safe to replace.",
+                    .Destructive,
+                    theme,
+                )
+                let shown = if s.overwrite_conflicts.len() < 4u64 { s.overwrite_conflicts.len() } else { 4u64 }
+                for i in 0..shown {
+                    v.text("production_conflict_${i}", s.overwrite_conflicts[i], serum.body(mut v))
+                }
+            }
+            if s.diagnostics.len() > 0u64 {
+                let shown = if s.diagnostics.len() < 4u64 { s.diagnostics.len() } else { 4u64 }
+                for i in 0..shown {
+                    v.text("production_diagnostic_${i}", shell_production_diagnostic_line(s.diagnostics[i].clone()), serum.body(mut v))
+                }
+                if s.diagnostics.len() > shown {
+                    v.text("production_diagnostic_more", "+${s.diagnostics.len() - shown} more diagnostic(s)", serum.body(mut v))
+                }
+            }
+            v.text("production_cleanup_heading", "Old files", serum.body(mut v))
+            if !s.cleanup_checked {
+                serum.components.hint(mut v, "production_cleanup", "The output folder has not been scanned yet.")
+            } else if !s.cleanup_has_record {
+                serum.components.hint(mut v, "production_cleanup", "After the first build, files that are no longer needed are listed here.")
+            } else if s.cleanup_removable.len() == 0u64 {
+                serum.components.hint(mut v, "production_cleanup", "Nothing to clean up.")
+            } else {
+                let shown = if s.cleanup_removable.len() < 3u64 { s.cleanup_removable.len() } else { 3u64 }
+                for i in 0..shown {
+                    v.text("production_stale_${i}", s.cleanup_removable[i], serum.body(mut v))
+                }
+                if s.cleanup_removable.len() > shown {
+                    v.text("production_stale_more", "+${s.cleanup_removable.len() - shown} more stale file(s)", serum.body(mut v))
+                }
+                if s.cleanup_preserved.len() > 0u64 {
+                    v.text("production_preserved", "${s.cleanup_preserved.len()} unmanaged file(s) will be preserved.", serum.body(mut v))
+                }
+            }
+            if s.cleanup_removed.len() > 0u64 {
+                v.text("production_removed", "Removed ${s.cleanup_removed.len()} stale file(s) in the last cleanup.", serum.body(mut v))
+            }
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+                blood_ui.components.button.button(
+                    mut v,
+                    "production_github_pages",
+                    "GitHub Pages…",
+                    blood_ui.components.button.ButtonProps { variant: .Outline, size: .Sm },
+                    theme,
+                    Msg.Production(ShellProductionMsg.GitHubPages),
+                )
+                blood_ui.components.button.button(
+                    mut v,
+                    "production_close",
+                    "Close",
+                    blood_ui.components.button.ButtonProps { variant: .Outline, size: .Sm },
+                    theme,
+                    Msg.Production(ShellProductionMsg.Close),
+                )
+                if s.cleanup_checked && s.cleanup_has_record && s.cleanup_removable.len() > 0u64 {
+                    blood_ui.components.button.button(
+                        mut v,
+                        "production_cleanup_run",
+                        "Clean up stale files",
+                        blood_ui.components.button.ButtonProps { variant: .Outline, size: .Sm },
+                        theme,
+                        Msg.Production(ShellProductionMsg.RunCleanup),
+                    )
+                }
+                let reveal_output = sitecrafter.app.production_export_flow_reveal_output_action(flow)
+                if reveal_output.available {
+                    blood_ui.components.button.button(mut v, "production_reveal_output", "Reveal output",
+                        blood_ui.components.button.ButtonProps { variant: .Outline, size: .Sm }, theme,
+                        Msg.Production(ShellProductionMsg.RevealOutput))
+                }
+                if s.published.len() > 0u64 && !s.needs_overwrite_confirm {
+                    blood_ui.components.button.button(mut v, "production_export", "Export…",
+                        blood_ui.components.button.ButtonProps { size: .Sm }, theme, Msg.Production(ShellProductionMsg.Export))
+                }
+                if s.needs_overwrite_confirm {
+                    blood_ui.components.button.button(
+                        mut v,
+                        "production_confirm_overwrite",
+                        "Publish and overwrite unmanaged files",
+                        blood_ui.components.button.ButtonProps { variant: .Destructive, size: .Sm },
+                        theme,
+                        Msg.Production(ShellProductionMsg.ConfirmOverwrite),
+                    )
+                } else {
+                    blood_ui.components.button.button(
+                        mut v,
+                        "production_build",
+                        "Build and publish",
+                        blood_ui.components.button.ButtonProps { size: .Sm },
+                        theme,
+                        Msg.Production(ShellProductionMsg.Build),
+                    )
+                }
+            })
+        },
+    )
+}

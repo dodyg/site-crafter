@@ -1,0 +1,647 @@
+namespace sitecrafter.app
+
+// BLD-07 missing-page explainer.
+//
+// Pure analysis: callers provide page metadata, the effective workflow steps,
+// and build state. Returned explanations are advisory; the effective workflow
+// and built output remain authoritative.
+
+@derive(Copy, Eq, Show)
+pub enum MissingPageCause {
+    FailedBuild
+    Draft
+    FutureDate
+    PermalinkDisabled
+    MissingNeedsWiring
+    UnmatchedInputs
+    UnmatchedMatch
+    /// Not a cause: the page was found in the build.
+    Built
+    Unknown
+}
+
+@derive(Copy, Eq, Show)
+pub enum MissingPageCertainty {
+    Confirmed
+    Likely
+    Uncertain
+}
+
+@derive(Eq, Show)
+pub struct MissingPageMetadata {
+    pub path: str
+    pub title: str = ""
+    pub draft: bool = false
+    pub date: str = ""
+    pub future: bool = false
+    pub permalink: str = ""
+    pub permalink_disabled: bool = false
+}
+
+@derive(Eq, Show)
+pub struct MissingPageWorkflowStep {
+    pub name: str
+    pub uses: str
+    pub enabled: bool = true
+    pub inputs: Vec<str> = []
+    pub match_globs: Vec<str> = []
+    pub needs: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct MissingPageSnapshot {
+    pub metadata: MissingPageMetadata
+    pub workflow_steps: Vec<MissingPageWorkflowStep> = []
+    pub build_failed: bool = false
+    pub build_error: str = ""
+    pub current_date: str = "2026-12-29"
+    pub preview_includes_drafts: bool = false
+    /// Expected built output path (for example `about/index.html`) when known.
+    pub output_path: str = ""
+    /// The page's file in the current preview, when it is there.
+    pub built_output: str = ""
+}
+
+@derive(Eq, Show)
+pub struct MissingPageExplanation {
+    pub cause: MissingPageCause
+    pub certainty: MissingPageCertainty
+    /// Always true: the effective workflow and built output remain authoritative.
+    pub advisory: bool
+    pub title: str
+    pub detail: str
+    pub evidence: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct MissingPageReport {
+    pub explanations: Vec<MissingPageExplanation>
+    pub primary: Option<MissingPageExplanation>
+    pub advisory: bool
+    pub summary: str
+}
+
+@derive(Eq, Show)
+priv struct MpWiringFinding {
+    pub evidence: Vec<str>
+    pub page_unwired: bool
+    pub generated_unwired: bool
+}
+
+/// Explain why a source page may be missing from preview or a build, using only
+/// the supplied snapshot. Every explanation is advisory. When no known cause
+/// matches, a single `Unknown` uncertain explanation is returned.
+pub fn missing_page_explain_snapshot(snapshot: MissingPageSnapshot) -> MissingPageReport {
+    let explanations: Vec<MissingPageExplanation> = []
+
+    let failed = snapshot.build_failed || !snapshot.build_error.trim().is_empty()
+    if failed {
+        let error = snapshot.build_error.trim()
+        let detail = if error.is_empty() {
+            "The last build failed, so preview and output may be stale or incomplete. Fix the build error and rebuild."
+        } else {
+            "The last build failed, so preview and output may be stale or incomplete: ${error}"
+        }
+        let evidence: Vec<str> = []
+        evidence.push("build_failed: true")
+        if !error.is_empty() {
+            evidence.push("build_error: ${error}")
+        }
+        explanations.push(mp_explanation(
+            .FailedBuild,
+            .Confirmed,
+            "The last build failed",
+            detail,
+            evidence,
+        ))
+    }
+
+    if snapshot.metadata.draft {
+        let certainty: MissingPageCertainty = if snapshot.preview_includes_drafts { .Uncertain } else { .Confirmed }
+        let detail = if snapshot.preview_includes_drafts {
+            "Front matter sets 'draft: true'. Draft preview includes drafts, so this alone does not hide the page in preview, but production builds still exclude it. Turn off draft mode or set 'draft: false'."
+        } else {
+            "Front matter sets 'draft: true', so Bouze excludes this page from production builds and from preview when drafts are excluded. Set 'draft: false' or enable draft preview."
+        }
+        let evidence: Vec<str> = [
+            "metadata.draft: true",
+            if snapshot.preview_includes_drafts { "preview_includes_drafts: true" } else { "preview_includes_drafts: false" },
+        ]
+        explanations.push(mp_explanation(
+            .Draft,
+            certainty,
+            "Page is marked as a draft",
+            detail,
+            evidence,
+        ))
+    }
+
+    if mp_iso_date_is_future(snapshot.metadata.date, snapshot.current_date) && !snapshot.metadata.future {
+        let certainty: MissingPageCertainty = if snapshot.preview_includes_drafts { .Uncertain } else { .Confirmed }
+        let date = snapshot.metadata.date.trim()
+        let current = snapshot.current_date.trim()
+        let detail = if snapshot.preview_includes_drafts {
+            "Front matter 'date: ${date}' is after the build date '${current}'. Draft preview includes future-dated pages, but production builds hide them unless 'future: true' is set or '--drafts' is used.".clone()
+        } else {
+            "Front matter 'date: ${date}' is after the build date '${current}', so Bouze treats the page as future-dated and hides it unless 'future: true' or '--drafts' is used.".clone()
+        }
+        let evidence: Vec<str> = [
+            "metadata.date: ${date}",
+            "current_date: ${current}",
+            "metadata.future: false",
+        ]
+        explanations.push(mp_explanation(
+            .FutureDate,
+            certainty,
+            "Page date is in the future",
+            detail,
+            evidence,
+        ))
+    }
+
+    if snapshot.metadata.permalink_disabled {
+        let evidence: Vec<str> = ["metadata.permalink_disabled: true", "permalink: false"]
+        explanations.push(mp_explanation(
+            .PermalinkDisabled,
+            .Confirmed,
+            "Page permalink is disabled",
+            "Front matter sets 'permalink: false', so Bouze does not write an output file for this page. Remove 'permalink: false' if the page should appear.",
+            evidence,
+        ))
+    }
+
+    let wiring = mp_wiring_finding(snapshot.workflow_steps)
+    if wiring.page_unwired || wiring.generated_unwired {
+        let certainty: MissingPageCertainty = if wiring.page_unwired { .Confirmed } else { .Likely }
+        let detail = if wiring.page_unwired {
+            "The page pipeline is not connected to an enabled 'write' step through 'needs', so Bouze does not write the page output. Add the missing step names to a downstream step's 'needs' (directly or transitively to 'write')."
+        } else {
+            "A generated step is not connected to an enabled 'write' step through 'needs', so its generated files are not written. If the missing page is generated by that step, add it to the write step's 'needs'."
+        }
+        explanations.push(mp_explanation(
+            .MissingNeedsWiring,
+            certainty,
+            "Page output is not wired to a write step",
+            detail,
+            wiring.evidence,
+        ))
+    }
+
+    let page_path = mp_normalize_rel(snapshot.metadata.path)
+    if !page_path.is_empty() {
+        let inputs_checked = false
+        let inputs_matched = false
+        let input_evidence: Vec<str> = []
+        for step in snapshot.workflow_steps {
+            if !step.enabled || step.uses != "frontmatter" || step.inputs.len() == 0u64 {
+                continue
+            }
+            inputs_checked = true
+            if mp_patterns_match(step.inputs, page_path) {
+                inputs_matched = true
+            } else {
+                input_evidence.push("step '${step.name}' inputs: ${mp_join(step.inputs, ", ")} do not match '${page_path}'")
+            }
+        }
+        if inputs_checked && !inputs_matched {
+            explanations.push(mp_explanation(
+                .UnmatchedInputs,
+                .Confirmed,
+                "Page is outside workflow inputs",
+                "No enabled 'frontmatter' step lists inputs that match '${page_path}'. Update the step's 'inputs' (including any '!' exclusions) so Bouze reads the page.".clone(),
+                input_evidence,
+            ))
+        }
+
+        for step in snapshot.workflow_steps {
+            if !step.enabled || step.match_globs.len() == 0u64 { continue }
+            let effect = mp_skip_effect(step.uses, page_path)
+            if effect.is_empty() || mp_match_candidates(step.match_globs, page_path, snapshot.output_path) { continue }
+            explanations.push(mp_explanation(
+                .UnmatchedMatch,
+                .Likely,
+                "A workflow match rule skips this page",
+                "${effect} Change the step's 'match' patterns so they include '${page_path}'.",
+                ["step '${step.name}' (uses: ${step.uses}) match: ${mp_join(step.match_globs, ", ")} does not match '${page_path}'"],
+            ))
+        }
+    }
+
+    if !snapshot.built_output.is_empty() {
+        explanations.push(mp_explanation(
+            .Built,
+            .Confirmed,
+            "This page is in the preview",
+            "The last good build wrote it to '${snapshot.built_output}'.",
+            ["built_output: ${snapshot.built_output}"],
+        ))
+    }
+
+    if explanations.is_empty() {
+        let evidence: Vec<str> = [
+            "draft: false",
+            "future-dated date: false",
+            "permalink: false not set",
+            "no enabled frontmatter inputs or page-step match excluded the page",
+            "no build failure reported",
+        ]
+        explanations.push(mp_explanation(
+            .Unknown,
+            .Uncertain,
+            "No definite hiding cause found",
+            "No draft, future date, disabled permalink, inputs/match exclusion, missing needs wiring, or build failure explains why this page is missing. The effective workflow and generated output remain authoritative; inspect the workflow view and build log.",
+            evidence,
+        ))
+    }
+
+    let primary = mp_primary(explanations)
+    let summary = match primary.clone() {
+        .Some(explanation) => "${explanation.title}: ${explanation.detail}",
+        .None => "No missing-page explanation is available.",
+    }
+    MissingPageReport {
+        explanations,
+        primary,
+        advisory: true,
+        summary,
+    }
+}
+
+priv fn mp_explanation(
+    cause: MissingPageCause,
+    certainty: MissingPageCertainty,
+    title: str,
+    detail: str,
+    evidence: Vec<str>,
+) -> MissingPageExplanation {
+    MissingPageExplanation {
+        cause,
+        certainty,
+        advisory: true,
+        title: title.clone(),
+        detail: detail.clone(),
+        evidence: evidence.clone(),
+    }
+}
+
+priv fn mp_primary(explanations: Vec<MissingPageExplanation>) -> Option<MissingPageExplanation> {
+    for explanation in explanations {
+        if explanation.certainty is .Confirmed {
+            return .Some(explanation.clone())
+        }
+    }
+    for explanation in explanations {
+        if explanation.certainty is .Likely {
+            return .Some(explanation.clone())
+        }
+    }
+    if explanations.len() > 0u64 {
+        return .Some(explanations[0u64].clone())
+    }
+    .None
+}
+
+priv fn mp_wiring_finding(steps: Vec<MissingPageWorkflowStep>) -> MpWiringFinding {
+    if steps.is_empty() {
+        return MpWiringFinding {
+            evidence: [],
+            page_unwired: false,
+            generated_unwired: false,
+        }
+    }
+    let enabled_writes: Vec<str> = []
+    let disabled_writes: Vec<str> = []
+    let enabled_pages: Vec<str> = []
+    let disabled_pages: Vec<str> = []
+    for step in steps {
+        if step.uses == "write" {
+            if step.enabled {
+                enabled_writes.push(step.name.clone())
+            } else {
+                disabled_writes.push(step.name.clone())
+            }
+        }
+        if step.uses == "frontmatter" {
+            if step.enabled {
+                enabled_pages.push(step.name.clone())
+            } else {
+                disabled_pages.push(step.name.clone())
+            }
+        }
+    }
+
+    let reachable = mp_reachable_from(steps, enabled_writes)
+    let evidence: Vec<str> = []
+    let page_unwired = false
+    let generated_unwired = false
+
+    if enabled_writes.is_empty() {
+        page_unwired = true
+        if disabled_writes.len() > 0u64 {
+            evidence.push("step '${disabled_writes[0u64]}' (uses: write) is disabled (enabled: false), so no page output is written")
+        } else {
+            evidence.push("no enabled 'write' step exists in the effective workflow, so no page output is written")
+        }
+    }
+    if enabled_pages.is_empty() {
+        page_unwired = true
+        if disabled_pages.len() > 0u64 {
+            evidence.push("step '${disabled_pages[0u64]}' (uses: frontmatter) is disabled (enabled: false), so source pages are not read")
+        } else {
+            evidence.push("no enabled 'frontmatter' step exists to read content pages")
+        }
+    } else if !enabled_writes.is_empty() && !mp_any_reachable(reachable, enabled_pages) {
+        page_unwired = true
+        evidence.push("step '${enabled_pages[0u64]}' (uses: frontmatter) is not connected to an enabled 'write' step through needs")
+        for write_name in enabled_writes {
+            evidence.push("write step '${write_name}' does not reach '${enabled_pages[0u64]}'")
+        }
+    }
+
+    if !enabled_writes.is_empty() {
+        for step in steps {
+            if !step.enabled {
+                continue
+            }
+            if step.uses != "minisearch" && step.uses != "sitemap" && step.uses != "redirects" {
+                continue
+            }
+            if !mp_list_contains(reachable, step.name) {
+                generated_unwired = true
+                evidence.push("step '${step.name}' (uses: ${step.uses}) is not connected to an enabled 'write' step, so generated files are not written")
+            }
+        }
+    }
+
+    MpWiringFinding {
+        evidence,
+        page_unwired,
+        generated_unwired,
+    }
+}
+
+priv fn mp_reachable_from(steps: Vec<MissingPageWorkflowStep>, start_names: Vec<str>) -> Vec<str> {
+    let reachable: Vec<str> = []
+    let pending: Vec<str> = []
+    for name in start_names {
+        if !mp_list_contains(reachable, name) {
+            reachable.push(name.clone())
+            pending.push(name.clone())
+        }
+    }
+    let cursor = 0u64
+    while cursor < pending.len() {
+        let current = pending[cursor].clone()
+        cursor += 1u64
+        for step in steps {
+            if step.name == current && step.enabled {
+                for need in step.needs {
+                    if !mp_list_contains(reachable, need) {
+                        reachable.push(need.clone())
+                        pending.push(need.clone())
+                    }
+                }
+            }
+        }
+    }
+    reachable
+}
+
+priv fn mp_any_reachable(reachable: Vec<str>, names: Vec<str>) -> bool {
+    for name in names {
+        if mp_list_contains(reachable, name) { return true }
+    }
+    false
+}
+
+priv fn mp_list_contains(items: Vec<str>, name: str) -> bool {
+    for item in items {
+        if item == name { return true }
+    }
+    false
+}
+
+/// What a page loses when a step's `match` leaves it out; empty when it is still built.
+/// Most steps pass a file they do not match straight on to the next step.
+priv fn mp_skip_effect(uses: str, page_path: str) -> str {
+    match uses {
+        "write" => "Files that the write step does not match are never written."
+        "permalink" => "Without the permalink step the page is written under its source path instead of its own address."
+        "markdown" => {
+            let lower = mp_lower_ascii(page_path)
+            if lower.ends_with(".md") || lower.ends_with(".markdown") {
+                "Without the markdown step the page is written as Markdown instead of an HTML page."
+            } else { "" }
+        }
+        _ => "",
+    }
+}
+
+/// Where Bouze may write a page, most likely first, relative to the output folder.
+/// `page_path` is relative to the project; `permalink` is the page's own, if any.
+pub fn missing_page_outputs(page_path: str, content_root: str, permalink: str) -> Vec<str> {
+    let link = permalink.trim()
+    if link.is_empty() {
+        let root = mp_normalize_rel(content_root)
+        let page = mp_normalize_rel(page_path)
+        let prefix = "${root}/"
+        let sub = if !root.is_empty() && page.starts_with(prefix) { page[prefix.len()..page.len()].clone() } else { page }
+        let output = mp_default_output_path(sub)
+        return if output.is_empty() { [] } else { [output] }
+    }
+    // The build fills in a permalink that holds placeholders.
+    if link.contains("{") || link.contains(":") { return [] }
+    let path = if link.starts_with("/") { link[1u64..link.len()].clone() } else { link.clone() }
+    if path.is_empty() || path.ends_with("/") { return ["${path}index.html"] }
+    let slash = mp_last_index(path, 47u8)
+    let start = if slash is .Some(at) { at + 1u64 } else { 0u64 }
+    if path[start..path.len()].contains(".") { return [path] }
+    ["${path}/index.html", "${path}.html", path]
+}
+
+priv fn mp_match_candidates(patterns: Vec<str>, page_path: str, output_path: str) -> bool {
+    if mp_patterns_match(patterns, page_path) { return true }
+    let output = mp_normalize_rel(output_path)
+    if !output.is_empty() && mp_patterns_match(patterns, output) { return true }
+    let derived = mp_default_output_path(page_path)
+    if !derived.is_empty() && mp_patterns_match(patterns, derived) { return true }
+    // Before the markdown step a page still carries its source extension.
+    let page = mp_normalize_rel(page_path)
+    let sub = if page.starts_with("_content/") { page["_content/".len()..page.len()].clone() } else { page }
+    if mp_patterns_match(patterns, sub) { return true }
+    if mp_last_index(sub, 46u8) is .Some(dot) && derived.ends_with(".html") {
+        return mp_patterns_match(patterns, "${derived[0u64..derived.len() - 5u64]}${sub[dot..sub.len()]}")
+    }
+    false
+}
+
+priv fn mp_patterns_match(patterns: Vec<str>, path: str) -> bool {
+    let matched = false
+    for raw in patterns {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { continue }
+        let negative = trimmed.starts_with("!")
+        let pattern = if negative { trimmed[1u64..trimmed.len()].clone() } else { trimmed.clone() }
+        if mp_glob_match(pattern, path) {
+            matched = !negative
+        }
+    }
+    matched
+}
+
+priv fn mp_glob_match(pattern: str, path: str) -> bool {
+    let cleaned = pattern.trim().replace("\\", "/")
+    mp_brace_match(cleaned, path, 0u64)
+}
+
+priv fn mp_brace_match(pattern: str, path: str, depth: u64) -> bool {
+    if depth > 8u64 { return production_glob_match(pattern, path) }
+    let open_opt = mp_find_byte_from(pattern, 123u8, 0u64)
+    if open_opt is .None { return production_glob_match(pattern, path) }
+    let open = open_opt ?? 0u64
+    let close_opt = mp_find_byte_from(pattern, 125u8, open + 1u64)
+    if close_opt is .None { return production_glob_match(pattern, path) }
+    let close = close_opt ?? open
+    let inner = pattern[open + 1u64..close].clone()
+    let prefix = pattern[0u64..open].clone()
+    let suffix = pattern[close + 1u64..pattern.len()].clone()
+    let alt_start = 0u64
+    let index = 0u64
+    while index <= inner.len() {
+        if index == inner.len() || inner.byte(index) == 44u8 {
+            let alt = inner[alt_start..index].clone()
+            let candidate = "${prefix}${alt}${suffix}"
+            if mp_brace_match(candidate, path, depth + 1u64) { return true }
+            alt_start = index + 1u64
+        }
+        index += 1u64
+    }
+    false
+}
+
+priv fn mp_find_byte_from(text: str, wanted: u8, start: u64) -> Option<u64> {
+    let i = start
+    while i < text.len() {
+        if text.byte(i) == wanted { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mp_default_output_path(path: str) -> str {
+    let rel = mp_normalize_rel(path)
+    if rel.is_empty() { return "" }
+    let content_prefix = "_content/"
+    let sub = if rel.starts_with(content_prefix) {
+        rel[content_prefix.len()..rel.len()].clone()
+    } else {
+        rel.clone()
+    }
+    if sub.is_empty() { return "" }
+    let without_ext = mp_strip_last_extension(sub)
+    if without_ext.is_empty() { return "" }
+    let lower = mp_lower_ascii(without_ext)
+    if lower == "index" { return "index.html" }
+    if lower.ends_with("/index") {
+        return "${without_ext}.html"
+    }
+    "${without_ext}/index.html"
+}
+
+priv fn mp_strip_last_extension(path: str) -> str {
+    let slash = mp_last_index(path, 47u8)
+    let start = if slash is .Some(at) { at + 1u64 } else { 0u64 }
+    let dot = mp_last_index(path, 46u8)
+    if dot is .Some(at) {
+        if at >= start && at > start {
+            return path[0u64..at].clone()
+        }
+    }
+    path.clone()
+}
+
+priv fn mp_last_index(text: str, wanted: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..text.len() {
+        if text.byte(i) == wanted { found = .Some(i) }
+    }
+    found
+}
+
+priv fn mp_normalize_rel(path: str) -> str {
+    let normalized = path.trim().replace("\\", "/")
+    let start = 0u64
+    while start < normalized.len() {
+        if normalized.byte(start) == 47u8 {
+            start += 1u64
+        } else if start + 1u64 < normalized.len() && normalized.byte(start) == 46u8 && normalized.byte(start + 1u64) == 47u8 {
+            start += 2u64
+        } else {
+            break
+        }
+    }
+    normalized[start..normalized.len()].clone()
+}
+
+priv fn mp_iso_date_is_future(date: str, current_date: str) -> bool {
+    let value = match mp_iso_date_prefix(date) {
+        .Some(prefix) => prefix,
+        .None => return false,
+    }
+    let current = match mp_iso_date_prefix(current_date) {
+        .Some(prefix) => prefix,
+        .None => return false,
+    }
+    mp_str_less(current, value)
+}
+
+priv fn mp_iso_date_prefix(text: str) -> Option<str> {
+    let trimmed = text.trim()
+    if trimmed.len() < 10u64 { return .None }
+    for i in 0..10u64 {
+        let b = trimmed.byte(i)
+        let digit = b >= 48u8 && b <= 57u8
+        if i == 4u64 || i == 7u64 {
+            if b != 45u8 { return .None }
+        } else if !digit {
+            return .None
+        }
+    }
+    .Some(trimmed[0u64..10u64].clone())
+}
+
+priv fn mp_str_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb { return ab < bb }
+    }
+    a.len() < b.len()
+}
+
+priv fn mp_lower_ascii(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn mp_join(items: Vec<str>, separator: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let i = 0u64
+    for item in items {
+        if i > 0u64 { out.push_str(separator) }
+        out.push_str(item)
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}

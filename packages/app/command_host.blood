@@ -1,0 +1,86 @@
+namespace sitecrafter.app
+
+@derive(Copy, Eq, Show)
+pub enum CommandOutcome {
+    Applied { revision: u64, selection: sitecrafter.editor.Span }
+    Unchanged { revision: u64, selection: sitecrafter.editor.Span }
+    Rejected(sitecrafter.editor.EditError)
+    NotApplicable
+    Unsupported
+    MissingTab
+}
+
+/// Dispatch a language-aware toolbar command to the active source tab.
+/// argument carries command data such as a link URL, fence info, container title, or alert body.
+pub fn dispatch_command(mut session: TabSession, id: u64, selection: sitecrafter.editor.Span, command: sitecrafter.editor.EditorCommand, argument: str) -> CommandOutcome {
+    if command is .Undo || command is .Redo { return st_history(mut session, id, command is .Redo) }
+    let revision_opt = TabSession.tab_revision(session, id)
+    if revision_opt is .None { return .MissingTab }
+    let revision = revision_opt ?? 0u64
+    let text_opt = TabSession.tab_text(session, id)
+    if text_opt is .None { return .MissingTab }
+    let text = text_opt ?? ""
+    let path_opt = TabSession.tab_path(session, id)
+    if path_opt is .None { return .MissingTab }
+    let path = path_opt ?? ""
+    if command is .InsertFootnote || command is .InsertInlineMath || command is .InsertMathBlock
+        || command is .InsertMermaidFence || command is .InsertGraphvizFence || command is .InsertChartFence {
+        if !(sitecrafter.editor.language_for_path(path) is .Markdown) { return .NotApplicable }
+    }
+    match command {
+        .ToggleEmphasis => command_apply_plan(mut session, id, revision, sitecrafter.editor.toggle_emphasis(text, selection)),
+        .ToggleStrong => command_apply_plan(mut session, id, revision, sitecrafter.editor.toggle_strong(text, selection)),
+        .ToggleStrike => command_apply_plan(mut session, id, revision, sitecrafter.editor.toggle_strike(text, selection)),
+        .ToggleHighlight => command_apply_plan(mut session, id, revision, sitecrafter.editor.toggle_highlight(text, selection)),
+        .ToggleInlineCode => command_apply_plan(mut session, id, revision, sitecrafter.editor.toggle_inline_code(text, selection)),
+        .WrapLink => command_apply_plan(mut session, id, revision, sitecrafter.editor.link_selection(text, selection, argument)),
+        .CycleHeading => command_apply_plan(mut session, id, revision, sitecrafter.editor.cycle_heading(text, selection)),
+        .ToggleBullets => command_apply_plan(mut session, id, revision, sitecrafter.editor.toggle_bullets(text, selection)),
+        .ToggleQuote => command_apply_plan(mut session, id, revision, sitecrafter.editor.toggle_quote(text, selection)),
+        .ContinueList => command_apply_plan(mut session, id, revision, sitecrafter.editor.continue_list(text, selection.start)),
+        .ToggleFence => command_apply_plan(mut session, id, revision, sitecrafter.editor.toggle_fence(text, selection, argument)),
+        .FormatTable => command_apply_plan(mut session, id, revision, sitecrafter.editor.format_table_at(text, selection.start)),
+        .InsertTableRow => command_apply_plan(mut session, id, revision, sitecrafter.editor.insert_table_row(text, selection.start)),
+        .NextTableCell => {
+            let next_opt = sitecrafter.editor.table_next_cell(text, selection.start)
+            if next_opt is .Some(cell) {
+                return .Unchanged { revision, selection: cell }
+            }
+            .NotApplicable
+        }
+        .ToggleComment => {
+            let spec = sitecrafter.editor.language_spec_for_path(path)
+            command_apply_plan(mut session, id, revision, sitecrafter.editor.toggle_comment(text, selection, spec))
+        }
+        .InsertNote => command_apply_plan(mut session, id, revision, sitecrafter.editor.insert_container(text, selection.start, .Note, argument, "")),
+        .InsertTip => command_apply_plan(mut session, id, revision, sitecrafter.editor.insert_container(text, selection.start, .Tip, argument, "")),
+        .InsertCaution => command_apply_plan(mut session, id, revision, sitecrafter.editor.insert_container(text, selection.start, .Caution, argument, "")),
+        .InsertDanger => command_apply_plan(mut session, id, revision, sitecrafter.editor.insert_container(text, selection.start, .Danger, argument, "")),
+        .InsertAlertNote => command_apply_plan(mut session, id, revision, sitecrafter.editor.insert_alert(text, selection.start, .Note, argument)),
+        .InsertAlertTip => command_apply_plan(mut session, id, revision, sitecrafter.editor.insert_alert(text, selection.start, .Tip, argument)),
+        .InsertAlertImportant => command_apply_plan(mut session, id, revision, sitecrafter.editor.insert_alert(text, selection.start, .Important, argument)),
+        .InsertAlertWarning => command_apply_plan(mut session, id, revision, sitecrafter.editor.insert_alert(text, selection.start, .Warning, argument)),
+        .InsertAlertCaution => command_apply_plan(mut session, id, revision, sitecrafter.editor.insert_alert(text, selection.start, .Caution, argument)),
+        .InsertFootnote => command_apply_plan(mut session, id, revision, sitecrafter.editor.insert_footnote(text, selection)),
+        .InsertInlineMath => command_apply_plan(mut session, id, revision, sitecrafter.editor.insert_inline_math(text, selection)),
+        .InsertMathBlock => command_apply_plan(mut session, id, revision, sitecrafter.editor.insert_math_block(text, selection)),
+        .InsertMermaidFence => command_apply_plan(mut session, id, revision, sitecrafter.editor.insert_mermaid_fence(text, selection.start, "", "graph TD\n  A --> B")),
+        .InsertGraphvizFence => command_apply_plan(mut session, id, revision, sitecrafter.editor.insert_graphviz_fence(text, selection.start, "", "digraph {\n  a -> b\n}")),
+        .InsertChartFence => command_apply_plan(mut session, id, revision, sitecrafter.editor.insert_chart_fence(text, selection.start, "", "type: line\ndata:\n  labels: [A, B]\n  datasets:\n    - label: Series\n      data: [1, 2]")),
+        _ => .Unsupported,
+    }
+}
+
+priv fn command_apply_plan(mut session: TabSession, id: u64, revision: u64, plan_opt: Option<sitecrafter.editor.EditPlan>) -> CommandOutcome {
+    if plan_opt is .None { return .NotApplicable }
+    let plan = plan_opt ?? sitecrafter.editor.EditPlan { edits: [], selection: sitecrafter.editor.Span.new(0u64, 0u64) }
+    let new_selection = plan.selection
+    if plan.edits.is_empty() {
+        return .Unchanged { revision, selection: new_selection }
+    }
+    match TabSession.apply_edits(mut session, id, revision, plan.edits) {
+        .Applied { revision: updated, .. } => .Applied { revision: updated, selection: new_selection },
+        .Rejected(error) => .Rejected(error),
+        .MissingTab => .MissingTab,
+    }
+}

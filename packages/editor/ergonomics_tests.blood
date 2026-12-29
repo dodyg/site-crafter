@@ -1,0 +1,118 @@
+namespace sitecrafter.editor
+
+priv fn ergo_plan(move option: Option<EditPlan>) -> EditPlan {
+    match move option {
+        .Some(plan) => plan,
+        .None => {
+            assert false
+            EditPlan { edits: [], selection: Span.new(0u64, 0u64) }
+        },
+    }
+}
+
+test "ergonomics auto-pairs brackets and quotes and skips closers" {
+    let paren = ergo_plan(auto_pair("", Span.new(0u64, 0u64), "("))
+    assert apply_edits("", paren.edits) == .Some("()")
+    assert paren.selection == Span.new(1u64, 1u64)
+
+    let skipped = ergo_plan(auto_pair("()", Span.new(1u64, 1u64), ")"))
+    assert skipped.edits.is_empty()
+    assert skipped.selection == Span.new(2u64, 2u64)
+
+    let double_quote = ergo_plan(auto_pair("", Span.new(0u64, 0u64), "\""))
+    assert apply_edits("", double_quote.edits) == .Some("\"\"")
+    assert double_quote.selection == Span.new(1u64, 1u64)
+
+    let apostrophe = auto_pair("don", Span.new(3u64, 3u64), "'")
+    assert apostrophe is .None
+    let yaml_quote = ergo_plan(auto_pair("key: ", Span.new(5u64, 5u64), "'"))
+    assert apply_edits("key: ", yaml_quote.edits) == .Some("key: ''")
+
+    let selected = auto_pair("word", Span.new(0u64, 4u64), "(")
+    assert selected is .None
+}
+
+test "ergonomics indents and outdents lines with CRLF preservation" {
+    let tab = ergo_plan(indent_lines("- one\r\n- two", Span.new(2u64, 2u64), false))
+    assert apply_edits("- one\r\n- two", tab.edits) == .Some("  - one\r\n- two")
+    assert tab.selection == Span.new(4u64, 4u64)
+
+    let inline_tab = ergo_plan(indent_lines("word", Span.new(2u64, 2u64), false))
+    assert apply_edits("word", inline_tab.edits) == .Some("wo  rd")
+    assert inline_tab.selection == Span.new(4u64, 4u64)
+
+    let multi = ergo_plan(indent_lines("a\nb\nc", Span.new(0u64, 4u64), false))
+    assert apply_edits("a\nb\nc", multi.edits) == .Some("  a\n  b\nc")
+    assert multi.selection == Span.new(2u64, 8u64)
+
+    let outdent = ergo_plan(indent_lines("  a\n  b\nc", Span.new(0u64, 8u64), true))
+    assert apply_edits("  a\n  b\nc", outdent.edits) == .Some("a\nb\nc")
+    assert outdent.selection == Span.new(0u64, 4u64)
+
+    let one_space = ergo_plan(indent_lines(" x", Span.new(2u64, 2u64), true))
+    assert apply_edits(" x", one_space.edits) == .Some("x")
+    assert one_space.selection == Span.new(1u64, 1u64)
+
+    let tab_outdent = ergo_plan(indent_lines("\tx", Span.new(2u64, 2u64), true))
+    assert apply_edits("\tx", tab_outdent.edits) == .Some("x")
+    assert tab_outdent.selection == Span.new(1u64, 1u64)
+}
+
+test "ergonomics duplicates lines and selected blocks" {
+    let line = ergo_plan(duplicate_lines("one\r\ntwo", Span.new(6u64, 6u64)))
+    assert apply_edits("one\r\ntwo", line.edits) == .Some("one\r\ntwo\r\ntwo")
+    assert line.selection == Span.new(11u64, 11u64)
+
+    let block = ergo_plan(duplicate_lines("a\nb\nc", Span.new(0u64, 4u64)))
+    assert apply_edits("a\nb\nc", block.edits) == .Some("a\nb\na\nb\nc")
+    assert block.selection == Span.new(4u64, 7u64)
+
+    let empty = ergo_plan(duplicate_lines("", Span.new(0u64, 0u64)))
+    assert apply_edits("", empty.edits) == .Some("\n")
+}
+
+test "ergonomics moves lines and blocks while tracking the selection" {
+    let up = ergo_plan(move_lines("a\nb\nc", Span.new(3u64, 3u64), -1i64))
+    assert apply_edits("a\nb\nc", up.edits) == .Some("b\na\nc")
+    assert up.selection == Span.new(1u64, 1u64)
+
+    let down = ergo_plan(move_lines("a\nb\nc", Span.new(0u64, 0u64), 1i64))
+    assert apply_edits("a\nb\nc", down.edits) == .Some("b\na\nc")
+    assert down.selection == Span.new(2u64, 2u64)
+
+    let crlf = ergo_plan(move_lines("a\r\nb\r\nc", Span.new(0u64, 0u64), 1i64))
+    assert apply_edits("a\r\nb\r\nc", crlf.edits) == .Some("b\r\na\r\nc")
+    assert crlf.selection == Span.new(3u64, 3u64)
+
+    let block_down = ergo_plan(move_lines("a\nb\nc", Span.new(0u64, 4u64), 1i64))
+    assert apply_edits("a\nb\nc", block_down.edits) == .Some("c\na\nb")
+    assert block_down.selection == Span.new(2u64, 5u64)
+
+    let block_up = ergo_plan(move_lines("a\nb\nc\nd", Span.new(2u64, 6u64), -1i64))
+    assert apply_edits("a\nb\nc\nd", block_up.edits) == .Some("b\nc\na\nd")
+    assert block_up.selection == Span.new(0u64, 3u64)
+
+    let at_top = ergo_plan(move_lines("a\nb", Span.new(0u64, 0u64), -1i64))
+    assert at_top.edits.is_empty()
+    let at_bottom = ergo_plan(move_lines("a\nb", Span.new(2u64, 2u64), 1i64))
+    assert at_bottom.edits.is_empty()
+}
+
+test "ergonomics enters indented lines and toggles task items" {
+    let indented = ergo_plan(enter_edit("  code\r\nnext", 6u64))
+    assert apply_edits("  code\r\nnext", indented.edits) == .Some("  code\r\n  \r\nnext")
+    assert indented.selection == Span.new(10u64, 10u64)
+
+    let list = ergo_plan(enter_edit("- item", 6u64))
+    assert apply_edits("- item", list.edits) == .Some("- item\n- ")
+
+    let task = ergo_plan(toggle_task("- [ ] item", 2u64))
+    assert apply_edits("- [ ] item", task.edits) == .Some("- [x] item")
+    let unchecked = ergo_plan(toggle_task("- [X] item", 2u64))
+    assert apply_edits("- [X] item", unchecked.edits) == .Some("- [ ] item")
+    let converted = ergo_plan(toggle_task("- item", 2u64))
+    assert apply_edits("- item", converted.edits) == .Some("- [ ] item")
+
+    assert toggle_task("paragraph", 2u64) is .None
+    assert toggle_task("1. item", 3u64) is .None
+}

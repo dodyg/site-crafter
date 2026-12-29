@@ -1,0 +1,685 @@
+namespace sitecrafter.app
+
+// DEV-04 page and scope inspector.
+
+@derive(Copy, Eq, Show)
+pub enum PageInspectorLayerKind {
+    Page
+    FolderData
+    SiteData
+    Settings
+    LayoutFallback
+}
+
+@derive(Eq, Show)
+pub struct PageInspectorEntry {
+    pub key: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct PageInspectorLayer {
+    pub kind: PageInspectorLayerKind
+    pub label: str
+    pub source_path: str
+    pub entries: Vec<PageInspectorEntry> = []
+    pub note: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PageInspectorMergedKey {
+    pub key: str
+    pub value: str
+    pub source: str
+    pub source_path: str
+    pub inherited: bool
+    pub resolved: bool
+    pub note: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PageInspectorLayoutStep {
+    pub name: str
+    pub path: str
+    pub present: bool
+    pub unresolved: bool
+}
+
+@derive(Eq, Show)
+pub struct PageInspection {
+    pub page_path: str
+    pub layers: Vec<PageInspectorLayer> = []
+    pub merged: Vec<PageInspectorMergedKey> = []
+    pub layouts: Vec<PageInspectorLayoutStep> = []
+    pub notes: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct PageInspectorInput {
+    pub page_path: str
+    pub page_text: str
+    pub config_path: str = ""
+    pub config_text: str = ""
+    pub files: Vec<sitecrafter.editor.ContentFileInput> = []
+    pub roots: sitecrafter.editor.ContentRoots = sitecrafter.editor.ContentRoots.new()
+}
+
+/// Build a page metadata and layout inspection from one project snapshot.
+pub fn page_inspector_build(input: PageInspectorInput) -> PageInspection {
+    let inspection = PageInspection { page_path: pi_normalize(input.page_path) }
+    let layers: Vec<PageInspectorLayer> = []
+    let notes: Vec<str> = []
+
+    let page_entries = pi_front_matter_entries(input.page_text)
+    layers.push(PageInspectorLayer {
+        kind: .Page
+        label: "Page front matter"
+        source_path: inspection.page_path.clone()
+        entries: page_entries
+        note: pi_front_matter_note(input.page_text)
+    })
+    pi_collect_folder_layers(input.files, input.page_path, input.roots, mut layers)
+    pi_collect_site_data_layers(input.files, input.roots, mut layers, mut notes)
+    pi_collect_settings_layer(input.config_path, input.config_text, mut layers)
+
+    let layout_value = pi_first_value(layers, "layout")
+    let layout_name = layout_value ?? ""
+    if !layout_name.is_empty() {
+        pi_resolve_layout_chain(
+            input.files,
+            input.roots,
+            layout_name,
+            mut layers,
+            mut inspection.layouts,
+            mut notes,
+        )
+    }
+    inspection.notes = notes
+    inspection.layers = layers
+    inspection.merged = pi_merge_layers(inspection.layers)
+    inspection
+}
+
+priv fn pi_collect_folder_layers(
+    files: Vec<sitecrafter.editor.ContentFileInput>,
+    page_path: str,
+    roots: sitecrafter.editor.ContentRoots,
+    mut layers: Vec<PageInspectorLayer>,
+) {
+    let content_root = pi_clean_root(roots.content)
+    if content_root.is_empty() { return }
+    let page_dir = pi_parent(page_path) ?? ""
+    if page_dir.is_empty() || pi_under_folder(page_dir, content_root) is .None { return }
+    let dirs: Vec<str> = []
+    let dir = page_dir.clone()
+    let done = false
+    while !done {
+        dirs.push(dir.clone())
+        if dir == content_root {
+            done = true
+        } else {
+            match pi_parent(dir) {
+                .Some(parent) => {
+                    if parent.is_empty() {
+                        done = true
+                    } else {
+                        dir = parent.clone()
+                    }
+                },
+                .None => done = true,
+            }
+        }
+    }
+    for current_dir in dirs {
+        let matched: Vec<u64> = []
+        for fi in 0..files.len() {
+            let path = pi_normalize(files[fi].path)
+            if !pi_is_yaml(path) { continue }
+            if pi_under_folder(path, content_root) is .None { continue }
+            if (pi_parent(path) ?? "") == current_dir { matched.push(fi) }
+        }
+        matched.sort_by(|a: u64, b: u64| -> std.Ordering {
+            pi_path_order(files[a].path, files[b].path)
+        })
+        let mi = matched.len()
+        while mi > 0u64 {
+            mi -= 1u64
+            let index = matched[mi]
+            let path = pi_normalize(files[index].path)
+            let entries = pi_parse_yaml_entries(files[index].text)
+            layers.push(PageInspectorLayer {
+                kind: .FolderData
+                label: "Folder data: ${path}"
+                source_path: path
+                entries
+                note: if entries.is_empty() { "No top-level keys." } else { "" }
+            })
+        }
+    }
+}
+
+priv fn pi_collect_site_data_layers(
+    files: Vec<sitecrafter.editor.ContentFileInput>,
+    roots: sitecrafter.editor.ContentRoots,
+    mut layers: Vec<PageInspectorLayer>,
+    mut notes: Vec<str>,
+) {
+    let data_root = pi_clean_root(roots.data)
+    if data_root.is_empty() { return }
+    let matched: Vec<u64> = []
+    let raw_formats = false
+    for fi in 0..files.len() {
+        let path = pi_normalize(files[fi].path)
+        if pi_under_folder(path, data_root) is .None { continue }
+        if pi_is_yaml(path) {
+            matched.push(fi)
+        } else if pi_is_data_file(path) {
+            raw_formats = true
+        }
+    }
+    matched.sort_by(|a: u64, b: u64| -> std.Ordering {
+        pi_path_order(files[a].path, files[b].path)
+    })
+    let mi = matched.len()
+    while mi > 0u64 {
+        mi -= 1u64
+        let index = matched[mi]
+        let path = pi_normalize(files[index].path)
+        let rel = pi_under_folder(path, data_root) ?? ""
+        let entries = pi_site_data_entries(rel, files[index].text)
+        layers.push(PageInspectorLayer {
+            kind: .SiteData
+            label: "Site data: ${path}"
+            source_path: path
+            entries
+            note: if entries.is_empty() { "No top-level keys." } else { "" }
+        })
+    }
+    if raw_formats {
+        notes.push("JSON/TOML site data files are skipped; inspect their source directly.")
+    }
+}
+
+priv fn pi_collect_settings_layer(
+    config_path: str,
+    config_text: str,
+    mut layers: Vec<PageInspectorLayer>,
+) {
+    if config_path.is_empty() { return }
+    let entries: Vec<PageInspectorEntry> = []
+    let doc = sitecrafter.app.site_config_parse(config_text, "")
+    let url = doc.site.url.trim()
+    if !url.is_empty() {
+        entries.push(PageInspectorEntry { key: "site.url", value: url.clone() })
+    }
+    let note = if entries.is_empty() {
+        if config_text.trim().is_empty() {
+            "No configuration text was available."
+        } else {
+            "No site.url is configured."
+        }
+    } else {
+        ""
+    }
+    layers.push(PageInspectorLayer {
+        kind: .Settings
+        label: "Settings"
+        source_path: pi_normalize(config_path)
+        entries
+        note
+    })
+}
+
+priv fn pi_resolve_layout_chain(
+    files: Vec<sitecrafter.editor.ContentFileInput>,
+    roots: sitecrafter.editor.ContentRoots,
+    first_layout: str,
+    mut layers: Vec<PageInspectorLayer>,
+    mut steps: Vec<PageInspectorLayoutStep>,
+    mut notes: Vec<str>,
+) {
+    let includes_root = pi_clean_root(roots.includes)
+    let visited: Vec<str> = []
+    let layout_name = first_layout.trim().clone()
+    let depth = 0u64
+    let active = true
+    while active && !layout_name.is_empty() && depth < 32u64 {
+        if pi_has_liquid(layout_name) {
+            steps.push(PageInspectorLayoutStep {
+                name: layout_name.clone()
+                path: ""
+                present: false
+                unresolved: true
+            })
+            notes.push("Layout '${layout_name}' depends on Liquid and cannot be resolved statically.")
+            active = false
+            continue
+        }
+        let layout_rel = pi_normalize(layout_name)
+        let layout_path = pi_join(includes_root, layout_rel)
+        if pi_contains(visited, layout_path) {
+            steps.push(PageInspectorLayoutStep {
+                name: layout_name.clone()
+                path: layout_path.clone()
+                present: true
+                unresolved: true
+            })
+            notes.push("Layout cycle detected at '${layout_name}'.")
+            active = false
+            continue
+        }
+        visited.push(layout_path.clone())
+        let file_index = match pi_find_file(files, layout_path) {
+            .Some(index) => index,
+            .None => {
+                steps.push(PageInspectorLayoutStep {
+                    name: layout_name.clone()
+                    path: layout_path.clone()
+                    present: false
+                    unresolved: false
+                })
+                notes.push("Layout '${layout_name}' was not found under ${includes_root}.")
+                active = false
+                continue
+            },
+        }
+        steps.push(PageInspectorLayoutStep {
+            name: layout_name.clone()
+            path: layout_path.clone()
+            present: true
+            unresolved: false
+        })
+        let layout_text = files[file_index].text
+        let form = sitecrafter.editor.metadata_form_parse(layout_text)
+        let entries: Vec<PageInspectorEntry> = []
+        let parent_name = ""
+        for fi in 0..form.fields.len() {
+            let field = form.fields[fi]
+            if field.key == "layout" {
+                parent_name = field.value.trim().clone()
+            } else {
+                entries.push(PageInspectorEntry { key: field.key.clone(), value: field.value.clone() })
+            }
+        }
+        layers.push(PageInspectorLayer {
+            kind: .LayoutFallback
+            label: "Layout fallback: ${layout_name}"
+            source_path: layout_path.clone()
+            entries
+            note: pi_front_matter_note(layout_text)
+        })
+        layout_name = parent_name
+        depth += 1u64
+    }
+    if active && depth >= 32u64 && !layout_name.is_empty() {
+        notes.push("Layout chain stopped at the 32-layout limit.")
+    }
+}
+
+priv fn pi_merge_layers(layers: Vec<PageInspectorLayer>) -> Vec<PageInspectorMergedKey> {
+    let merged: Vec<PageInspectorMergedKey> = []
+    for layer in layers {
+        for entry in layer.entries {
+            if pi_merged_has(merged, entry.key) { continue }
+            let reason = pi_unresolved_reason(entry.key, entry.value)
+            merged.push(PageInspectorMergedKey {
+                key: entry.key.clone()
+                value: entry.value.clone()
+                source: layer.label.clone()
+                source_path: layer.source_path.clone()
+                inherited: !(layer.kind is .Page)
+                resolved: reason.is_empty()
+                note: reason
+            })
+        }
+    }
+    merged
+}
+
+priv fn pi_merged_has(merged: Vec<PageInspectorMergedKey>, key: str) -> bool {
+    for item in merged {
+        if item.key == key { return true }
+    }
+    false
+}
+
+priv fn pi_first_value(layers: Vec<PageInspectorLayer>, key: str) -> Option<str> {
+    for layer in layers {
+        for entry in layer.entries {
+            if entry.key == key { return .Some(entry.value.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn pi_unresolved_reason(key: str, value: str) -> str {
+    if pi_has_liquid(value) { return "Liquid expression; resolved during build" }
+    if key == "pagination" || key.starts_with("pagination.") {
+        return "Pagination-dependent; resolved during build"
+    }
+    if key == "url" || key == "page" || key.starts_with("page.") || key == "headings"
+        || key == "toc" || key == "links" || key == "anchors" || key == "collections"
+        || key.starts_with("collections.") || key == "content"
+    {
+        return "Generated during build"
+    }
+    ""
+}
+
+priv fn pi_has_liquid(value: str) -> bool {
+    value.contains("{{") || value.contains("{%")
+}
+
+priv fn pi_front_matter_entries(text: str) -> Vec<PageInspectorEntry> {
+    let out: Vec<PageInspectorEntry> = []
+    let form = sitecrafter.editor.metadata_form_parse(text)
+    for fi in 0..form.fields.len() {
+        let field = form.fields[fi]
+        out.push(PageInspectorEntry { key: field.key.clone(), value: field.value.clone() })
+    }
+    out
+}
+
+priv fn pi_front_matter_note(text: str) -> str {
+    let form = sitecrafter.editor.metadata_form_parse(text)
+    match form.status {
+        .Editable => "",
+        .NoFrontMatter => "No YAML front matter.",
+        .TomlRawOnly => "TOML front matter is raw-only.",
+        .Unclosed => "Front matter is unclosed; no keys were read.",
+        .Malformed => "Front matter is malformed; no keys were read.",
+        .Unsupported => "Front matter structure is not inspected.",
+    }
+}
+
+priv fn pi_site_data_entries(rel: str, text: str) -> Vec<PageInspectorEntry> {
+    let out: Vec<PageInspectorEntry> = []
+    let lower_rel = std.text.lower(rel)
+    if lower_rel == "layout.yml" || lower_rel == "layout.yaml" {
+        let parsed = pi_parse_yaml_entries(text)
+        if !parsed.is_empty() {
+            for entry in move parsed {
+                out.push(entry)
+            }
+            return out
+        }
+        let scalar = pi_first_nonempty_line(text)
+        if !scalar.is_empty() {
+            out.push(PageInspectorEntry { key: "layout", value: scalar })
+        }
+        return out
+    }
+    let prefix = pi_data_prefix(rel)
+    let parsed = pi_parse_yaml_entries(text)
+    if parsed.is_empty() {
+        let raw = text.trim()
+        if !raw.is_empty() && !prefix.is_empty() {
+            out.push(PageInspectorEntry { key: prefix, value: raw.clone() })
+        }
+        return out
+    }
+    for entry in parsed {
+        let key = if prefix.is_empty() { entry.key.clone() } else { "${prefix}.${entry.key}" }
+        out.push(PageInspectorEntry { key, value: entry.value.clone() })
+    }
+    out
+}
+
+priv fn pi_data_prefix(rel: str) -> str {
+    let normalized = pi_normalize(rel)
+    let parts = normalized.split("/")
+    let out = ""
+    for part in parts {
+        let name = part.trim()
+        if name.is_empty() { continue }
+        let segment = pi_strip_extension(name)
+        if segment.is_empty() { continue }
+        if out.is_empty() {
+            out = segment.clone()
+        } else {
+            out = "${out}.${segment}"
+        }
+    }
+    out
+}
+
+priv fn pi_parse_yaml_entries(text: str) -> Vec<PageInspectorEntry> {
+    let out: Vec<PageInspectorEntry> = []
+    let lines = text.lines()
+    let i = 0u64
+    while i < lines.len() {
+        let raw = lines[i]
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") || trimmed == "---" || trimmed == "..." {
+            i += 1u64
+            continue
+        }
+        if raw.starts_with(" ") || raw.starts_with("\t") {
+            i += 1u64
+            continue
+        }
+        let colon = match pi_find_colon(raw) {
+            .Some(at) => at,
+            .None => {
+                i += 1u64
+                continue
+            },
+        }
+        let key = raw[0u64..colon].trim()
+        if key.is_empty() {
+            i += 1u64
+            continue
+        }
+        let raw_after = raw[colon + 1u64..raw.len()]
+        let clean_after = pi_strip_yaml_comment(raw_after).trim()
+        let block_marker = clean_after == "|" || clean_after == ">" || clean_after == "|-"
+            || clean_after == "|+" || clean_after == ">-" || clean_after == ">+"
+        let j = i + 1u64
+        let value = if clean_after.is_empty() || block_marker {
+            let block: Vec<str> = []
+            while j < lines.len() {
+                let line = lines[j]
+                if line.trim().is_empty() || line.starts_with(" ") || line.starts_with("\t") {
+                    block.push(line.clone())
+                    j += 1u64
+                    continue
+                }
+                break
+            }
+            if block.len() == 0u64 {
+                if block_marker { clean_after.clone() } else { "" }
+            } else {
+                std.text.join(block, "\n").trim().clone()
+            }
+        } else {
+            pi_yaml_inline_value(clean_after)
+        }
+        out.push(PageInspectorEntry { key: key.clone(), value })
+        i = j
+    }
+    out
+}
+
+priv fn pi_yaml_inline_value(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(t.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return t[1u64..t.len() - 1u64].clone()
+        }
+    }
+    t.clone()
+}
+
+priv fn pi_strip_yaml_comment(raw: str) -> str {
+    let quote = 0u8
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if quote != 0u8 {
+            if b == quote {
+                if quote == 39u8 && i + 1u64 < raw.len() && raw.byte(i + 1u64) == 39u8 {
+                    i += 2u64
+                    continue
+                }
+                quote = 0u8
+            } else if quote == 34u8 && b == 92u8 && i + 1u64 < raw.len() {
+                i += 2u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            quote = b
+            i += 1u64
+            continue
+        }
+        if b == 35u8 && (i == 0u64 || raw.byte(i - 1u64) == 32u8 || raw.byte(i - 1u64) == 9u8) {
+            return raw[0u64..i].trim().clone()
+        }
+        i += 1u64
+    }
+    raw.trim().clone()
+}
+
+priv fn pi_find_colon(raw: str) -> Option<u64> {
+    let i = 0u64
+    while i < raw.len() {
+        if raw.byte(i) == 58u8 { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pi_first_nonempty_line(text: str) -> str {
+    let lines = text.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() && !trimmed.starts_with("#") { return trimmed.clone() }
+    }
+    ""
+}
+
+priv fn pi_find_file(files: Vec<sitecrafter.editor.ContentFileInput>, path: str) -> Option<u64> {
+    let target = pi_normalize(path)
+    for i in 0..files.len() {
+        if pi_normalize(files[i].path) == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pi_contains(values: Vec<str>, target: str) -> bool {
+    for value in values {
+        if value == target { return true }
+    }
+    false
+}
+
+priv fn pi_is_yaml(path: str) -> bool {
+    let lower = std.text.lower(path)
+    lower.ends_with(".yml") || lower.ends_with(".yaml")
+}
+
+priv fn pi_is_data_file(path: str) -> bool {
+    let lower = std.text.lower(path)
+    lower.ends_with(".json") || lower.ends_with(".toml")
+}
+
+priv fn pi_strip_extension(name: str) -> str {
+    let i = name.len()
+    let dot = name.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = name.byte(i)
+        if b == 46u8 {
+            dot = i
+            break
+        }
+        if b == 47u8 || b == 92u8 { break }
+    }
+    if dot < name.len() { name[0u64..dot].clone() } else { name.clone() }
+}
+
+priv fn pi_normalize(path: str) -> str {
+    path.trim().replace("\\", "/")
+}
+
+priv fn pi_clean_root(folder: str) -> str {
+    let normalized = pi_normalize(folder)
+    let start = if normalized.starts_with("/") { 1u64 } else { 0u64 }
+    let end_raw = normalized.len()
+    let end = if end_raw > start && normalized.byte(end_raw - 1u64) == 47u8 { end_raw - 1u64 } else { end_raw }
+    if start >= end { "" } else { normalized[start..end].clone() }
+}
+
+priv fn pi_parent(path: str) -> Option<str> {
+    let normalized = pi_normalize(path)
+    let i = normalized.len()
+    let at = 0u64
+    let found = false
+    while i > 0u64 {
+        i -= 1u64
+        if normalized.byte(i) == 47u8 {
+            at = i
+            found = true
+            break
+        }
+    }
+    if !found { return .None }
+    if at == 0u64 { return .Some("") }
+    .Some(normalized[0u64..at].clone())
+}
+
+priv fn pi_basename(path: str) -> str {
+    let normalized = pi_normalize(path)
+    let i = normalized.len()
+    let at = 0u64
+    let found = false
+    while i > 0u64 {
+        i -= 1u64
+        if normalized.byte(i) == 47u8 {
+            at = i
+            found = true
+            break
+        }
+    }
+    if found && at + 1u64 < normalized.len() {
+        return normalized[at + 1u64..normalized.len()].clone()
+    }
+    normalized.clone()
+}
+
+priv fn pi_join(root: str, rel: str) -> str {
+    if root.is_empty() { return pi_normalize(rel) }
+    if rel.is_empty() { return pi_normalize(root) }
+    "${pi_normalize(root)}/${pi_normalize(rel)}"
+}
+
+priv fn pi_under_folder(path: str, folder: str) -> Option<str> {
+    let normalized = pi_normalize(path)
+    let cleaned = pi_clean_root(folder)
+    if cleaned.is_empty() { return .Some(normalized.clone()) }
+    if normalized == cleaned { return .Some("") }
+    let prefix = "${cleaned}/"
+    if normalized.starts_with(prefix) {
+        return .Some(normalized[prefix.len()..normalized.len()].clone())
+    }
+    .None
+}
+
+priv fn pi_path_order(a: str, b: str) -> std.Ordering {
+    let an = std.text.lower(pi_normalize(a))
+    let bn = std.text.lower(pi_normalize(b))
+    let n = if an.len() < bn.len() { an.len() } else { bn.len() }
+    for i in 0..n {
+        let ab = an.byte(i)
+        let bb = bn.byte(i)
+        if ab != bb {
+            if ab < bb { return .Less }
+            return .Greater
+        }
+    }
+    if an.len() < bn.len() { .Less } else if an.len() > bn.len() { .Greater } else { .Equal }
+}

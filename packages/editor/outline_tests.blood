@@ -1,0 +1,47 @@
+namespace sitecrafter.editor
+
+priv fn ol_lines(text: str, lang: Language) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in outline_rows(text, outline_for(text, lang)) {
+        out.push(if row.detail.is_empty() { "${row.depth} ${row.label}" } else { "${row.depth} ${row.label} | ${row.detail}" })
+    }
+    out
+}
+
+test "an HTML outline names its parts and leaves out inline tags" {
+    let text = "<body>\n<a href=\"/\">Skip</a>\n<header class=\"site top\">\n{%- if site.logo != \"\" -%}\n<span>N</span>\n{% endif %}\n<h1>Hi <em>you</em></h1>\n</header>\n<main class='wide' id='main'>\n</main>\n</body>\n"
+    assert ol_lines(text, .Html) == [
+        "0 body", "1 header | .site", "2 if | site.logo != \"\"", "2 h1 | Hi you", "1 main | #main",
+    ]
+}
+
+test "computed names and titles are not shown as details" {
+    let text = "<div class=\"{{ kind }}\" hidden data-x=1>\n<title>{% if a %}x{% endif %}</title>\n</div>\n"
+    assert ol_lines(text, .Html) == ["0 div", "1 title"]
+}
+
+test "headings hold what follows them" {
+    let text = "---\ntitle: A\n---\n# One\n\n## Two\n\n```js\nx\n```\n\n# Three\n"
+    assert ol_lines(text, .Markdown) == ["0 Front matter", "0 One", "1 Two", "2 Code | js", "0 Three"]
+}
+
+test "YAML keys show their values" {
+    assert ol_lines("title: Home\nlogo: \"\"\nnav:\n  - label: A\n    url: /a\n", .Yaml) == ["0 title | Home", "0 logo", "0 nav", "1 label | A", "2 url | /a"]
+}
+
+test "closing a part hides what is under it and marks it as the current one" {
+    let text = "# One\n\n## Two\n\ntext\n\n# Three\n"
+    let rows = outline_rows(text, outline_for(text, .Markdown))
+    let all = outline_visible(rows, [])
+    assert all == [0u64, 1u64, 2u64]
+    assert outline_current(rows, all, 15u64) == Option.Some(1u64)
+    assert outline_current(rows, all, text.len()) == Option.Some(2u64)
+    let closed = outline_visible(rows, [0u64])
+    assert closed == [0u64, 2u64]
+    assert outline_current(rows, closed, 15u64) == Option.Some(0u64)
+}
+
+test "an outline from longer text is ignored past the end" {
+    let items = outline_for("<main>\n<p>\n</p>\n</main>\n", .Html)
+    assert outline_rows("<main>", items).is_empty()
+}

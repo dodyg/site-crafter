@@ -1,0 +1,573 @@
+namespace sitecrafter.app
+
+// Pure, deterministic, store-only ZIP writer for static site export (PUB-01).
+// The archive is built entirely in memory from explicit entries and timestamps:
+// no clock, filesystem, process, network, or compression is used. Output bytes
+// depend only on the sorted entry names, data, timestamps, and applied limits.
+//
+// Format scope: classic ZIP32 only (no ZIP64), store method 0, UTF-8 name flag
+// bit 11, no extra fields or comments, byte-exact name ordering, and DOS
+// timestamps supplied by callers. Names ending in `/` are directory entries with
+// empty data; implicit parent directories need no explicit entry.
+
+const EXPORT_ZIP_LOCAL_HEADER_SIGNATURE: u32 = 0x04034b50u32
+const EXPORT_ZIP_CENTRAL_HEADER_SIGNATURE: u32 = 0x02014b50u32
+const EXPORT_ZIP_EOCD_SIGNATURE: u32 = 0x06054b50u32
+const EXPORT_ZIP_VERSION: u16 = 20u16
+const EXPORT_ZIP_FLAGS_UTF8: u16 = 0x0800u16
+const EXPORT_ZIP_METHOD_STORE: u16 = 0u16
+const EXPORT_ZIP_DOS_DIRECTORY_ATTR: u32 = 0x10u32
+const EXPORT_ZIP_MAX_U16: u64 = 65535u64
+const EXPORT_ZIP_MAX_U32: u64 = 4294967295u64
+const EXPORT_ZIP_LOCAL_HEADER_SIZE: u64 = 30u64
+const EXPORT_ZIP_CENTRAL_HEADER_SIZE: u64 = 46u64
+const EXPORT_ZIP_EOCD_SIZE: u64 = 22u64
+
+/// Reason a ZIP archive or one of its entries was rejected.
+@derive(Copy, Eq, Show)
+pub enum ExportZipProblem {
+    EmptyName
+    BackslashNotAllowed
+    AbsoluteName
+    ParentSegment
+    CurrentSegment
+    EmptySegment
+    ForbiddenCharacter
+    TrailingDotOrSpace
+    DirectoryHasData
+    NameTooLong
+    DuplicateName
+    PathConflict
+    InvalidTimestamp
+    EntryTooLarge
+    TooManyEntries
+    TotalTooLarge
+    ArchiveTooLarge
+}
+
+/// Structured rejection for a ZIP plan or build.
+@derive(Eq, Show)
+pub struct ExportZipError {
+    pub problem: ExportZipProblem
+    pub entry: str
+    pub message: str
+}
+
+/// DOS timestamp stored in ZIP headers. ZIP stores two-second resolution, so an
+/// odd second value is truncated down to the preceding even second on encode.
+@derive(Copy, Eq, Show)
+pub struct ExportZipTimestamp {
+    pub year: u16
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+}
+
+/// One in-memory file or directory entry. A name ending in `/` is a directory
+/// entry and must have empty data. Store-only compression is always used.
+@derive(Eq, Show)
+pub struct ExportZipEntry {
+    pub name: str
+    pub data: Vec<u8>
+    pub modified: ExportZipTimestamp
+}
+
+/// Limits applied while planning and encoding. Entry count, name length,
+/// per-entry size, and archive size are also clamped to classic ZIP32 format
+/// limits (65535 entries, 65535-byte names, u32 sizes and offsets); ZIP64
+/// output is intentionally unsupported.
+@derive(Copy, Eq, Show)
+pub struct ExportZipLimits {
+    pub max_entries: u64
+    pub max_name_bytes: u64
+    pub max_entry_bytes: u64
+    pub max_total_bytes: u64
+    pub max_archive_bytes: u64
+}
+
+/// Summary of a planned or built archive.
+@derive(Copy, Eq, Show)
+pub struct ExportZipMetadata {
+    pub entry_count: u64
+    pub file_count: u64
+    pub directory_count: u64
+    pub raw_size: u64
+    pub encoded_size: u64
+    pub central_directory_offset: u64
+    pub central_directory_size: u64
+}
+
+/// One sorted archive entry with its local header offset and CRC-32.
+@derive(Eq, Show)
+pub struct ExportZipManifestEntry {
+    pub name: str
+    pub directory: bool
+    pub size: u64
+    pub crc32: u32
+    pub local_header_offset: u64
+    pub modified: ExportZipTimestamp
+}
+
+/// Validated, deterministically ordered archive ready to encode.
+@derive(Eq, Show)
+pub struct ExportZipPlan {
+    priv entries: Vec<ExportZipEntry>
+    pub manifest: Vec<ExportZipManifestEntry>
+    pub metadata: ExportZipMetadata
+}
+
+/// Encoded ZIP bytes with its manifest and metadata.
+@derive(Eq, Show)
+pub struct ExportZipArchive {
+    pub bytes: Vec<u8>
+    pub manifest: Vec<ExportZipManifestEntry>
+    pub metadata: ExportZipMetadata
+}
+
+priv struct ExportZipPathRecord {
+    path: str
+    directory: bool
+    index: u64
+}
+
+/// Default limits matching classic non-ZIP64 archives.
+pub fn export_zip_default_limits() -> ExportZipLimits {
+    ExportZipLimits {
+        max_entries: EXPORT_ZIP_MAX_U16,
+        max_name_bytes: EXPORT_ZIP_MAX_U16,
+        max_entry_bytes: EXPORT_ZIP_MAX_U32,
+        max_total_bytes: EXPORT_ZIP_MAX_U32,
+        max_archive_bytes: EXPORT_ZIP_MAX_U32,
+    }
+}
+
+/// Fixed DOS epoch timestamp (1980-01-01 00:00:00) for deterministic archives.
+pub fn export_zip_timestamp_dos_epoch() -> ExportZipTimestamp {
+    ExportZipTimestamp {
+        year: 1980u16,
+        month: 1u8,
+        day: 1u8,
+        hour: 0u8,
+        minute: 0u8,
+        second: 0u8,
+    }
+}
+
+/// Construct a DOS timestamp from calendar fields.
+pub fn export_zip_timestamp(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> ExportZipTimestamp {
+    ExportZipTimestamp {
+        year: year,
+        month: month,
+        day: day,
+        hour: hour,
+        minute: minute,
+        second: second,
+    }
+}
+
+/// Validate a timestamp against the DOS date/time range (1980-2107, calendar days).
+pub fn export_zip_timestamp_problem(ts: ExportZipTimestamp) -> Option<ExportZipProblem> {
+    if ts.year < 1980u16 || ts.year > 2107u16 { return .Some(.InvalidTimestamp) }
+    if ts.month < 1u8 || ts.month > 12u8 { return .Some(.InvalidTimestamp) }
+    if ts.day < 1u8 || ts.day > export_zip_days_in_month(ts.year, ts.month) { return .Some(.InvalidTimestamp) }
+    if ts.hour > 23u8 || ts.minute > 59u8 || ts.second > 59u8 { return .Some(.InvalidTimestamp) }
+    .None
+}
+
+/// IEEE 802.3 CRC-32 used by ZIP entries (polynomial 0xEDB88320, reflected).
+pub fn export_zip_crc32(data: [u8]) -> u32 {
+    let table = export_zip_crc_table()
+    export_zip_crc32_table(table, data)
+}
+
+/// Validate a ZIP entry name. Valid names are relative UTF-8 paths with forward
+/// slashes, no empty/`.`/`..` segments, no backslashes or control characters,
+/// no Windows-reserved characters, and no segment ending in a dot or space. A
+/// single trailing slash marks a directory entry.
+pub fn export_zip_name_problem(name: str) -> Option<ExportZipProblem> {
+    if name.is_empty() { return .Some(.EmptyName) }
+    let len = name.len()
+    for i in 0..len {
+        let b = name.byte(i)
+        if b == 92u8 { return .Some(.BackslashNotAllowed) }
+        if b == 47u8 && i == 0u64 { return .Some(.AbsoluteName) }
+        if b < 32u8 || b == 127u8 { return .Some(.ForbiddenCharacter) }
+        if b == 58u8 || b == 42u8 || b == 63u8 || b == 34u8 || b == 60u8 || b == 62u8 || b == 124u8 {
+            return .Some(.ForbiddenCharacter)
+        }
+    }
+    let directory = name.byte(len - 1u64) == 47u8
+    let body_len = if directory { len - 1u64 } else { len }
+    if body_len == 0u64 { return .Some(.AbsoluteName) }
+    let segment_start = 0u64
+    let i = 0u64
+    while i <= body_len {
+        let at_end = i == body_len
+        let separator = !at_end && name.byte(i) == 47u8
+        if at_end || separator {
+            let segment_len = i - segment_start
+            if segment_len == 0u64 { return .Some(.EmptySegment) }
+            if segment_len == 1u64 && name.byte(segment_start) == 46u8 {
+                return .Some(.CurrentSegment)
+            }
+            if segment_len == 2u64 && name.byte(segment_start) == 46u8 && name.byte(segment_start + 1u64) == 46u8 {
+                return .Some(.ParentSegment)
+            }
+            let last = name.byte(i - 1u64)
+            if last == 46u8 || last == 32u8 { return .Some(.TrailingDotOrSpace) }
+            segment_start = i + 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Construct a file entry with the fixed DOS epoch timestamp.
+pub fn export_zip_entry(name: str, move data: Vec<u8>) -> ExportZipEntry {
+    ExportZipEntry {
+        name: name.clone(),
+        data: data,
+        modified: export_zip_timestamp_dos_epoch(),
+    }
+}
+
+/// Construct a file entry with an explicit timestamp.
+pub fn export_zip_entry_at(name: str, move data: Vec<u8>, modified: ExportZipTimestamp) -> ExportZipEntry {
+    ExportZipEntry {
+        name: name.clone(),
+        data: data,
+        modified: modified,
+    }
+}
+
+/// Construct a UTF-8 text file entry with the fixed DOS epoch timestamp.
+pub fn export_zip_text_entry(name: str, text: str) -> ExportZipEntry {
+    export_zip_entry(name, std.bytes.of_str(text))
+}
+
+/// Construct a UTF-8 text file entry with an explicit timestamp.
+pub fn export_zip_text_entry_at(name: str, text: str, modified: ExportZipTimestamp) -> ExportZipEntry {
+    export_zip_entry_at(name, std.bytes.of_str(text), modified)
+}
+
+/// Construct a directory entry (trailing `/` added when absent) with empty data.
+pub fn export_zip_directory_entry(name: str) -> ExportZipEntry {
+    export_zip_directory_entry_at(name, export_zip_timestamp_dos_epoch())
+}
+
+/// Construct a directory entry with an explicit timestamp.
+pub fn export_zip_directory_entry_at(name: str, modified: ExportZipTimestamp) -> ExportZipEntry {
+    let directory_name = if name.ends_with("/") { name.clone() } else { "${name}/" }
+    ExportZipEntry {
+        name: directory_name,
+        data: Vec<u8>.new(),
+        modified: modified,
+    }
+}
+
+/// Validate, order, and measure entries without encoding archive bytes. The
+/// entries are consumed into the returned plan; input order is irrelevant
+/// because entries are sorted by UTF-8 name bytes. Duplicate paths (compared
+/// byte-exact) and file/directory path conflicts are rejected.
+pub fn export_zip_plan(move entries: Vec<ExportZipEntry>, limits: ExportZipLimits) -> Result<ExportZipPlan, ExportZipError> {
+    let max_entries = if limits.max_entries < EXPORT_ZIP_MAX_U16 { limits.max_entries } else { EXPORT_ZIP_MAX_U16 }
+    let max_name_bytes = if limits.max_name_bytes < EXPORT_ZIP_MAX_U16 { limits.max_name_bytes } else { EXPORT_ZIP_MAX_U16 }
+    let max_entry_bytes = if limits.max_entry_bytes < EXPORT_ZIP_MAX_U32 { limits.max_entry_bytes } else { EXPORT_ZIP_MAX_U32 }
+    let max_archive_bytes = if limits.max_archive_bytes < EXPORT_ZIP_MAX_U32 { limits.max_archive_bytes } else { EXPORT_ZIP_MAX_U32 }
+
+    if entries.len() > max_entries {
+        return .Err(export_zip_error(.TooManyEntries, ""))
+    }
+    entries.sort_by(|a: ExportZipEntry, b: ExportZipEntry| -> std.Ordering {
+        export_zip_name_order(a.name, b.name)
+    })
+
+    let table = export_zip_crc_table()
+    let manifest = Vec<ExportZipManifestEntry>.new()
+    let records = Vec<ExportZipPathRecord>.new()
+    let total_raw = 0u64
+    let local_offset = 0u64
+    let central_size = 0u64
+    let file_count = 0u64
+    let directory_count = 0u64
+
+    for i in 0..entries.len() {
+        let name_problem = export_zip_name_problem(entries[i].name)
+        if name_problem is .Some(problem) {
+            return .Err(export_zip_error(problem, entries[i].name))
+        }
+        let name_len = entries[i].name.len()
+        if name_len > max_name_bytes {
+            return .Err(export_zip_error(.NameTooLong, entries[i].name))
+        }
+        let time_problem = export_zip_timestamp_problem(entries[i].modified)
+        if time_problem is .Some(problem) {
+            return .Err(export_zip_error(problem, entries[i].name))
+        }
+        let size = entries[i].data.len()
+        let directory = entries[i].name.ends_with("/")
+        if directory && size > 0u64 {
+            return .Err(export_zip_error(.DirectoryHasData, entries[i].name))
+        }
+        if size > max_entry_bytes {
+            return .Err(export_zip_error(.EntryTooLarge, entries[i].name))
+        }
+        if size > limits.max_total_bytes || total_raw > limits.max_total_bytes - size {
+            return .Err(export_zip_error(.TotalTooLarge, entries[i].name))
+        }
+        let crc = if directory { 0u32 } else { export_zip_crc32_table(table, entries[i].data.view_of()) }
+        let path = if directory {
+            entries[i].name[0u64..name_len - 1u64].clone()
+        } else {
+            entries[i].name.clone()
+        }
+        records.push(ExportZipPathRecord { path: path, directory: directory, index: i })
+        manifest.push(ExportZipManifestEntry {
+            name: entries[i].name.clone(),
+            directory: directory,
+            size: size,
+            crc32: crc,
+            local_header_offset: local_offset,
+            modified: entries[i].modified,
+        })
+        total_raw += size
+        local_offset += EXPORT_ZIP_LOCAL_HEADER_SIZE + name_len + size
+        central_size += EXPORT_ZIP_CENTRAL_HEADER_SIZE + name_len
+        if directory {
+            directory_count += 1u64
+        } else {
+            file_count += 1u64
+        }
+    }
+
+    let encoded_size = local_offset + central_size + EXPORT_ZIP_EOCD_SIZE
+    if encoded_size > max_archive_bytes {
+        return .Err(export_zip_error(.ArchiveTooLarge, ""))
+    }
+
+    records.sort_by(|a: ExportZipPathRecord, b: ExportZipPathRecord| -> std.Ordering {
+        let order = export_zip_name_order(a.path, b.path)
+        if order is .Equal {
+            if a.index < b.index { return .Less }
+            if a.index > b.index { return .Greater }
+            return .Equal
+        }
+        order
+    })
+    for i in 1..records.len() {
+        if records[i].path == records[i - 1].path {
+            let repeated_name = entries[records[i].index].name.clone()
+            if records[i].directory == records[i - 1].directory {
+                return .Err(export_zip_error(.DuplicateName, repeated_name))
+            }
+            return .Err(export_zip_error(.PathConflict, repeated_name))
+        }
+    }
+
+    let files = Vec<str>.new()
+    let dirs = Vec<str>.new()
+    for i in 0..records.len() {
+        if records[i].directory {
+            dirs.push(records[i].path.clone())
+        } else {
+            files.push(records[i].path.clone())
+        }
+        let path = records[i].path
+        for j in 0..path.len() {
+            if path.byte(j) == 47u8 {
+                dirs.push(path[0u64..j].clone())
+            }
+        }
+    }
+    dirs.sort_by(|a: str, b: str| -> std.Ordering {
+        export_zip_name_order(a, b)
+    })
+    let conflict = export_zip_path_conflict(files, dirs)
+    if conflict is .Some(conflicting_path) {
+        return .Err(export_zip_error(.PathConflict, conflicting_path))
+    }
+
+    let metadata = ExportZipMetadata {
+        entry_count: entries.len(),
+        file_count: file_count,
+        directory_count: directory_count,
+        raw_size: total_raw,
+        encoded_size: encoded_size,
+        central_directory_offset: local_offset,
+        central_directory_size: central_size,
+    }
+    .Ok(ExportZipPlan { entries: entries, manifest: manifest, metadata: metadata })
+}
+
+/// Encode a validated plan into deterministic ZIP bytes.
+pub fn export_zip_build_plan(move plan: ExportZipPlan) -> ExportZipArchive {
+    let out = Vec<u8>.with_capacity(plan.metadata.encoded_size)
+    for i in 0..plan.entries.len() {
+        let entry = plan.entries[i]
+        let item = plan.manifest[i]
+        out.push_u32_le(EXPORT_ZIP_LOCAL_HEADER_SIGNATURE)
+        out.push_u16_le(EXPORT_ZIP_VERSION)
+        out.push_u16_le(EXPORT_ZIP_FLAGS_UTF8)
+        out.push_u16_le(EXPORT_ZIP_METHOD_STORE)
+        out.push_u16_le(export_zip_dos_time(entry.modified))
+        out.push_u16_le(export_zip_dos_date(entry.modified))
+        out.push_u32_le(item.crc32)
+        out.push_u32_le(item.size.to_u32())
+        out.push_u32_le(item.size.to_u32())
+        out.push_u16_le(entry.name.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_str(entry.name)
+        out.push_bytes(entry.data.view_of())
+    }
+    for i in 0..plan.manifest.len() {
+        let item = plan.manifest[i]
+        out.push_u32_le(EXPORT_ZIP_CENTRAL_HEADER_SIGNATURE)
+        out.push_u16_le(EXPORT_ZIP_VERSION)
+        out.push_u16_le(EXPORT_ZIP_VERSION)
+        out.push_u16_le(EXPORT_ZIP_FLAGS_UTF8)
+        out.push_u16_le(EXPORT_ZIP_METHOD_STORE)
+        out.push_u16_le(export_zip_dos_time(item.modified))
+        out.push_u16_le(export_zip_dos_date(item.modified))
+        out.push_u32_le(item.crc32)
+        out.push_u32_le(item.size.to_u32())
+        out.push_u32_le(item.size.to_u32())
+        out.push_u16_le(item.name.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(if item.directory { EXPORT_ZIP_DOS_DIRECTORY_ATTR } else { 0u32 })
+        out.push_u32_le(item.local_header_offset.to_u32())
+        out.push_str(item.name)
+    }
+    out.push_u32_le(EXPORT_ZIP_EOCD_SIGNATURE)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(plan.metadata.entry_count.to_u16())
+    out.push_u16_le(plan.metadata.entry_count.to_u16())
+    out.push_u32_le(plan.metadata.central_directory_size.to_u32())
+    out.push_u32_le(plan.metadata.central_directory_offset.to_u32())
+    out.push_u16_le(0u16)
+    ExportZipArchive {
+        bytes: out,
+        manifest: plan.manifest,
+        metadata: plan.metadata,
+    }
+}
+
+/// Plan and encode entries into ZIP bytes, rejecting invalid or oversized input.
+pub fn export_zip_build(move entries: Vec<ExportZipEntry>, limits: ExportZipLimits) -> Result<ExportZipArchive, ExportZipError> {
+    match export_zip_plan(move entries, limits) {
+        .Ok(plan) => .Ok(export_zip_build_plan(move plan)),
+        .Err(error) => .Err(error),
+    }
+}
+
+priv fn export_zip_error(problem: ExportZipProblem, entry: str) -> ExportZipError {
+    let message = if entry.is_empty() {
+        "ZIP export rejected: ${export_zip_reason(problem)}."
+    } else {
+        "ZIP export rejected '${entry}': ${export_zip_reason(problem)}."
+    }
+    ExportZipError { problem: problem, entry: entry.clone(), message: message }
+}
+
+priv fn export_zip_reason(problem: ExportZipProblem) -> str {
+    match problem {
+        .EmptyName => "the entry name is empty",
+        .BackslashNotAllowed => "backslashes are not allowed; use forward slashes",
+        .AbsoluteName => "absolute paths are not allowed",
+        .ParentSegment => "parent segments ('..') are not allowed",
+        .CurrentSegment => "current-directory segments ('.') are not allowed",
+        .EmptySegment => "empty path segments are not allowed",
+        .ForbiddenCharacter => "the name contains a control or reserved character",
+        .TrailingDotOrSpace => "a path segment ends with a dot or space",
+        .DirectoryHasData => "directory entries must not contain data",
+        .NameTooLong => "the name exceeds the name byte limit",
+        .DuplicateName => "another entry has the same path",
+        .PathConflict => "the path conflicts with an existing file or directory path",
+        .InvalidTimestamp => "the timestamp is outside the DOS date/time range",
+        .EntryTooLarge => "the entry data exceeds the entry size limit",
+        .TooManyEntries => "the archive has too many entries",
+        .TotalTooLarge => "the total data size exceeds the total size limit",
+        .ArchiveTooLarge => "the encoded archive exceeds the archive size limit",
+    }
+}
+
+priv fn export_zip_days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        1u8 | 3u8 | 5u8 | 7u8 | 8u8 | 10u8 | 12u8 => 31u8,
+        4u8 | 6u8 | 9u8 | 11u8 => 30u8,
+        2u8 => if export_zip_is_leap_year(year) { 29u8 } else { 28u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn export_zip_is_leap_year(year: u16) -> bool {
+    if year % 400u16 == 0u16 { return true }
+    if year % 100u16 == 0u16 { return false }
+    year % 4u16 == 0u16
+}
+
+priv fn export_zip_dos_time(ts: ExportZipTimestamp) -> u16 {
+    (ts.hour.to_u16() * 2048u16) + (ts.minute.to_u16() * 32u16) + (ts.second.to_u16() / 2u16)
+}
+
+priv fn export_zip_dos_date(ts: ExportZipTimestamp) -> u16 {
+    ((ts.year - 1980u16) * 512u16) + (ts.month.to_u16() * 32u16) + ts.day.to_u16()
+}
+
+priv fn export_zip_crc_table() -> Vec<u32> {
+    let table = Vec<u32>.with_capacity(256u64)
+    for n in 0..256u64 {
+        let c = n.to_u32()
+        for _ in 0..8u64 {
+            if (c & 1u32) != 0u32 {
+                c = (c >> 1u32) ^ 0xEDB88320u32
+            } else {
+                c = c >> 1u32
+            }
+        }
+        table.push(c)
+    }
+    table
+}
+
+priv fn export_zip_crc32_table(table: Vec<u32>, data: [u8]) -> u32 {
+    let crc = 0xFFFFFFFFu32
+    for i in 0..data.len() {
+        let index = ((crc ^ data[i].to_u32()) & 0xFFu32).to_u64()
+        crc = (crc >> 8u32) ^ table[index]
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+priv fn export_zip_name_order(a: str, b: str) -> std.Ordering {
+    let len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb {
+            if ab < bb { return .Less }
+            return .Greater
+        }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn export_zip_path_conflict(files: Vec<str>, dirs: Vec<str>) -> Option<str> {
+    let file_index = 0u64
+    let dir_index = 0u64
+    while file_index < files.len() && dir_index < dirs.len() {
+        let order = export_zip_name_order(files[file_index], dirs[dir_index])
+        if order is .Equal { return .Some(files[file_index].clone()) }
+        if order is .Less {
+            file_index += 1u64
+        } else {
+            dir_index += 1u64
+        }
+    }
+    .None
+}

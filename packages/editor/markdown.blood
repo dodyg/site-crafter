@@ -1,0 +1,166 @@
+namespace sitecrafter.editor
+
+/// GFM task-list marker state from a list item.
+@derive(Copy, Eq, Show)
+pub enum MdTaskState {
+    None
+    Unchecked
+    Checked
+}
+
+/// List marker kind and ordinal carried by list events.
+@derive(Copy, Eq, Show)
+pub enum MdListKind {
+    Bullet
+    Ordered { start: u64 }
+}
+
+/// Block-level editing event derived from pkg/md EventStream.
+@derive(Copy, Eq, Show)
+pub enum MdBlockKind {
+    Quote { count: u64 }
+    EndQuote { count: u64 }
+    ListEnd { kind: MdListKind, count: u64 }
+    Item { kind: MdListKind, task: MdTaskState }
+    EndItem
+    Heading { level: u64 }
+    Paragraph { tight: bool }
+    Rule
+    Code { role: FenceRole }
+    Html
+    Table
+}
+
+/// One block event with original-document byte spans.
+/// span is the full raw event range; text_span and info_span are mapped content ranges.
+@derive(Eq, Show)
+pub struct MdBlock {
+    pub kind: MdBlockKind
+    pub span: Span
+    pub text_span: Span
+    pub info_span: Span
+}
+
+/// Markdown editing model: front matter, pkg/md blocks, and protected source ranges.
+pub struct MarkdownDocument {
+    pub front_matter: Option<FrontMatter>
+    pub body_start: u64
+    pub source_len: u64
+    pub blocks: Vec<MdBlock>
+    pub inlines: Vec<MarkdownInline>
+    pub protected: Vec<ProtectedRange>
+    pub extensions: BouzeExtensions
+}
+
+/// Parse a Markdown document through pkg/md.EventStream (GFM) and the Bouze extension layer.
+pub fn parse_markdown(text: str) -> MarkdownDocument {
+    let protection = scan_markdown_protection(text)
+    let extensions = scan_bouze_extensions(text, protection)
+    let front_matter = protection.front_matter
+    let body_start = if front_matter is .Some(fm) { fm.span.end } else { 0u64 }
+    let blocks: Vec<MdBlock> = []
+    let all_bytes: [u8] = text
+    let body: [u8] = if body_start <= all_bytes.len { all_bytes[body_start..all_bytes.len] } else { all_bytes[0u64..0u64] }
+    let stream = md.EventStream.new(.Gfm)
+    if body.len > 0u64 {
+        stream.feed(body, |batch, mut _inlines| {
+            collect_markdown_batch(batch, body_start, mut blocks)
+        })
+    }
+    stream.finish(|batch, mut _inlines| {
+        collect_markdown_batch(batch, body_start, mut blocks)
+    })
+    let inlines: Vec<MarkdownInline> = []
+    for i in 0..blocks.len() {
+        let block = blocks[i].clone()
+        let inline_block = block.kind is .Paragraph { .. } || block.kind is .Heading { .. }
+        if inline_block && !block.text_span.is_empty() {
+            let found = scan_markdown_inlines(text, block.text_span.start, block.text_span.end, protection)
+            for j in 0..found.len() { inlines.push(found[j]) }
+        }
+    }
+    let protected = merge_unsupported_protected(protection.ranges, extensions.unsupported)
+    MarkdownDocument {
+        front_matter,
+        body_start,
+        source_len: text.len(),
+        blocks,
+        inlines,
+        protected,
+        extensions,
+    }
+}
+
+/// First block event whose raw source span contains offset.
+pub fn MarkdownDocument.block_at(doc: MarkdownDocument, offset: u64) -> Option<MdBlock> {
+    for i in 0..doc.blocks.len() {
+        let block = doc.blocks[i].clone()
+        if block.span.contains(offset) { return .Some(block) }
+    }
+    .None
+}
+
+priv fn collect_markdown_batch(batch: md.Batch, body_start: u64, mut blocks: Vec<MdBlock>) {
+    for i in 0u64..batch.events.len {
+        let raw = batch.sources[i]
+        let span = Span.new(body_start + raw.start, body_start + raw.end)
+        let empty = Span.new(0u64, 0u64)
+        let kind: MdBlockKind = .Rule
+        let text_span = empty
+        let info_span = empty
+        match batch.events[i] {
+            .Quote { count } => { kind = .Quote { count } }
+            .EndQuote { count } => { kind = .EndQuote { count } }
+            .EndList { kind: list_kind, count } => {
+                kind = .ListEnd { kind: map_list_kind(list_kind), count }
+            }
+            .Item { kind: list_kind, position, task } => {
+                kind = .Item { kind: map_list_kind(list_kind), task: map_task(task) }
+            }
+            .EndItem => { kind = .EndItem }
+            .Heading { level, text: content } => {
+                kind = .Heading { level }
+                text_span = map_md_span(batch, content, body_start)
+            }
+            .Para { text: content, .. } => {
+                kind = .Paragraph { tight: md.is_tight_para(batch.events, i) }
+                text_span = map_md_span(batch, content, body_start)
+            }
+            .Rule => { kind = .Rule }
+            .Code { info, text: content } => {
+                kind = .Code { role: fence_role_bytes(info.slice(batch.text)) }
+                info_span = map_md_span(batch, info, body_start)
+                text_span = map_md_span(batch, content, body_start)
+            }
+            .Raw { text: content } => {
+                kind = .Html
+                text_span = map_md_span(batch, content, body_start)
+            }
+            .Table { text: content, .. } => {
+                kind = .Table
+                text_span = map_md_span(batch, content, body_start)
+            }
+        }
+        blocks.push(MdBlock { kind, span, text_span, info_span })
+    }
+}
+
+priv fn map_md_span(batch: md.Batch, span: md.Span, body_start: u64) -> Span {
+    let mapped = batch.source_span(span)
+    Span.new(body_start + mapped.start, body_start + mapped.end)
+}
+
+priv fn map_list_kind(kind: md.ListKind) -> MdListKind {
+    match kind {
+        .Bullet => .Bullet,
+        .Ordered { start } => .Ordered { start },
+    }
+}
+
+priv fn map_task(task: md.TaskState) -> MdTaskState {
+    match task {
+        .None => .None,
+        .Unchecked => .Unchecked,
+        .Checked => .Checked,
+    }
+}

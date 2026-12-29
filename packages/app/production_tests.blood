@@ -1,0 +1,211 @@
+namespace sitecrafter.app
+
+priv fn prod_test_blocked(verdict: ProductionOverlapVerdict) -> bool {
+    verdict is .Blocked { .. }
+}
+
+test "production normalizes windows and posix paths and resolves parent segments" {
+    assert production_normalize_path("C:\\work\\site\\_site\\") == "C:/work/site/_site"
+    assert production_normalize_path("c:/work/./site/../site/_site") == "C:/work/site/_site"
+    assert production_normalize_path("/srv/site//_site/") == "/srv/site/_site"
+    assert production_normalize_path("/srv/site/../../etc") == "/etc"
+    assert production_normalize_path("a\\b\\..\\c") == "a/c"
+    assert production_normalize_path("..\\out") == "../out"
+    assert production_normalize_path("..\\..\\out") == "../../out"
+    assert production_normalize_path("\\\\server\\share\\dir\\..\\out") == "//server/share/out"
+    assert production_normalize_path("") == ""
+    assert production_normalize_path("C:/") == "C:/"
+    assert production_normalize_path("/") == "/"
+    assert production_resolve_path("C:\\work\\site", "_site") == "C:/work/site/_site"
+    assert production_resolve_path("C:\\work\\site", "..\\out") == "C:/work/out"
+    assert production_resolve_path("/work/site", "_site") == "/work/site/_site"
+    assert production_resolve_path("/work/site", "../out") == "/work/out"
+    assert production_resolve_path("C:\\work\\site", "C:\\other\\out") == "C:/other/out"
+    assert production_resolve_path("C:\\work\\site", "\\work") == "C:/work"
+}
+
+test "production path containment handles windows case and posix case sensitivity" {
+    assert production_path_is_within("C:/work/site/_site", "C:/work/site")
+    assert production_path_is_within("c:\\WORK\\site\\_site", "C:\\work\\site")
+    assert production_path_is_within("C:/work/site", "C:/work/site")
+    assert !production_path_is_within("C:/work/site2", "C:/work/site")
+    assert !production_path_is_within("C:/work", "C:/work/site")
+    assert production_path_is_within("/work/site/_site", "/work/site")
+    assert production_path_is_within("/work/site/a/../_site", "/work/site")
+    assert !production_path_is_within("/Work/site", "/work/site")
+    assert !production_path_is_within("/work/site2", "/work/site")
+    assert production_path_is_within("/anything", "/")
+    assert production_path_is_within("C:/anything", "C:/")
+}
+
+test "production rejects unsafe targets root parent and parent escapes" {
+    assert production_validate_output_target("", "C:\\work\\site", "C:\\work\\site") is .Invalid { path: "", problem: .Empty }
+    assert production_validate_output_target("   ", "C:\\work\\site", "C:\\work\\site") is .Invalid { path: "", problem: .Empty }
+    assert production_validate_output_target("C:\\work\\site", "C:\\work\\site", "C:\\work\\site") is .Invalid { path: "C:/work/site", problem: .ProjectRoot }
+    assert production_validate_output_target(".", "C:\\work\\site", "C:\\work\\site") is .Invalid { path: "C:/work/site", problem: .ProjectRoot }
+    assert production_validate_output_target("C:\\work", "C:\\work\\site", "C:\\work\\site") is .Invalid { path: "C:/work", problem: .AncestorOfProject }
+    assert production_validate_output_target("C:\\work\\site\\..", "C:\\work\\site", "C:\\work\\site") is .Invalid { path: "C:/work", problem: .AncestorOfProject }
+    assert production_validate_output_target("\\work", "C:\\work\\site", "C:\\work\\site") is .Invalid { path: "C:/work", problem: .AncestorOfProject }
+    assert production_validate_output_target("C:\\", "C:\\work\\site", "C:\\work\\site") is .Invalid { path: "C:/", problem: .AncestorOfProject }
+    assert production_validate_output_target("C:\\work\\site\\sub\\..\\_site", "C:\\work\\site", "C:\\work\\site") is .Valid { path: "C:/work/site/_site" }
+    assert production_validate_output_target("C:\\work\\site\\_site", "C:\\work\\site", "C:\\work\\site") is .Valid { path: "C:/work/site/_site" }
+    assert production_validate_output_target("/work/site/_site", "/work/site", "/work/site") is .Valid { path: "/work/site/_site" }
+    assert production_validate_output_target("/work", "/work/site", "/work/site") is .Invalid { path: "/work", problem: .AncestorOfProject }
+    assert production_validate_output_target("/", "/work/site", "/work/site") is .Invalid { path: "/", problem: .AncestorOfProject }
+    assert production_validate_output_target("../out", "/work/site", "/work/site") is .Valid { path: "/work/out" }
+    assert production_validate_output_target("/work/site/_content", "/work/site", "/work/site/_content") is .Invalid { path: "/work/site/_content", problem: .SourceRoot }
+    assert production_validate_output_target("/work/shared", "/work/site", "/work/shared/content") is .Invalid { path: "/work/shared", problem: .AncestorOfSource }
+    assert production_validate_output_target("../out", "", "") is .Invalid { path: "../out", problem: .ParentEscape }
+
+    assert production_validate_staging_target("C:\\work\\site", "C:\\work\\site", "C:\\work\\site") is .Invalid { path: "C:/work/site", problem: .ProjectRoot }
+    assert production_validate_staging_target("C:\\work\\site\\.bouze\\staging", "C:\\work\\site", "C:\\work\\site") is .Invalid { path: "C:/work/site/.bouze/staging", problem: .InsideSource }
+    assert production_validate_staging_target("C:\\work\\staging", "C:\\work\\site", "C:\\work\\site") is .Valid { path: "C:/work/staging" }
+    assert production_validate_staging_target("C:\\work\\site\\..\\staging", "C:\\work\\site", "C:\\work\\site") is .Valid { path: "C:/work/staging" }
+    assert production_validate_staging_target("/work/site/_content", "/work/site", "/work/site/_content") is .Invalid { path: "/work/site/_content", problem: .SourceRoot }
+    assert production_validate_staging_target("/work/site/.bouze", "/work/site", "/work/site/_content") is .Invalid { path: "/work/site/.bouze", problem: .InsideSource }
+    assert production_validate_staging_target("/work/staging", "/work/site", "/work/site/_content") is .Valid { path: "/work/staging" }
+
+    assert production_staging_outside_source("/work/staging", "/work/site", "/work/site/_content")
+    assert !production_staging_outside_source("/work/site/.bouze/staging", "/work/site", "/work/site/_content")
+    assert !production_staging_outside_source("C:\\work\\site\\build", "C:\\work\\site", "C:\\work\\site")
+    assert production_staging_outside_source("C:\\work\\staging", "C:\\work\\site", "C:\\work\\site")
+
+    assert production_targets_overlap("C:\\work\\site\\_site", "C:\\work\\site\\_site\\stage", "C:\\work\\site")
+    assert production_targets_overlap("C:\\work\\site\\_site", "c:/WORK/site/_site", "C:\\work\\site")
+    assert !production_targets_overlap("C:\\work\\site\\_site", "C:\\work\\staging", "C:\\work\\site")
+}
+
+test "production detects broad workflow inputs overlapping output inside source" {
+    match production_check_output_overlap("C:\\work\\site\\_site", "C:\\work\\site", "C:\\work\\site", ["**/*"]) {
+        .Blocked { path, pattern, guidance } => {
+            assert path == "_site"
+            assert pattern == "**/*"
+            assert guidance.contains("_site")
+            assert guidance.contains("Exclude '_site/**'")
+            assert guidance.contains("outside the source tree")
+        },
+        .Clear => assert false,
+    }
+
+    assert prod_test_blocked(production_check_output_overlap("/work/site/_site", "/work/site", "/work/site", ["**/*"]))
+    assert prod_test_blocked(production_check_output_overlap("/work/site/_site", "/work/site", "/work/site", ["**/*.html"]))
+    assert prod_test_blocked(production_check_output_overlap("/work/site/_site", "/work/site", "/work/site", ["_site/**/*"]))
+    assert !prod_test_blocked(production_check_output_overlap("/work/site/_site", "/work/site", "/work/site", ["_content/**/*", "_data/**/*", "_includes/**/*"]))
+    assert !prod_test_blocked(production_check_output_overlap("/work/site/_site", "/work/site", "/work/site", ["**/*", "!_site/**"]))
+    assert !prod_test_blocked(production_check_output_overlap("/work/export", "/work/site", "/work/site", ["**/*"]))
+    assert prod_test_blocked(production_check_output_overlap("/work/site/_content/_site", "/work/site", "/work/site/_content", ["**/*"]))
+    assert !prod_test_blocked(production_check_output_overlap("/work/site/_site", "/work/site", "/work/site/_content", ["**/*"]))
+    assert prod_test_blocked(production_check_output_overlap("/work/site/_content/out", "/work/site", "/work/site", ["_content/**/*"]))
+    assert !prod_test_blocked(production_check_output_overlap("/work/site/_site", "/work/site", "/work/site", ["_content/**/*"]))
+
+    assert production_glob_match("**/*", "_site")
+    assert production_glob_match("**\\*", "_site")
+    assert production_glob_match("**/*.md", "_content/post.md")
+    assert production_glob_match("_content/**/*", "_content/post.md")
+    assert production_glob_match("**", "_site/index.html")
+    assert production_glob_match("*.html", "index.html")
+    assert !production_glob_match("*", "_site/index.html")
+    assert !production_glob_match("_content/**/*", "assets/site.css")
+
+    assert production_input_pattern_covers(["**/*"], "_site")
+    assert production_input_pattern_covers(["_site/**/*"], "_site")
+    assert production_input_pattern_covers(["_site/index.html"], "_site")
+    assert !production_input_pattern_covers(["_content/**/*"], "_site")
+
+    assert production_output_inside_source("C:\\work\\site\\_site", "C:\\work\\site", "C:\\work\\site")
+    assert !production_output_inside_source("C:\\work\\export", "C:\\work\\site", "C:\\work\\site")
+    assert !production_output_inside_source("C:\\work\\site\\_site", "C:\\work\\site", "C:\\work\\site\\_content")
+    assert production_output_inside_source("C:\\work\\site\\_content\\out", "C:\\work\\site", "C:\\work\\site\\_content")
+    assert production_overlap_guidance("", "**/*").contains("outside the source tree")
+}
+
+test "production plan preserves user files and removes only tracked stale generated paths" {
+    let current: Vec<str> = ["index.html", "assets\\site.css"]
+    let tracked: Option<Vec<str>> = Option.Some(["index.html", "assets/site.css", "old.html", "gone.html"])
+    let existing: Vec<str> = ["index.html", "assets/site.css", "old.html", "user-notes.txt", "assets/old.css"]
+
+    let cls = production_classify_output(current, tracked, existing)
+    assert cls.current == ["assets/site.css", "index.html"]
+    assert cls.stale_generated == ["old.html"]
+    assert cls.missing_generated == ["gone.html"]
+    assert cls.unmanaged == ["assets/old.css", "user-notes.txt"]
+
+    let publish = production_publish_plan(current, tracked, existing)
+    assert publish.create.len() == 0u64
+    assert publish.overwrite_generated == ["assets/site.css", "index.html"]
+    assert publish.unmanaged_collisions.len() == 0u64
+    assert publish.preserved_unmanaged == ["assets/old.css", "user-notes.txt"]
+    assert publish.preserved_stale_generated == ["old.html"]
+    assert !publish.requires_confirmation
+
+    let cleanup = production_cleanup_plan(current, tracked, existing)
+    assert cleanup.removable == ["old.html"]
+    assert cleanup.missing_tracked == ["gone.html"]
+    assert cleanup.kept_current == ["assets/site.css", "index.html"]
+    assert cleanup.preserved_unmanaged == ["assets/old.css", "user-notes.txt"]
+    assert cleanup.has_record
+    assert cleanup.requires_confirmation
+    assert !cleanup.removable.contains("user-notes.txt")
+    assert !cleanup.removable.contains("assets/old.css")
+}
+
+test "production no record classifies existing files as unmanaged and offers no cleanup" {
+    let existing: Vec<str> = ["index.html", "old.html", "old-export\\legacy.html"]
+
+    let cls = production_classify_output(["index.html"], Option.None, existing)
+    assert cls.current == ["index.html"]
+    assert cls.stale_generated.len() == 0u64
+    assert cls.missing_generated.len() == 0u64
+    assert cls.unmanaged == ["old-export/legacy.html", "old.html"]
+
+    let standalone = production_classify_existing_without_record(["old-export\\legacy.html", "old.html", "old.html"])
+    assert standalone.current.len() == 0u64
+    assert standalone.stale_generated.len() == 0u64
+    assert standalone.unmanaged == ["old-export/legacy.html", "old.html"]
+
+    let publish = production_publish_plan(["index.html"], Option.None, existing)
+    assert publish.unmanaged_collisions == ["index.html"]
+    assert publish.overwrite_generated.len() == 0u64
+    assert publish.requires_confirmation
+    assert publish.preserved_unmanaged == ["old-export/legacy.html", "old.html"]
+
+    let cleanup = production_cleanup_plan(["index.html"], Option.None, existing)
+    assert cleanup.removable.len() == 0u64
+    assert cleanup.has_record == false
+    assert cleanup.requires_confirmation == false
+    assert cleanup.kept_current == ["index.html"]
+    assert cleanup.preserved_unmanaged == ["old-export/legacy.html", "old.html"]
+}
+
+test "production publish flags unmanaged collisions and never silently overwrites" {
+    let current: Vec<str> = ["index.html", "about/index.html", "new/page.html"]
+    let tracked: Option<Vec<str>> = Option.Some(["index.html", "old.html"])
+    let existing: Vec<str> = ["index.html", "about/index.html", "CNAME", "old.html"]
+
+    let publish = production_publish_plan(current, tracked, existing)
+    assert publish.create == ["new/page.html"]
+    assert publish.overwrite_generated == ["index.html"]
+    assert publish.unmanaged_collisions == ["about/index.html"]
+    assert publish.requires_confirmation
+    assert publish.preserved_unmanaged == ["CNAME"]
+    assert publish.preserved_stale_generated == ["old.html"]
+    assert !publish.overwrite_generated.contains("about/index.html")
+    assert !publish.create.contains("about/index.html")
+
+    let tracked_empty: Option<Vec<str>> = Option.Some(Vec<str>.new())
+    let empty_record = production_publish_plan(["index.html"], tracked_empty, ["index.html"])
+    assert empty_record.unmanaged_collisions == ["index.html"]
+    assert empty_record.requires_confirmation
+}
+
+test "production output classification normalizes separators and duplicate paths deterministically" {
+    let tracked: Option<Vec<str>> = Option.Some(["index.html", "old\\page.html", "index.html"])
+    let existing: Vec<str> = ["assets\\site.css", ".\\index.html", "old/page.html", "user\\file.txt"]
+    let current: Vec<str> = ["index.html", "assets/site.css", "index.html"]
+
+    let cls = production_classify_output(current, tracked, existing)
+    assert cls.current == ["assets/site.css", "index.html"]
+    assert cls.stale_generated == ["old/page.html"]
+    assert cls.missing_generated.len() == 0u64
+    assert cls.unmanaged == ["user/file.txt"]
+}

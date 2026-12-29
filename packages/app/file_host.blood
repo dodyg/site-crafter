@@ -1,0 +1,60 @@
+namespace sitecrafter.app
+
+@derive(Copy, Eq, Show)
+pub enum SaveOutcome {
+    Saved { id: u64, revision: u64 }
+    Missing
+    Stale
+    IoFailed
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileOpenOutcome {
+    Opened { id: u64 }
+    Existing { id: u64 }
+    ReadFailed
+}
+
+/// Read a UTF-8 source file, returning None when missing, malformed, or unreadable.
+pub fn read_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+}
+
+/// Atomically write UTF-8 text so interruption never truncates an existing file.
+pub fn write_text_atomic(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Open a file from disk into a tab session, focusing an existing tab for the same path.
+pub fn open_file_tab(mut session: TabSession, path: str) -> FileOpenOutcome needs { std.sys.Fs } {
+    let disk_opt = read_text_file(path)
+    if disk_opt is .None { return .ReadFailed }
+    let disk = disk_opt ?? ""
+    match TabSession.open(mut session, path, disk) {
+        .Opened { id } => .Opened { id },
+        .Existing { id } => .Existing { id },
+    }
+}
+
+/// Save a tab atomically through std.sys.Fs and mark its revision saved on success.
+pub fn save_tab(mut session: TabSession, id: u64) -> SaveOutcome needs { std.sys.Fs } {
+    let request_opt = TabSession.prepare_save(session, id)
+    if request_opt is .None { return .Missing }
+    let request = request_opt ?? SaveRequest { id, path: "", revision: 0u64, text: "" }
+    if !write_text_atomic(request.path, request.text) { return .IoFailed }
+    if TabSession.mark_saved(mut session, request.id, request.revision) {
+        .Saved { id: request.id, revision: request.revision }
+    } else {
+        .Stale
+    }
+}

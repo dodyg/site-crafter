@@ -1,0 +1,983 @@
+namespace sitecrafter.app
+
+// ---------------------------------------------------------------------------
+// Verified Bouze runtime downloads and updates (PRJ-07)
+// ---------------------------------------------------------------------------
+//
+// Pure model for explicit Bouze runtime installs/updates from official GitHub
+// releases. No network, filesystem, process, or clock access lives here: the
+// host fetches release metadata, downloads the selected asset, calls
+// `verify_asset` / `runtime_verification` before use, and only then installs it
+// under the app-data runtime directory. Every download plan requires an
+// explicit user action so a build or background path can never start an update.
+//
+// Asset naming rules:
+// - The file name must start with token `bouze`, contain an adjacent
+//   OS/architecture token pair, and end with `.zip`, `.tar.gz`, `.tgz`,
+//   `.tar.xz`, `.tar.bz2`, or `.tar`.
+// - Tokens are split on any non-alphanumeric byte and compared lowercase.
+// - OS tokens: win/windows (Windows), osx/macos/darwin (macOS), linux.
+// - Architecture tokens: x64/amd64 (64-bit Intel/AMD), arm64/aarch64 (ARM64).
+// - Windows ARM64 prefers a native win-arm64/windows-arm64 asset when one is
+//   published; otherwise it selects the win-x64 asset under emulation, as the
+//   current Bouze release line has no native Windows ARM64 build.
+//
+// Release metadata rules:
+// - Only `tag_name` and the `assets` array are parsed. Unknown fields are
+//   skipped; malformed JSON, duplicate keys, missing/empty tags, and empty
+//   asset lists are rejected.
+// - Each asset requires `name`, `browser_download_url`, and `size`. Its
+//   `digest` is used when present as `sha256:<64 hex>` (normalized to lowercase).
+//   A missing or null digest leaves `sha256` empty so a sidecar `.sha256` or
+//   `checksums.txt` can fill it with `runtime_release_resolve_checksums` or
+//   `runtime_checksum_from_sidecar`; otherwise the download plan refuses the
+//   asset because no published checksum is available. Non-SHA-256 digest values
+//   are rejected as malformed metadata.
+
+/// Relative app-data directory where downloaded Bouze runtimes live.
+pub const RUNTIME_RELEASE_APP_DATA_DIR: str = "runtime/bouze"
+
+/// Supported runtime platforms. Windows ARM64 currently runs the win-x64
+/// Bouze asset under emulation because Bouze publishes no native Windows ARM64
+/// build; macOS Intel and Windows ARM64 native builds are not claimed.
+@derive(Copy, Eq, Show)
+pub enum RuntimePlatform {
+    WindowsArm64
+    WindowsX64
+    MacArm64
+    LinuxX64
+    LinuxArm64
+}
+
+/// One published release asset with its verified-download metadata.
+@derive(Eq, Show)
+pub struct RuntimeReleaseAsset {
+    pub name: str
+    pub url: str
+    pub sha256: str
+    pub size: u64
+}
+
+/// Parsed GitHub release metadata needed for runtime installation.
+@derive(Eq, Show)
+pub struct RuntimeRelease {
+    pub tag: str
+    pub assets: Vec<RuntimeReleaseAsset>
+}
+
+/// Explicit action state for runtime install/update. Only user-initiated
+/// actions may produce an executable download plan; builds never update.
+@derive(Copy, Eq, Show)
+pub enum RuntimeUpdateAction {
+    None
+    UserInstall
+    UserUpdate
+    Build
+}
+
+/// Download plan result. `ok` is true only when the action is explicit, the
+/// asset has an HTTPS URL, a published SHA-256 checksum, a safe asset/tag name,
+/// and a target strictly inside the app-data runtime directory. Diagnostics
+/// explain failures and include retry/manual-location guidance.
+@derive(Eq, Show)
+pub struct RuntimeDownloadPlan {
+    pub ok: bool
+    pub url: str
+    pub asset_name: str
+    pub expected_sha256: str
+    pub target_path: str
+    pub diagnostics: Vec<str>
+}
+
+/// One checksum entry parsed from a `.sha256` sidecar or `checksums.txt`.
+@derive(Eq, Show)
+pub struct RuntimeChecksumEntry {
+    pub name: str
+    pub sha256: str
+}
+
+/// Categories of runtime download failure used for recovery guidance.
+@derive(Copy, Eq, Show)
+pub enum RuntimeDownloadFailure {
+    Network
+    ChecksumMissing
+    ChecksumMismatch
+    UnsafeTarget
+}
+
+/// Retry and manual-location guidance for a failed runtime download.
+@derive(Eq, Show)
+pub struct RuntimeDownloadRecovery {
+    pub retry: bool
+    pub manual_location: str
+    pub diagnostics: Vec<str>
+}
+
+/// Result of verifying downloaded bytes against an expected SHA-256 checksum.
+@derive(Copy, Eq, Show)
+pub enum RuntimeVerificationStatus {
+    Verified
+    ChecksumMissing
+    ChecksumInvalid
+    ChecksumMismatch
+}
+
+/// Structured verification result with actionable diagnostics.
+@derive(Eq, Show)
+pub struct RuntimeVerification {
+    pub status: RuntimeVerificationStatus
+    pub expected_sha256: str
+    pub actual_sha256: str
+    pub diagnostics: Vec<str>
+}
+
+/// Stable platform name used in diagnostics and the app-data layout.
+pub fn runtime_platform_name(platform: RuntimePlatform) -> str {
+    match platform {
+        .WindowsArm64 => "windows-arm64",
+        .WindowsX64 => "windows-x64",
+        .MacArm64 => "macos-arm64",
+        .LinuxX64 => "linux-x64",
+        .LinuxArm64 => "linux-arm64",
+    }
+}
+
+/// Parse a platform name, accepting the release token aliases `win-arm64`,
+/// `win-x64`, and `osx-arm64`.
+pub fn runtime_platform_from_name(name: str) -> Option<RuntimePlatform> {
+    let lower = rr_ascii_lower(name.trim())
+    if lower == "windows-arm64" || lower == "win-arm64" { return .Some(.WindowsArm64) }
+    if lower == "windows-x64" || lower == "win-x64" { return .Some(.WindowsX64) }
+    if lower == "macos-arm64" || lower == "osx-arm64" { return .Some(.MacArm64) }
+    if lower == "linux-x64" { return .Some(.LinuxX64) }
+    if lower == "linux-arm64" { return .Some(.LinuxArm64) }
+    .None
+}
+
+/// Executable name inside an installed runtime directory.
+pub fn runtime_platform_executable_name(platform: RuntimePlatform) -> str {
+    match platform {
+        .WindowsArm64 | .WindowsX64 => "bouze.exe",
+        .MacArm64 | .LinuxX64 | .LinuxArm64 => "bouze",
+    }
+}
+
+/// True when `asset_name` matches `platform`'s native asset tokens.
+/// Windows ARM64 fallback to the win-x64 asset is intentionally separate and
+/// reported by `runtime_asset_requires_emulation`.
+pub fn runtime_asset_matches_platform(asset_name: str, platform: RuntimePlatform) -> bool {
+    let lower = rr_ascii_lower(asset_name.trim())
+    if !rr_asset_archive_suffix(lower) { return false }
+    let tokens = rr_asset_tokens(lower)
+    if tokens.len() < 2u64 { return false }
+    if tokens[0u64] != "bouze" { return false }
+    let i = 0u64
+    while i + 1u64 < tokens.len() {
+        if rr_os_token_matches(tokens[i], platform) && rr_arch_token_matches(tokens[i + 1u64], platform) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// True when the asset is the Windows x64 build selected for Windows ARM64
+/// under emulation.
+pub fn runtime_asset_requires_emulation(asset_name: str, platform: RuntimePlatform) -> bool {
+    match platform {
+        .WindowsArm64 => runtime_asset_matches_platform(asset_name, .WindowsX64),
+        _ => false,
+    }
+}
+
+/// Index of the runtime asset for `platform` in release order. Windows ARM64
+/// prefers a native arm64 asset and otherwise falls back to the win-x64 asset.
+pub fn runtime_release_select_asset_index(release: RuntimeRelease, platform: RuntimePlatform) -> Option<u64> {
+    match platform {
+        .WindowsArm64 => {
+            let fallback: Option<u64> = .None
+            for i in 0..release.assets.len() {
+                let asset = release.assets[i]
+                if runtime_asset_matches_platform(asset.name, .WindowsArm64) {
+                    return .Some(i)
+                }
+                if fallback is .None && runtime_asset_matches_platform(asset.name, .WindowsX64) {
+                    fallback = .Some(i)
+                }
+            }
+            fallback
+        },
+        _ => {
+            for i in 0..release.assets.len() {
+                let asset = release.assets[i]
+                if runtime_asset_matches_platform(asset.name, platform) {
+                    return .Some(i)
+                }
+            }
+            .None
+        },
+    }
+}
+
+/// Clone the selected asset so callers can own it without consuming the release.
+pub fn runtime_release_select_asset(release: RuntimeRelease, platform: RuntimePlatform) -> Option<RuntimeReleaseAsset> {
+    let index_opt = runtime_release_select_asset_index(release, platform)
+    if index_opt is .None { return .None }
+    let index = index_opt ?? 0u64
+    let asset = release.assets[index]
+    .Some(RuntimeReleaseAsset {
+        name: asset.name.clone(),
+        url: asset.url.clone(),
+        sha256: asset.sha256.clone(),
+        size: asset.size,
+    })
+}
+
+/// Parse GitHub release JSON for `tag_name` and `assets`. Malformed or empty
+/// metadata returns `.None`.
+pub fn runtime_release_parse(json: str) -> Option<RuntimeRelease> {
+    let bytes = std.bytes.of_str(json)
+    runtime_release_parse_bytes(bytes.view_of())
+}
+
+/// Byte-slice form of `runtime_release_parse`.
+pub fn runtime_release_parse_bytes(bytes: [u8]) -> Option<RuntimeRelease> {
+    let parsed: Option<RuntimeRelease> = try {
+        rr_parse_release(bytes)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parsed
+}
+
+/// Pure SHA-256 of `data`, returned as 64 lowercase hexadecimal characters.
+@overflow(wrap)
+pub fn sha256_hex(data: [u8]) -> str {
+    let padded = std.bytes.Bytes.with_capacity(data.len() + 72u64)
+    padded.push_bytes(data)
+    padded.push_byte(0x80u8)
+    let bit_len = data.len() * 8u64
+    while (padded.len() % 64u64) != 56u64 {
+        padded.push_byte(0u8)
+    }
+    padded.push_u64_be(bit_len)
+    let message = padded.view_of()
+
+    let h0 = 0x6a09e667u32
+    let h1 = 0xbb67ae85u32
+    let h2 = 0x3c6ef372u32
+    let h3 = 0xa54ff53au32
+    let h4 = 0x510e527fu32
+    let h5 = 0x9b05688cu32
+    let h6 = 0x1f83d9abu32
+    let h7 = 0x5be0cd19u32
+    let w = Vec.filled(64u64, 0u32)
+    let offset = 0u64
+    while offset + 64u64 <= message.len() {
+        for i in 0..16u64 {
+            let j = offset + i * 4u64
+            w[i] = (message[j].to_u32() << 24u32)
+                | (message[j + 1u64].to_u32() << 16u32)
+                | (message[j + 2u64].to_u32() << 8u32)
+                | message[j + 3u64].to_u32()
+        }
+        for i in 16..64u64 {
+            let x15 = w[i - 15u64]
+            let x2 = w[i - 2u64]
+            let s0 = rr_sha256_rotr(x15, 7u32) ^ rr_sha256_rotr(x15, 18u32) ^ (x15 >> 3u32)
+            let s1 = rr_sha256_rotr(x2, 17u32) ^ rr_sha256_rotr(x2, 19u32) ^ (x2 >> 10u32)
+            w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        let f = h5
+        let g = h6
+        let h = h7
+        for i in 0..64u64 {
+            let s1 = rr_sha256_rotr(e, 6u32) ^ rr_sha256_rotr(e, 11u32) ^ rr_sha256_rotr(e, 25u32)
+            let ch = (e & f) ^ ((0xFFFFFFFFu32 ^ e) & g)
+            let temp1 = h + s1 + ch + RUNTIME_SHA256_K[i] + w[i]
+            let s0 = rr_sha256_rotr(a, 2u32) ^ rr_sha256_rotr(a, 13u32) ^ rr_sha256_rotr(a, 22u32)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = s0 + maj
+            h = g
+            g = f
+            f = e
+            e = d + temp1
+            d = c
+            c = b
+            b = a
+            a = temp1 + temp2
+        }
+        h0 = h0 + a
+        h1 = h1 + b
+        h2 = h2 + c
+        h3 = h3 + d
+        h4 = h4 + e
+        h5 = h5 + f
+        h6 = h6 + g
+        h7 = h7 + h
+        offset += 64u64
+    }
+
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    rr_push_u32_hex(mut out, h0)
+    rr_push_u32_hex(mut out, h1)
+    rr_push_u32_hex(mut out, h2)
+    rr_push_u32_hex(mut out, h3)
+    rr_push_u32_hex(mut out, h4)
+    rr_push_u32_hex(mut out, h5)
+    rr_push_u32_hex(mut out, h6)
+    rr_push_u32_hex(mut out, h7)
+    out.to_str() ?? ""
+}
+
+/// Normalize a published or pasted SHA-256 value. ASCII whitespace is ignored,
+/// an optional case-insensitive `sha256:` prefix is accepted, and the result is
+/// 64 lowercase hex characters. Returns `.None` for empty, non-hex,
+/// wrong-length, or unsupported-algorithm input.
+pub fn normalize_sha256(value: str) -> Option<str> {
+    let cleaned = std.bytes.Bytes.with_capacity(80u64)
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !rr_ascii_space(b) { cleaned.push_byte(b) }
+    }
+    let text = cleaned.to_str() ?? ""
+    if text.is_empty() { return .None }
+    let start = 0u64
+    if rr_starts_with_ignore_case(text, "sha256:") {
+        start = 7u64
+    } else if text.contains(":") {
+        return .None
+    }
+    if text.len() - start != 64u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let i = start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            out.push_byte(b)
+        } else if b >= 65u8 && b <= 70u8 {
+            out.push_byte(b + 32u8)
+        } else if b >= 97u8 && b <= 102u8 {
+            out.push_byte(b)
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(out.to_str() ?? "")
+}
+
+/// True when `data` hashes to `expected_hex` (case/whitespace tolerant, with an
+/// optional `sha256:` prefix).
+pub fn verify_asset(data: [u8], expected_hex: str) -> bool {
+    let expected_opt = normalize_sha256(expected_hex)
+    if expected_opt is .None { return false }
+    let expected = expected_opt ?? ""
+    let actual = sha256_hex(data)
+    actual == expected
+}
+
+/// Parse `sha256sum`-style lines. Blank/comment/malformed lines are skipped;
+/// a line with only a hash yields an entry with an empty name (used by a
+/// single-file `.sha256` sidecar). Names use the basename after `/` or `\\`.
+pub fn runtime_checksums_parse(text: str) -> Vec<RuntimeChecksumEntry> {
+    let entries: Vec<RuntimeChecksumEntry> = []
+    for line in text.lines() {
+        let raw = line.trim()
+        if raw.is_empty() || raw.starts_with("#") { continue }
+        let end = rr_token_end(raw, 0u64)
+        if end == 0u64 { continue }
+        let hash_opt = normalize_sha256(raw[0u64..end])
+        if hash_opt is .None { continue }
+        let hash = hash_opt ?? ""
+        let name = rr_checksum_line_name(raw, end)
+        entries.push(RuntimeChecksumEntry { name, sha256: hash })
+    }
+    entries
+}
+
+/// Look up one asset name in parsed checksum entries. Conflicting duplicate
+/// hashes for the same name return `.None`.
+pub fn runtime_checksums_lookup(entries: Vec<RuntimeChecksumEntry>, asset_name: str) -> Option<str> {
+    let found = ""
+    let count = 0u64
+    for entry in entries {
+        if entry.name == asset_name {
+            if count == 0u64 {
+                found = entry.sha256.clone()
+            } else if found != entry.sha256 {
+                return .None
+            }
+            count += 1u64
+        }
+    }
+    if count == 0u64 { return .None }
+    .Some(found)
+}
+
+/// Resolve a per-asset `.sha256` sidecar text. A named matching line wins; a
+/// file containing exactly one unnamed hash is also accepted. Ambiguous or
+/// malformed sidecars return `.None`.
+pub fn runtime_checksum_from_sidecar(asset_name: str, text: str) -> Option<str> {
+    let entries = runtime_checksums_parse(text)
+    if entries.is_empty() { return .None }
+    let named = runtime_checksums_lookup(entries, asset_name)
+    if named is .Some(hash) { return .Some(hash) }
+    if entries.len() == 1u64 && entries[0u64].name.is_empty() {
+        return .Some(entries[0u64].sha256.clone())
+    }
+    .None
+}
+
+/// Fill empty asset checksums from a `checksums.txt` / multi-line sidecar.
+/// Existing valid digests are preserved (normalized lowercase); assets without
+/// a matching line stay empty so the download plan rejects them.
+pub fn runtime_release_resolve_checksums(release: RuntimeRelease, checksums_text: str) -> RuntimeRelease {
+    let entries = runtime_checksums_parse(checksums_text)
+    let assets: Vec<RuntimeReleaseAsset> = []
+    for i in 0..release.assets.len() {
+        let asset = release.assets[i]
+        let existing_opt = normalize_sha256(asset.sha256)
+        let sha = if existing_opt is .Some(normalized) {
+            normalized
+        } else if asset.sha256.trim().is_empty() {
+            let found = runtime_checksums_lookup(entries, asset.name)
+            found ?? ""
+        } else {
+            asset.sha256.trim().clone()
+        }
+        assets.push(RuntimeReleaseAsset {
+            name: asset.name.clone(),
+            url: asset.url.clone(),
+            sha256: sha,
+            size: asset.size,
+        })
+    }
+    RuntimeRelease { tag: release.tag.clone(), assets }
+}
+
+/// True only for explicit user install/update actions.
+pub fn runtime_update_action_explicit(action: RuntimeUpdateAction) -> bool {
+    match action {
+        .UserInstall | .UserUpdate => true,
+        .None | .Build => false,
+    }
+}
+
+/// Normalized app-data runtime root (`<app-data>/runtime/bouze`), or empty when
+/// `app_data_root` is not an absolute path.
+pub fn runtime_release_runtime_dir(app_data_root: str) -> str {
+    let root = preferences_normalize_path(app_data_root)
+    if root.is_empty() || !rr_path_is_absolute(root) { return "" }
+    preferences_join_path(root, RUNTIME_RELEASE_APP_DATA_DIR)
+}
+
+/// Installed release directory for a platform, strictly under the app-data
+/// runtime directory. Returns `.None` for unsafe roots, tags, or escapes.
+pub fn runtime_installed_platform_dir(app_data_root: str, platform: RuntimePlatform, tag: str) -> Option<str> {
+    if !rr_tag_safe(tag) { return .None }
+    let runtime_dir = runtime_release_runtime_dir(app_data_root)
+    if runtime_dir.is_empty() { return .None }
+    let platform_dir = preferences_join_path(runtime_dir, runtime_platform_name(platform))
+    let tag_dir = preferences_join_path(platform_dir, tag.trim())
+    if !rr_path_is_within(tag_dir, runtime_dir) { return .None }
+    .Some(tag_dir)
+}
+
+/// Installed Bouze executable path selector: `bouze.exe` on Windows and
+/// `bouze` on macOS/Linux under the release's platform directory.
+pub fn runtime_installed_program_path(app_data_root: str, platform: RuntimePlatform, tag: str) -> Option<str> {
+    let dir_opt = runtime_installed_platform_dir(app_data_root, platform, tag)
+    if dir_opt is .None { return .None }
+    let dir = dir_opt ?? ""
+    let program = preferences_join_path(dir, runtime_platform_executable_name(platform))
+    let runtime_dir = runtime_release_runtime_dir(app_data_root)
+    if runtime_dir.is_empty() || !rr_path_is_within(program, runtime_dir) { return .None }
+    .Some(program)
+}
+
+/// Verified download target path: `<app-data>/runtime/bouze/<platform>/<tag>/<asset>`.
+/// Returns `.None` for unsafe names, unsafe tags, relative roots, or escapes.
+pub fn runtime_download_target_path(
+    app_data_root: str,
+    platform: RuntimePlatform,
+    tag: str,
+    asset_name: str,
+) -> Option<str> {
+    if !rr_asset_file_name_safe(asset_name) || !rr_tag_safe(tag) { return .None }
+    let runtime_dir = runtime_release_runtime_dir(app_data_root)
+    if runtime_dir.is_empty() { return .None }
+    let platform_dir = preferences_join_path(runtime_dir, runtime_platform_name(platform))
+    let tag_dir = preferences_join_path(platform_dir, tag.trim())
+    let target = preferences_join_path(tag_dir, asset_name)
+    if !rr_path_is_within(target, runtime_dir) { return .None }
+    .Some(target)
+}
+
+/// Build a validated download plan for one asset. Refuses non-explicit actions,
+/// empty/non-HTTPS URLs, missing/invalid SHA-256 checksums, unsafe asset/tag
+/// names, non-absolute app-data roots, and targets outside the runtime dir.
+pub fn runtime_download_plan(
+    asset: RuntimeReleaseAsset,
+    platform: RuntimePlatform,
+    app_data_root: str,
+    tag: str,
+    action: RuntimeUpdateAction,
+) -> RuntimeDownloadPlan {
+    let diagnostics: Vec<str> = []
+    if !runtime_update_action_explicit(action) {
+        let message = match action {
+            .None => "No explicit runtime install or update was requested. Runtime updates never start automatically; choose Install or Update explicitly.",
+            .Build => "Runtime updates never start automatically during an active build. Finish the build, then choose Install or Update explicitly.",
+            .UserInstall | .UserUpdate => "",
+        }
+        diagnostics.push(message)
+    }
+
+    let url = asset.url.trim().clone()
+    if url.is_empty() {
+        diagnostics.push("The Bouze runtime release asset has no download URL. Retry with fresh release metadata, or download and verify the asset manually from the official Bouze GitHub releases page.")
+    } else if !rr_url_valid(url) {
+        diagnostics.push("The Bouze runtime download URL must be an https:// URL without whitespace or control characters. Retry release metadata, or download and verify the asset manually from the official Bouze GitHub releases page.")
+    }
+
+    let has_checksum = !asset.sha256.trim().is_empty()
+    let checksum_opt = normalize_sha256(asset.sha256)
+    let expected = ""
+    if checksum_opt is .Some(normalized) {
+        expected = normalized
+    }
+    if !has_checksum {
+        diagnostics.push("No published SHA-256 checksum is available for '${asset.name}'. Runtime downloads require a published sha256 digest or checksums file; retry after refreshing release metadata or verify and place the runtime manually under the app-data runtime directory.")
+    } else if expected.is_empty() {
+        diagnostics.push("The published SHA-256 checksum for '${asset.name}' is not 64 hexadecimal digits. Retry release metadata or download and verify the asset manually from the official Bouze GitHub releases page.")
+    }
+
+    let asset_safe = rr_asset_file_name_safe(asset.name)
+    if !asset_safe {
+        diagnostics.push("The runtime asset name '${asset.name}' is not a safe file name. Refusing to build a download target outside the app-data runtime directory.")
+    }
+    let tag_safe = rr_tag_safe(tag)
+    if !tag_safe {
+        diagnostics.push("The runtime release tag '${tag}' is not safe for an app-data directory name. Refusing to build a download target for an unnested or relative path.")
+    }
+    let runtime_dir = runtime_release_runtime_dir(app_data_root)
+    if runtime_dir.is_empty() {
+        diagnostics.push("The app-data root '${app_data_root}' must be a non-empty absolute path so downloaded runtimes stay inside OS app data.")
+    }
+
+    let target = ""
+    if asset_safe && tag_safe && !runtime_dir.is_empty() {
+        let target_opt = runtime_download_target_path(app_data_root, platform, tag, asset.name)
+        if target_opt is .Some(path) {
+            target = path
+        } else {
+            diagnostics.push("The runtime download target must stay inside the app-data runtime directory. Refusing an unsafe or escaping path.")
+        }
+    }
+
+    let ok = diagnostics.is_empty()
+    RuntimeDownloadPlan {
+        ok,
+        url,
+        asset_name: asset.name.trim().clone(),
+        expected_sha256: expected,
+        target_path: target,
+        diagnostics,
+    }
+}
+
+/// Select a release asset for `platform` and build its download plan.
+pub fn runtime_download_plan_for_release(
+    release: RuntimeRelease,
+    platform: RuntimePlatform,
+    app_data_root: str,
+    action: RuntimeUpdateAction,
+) -> RuntimeDownloadPlan {
+    if !runtime_update_action_explicit(action) {
+        let diagnostics: Vec<str> = []
+        let message = match action {
+            .None => "No explicit runtime install or update was requested. Runtime updates never start automatically; choose Install or Update explicitly.",
+            .Build => "Runtime updates never start automatically during an active build. Finish the build, then choose Install or Update explicitly.",
+            .UserInstall | .UserUpdate => "",
+        }
+        diagnostics.push(message)
+        return RuntimeDownloadPlan {
+            ok: false,
+            url: "",
+            asset_name: "",
+            expected_sha256: "",
+            target_path: "",
+            diagnostics,
+        }
+    }
+    let index_opt = runtime_release_select_asset_index(release, platform)
+    if index_opt is .None {
+        let diagnostics: Vec<str> = []
+        diagnostics.push("No Bouze runtime asset for '${runtime_platform_name(platform)}' was found in release '${release.tag}'. Retry with a release that publishes this platform, or download and verify a Bouze executable manually from the official Bouze GitHub releases page and choose it as a local runtime.")
+        return RuntimeDownloadPlan {
+            ok: false,
+            url: "",
+            asset_name: "",
+            expected_sha256: "",
+            target_path: "",
+            diagnostics,
+        }
+    }
+    let index = index_opt ?? 0u64
+    let asset = release.assets[index]
+    runtime_download_plan(asset, platform, app_data_root, release.tag, action)
+}
+
+/// Explain a failed runtime download with retry and manual-location options.
+pub fn runtime_download_recovery(failure: RuntimeDownloadFailure, manual_location: str) -> RuntimeDownloadRecovery {
+    let location = manual_location.trim().clone()
+    let diagnostics: Vec<str> = []
+    let retry = true
+    match failure {
+        .Network => {
+            diagnostics.push("Could not reach the official Bouze GitHub releases. Check the network connection, then retry the runtime download. Offline: download the asset and its published SHA-256 checksum manually from the official Bouze GitHub releases page and place the verified runtime under '${location}'.")
+        },
+        .ChecksumMissing => {
+            diagnostics.push("No published SHA-256 checksum is available for this runtime asset. Retry after refreshing release metadata, or download the asset and checksum manually from the official Bouze GitHub releases page and verify it before placing it under '${location}'.")
+        },
+        .ChecksumMismatch => {
+            diagnostics.push("The downloaded runtime asset did not match the published SHA-256 checksum and was rejected. Delete the partial file and retry the download. If the mismatch persists, download the asset and its checksum manually from the official Bouze GitHub releases page and place the verified runtime under '${location}'.")
+        },
+        .UnsafeTarget => {
+            retry = false
+            diagnostics.push("The runtime download target is not inside the app-data runtime directory '${location}'. Choose the default app-data location or place a verified runtime manually under '${location}'.")
+        },
+    }
+    RuntimeDownloadRecovery { retry, manual_location: location, diagnostics }
+}
+
+/// Verify downloaded bytes and produce structured retry/manual-location
+/// diagnostics for missing, invalid, or mismatched checksums.
+pub fn runtime_verification(
+    data: [u8],
+    expected_hex: str,
+    asset_name: str,
+    manual_location: str,
+) -> RuntimeVerification {
+    let actual = sha256_hex(data)
+    let expected_opt = normalize_sha256(expected_hex)
+    let diagnostics: Vec<str> = []
+    if expected_opt is .None {
+        let raw_expected = expected_hex.trim().clone()
+        let has_expected = !raw_expected.is_empty()
+        if !has_expected {
+            diagnostics.push("No published SHA-256 checksum was supplied for '${asset_name}'. Retry after refreshing release metadata, or download and verify the asset manually from the official Bouze GitHub releases page under '${manual_location}'.")
+            return RuntimeVerification {
+                status: .ChecksumMissing,
+                expected_sha256: raw_expected,
+                actual_sha256: actual,
+                diagnostics,
+            }
+        }
+        diagnostics.push("The SHA-256 checksum '${raw_expected}' for '${asset_name}' is not 64 hexadecimal digits. Retry release metadata or verify the asset manually from the official Bouze GitHub releases page under '${manual_location}'.")
+        return RuntimeVerification {
+            status: .ChecksumInvalid,
+            expected_sha256: raw_expected,
+            actual_sha256: actual,
+            diagnostics,
+        }
+    }
+    let expected = expected_opt ?? ""
+    if expected != actual {
+        diagnostics.push("Downloaded '${asset_name}' does not match the published SHA-256 checksum (expected ${expected}, got ${actual}). The file was rejected; delete it and retry the download, or fetch and verify the asset manually from the official Bouze GitHub releases page under '${manual_location}'.")
+        return RuntimeVerification {
+            status: .ChecksumMismatch,
+            expected_sha256: expected,
+            actual_sha256: actual,
+            diagnostics,
+        }
+    }
+    RuntimeVerification {
+        status: .Verified,
+        expected_sha256: expected,
+        actual_sha256: actual,
+        diagnostics,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers (prefixed rr_ to keep the shared package namespace clean)
+// ---------------------------------------------------------------------------
+
+const RUNTIME_SHA256_K: [u32; 64] = [
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+]
+
+@overflow(wrap)
+priv fn rr_sha256_rotr(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+priv fn rr_push_u32_hex(mut out: std.bytes.Bytes, word: u32) {
+    for i in 0..8u64 {
+        let shift = (28u64 - i * 4u64).to_u32()
+        let nibble = ((word >> shift) & 15u32).to_u8()
+        out.push_byte(rr_hex_digit(nibble))
+    }
+}
+
+priv fn rr_hex_digit(value: u8) -> u8 {
+    if value < 10u8 { 48u8 + value } else { 87u8 + value }
+}
+
+priv fn rr_parse_release(bytes: [u8]) -> Option<RuntimeRelease> fails { std.json.Bad } {
+    let p = std.json.Pull.new(bytes)
+    if p.next_doc()? is .None { return .None }
+    p.enter_object()?
+    let tag = ""
+    let tag_seen = false
+    let assets: Vec<RuntimeReleaseAsset> = []
+    let assets_seen = false
+    let seen: Vec<str> = []
+    while p.next_field_key()? is .Some(key_raw) {
+        let key = std.json.key_str(key_raw)?
+        if rr_str_list_contains(seen, key) { return .None }
+        seen.push(key.clone())
+        if key == "tag_name" {
+            tag = p.read_str()?
+            tag_seen = true
+        } else if key == "assets" {
+            assets_seen = true
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                p.enter_object()?
+                let name = ""
+                let url = ""
+                let sha = ""
+                let size = 0u64
+                let name_seen = false
+                let url_seen = false
+                let size_seen = false
+                let asset_seen: Vec<str> = []
+                while p.next_field_key()? is .Some(asset_key_raw) {
+                    let asset_key = std.json.key_str(asset_key_raw)?
+                    if rr_str_list_contains(asset_seen, asset_key) { return .None }
+                    asset_seen.push(asset_key.clone())
+                    if asset_key == "name" {
+                        name = p.read_str()?
+                        name_seen = true
+                    } else if asset_key == "browser_download_url" {
+                        url = p.read_str()?
+                        url_seen = true
+                    } else if asset_key == "size" {
+                        size = p.read_u64()?
+                        size_seen = true
+                    } else if asset_key == "digest" {
+                        let kind = p.peek_kind()?
+                        if kind is .Str {
+                            let digest = p.read_str()?
+                            let digest_opt = normalize_sha256(digest)
+                            if digest_opt is .None { return .None }
+                            sha = digest_opt ?? ""
+                        } else if kind is .Null {
+                            p.skip_value()?
+                        } else {
+                            return .None
+                        }
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+                if !name_seen || !url_seen || !size_seen { return .None }
+                if name.trim().is_empty() || url.trim().is_empty() { return .None }
+                assets.push(RuntimeReleaseAsset { name, url, sha256: sha, size })
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if p.next_doc()? is .Some { return .None }
+    if !tag_seen || !assets_seen { return .None }
+    if tag.trim().is_empty() || assets.is_empty() { return .None }
+    .Some(RuntimeRelease { tag, assets })
+}
+
+priv fn rr_str_list_contains(items: Vec<str>, value: str) -> bool {
+    for item in items {
+        if item == value { return true }
+    }
+    false
+}
+
+priv fn rr_asset_archive_suffix(lower_name: str) -> bool {
+    lower_name.ends_with(".zip")
+        || lower_name.ends_with(".tar.gz")
+        || lower_name.ends_with(".tgz")
+        || lower_name.ends_with(".tar.xz")
+        || lower_name.ends_with(".tar.bz2")
+        || lower_name.ends_with(".tar")
+}
+
+priv fn rr_asset_tokens(lower_name: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let i = 0u64
+    while i < lower_name.len() {
+        while i < lower_name.len() && !rr_ascii_alnum(lower_name.byte(i)) { i += 1u64 }
+        let start = i
+        while i < lower_name.len() && rr_ascii_alnum(lower_name.byte(i)) { i += 1u64 }
+        if i > start {
+            tokens.push(lower_name[start..i].clone())
+        }
+    }
+    tokens
+}
+
+priv fn rr_os_token_matches(token: str, platform: RuntimePlatform) -> bool {
+    match platform {
+        .WindowsArm64 | .WindowsX64 => token == "win" || token == "windows",
+        .MacArm64 => token == "osx" || token == "macos" || token == "darwin",
+        .LinuxX64 | .LinuxArm64 => token == "linux",
+    }
+}
+
+priv fn rr_arch_token_matches(token: str, platform: RuntimePlatform) -> bool {
+    match platform {
+        .WindowsArm64 | .MacArm64 | .LinuxArm64 => token == "arm64" || token == "aarch64",
+        .WindowsX64 | .LinuxX64 => token == "x64" || token == "amd64",
+    }
+}
+
+priv fn rr_ascii_lower(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        out.push_byte(rr_ascii_lower_byte(value.byte(i)))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn rr_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn rr_starts_with_ignore_case(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if rr_ascii_lower_byte(text.byte(i)) != rr_ascii_lower_byte(prefix.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn rr_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+priv fn rr_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn rr_token_end(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && !rr_ascii_space(text.byte(i)) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn rr_checksum_line_name(raw: str, at: u64) -> str {
+    let i = at
+    while i < raw.len() && rr_ascii_space(raw.byte(i)) { i += 1u64 }
+    if i >= raw.len() { return "" }
+    if raw.byte(i) == 42u8 { i += 1u64 }
+    while i < raw.len() && rr_ascii_space(raw.byte(i)) { i += 1u64 }
+    if i >= raw.len() { return "" }
+    rr_checksum_basename(raw[i..raw.len()])
+}
+
+priv fn rr_checksum_basename(raw: str) -> str {
+    let text = raw.trim()
+    if text.is_empty() { return "" }
+    let last_sep = 0u64
+    let has_sep = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = i + 1u64
+            has_sep = true
+        }
+    }
+    if has_sep { return text[last_sep..text.len()].trim().clone() }
+    text.trim().clone()
+}
+
+priv fn rr_url_valid(url: str) -> bool {
+    if url.len() <= 8u64 { return false }
+    if !rr_starts_with_ignore_case(url, "https://") { return false }
+    let first = url.byte(8u64)
+    if first == 47u8 || first == 63u8 || first == 35u8 { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+priv fn rr_asset_file_name_safe(name: str) -> bool {
+    let trimmed = name.trim()
+    if trimmed.is_empty() || trimmed.len() > 255u64 { return false }
+    if trimmed != name { return false }
+    if trimmed == "." || trimmed == ".." { return false }
+    let last = trimmed.byte(trimmed.len() - 1u64)
+    if last == 46u8 || last == 32u8 { return false }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+        if b == 47u8 || b == 92u8 || b == 58u8 || b == 42u8 || b == 63u8 || b == 34u8 || b == 60u8 || b == 62u8 || b == 124u8 { return false }
+    }
+    true
+}
+
+priv fn rr_tag_safe(tag: str) -> bool {
+    let trimmed = tag.trim()
+    if trimmed.is_empty() || trimmed.len() > 128u64 { return false }
+    if trimmed != tag { return false }
+    if trimmed == "." || trimmed == ".." { return false }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        let alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit = b >= 48u8 && b <= 57u8
+        let safe = b == 46u8 || b == 95u8 || b == 43u8 || b == 45u8
+        if !alpha && !digit && !safe { return false }
+    }
+    true
+}
+
+priv fn rr_path_is_absolute(path: str) -> bool {
+    if path.starts_with("/") { return true }
+    path.len() >= 3u64
+        && ((path.byte(0u64) >= 65u8 && path.byte(0u64) <= 90u8) || (path.byte(0u64) >= 97u8 && path.byte(0u64) <= 122u8))
+        && path.byte(1u64) == 58u8
+        && path.byte(2u64) == 47u8
+}
+
+priv fn rr_path_is_within(child: str, root: str) -> bool {
+    if child.is_empty() || root.is_empty() || child == root { return false }
+    if !child.starts_with(root) { return false }
+    if root.ends_with("/") { return true }
+    child.len() > root.len() && child.byte(root.len()) == 47u8
+}

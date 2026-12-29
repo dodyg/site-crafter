@@ -1,0 +1,36 @@
+namespace sitecrafter.desktop
+
+priv fn inspector_test_draw(s: ShellInspectorState, mut v: ui.View<Msg>) needs { serum.Appearance } {
+    v.col("panel", ui.Box { w: .Fill, h: .Fill }) { mut v => shell_details_draw(mut v, ShellAuthoringState {}, s, true) }
+}
+
+test "page details show the fields, then where values come from" {
+    provide { serum.Appearance.Standard } {
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        sitecrafter.editor.ContentFileInput.new("_content/blog/blog.yml", "layout: post.html\ncategory: blog\n"),
+        sitecrafter.editor.ContentFileInput.new("_data/site.yml", "title: Site title\n"),
+        sitecrafter.editor.ContentFileInput.new("_includes/post.html", "---\nlayout: base.html\nbody_class: post\n---\n<article>{{ content | raw }}</article>\n"),
+        sitecrafter.editor.ContentFileInput.new("_includes/base.html", "---\ntheme: solarized\n---\n<html>{{ content | raw }}</html>\n"),
+    ]
+    let info = sitecrafter.app.page_inspector_build(sitecrafter.app.PageInspectorInput {
+        page_path: "_content/blog/post.md"
+        page_text: "---\ntitle: Page title\nhero: \"{{ site.tagline }}\"\n---\n# Body\n"
+        config_path: "bouze.yml"
+        config_text: "site:\n  url: https://example.com\n"
+        files
+        roots: sitecrafter.editor.ContentRoots.new()
+    })
+    let state = ShellInspectorState { inspection: Option.Some(info) }
+    let w = ui.Scene.open<Msg>(1024u64, 340.0, 2400.0)
+    let sh = ui.Window.headless(.Dark)
+    w.prefer(.Instant)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, inspector_test_draw)
+    let body = ui.key("panel").child("details_body")
+    let .Some(title) = w.rect_of(body.child("meta_title").child("input")) else { assert false; return }
+    let from = body.child("inspector")
+    let .Some(layout) = w.rect_of(from.child("inspector_layout_1")) else { assert false; return }
+    assert title.y < layout.y && layout.x + layout.w <= 340.0
+    assert w.rect_of(from.child("inspector_key_0")) is .Some
+    assert w.rect_of(from.child("inspector_layer_1")) is .Some
+    }
+}

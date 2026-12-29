@@ -1,0 +1,220 @@
+namespace sitecrafter.desktop
+
+// PRJ-07 explicit verified Bouze runtime download dialog.
+
+@derive(Copy, Eq, Show)
+pub enum ShellRuntimeUpdateMsg {
+    Open
+    Close
+    Check
+    Download
+    OpenReleases
+}
+
+pub struct ShellRuntimeUpdateState {
+    pub open: bool = false
+    pub available: bool = false
+    pub tag: str = ""
+    pub asset_name: str = ""
+    pub asset_url: str = ""
+    pub sha256: str = ""
+    pub asset_size: u64 = 0u64
+    pub status: str = ""
+    pub error: str = ""
+    pub recovery: str = ""
+}
+
+pub fn shell_runtime_update_check(mut s: ShellState) needs { std.sys.Fs, std.sys.Process } {
+    s.runtime_update.available = false
+    s.runtime_update.error = ""
+    s.runtime_update.recovery = ""
+    s.runtime_update.status = "Checking the official Bouze GitHub releases…"
+    let runtime_dir = sitecrafter.app.runtime_release_runtime_dir(s.data_dir)
+    if runtime_dir.is_empty() {
+        s.runtime_update.error = "The app data directory is not an absolute path; cannot store the runtime safely."
+        s.runtime_update.status = ""
+        return
+    }
+    let json_path = "${runtime_dir}/releases-latest.json"
+    let download_error = shell_workspace_http_download("https://api.github.com/repos/sebastienros/bouze/releases/latest", json_path)
+    if !download_error.is_empty() {
+        let recovery = sitecrafter.app.runtime_download_recovery(.Network, runtime_dir)
+        s.runtime_update.error = download_error
+        if recovery.diagnostics.len() > 0u64 { s.runtime_update.recovery = recovery.diagnostics[0u64].clone() }
+        s.runtime_update.status = ""
+        return
+    }
+    let json_opt = sitecrafter.app.read_text_file(json_path)
+    if json_opt is .None {
+        s.runtime_update.error = "The release metadata could not be read."
+        s.runtime_update.status = ""
+        return
+    }
+    let release_opt = sitecrafter.app.runtime_release_parse(json_opt ?? "")
+    if release_opt is .None {
+        s.runtime_update.error = "The release metadata could not be parsed."
+        s.runtime_update.status = ""
+        return
+    }
+    let release = release_opt ?? sitecrafter.app.RuntimeRelease { tag: "", assets: [] }
+    let asset_opt = sitecrafter.app.runtime_release_select_asset(release, .WindowsArm64)
+    if asset_opt is .None {
+        let recovery = sitecrafter.app.runtime_download_recovery(.UnsafeTarget, runtime_dir)
+        s.runtime_update.error = "No Windows Bouze runtime asset was found in the latest release."
+        if recovery.diagnostics.len() > 0u64 { s.runtime_update.recovery = recovery.diagnostics[0u64].clone() }
+        s.runtime_update.status = ""
+        return
+    }
+    let asset = asset_opt ?? sitecrafter.app.RuntimeReleaseAsset { name: "", url: "", sha256: "", size: 0u64 }
+    let plan = sitecrafter.app.runtime_download_plan(asset, .WindowsArm64, s.data_dir, release.tag, .UserInstall)
+    if !plan.ok {
+        s.runtime_update.asset_name = asset.name.clone()
+        s.runtime_update.tag = release.tag.clone()
+        s.runtime_update.error = if plan.diagnostics.len() > 0u64 { plan.diagnostics[0u64].clone() } else { "The runtime download could not be planned." }
+        s.runtime_update.status = ""
+        return
+    }
+    s.runtime_update.available = true
+    s.runtime_update.tag = release.tag.clone()
+    s.runtime_update.asset_name = plan.asset_name.clone()
+    s.runtime_update.asset_url = plan.url.clone()
+    s.runtime_update.sha256 = plan.expected_sha256.clone()
+    s.runtime_update.asset_size = asset.size
+    s.runtime_update.error = ""
+    s.runtime_update.recovery = ""
+    let emulation = if sitecrafter.app.runtime_asset_requires_emulation(plan.asset_name, .WindowsArm64) { " (Windows ARM64 uses the x64 runtime under emulation)" } else { "" }
+    s.runtime_update.status = "Latest ${release.tag}: ${plan.asset_name} - ${asset.size} bytes - SHA-256 ${plan.expected_sha256}${emulation}"
+}
+
+pub fn shell_runtime_update_download(mut s: ShellState) needs { std.sys.Fs, std.sys.Process } {
+    if !s.runtime_update.available {
+        s.runtime_update.error = "Check for a release before downloading."
+        return
+    }
+    let runtime_dir = sitecrafter.app.runtime_release_runtime_dir(s.data_dir)
+    let asset = sitecrafter.app.RuntimeReleaseAsset {
+        name: s.runtime_update.asset_name.clone()
+        url: s.runtime_update.asset_url.clone()
+        sha256: s.runtime_update.sha256.clone()
+        size: s.runtime_update.asset_size
+    }
+    let plan = sitecrafter.app.runtime_download_plan(asset, .WindowsArm64, s.data_dir, s.runtime_update.tag.clone(), .UserUpdate)
+    if !plan.ok {
+        s.runtime_update.error = if plan.diagnostics.len() > 0u64 { plan.diagnostics[0u64].clone() } else { "The runtime download could not be planned." }
+        return
+    }
+    s.runtime_update.error = ""
+    s.runtime_update.recovery = ""
+    s.runtime_update.status = "Downloading ${plan.asset_name}…"
+    let download_error = shell_workspace_http_download(plan.url, plan.target_path)
+    if !download_error.is_empty() {
+        let recovery = sitecrafter.app.runtime_download_recovery(.Network, runtime_dir)
+        s.runtime_update.error = download_error
+        if recovery.diagnostics.len() > 0u64 { s.runtime_update.recovery = recovery.diagnostics[0u64].clone() }
+        s.runtime_update.status = ""
+        return
+    }
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        Option.Some(std.sys.Fs.read_regular_bounded(plan.target_path, 128u64 * 1024u64 * 1024u64)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if bytes_opt is .None {
+        s.runtime_update.error = "The downloaded runtime file could not be read."
+        s.runtime_update.status = ""
+        return
+    }
+    let bytes = bytes_opt ?? std.bytes.Bytes.new()
+    let verification = sitecrafter.app.runtime_verification(bytes.view_of(), plan.expected_sha256, plan.asset_name, runtime_dir)
+    if !(verification.status is .Verified) {
+        let recovery = sitecrafter.app.runtime_download_recovery(.ChecksumMismatch, runtime_dir)
+        s.runtime_update.error = if verification.diagnostics.len() > 0u64 { verification.diagnostics[0u64].clone() } else { "The downloaded runtime failed SHA-256 verification." }
+        if recovery.diagnostics.len() > 0u64 { s.runtime_update.recovery = recovery.diagnostics[0u64].clone() }
+        s.runtime_update.status = ""
+        let _ = try { std.sys.Fs.remove(plan.target_path)?; true } catch { std.sys.IoError { .. } => false }
+        return
+    }
+    let dir_opt = sitecrafter.app.runtime_installed_platform_dir(s.data_dir, .WindowsArm64, s.runtime_update.tag)
+    if dir_opt is .None {
+        s.runtime_update.error = "The runtime install directory is unsafe."
+        s.runtime_update.status = ""
+        return
+    }
+    let target_dir = dir_opt ?? ""
+    let extract_opt = shell_workspace_extract_bouze_zip(plan.target_path, target_dir)
+    if extract_opt is .None {
+        s.runtime_update.error = "The verified archive could not be extracted to the app-data runtime directory."
+        s.runtime_update.status = ""
+        return
+    }
+    let program = extract_opt ?? ""
+    let runtime_error = shell_project_apply_runtime(mut s, program)
+    if !runtime_error.is_empty() {
+        s.runtime_update.error = runtime_error
+        s.runtime_update.status = ""
+        return
+    }
+    s.runtime_update.error = ""
+    s.runtime_update.recovery = ""
+    s.runtime_update.status = "Installed and activated Bouze ${s.runtime_update.tag} from ${s.runtime_update.asset_name}."
+    s.editor_note = s.runtime_update.status.clone()
+    shell_ui_show_toast(mut s.ui, .Success, "Runtime updated", s.runtime_update.status.clone())
+}
+
+pub fn shell_runtime_update_open(mut s: ShellState) needs { std.sys.Fs, std.sys.Process } {
+    s.runtime_update.open = true
+    s.authoring.dialog = ShellAuthoringDialog.None
+    s.production.dialog = ShellProductionDialog.None
+    s.workspace.projects_open = false
+    shell_runtime_update_check(mut s)
+}
+
+pub fn shell_runtime_update_draw(mut v: ui.View<Msg>, s: ShellRuntimeUpdateState) needs { serum.Appearance } {
+    if !s.open { return }
+    let theme = shell_ui_theme()
+    let props = blood_ui.components.dialog.DialogProps {
+        open: true
+        variant: .Default
+        size: .Lg
+        modal: true
+        show_close_button: true
+        dismiss_on_escape: true
+        dismiss_on_outside: true
+    }
+    blood_ui.components.dialog.dialog(mut v, "shell_runtime_update_dialog", props, theme,
+        Msg.RuntimeUpdate(ShellRuntimeUpdateMsg.Close),
+        |mut v| {
+            blood_ui.components.dialog.dialog_header(mut v, "header", "Bouze runtime update",
+                "Downloads happen only when you choose them. The asset is SHA-256 verified against the official Bouze release before activation.", theme)
+            if !s.status.is_empty() { v.text_box("runtime_update_status", s.status, .Fill, .Hug, serum.body(mut v)) }
+            if !s.error.is_empty() { v.text_box("runtime_update_error", s.error, .Fill, .Hug, serum.body(mut v)) }
+            if !s.recovery.is_empty() { v.text_box("runtime_update_recovery", s.recovery, .Fill, .Hug, serum.body(mut v)) }
+            v.row("runtime_update_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+                let outline = blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }
+                blood_ui.components.button.button(mut v, "runtime_update_releases", "Open releases page", outline, theme,
+                    Msg.RuntimeUpdate(ShellRuntimeUpdateMsg.OpenReleases))
+                blood_ui.components.button.button(mut v, "runtime_update_check", "Check for updates", outline, theme,
+                    Msg.RuntimeUpdate(ShellRuntimeUpdateMsg.Check))
+                blood_ui.components.button.button(mut v, "runtime_update_download", "Download and install verified runtime",
+                    blood_ui.components.button.ButtonProps { size: .Sm, disabled: !s.available }, theme,
+                    Msg.RuntimeUpdate(ShellRuntimeUpdateMsg.Download))
+                blood_ui.components.button.button(mut v, "runtime_update_close", "Close", outline, theme,
+                    Msg.RuntimeUpdate(ShellRuntimeUpdateMsg.Close))
+            })
+        })
+}
+
+pub fn shell_runtime_update_handle(
+    mut s: ShellState,
+    move message: ShellRuntimeUpdateMsg,
+) needs { std.sys.Fs, std.sys.Process } {
+    match move message {
+        ShellRuntimeUpdateMsg.Open => shell_runtime_update_open(mut s),
+        ShellRuntimeUpdateMsg.Close => s.runtime_update.open = false,
+        ShellRuntimeUpdateMsg.Check => shell_runtime_update_check(mut s),
+        ShellRuntimeUpdateMsg.Download => shell_runtime_update_download(mut s),
+        ShellRuntimeUpdateMsg.OpenReleases => {
+            let _ = shell_workspace_open_url("https://github.com/sebastienros/bouze/releases/latest")
+        },
+    }
+}

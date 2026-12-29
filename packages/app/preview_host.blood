@@ -1,0 +1,228 @@
+namespace sitecrafter.app
+
+/// Files that can trigger a preview rebuild, with generated/app/VCS paths excluded.
+@derive(Eq, Show)
+pub struct PreviewWatchRules {
+    pub project_root: str
+    pub source_root: str
+    pub workflow_path: str
+    pub ignored_roots: Vec<str>
+}
+
+pub struct PreviewWatchPaths {
+    pub project_root: str
+    pub source_root: str
+    pub staging_root: str
+    pub output_root: str
+    pub workflow_path: str
+}
+
+pub fn PreviewWatchRules.duplicate(rules: PreviewWatchRules) -> PreviewWatchRules {
+    PreviewWatchRules {
+        project_root: rules.project_root.clone(),
+        source_root: rules.source_root.clone(),
+        workflow_path: rules.workflow_path.clone(),
+        ignored_roots: rules.ignored_roots.clone(),
+    }
+}
+
+pub fn preview_watch_rules(paths: PreviewWatchPaths) -> PreviewWatchRules {
+    let project = preview_watch_normalize(paths.project_root)
+    let source = preview_watch_resolve(project, paths.source_root)
+    let workflow = if paths.workflow_path.is_empty() { "" } else { preview_watch_resolve(project, paths.workflow_path) }
+    let ignored = Vec<str>.new()
+    let staging = preview_watch_normalize(paths.staging_root)
+    if !staging.is_empty() { ignored.push(staging) }
+    let output = preview_watch_normalize(paths.output_root)
+    if !output.is_empty() { ignored.push(output) }
+    PreviewWatchRules {
+        project_root: project,
+        source_root: source,
+        workflow_path: workflow,
+        ignored_roots: move ignored,
+    }
+}
+
+/// True when a changed path is an effective preview input or the active workflow/config.
+pub fn preview_should_watch(rules: PreviewWatchRules, changed_path: str) -> bool {
+    let path = preview_watch_normalize(changed_path)
+    if path.is_empty() || !preview_watch_safe(path) { return false }
+    if !rules.workflow_path.is_empty() && path == rules.workflow_path { return true }
+    if !preview_watch_within(path, rules.project_root) { return false }
+    let project_prefix = if rules.project_root.is_empty() { "" } else { "${rules.project_root}/" }
+    let relative = if project_prefix.is_empty() || path == rules.project_root {
+        path[rules.project_root.len()..path.len()].clone()
+    } else if path.starts_with(project_prefix) {
+        path[project_prefix.len()..path.len()].clone()
+    } else {
+        return false
+    }
+    if relative.is_empty() { return false }
+    if relative == "bouze.yml" || relative == "douze.yml" { return true }
+    for i in 0..rules.ignored_roots.len() {
+        if preview_watch_within(path, rules.ignored_roots[i]) { return false }
+    }
+    if preview_watch_has_ignored_segment(relative) { return false }
+    if rules.source_root.is_empty() { return true }
+    preview_watch_within(path, rules.source_root)
+}
+
+/// Debounced preview change coordinator feeding the single-flight preview tracker.
+pub struct PreviewHostState {
+    pub rules: PreviewWatchRules
+    pub debounce_ms: u64 = 300u64
+    priv pending_paths: Vec<str> = []
+    priv due_ms: Option<u64> = .None
+    priv dirty: bool = false
+    priv tracker: PreviewTracker = PreviewTracker.new()
+}
+
+pub fn PreviewHostState.new(move rules: PreviewWatchRules, debounce_ms: u64) -> PreviewHostState {
+    PreviewHostState {
+        rules,
+        debounce_ms,
+        pending_paths: Vec<str>.new(),
+        due_ms: Option.None,
+        dirty: false,
+        tracker: PreviewTracker.new(),
+    }
+}
+
+/// Record a watched file change and reset the debounce window. Returns true when it mattered.
+pub fn PreviewHostState.on_file_change(mut host: PreviewHostState, path: str, now_ms: u64) -> bool {
+    if !preview_should_watch(host.rules, path) { return false }
+    let normalized = preview_watch_normalize(path)
+    let found = for i in 0..host.pending_paths.len() {
+        if host.pending_paths[i] == normalized { break true }
+    } else { false }
+    if !found { host.pending_paths.push(normalized) }
+    host.dirty = true
+    host.due_ms = Option.Some(now_ms.saturating_add(host.debounce_ms))
+    true
+}
+
+/// Schedule a build without a file path, such as the first build when a project opens.
+pub fn PreviewHostState.mark_dirty(mut host: PreviewHostState, now_ms: u64) {
+    host.dirty = true
+    host.due_ms = Option.Some(now_ms)
+}
+
+/// Start the next preview build once the debounce window has elapsed and no build is in flight.
+pub fn PreviewHostState.poll_build(mut host: PreviewHostState, now_ms: u64) -> Option<u64> {
+    if !host.dirty { return Option.None }
+    let due = match host.due_ms {
+        Option.Some(due) => due,
+        Option.None => return Option.None,
+    }
+    if now_ms < due { return Option.None }
+    PreviewTracker.mark_dirty(mut host.tracker)
+    let generation_opt = PreviewTracker.request_build(mut host.tracker)
+    if generation_opt is .Some(_) {
+        host.pending_paths.clear()
+        host.due_ms = Option.None
+        host.dirty = false
+    }
+    generation_opt
+}
+
+/// Finish the in-flight build. Failed builds preserve the last good reload generation.
+pub fn PreviewHostState.finish_build(mut host: PreviewHostState, generation: u64, ok: bool) -> BuildFinish {
+    PreviewTracker.finish_build(mut host.tracker, generation, ok)
+}
+
+pub fn PreviewHostState.reload_generation(host: PreviewHostState) -> u64 {
+    PreviewTracker.reload_generation(host.tracker)
+}
+
+pub fn PreviewHostState.status(host: PreviewHostState) -> PreviewStatus {
+    PreviewTracker.status(host.tracker)
+}
+
+pub fn PreviewHostState.has_pending(host: PreviewHostState) -> bool {
+    host.dirty
+}
+
+priv fn preview_watch_resolve(project: str, path: str) -> str {
+    let normalized = preview_watch_normalize(path)
+    if normalized.is_empty() { return "" }
+    if preview_watch_is_absolute(normalized) || project.is_empty() {
+        return normalized
+    }
+    if project.ends_with("/") {
+        return "${project}${normalized}"
+    }
+    "${project}/${normalized}"
+}
+
+priv fn preview_watch_normalize(path: str) -> str {
+    if path.is_empty() { return "" }
+    let absolute = path.byte(0u64) == 47u8 || path.byte(0u64) == 92u8
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    if absolute { out.push_byte(47u8) }
+    let base_len = out.len()
+    let segment_start = 0u64
+    let segment_index = 0u64
+    while segment_index <= path.len() {
+        let separator = segment_index == path.len() || path.byte(segment_index) == 47u8 || path.byte(segment_index) == 92u8
+        if separator {
+            let segment = path[segment_start..segment_index]
+            let is_dot = segment.len() == 1u64 && segment.byte(0u64) == 46u8
+            if segment.len() > 0u64 && !is_dot {
+                if out.len() > base_len && out.byte(out.len() - 1u64) != 47u8 { out.push_byte(47u8) }
+                out.push_str(segment)
+            }
+            segment_start = segment_index + 1u64
+        }
+        segment_index += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn preview_watch_is_absolute(path: str) -> bool {
+    path.starts_with("/") || (path.len() >= 2u64 && path.byte(1u64) == 58u8)
+}
+
+priv fn preview_watch_safe(path: str) -> bool {
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    let start = 0u64
+    let index = 0u64
+    while index <= path.len() {
+        let end = index == path.len() || path.byte(index) == 47u8 || path.byte(index) == 58u8
+        if end {
+            let segment = path[start..index]
+            if segment.len() == 2u64 && segment.byte(0u64) == 46u8 && segment.byte(1u64) == 46u8 {
+                return false
+            }
+            start = index + 1u64
+        }
+        index += 1u64
+    }
+    true
+}
+
+priv fn preview_watch_within(path: str, root: str) -> bool {
+    if root.is_empty() { return true }
+    if path == root { return true }
+    if root.ends_with("/") { return path.starts_with(root) }
+    path.starts_with("${root}/")
+}
+
+priv fn preview_watch_has_ignored_segment(relative: str) -> bool {
+    let start = 0u64
+    let index = 0u64
+    while index <= relative.len() {
+        let end = index == relative.len() || relative.byte(index) == 47u8
+        if end {
+            let segment = relative[start..index]
+            if segment == ".git" || segment == ".bouze" || segment == "node_modules" || segment == ".build" {
+                return true
+            }
+            start = index + 1u64
+        }
+        index += 1u64
+    }
+    false
+}

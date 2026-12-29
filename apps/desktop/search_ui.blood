@@ -1,0 +1,282 @@
+namespace sitecrafter.desktop
+
+// DEV-01 project-wide search and command palette dialog.
+
+pub enum ShellSearchMsg {
+    Open
+    Close
+    Query(str)
+    Previous
+    Next
+    PageBack
+    PageForward
+    Refresh
+    OpenResult(u64)
+    RunCommand(str)
+}
+
+pub struct ShellSearchState {
+    pub open: bool = false
+    pub query: str = ""
+    pub selected: u64 = 0u64
+    pub results: Vec<sitecrafter.app.ProjectSearchResult> = []
+    pub palette: Vec<sitecrafter.app.ProjectPaletteCommand> = []
+    pub notice: str = ""
+    indexed: bool = false
+    indexed_root: str = ""
+    index: sitecrafter.app.ProjectSearchIndex = sitecrafter.app.ProjectSearchIndex.new()
+}
+
+priv fn shell_search_walk(
+    project_root: str,
+    rel_dir: str,
+    depth: u64,
+    mut files: Vec<sitecrafter.app.ProjectSearchFile>,
+) needs { std.sys.Fs } {
+    if depth > 12u64 { return }
+    let disk = if rel_dir.is_empty() { project_root.clone() } else { shell_project_disk_path(project_root, rel_dir) }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        Option.Some(std.sys.Fs.list(disk)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let entries = match entries_opt {
+        Option.Some(found) => found,
+        Option.None => return,
+    }
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let name = entry.name.clone()
+        let rel = if rel_dir.is_empty() { name.clone() } else { "${rel_dir}/${name}" }
+        if sitecrafter.app.project_search_should_skip(rel) { continue }
+        if entry.kind is .Dir {
+            shell_search_walk(project_root, rel, depth + 1u64, mut files)
+            continue
+        }
+        if !(entry.kind is .File) { continue }
+        let disk_path = shell_project_disk_path(project_root, rel)
+        let stat_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.lstat(disk_path)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match stat_opt {
+            Option.Some(stat) => if stat.len > 2u64 * 1024u64 * 1024u64 { continue },
+            Option.None => continue,
+        }
+        let text_opt = sitecrafter.app.read_text_file(disk_path)
+        match text_opt {
+            Option.Some(text) => files.push(sitecrafter.app.ProjectSearchFile { path: rel, text: text.clone(), title: "" }),
+            Option.None => (),
+        }
+    }
+}
+
+pub fn shell_search_reload_index(mut s: ShellSearchState, project_root: str) needs { std.sys.Fs } {
+    let files: Vec<sitecrafter.app.ProjectSearchFile> = []
+    shell_search_walk(project_root, "", 0u64, mut files)
+    s.index = sitecrafter.app.project_search_index_build(files)
+    s.indexed = true
+    s.indexed_root = project_root.clone()
+}
+
+/// Invalidate the cached index after a source file or project tree change.
+pub fn shell_search_invalidate(mut s: ShellSearchState) {
+    s.indexed = false
+    s.indexed_root = ""
+}
+
+/// Build the project index once and reuse it across palette opens until invalidated.
+pub fn shell_search_ensure_index(mut s: ShellSearchState, project_root: str) needs { std.sys.Fs } {
+    if s.indexed && s.indexed_root == project_root { return }
+    shell_search_reload_index(mut s, project_root)
+}
+
+priv fn shell_palette_item(s: ShellSearchState, index: u64) -> serum.components.PaletteItem {
+    if index < s.palette.len() {
+        let command = s.palette[index]
+        return serum.components.PaletteItem {
+            label: command.label.clone(), hint: command.shortcut.clone(), shortcut: !command.shortcut.is_empty(),
+        }
+    }
+    let result = s.results[index - s.palette.len()]
+    let kind = match result.kind {
+        .Filename => "File",
+        .Title => "Title",
+        .Text => "Text",
+    }
+    let location = if result.line > 0u64 { "${result.path}:${result.line}:${result.column}" } else { result.path.clone() }
+    serum.components.PaletteItem { label: "${location}  ${result.snippet}", hint: kind }
+}
+
+priv fn shell_palette_pick(s: ShellSearchState, index: u64) -> ShellSearchMsg {
+    if index < s.palette.len() { return .RunCommand(s.palette[index].id.clone()) }
+    .OpenResult(index - s.palette.len())
+}
+
+priv fn shell_palette_navigate(mut s: ShellSearchState, forward: bool, distance: u64) {
+    let count = s.results.len() + s.palette.len()
+    if count == 0u64 { s.selected = 0u64; return }
+    if forward {
+        s.selected = std.num.min(s.selected + distance, count - 1u64)
+    } else {
+        s.selected = s.selected.saturating_sub(distance)
+    }
+}
+
+pub fn shell_search_query(s: ShellSearchState, query: str) -> Vec<sitecrafter.app.ProjectSearchResult> {
+    sitecrafter.app.ProjectSearchIndex.search(s.index, query)
+}
+
+priv fn shell_search_refresh(mut s: ShellState) {
+    s.search.selected = 0u64
+    let trimmed = s.search.query.trim()
+    s.search.results = shell_search_query(s.search, trimmed)
+    s.search.palette = sitecrafter.app.project_palette_filter(trimmed)
+}
+
+pub fn shell_search_open(mut s: ShellState) needs { std.sys.Fs } {
+    shell_search_ensure_index(mut s.search, s.project_root)
+    s.search.open = true
+    s.search.selected = 0u64
+    s.search.query = ""
+    s.search.notice = ""
+    s.search.results = []
+    s.search.palette = sitecrafter.app.project_palette_filter("")
+    s.authoring.dialog = ShellAuthoringDialog.None
+    s.production.dialog = ShellProductionDialog.None
+    s.workspace.projects_open = false
+    s.runtime_update.open = false
+    s.github_pages.open = false
+}
+
+pub fn shell_search_draw(mut v: ui.View<Msg>, s: ShellSearchState) needs { serum.Appearance } {
+    if !s.open { return }
+    let theme = shell_ui_theme()
+    let props = blood_ui.components.dialog.DialogProps {
+        open: true
+        variant: .Default
+        size: .Lg
+        modal: true
+        show_close_button: true
+        dismiss_on_escape: true
+        dismiss_on_outside: true
+    }
+    blood_ui.components.dialog.dialog(mut v, "shell_search_dialog", props, theme,
+        Msg.Search(ShellSearchMsg.Close),
+        |mut v| {
+            v.key(ui.KeyIn.Char { ch: 98u32 }, ui.Mods { ctrl: true }, Msg.Search(ShellSearchMsg.RunCommand("rebuild")))
+            v.key(ui.KeyIn.Char { ch: 119u32 }, ui.Mods { ctrl: true, shift: true }, Msg.Search(ShellSearchMsg.RunCommand("show-workflow")))
+            v.key(ui.KeyIn.Char { ch: 100u32 }, ui.Mods { ctrl: true, shift: true }, Msg.Search(ShellSearchMsg.RunCommand("open-diagnostics")))
+            v.key(ui.KeyIn.Char { ch: 98u32 }, ui.Mods { ctrl: true, shift: true }, Msg.Search(ShellSearchMsg.RunCommand("build-for-production")))
+            blood_ui.components.dialog.dialog_header(mut v, "header", "Search and commands",
+                "Find files by name, title or text, or run a command.", theme)
+            serum.components.field(mut v, "search_query", "Search project or commands", s.query,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: serum.scaled(32.0) } },
+                |move value| Msg.Search(ShellSearchMsg.Query(move value)))
+            let count = s.palette.len() + s.results.len()
+            if count > 0u64 {
+                v.key(.Up, ui.Mods {}, Msg.Search(.Previous))
+                v.key(.Down, ui.Mods {}, Msg.Search(.Next))
+                v.key(.Enter, ui.Mods {}, Msg.Search(shell_palette_pick(s, s.selected)))
+                v.key(.Char { ch: 112u32 }, ui.Mods { ctrl: true }, Msg.Search(.RunCommand("open-page")))
+            }
+            serum.components.command_palette(mut v, "palette", count, s.selected,
+                |i| shell_palette_item(s, i), |i| Msg.Search(shell_palette_pick(s, i)))
+            if !s.notice.is_empty() { v.text_box("search_notice", s.notice, .Fill, .Hug, serum.body(mut v)) }
+            v.row("search_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+                if s.selected >= serum.components.PALETTE_PAGE {
+                    serum.components.action(mut v, "back", "Previous", .Secondary, Msg.Search(.PageBack))
+                }
+                if (s.selected / serum.components.PALETTE_PAGE + 1u64) * serum.components.PALETTE_PAGE < count {
+                    serum.components.action(mut v, "next", "Next", .Secondary, Msg.Search(.PageForward))
+                }
+                blood_ui.components.button.button(mut v, "search_refresh", "Refresh index",
+                    blood_ui.components.button.ButtonProps { size: .Sm, variant: .Outline }, theme,
+                    Msg.Search(ShellSearchMsg.Refresh))
+                blood_ui.components.button.button(mut v, "search_close", "Close",
+                    blood_ui.components.button.ButtonProps { size: .Sm }, theme,
+                    Msg.Search(ShellSearchMsg.Close))
+            })
+        })
+}
+
+pub fn shell_search_handle(
+    mut s: ShellState,
+    move message: ShellSearchMsg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match move message {
+        ShellSearchMsg.Open => {
+            shell_search_open(mut s)
+            cmds.focus(ui.key("shell_root_stack").child("shell_search_dialog").child("center")
+                .child("middle").child("panel").child("panel_stack").child("body").child("search_query"))
+        },
+        ShellSearchMsg.Previous => shell_palette_navigate(mut s.search, false, 1u64),
+        ShellSearchMsg.Next => shell_palette_navigate(mut s.search, true, 1u64),
+        ShellSearchMsg.PageBack => shell_palette_navigate(mut s.search, false, serum.components.PALETTE_PAGE),
+        ShellSearchMsg.PageForward => shell_palette_navigate(mut s.search, true, serum.components.PALETTE_PAGE),
+        ShellSearchMsg.Close => s.search.open = false,
+        ShellSearchMsg.Refresh => {
+            shell_search_reload_index(mut s.search, s.project_root)
+            shell_search_refresh(mut s)
+            s.search.notice = "Project index refreshed."
+        },
+        ShellSearchMsg.Query(value) => {
+            s.search.notice = ""
+            s.search.query = value.clone()
+            shell_search_refresh(mut s)
+        },
+        ShellSearchMsg.OpenResult(index) => {
+            if index >= s.search.results.len() { return }
+            let path = s.search.results[index].path.clone()
+            let disk = shell_project_disk_path(s.project_root, path)
+            let outcome = sitecrafter.app.open_file_tab(mut s.session, disk)
+            s.search.open = false
+            match outcome {
+                .Opened { id } => shell_activate_content_tab(mut s, id, path, Option.None, mut cmds),
+                .Existing { id } => shell_activate_content_tab(mut s, id, path, Option.None, mut cmds),
+                .ReadFailed => s.editor_note = "Could not open ${path}.",
+            }
+        },
+        ShellSearchMsg.RunCommand(id) => {
+            if id == "open-page" {
+                let rel = match s.content.selected.clone() {
+                    Option.Some(found) => found,
+                    Option.None => shell_project_relative(s.project_root, s.path),
+                }
+                if rel.is_empty() {
+                    s.search.notice = "No page is selected in the content browser."
+                    return
+                }
+                let disk = shell_project_disk_path(s.project_root, rel)
+                let outcome = sitecrafter.app.open_file_tab(mut s.session, disk)
+                s.search.open = false
+                match outcome {
+                    .Opened { id } => shell_activate_content_tab(mut s, id, rel, Option.None, mut cmds),
+                    .Existing { id } => shell_activate_content_tab(mut s, id, rel, Option.None, mut cmds),
+                    .ReadFailed => s.editor_note = "Could not open ${rel}.",
+                }
+            } else if id == "rebuild" {
+                s.rebuild_requested = true
+                s.search.open = false
+                s.editor_note = "Rebuild requested."
+            } else if id == "change-appearance" {
+                s.search.open = false
+                shell_appearance_open(mut s)
+            } else if id == "show-workflow" {
+                s.search.open = false
+                shell_workflow_handle(mut s, ShellWorkflowMsg.Open, mut cmds)
+            } else if id == "open-diagnostics" {
+                shell_show_editor(mut s)
+                s.diagnostics.show_log = true
+                s.search.open = false
+                s.editor_note = "Showing the build log and diagnostics panel."
+            } else if id == "build-for-production" {
+                s.search.open = false
+                shell_production_handle(mut s, ShellProductionMsg.Open)
+                shell_production_handle(mut s, ShellProductionMsg.Build)
+            }
+        },
+    }
+}

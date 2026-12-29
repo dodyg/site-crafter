@@ -1,0 +1,113 @@
+namespace sitecrafter.app
+
+priv fn pi_test_merged(info: PageInspection, key: str) -> PageInspectorMergedKey {
+    for item in info.merged {
+        if item.key == key { return item.clone() }
+    }
+    assert false
+    PageInspectorMergedKey {
+        key: ""
+        value: ""
+        source: ""
+        source_path: ""
+        inherited: false
+        resolved: false
+        note: ""
+    }
+}
+
+test "page inspector merges page folder site settings and layout metadata layers" {
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        sitecrafter.editor.ContentFileInput.new("_content/content.yml", "layout: root.html\ncategory: root\n"),
+        sitecrafter.editor.ContentFileInput.new("_content/blog/blog.yml", "layout: post.html\ntitle: Folder title\ncategory: blog\n"),
+        sitecrafter.editor.ContentFileInput.new("_data/site.yml", "title: Site title\ndescription: Site desc\n"),
+        sitecrafter.editor.ContentFileInput.new("_data/layout.yml", "default.html\n"),
+        sitecrafter.editor.ContentFileInput.new("_data/meta.yml", "owner: Ada\n"),
+        sitecrafter.editor.ContentFileInput.new("_includes/post.html", "---\nlayout: base.html\nbody_class: post\n---\n<article>{{ content | raw }}</article>\n"),
+        sitecrafter.editor.ContentFileInput.new("_includes/base.html", "---\nbody_class: base\ntheme: solarized\n---\n<html>{{ content | raw }}</html>\n"),
+    ]
+    let info = page_inspector_build(PageInspectorInput {
+        page_path: "_content/blog/post.md"
+        page_text: "---\ntitle: \"Page title\"\nhero: \"{{ site.tagline }}\"\npagination: 10\npermalink: /posts/{{ page.slug }}/\n---\n# Body\n"
+        config_path: "bouze.yml"
+        config_text: "site:\n  url: https://example.com\n  output: _site\n"
+        files
+        roots: sitecrafter.editor.ContentRoots.new()
+    })
+    assert info.layers[0u64].kind is .Page
+    assert info.layers[1u64].kind is .FolderData
+    assert info.layers[1u64].source_path.contains("_content/blog/blog.yml")
+    assert info.layouts.len() == 2u64
+    assert info.layouts[0u64].name == "post.html" && info.layouts[0u64].present
+    assert info.layouts[0u64].path == "_includes/post.html"
+    assert info.layouts[1u64].name == "base.html" && info.layouts[1u64].present
+
+    let title = pi_test_merged(info, "title")
+    assert title.value == "Page title"
+    assert title.source == "Page front matter"
+    assert !title.inherited && title.resolved
+
+    let category = pi_test_merged(info, "category")
+    assert category.value == "blog"
+    assert category.inherited
+    assert category.source_path.contains("_content/blog/blog.yml")
+
+    let site_title = pi_test_merged(info, "site.title")
+    assert site_title.value == "Site title" && site_title.inherited
+    assert pi_test_merged(info, "site.description").value == "Site desc"
+    assert pi_test_merged(info, "meta.owner").value == "Ada"
+    assert pi_test_merged(info, "site.url").value == "https://example.com"
+    assert pi_test_merged(info, "site.url").source == "Settings"
+
+    let body_class = pi_test_merged(info, "body_class")
+    assert body_class.value == "post" && body_class.inherited
+    assert body_class.source_path == "_includes/post.html"
+    let theme = pi_test_merged(info, "theme")
+    assert theme.value == "solarized" && theme.inherited
+    assert theme.source_path == "_includes/base.html"
+
+    let layout = pi_test_merged(info, "layout")
+    assert layout.value == "post.html"
+    assert layout.source_path.contains("_content/blog/blog.yml")
+
+    let hero = pi_test_merged(info, "hero")
+    assert !hero.resolved && hero.note.contains("Liquid")
+    let permalink = pi_test_merged(info, "permalink")
+    assert !permalink.resolved && permalink.note.contains("Liquid")
+    let pagination = pi_test_merged(info, "pagination")
+    assert !pagination.resolved && pagination.note.contains("Pagination")
+}
+
+test "page inspector reports missing unresolved and cyclic layouts without guessing" {
+    let missing = page_inspector_build(PageInspectorInput {
+        page_path: "_content/page.md"
+        page_text: "---\nlayout: missing.html\n---\n"
+    })
+    assert missing.layouts.len() == 1u64
+    assert !missing.layouts[0u64].present && !missing.layouts[0u64].unresolved
+    assert missing.notes[0u64].contains("not found")
+
+    let unresolved = page_inspector_build(PageInspectorInput {
+        page_path: "_content/page.md"
+        page_text: "---\nlayout: \"{{ layout_name }}\"\n---\n"
+    })
+    assert unresolved.layouts.len() == 1u64
+    assert unresolved.layouts[0u64].unresolved
+    let layout = pi_test_merged(unresolved, "layout")
+    assert !layout.resolved && layout.note.contains("Liquid")
+
+    let cycle_files: Vec<sitecrafter.editor.ContentFileInput> = [
+        sitecrafter.editor.ContentFileInput.new("_includes/a.html", "---\nlayout: b.html\n---\na\n"),
+        sitecrafter.editor.ContentFileInput.new("_includes/b.html", "---\nlayout: a.html\n---\nb\n"),
+    ]
+    let cycle = page_inspector_build(PageInspectorInput {
+        page_path: "_content/page.md"
+        page_text: "---\nlayout: a.html\n---\n"
+        files: cycle_files
+    })
+    assert cycle.layouts.len() == 3u64
+    assert cycle.layouts[0u64].name == "a.html" && cycle.layouts[0u64].present
+    assert cycle.layouts[1u64].name == "b.html" && cycle.layouts[1u64].present
+    assert cycle.layouts[2u64].name == "a.html" && cycle.layouts[2u64].unresolved
+    assert cycle.notes[0u64].contains("cycle")
+}

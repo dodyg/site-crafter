@@ -1,0 +1,148 @@
+namespace sitecrafter.editor.ui
+
+test "source view renders toolbar and v.editor headlessly" {
+    provide { serum.Appearance.Standard } {
+    let w = ui.Scene.open_in<SourceMsg>(1u64, 64u64, 800.0, 600.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let .Some(book) = ui.SharedDocument.new(ui.key("book"), "# Hello\n", ui.doc.HistoryLimit {}, 1u64) else {
+        assert false
+        return
+    }
+    let .Some(pane) = book.mount(ui.key("editor"), 1u64) else {
+        assert false
+        return
+    }
+    let outline = sitecrafter.editor.outline_for("# Hello\n", .Markdown)
+    let state = SourceState { book: move book, pane, path: "post.md", outline }
+    let _ = w.step_with(state, mut sh, text, draw_source)
+    let delta = w.edit_document(mut state.book, ui.key("source_root").child("source_body").child("editor_panel").child("editor_stack").child("source_editor"), 0u64,
+        .Replace { selection: ui.doc.Selection { anchor: 0u64, caret: 0u64 }, text: "X" })
+    assert delta.is_some()
+    }
+}
+
+test "source view maps caret rows and pointer positions" {
+    let text = "ab\ncd"
+    let surface = source_surface_new(text, 320.0, 8.0, 20.0, 8.0, 6.0)
+    assert source_caret(surface, text, 1u64).row == 0u64
+    assert source_caret(surface, text, 3u64).row == 1u64
+    assert source_hit_offset(surface, text, 8.0 + 8.0, 6.0) == 1u64
+    assert source_hit_offset(surface, text, 8.0 + 8.0, 26.0) == 4u64
+}
+
+priv struct PreeditState {
+    book: ui.SharedDocument
+    pane: ui.authority.Owner
+    outline: Vec<sitecrafter.editor.OutlineItem>
+}
+
+priv fn preedit_draw(s: PreeditState, mut v: ui.View<SourceMsg>) needs { serum.Appearance } {
+    draw_source_editable(
+        s.book,
+        s.pane,
+        "post.md",
+        s.outline,
+        "# Hello\n",
+        "にほん",
+        |msg: SourceMsg| -> SourceMsg { msg },
+        |move _input: SourceInput| -> ui.Reply<SourceMsg> { .Pass },
+        mut v,
+    )
+}
+
+@derive(Copy, Eq)
+priv enum SourceClickMsg {
+    Source(SourceMsg)
+    Caret(u64)
+    Focus
+}
+
+priv struct SourceClickState {
+    book: ui.SharedDocument
+    pane: ui.authority.Owner
+    outline: Vec<sitecrafter.editor.OutlineItem>
+    caret: u64 = 0u64
+    focused: bool = false
+}
+
+priv fn source_click_draw(s: SourceClickState, mut v: ui.View<SourceClickMsg>) needs { serum.Appearance } {
+    draw_source_editable(
+        s.book,
+        s.pane,
+        "post.md",
+        s.outline,
+        "a界b\ncd",
+        "",
+        |msg: SourceMsg| -> SourceClickMsg { .Source(msg) },
+        |move input: SourceInput| -> ui.Reply<SourceClickMsg> {
+            match move input {
+                .Caret { offset, .. } => .Send(.Caret(offset)),
+                .Event(event) => if event.kind is .Focus { .Send(.Focus) } else { .Pass },
+                _ => .Pass,
+            }
+        },
+        mut v,
+    )
+}
+
+priv fn source_click_on(
+    mut s: SourceClickState,
+    move msg: SourceClickMsg,
+    move cmds: ui.Cmds<SourceClickMsg>,
+) -> ui.Cmds<SourceClickMsg> {
+    match move msg {
+        .Caret(offset) => s.caret = offset,
+        .Focus => s.focused = true,
+        .Source(_) => (),
+    }
+    cmds
+}
+
+test "source view pointer hit testing routes grapheme-aware source offsets" {
+    provide { serum.Appearance.Standard } {
+    let w = ui.Scene.open_in<SourceClickMsg>(1u64, 64u64, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let .Some(book) = ui.SharedDocument.new(ui.key("click_book"), "a界b\ncd", ui.doc.HistoryLimit {}, 1u64) else {
+        assert false
+        return
+    }
+    let .Some(pane) = book.mount(ui.key("click_editor"), 1u64) else { assert false; return }
+    let app = SourceClickState { book: move book, pane, outline: [] }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, source_click_draw)
+    let field = ui.key("source_root").child("source_body").child("editor_panel").child("editor_stack").child("source_editor")
+    let rect = ui.Scene.rect_of(w, field)
+    assert rect is .Some
+    if rect is .Some(r) {
+        w.input_with(mut app, .Down { x: r.x + r.w - 4.0, y: r.y + 7.0 }, source_click_draw, source_click_on)
+        assert app.caret == 5u64
+        w.input_with(mut app, .Down { x: r.x + r.w - 4.0, y: r.y + 27.0 }, source_click_draw, source_click_on)
+        assert app.caret == 8u64
+    }
+    w.input_with(mut app, .Focus { id: field }, source_click_draw, source_click_on)
+    assert app.focused
+    }
+}
+
+test "source view renders inline IME composition headlessly" {
+    provide { serum.Appearance.Standard } {
+    let w = ui.Scene.open_in<SourceMsg>(1u64, 64u64, 800.0, 600.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let .Some(book) = ui.SharedDocument.new(ui.key("preedit_book"), "# Hello\n", ui.doc.HistoryLimit {}, 1u64) else {
+        assert false
+        return
+    }
+    let .Some(pane) = book.mount(ui.key("preedit_editor"), 1u64) else {
+        assert false
+        return
+    }
+    assert book.session(pane) is .Some(_)
+    let _ = book.position(pane, 0u64, ui.doc.Selection { anchor: 7u64, caret: 7u64 }, 0.0)
+    let outline = sitecrafter.editor.outline_for("# Hello\n", .Markdown)
+    let state = PreeditState { book: move book, pane, outline }
+    let frame = w.step_with(state, mut sh, text, preedit_draw)
+    assert frame != .Idle
+    }
+}

@@ -1,0 +1,210 @@
+namespace sitecrafter.editor.ui
+
+// The rendered page beside the source. It has no scroll position of its own: it is placed so
+// that the part at the reading point of the source sits at the same height on screen.
+
+/// Narrower than this there is no room for both sides.
+const SPLIT_MIN_WIDTH: f32 = 600.0
+/// The outline needs this much more before it fits next to both sides.
+const SPLIT_OUTLINE_WIDTH: f32 = 1080.0
+/// Blocks this far outside the pane are still drawn, so a wrong height estimate leaves no gap.
+priv const PREVIEW_MARGIN: f32 = 400.0
+priv const PREVIEW_END_SPACE: f32 = 24.0
+
+/// Which blocks to draw, and where the `anchor` block's top goes in the pane.
+@derive(Copy, Eq, Show)
+struct PreviewPlace {
+    first: u64
+    end: u64
+    anchor: u64
+    top: f32
+}
+
+/// Place blocks of the given heights so that `source_y` lands `at` below the pane's top.
+/// `source_tops` holds where each block starts in the source, and `source_end` where it ends.
+/// The page never leaves its first block below the top or its last block above the bottom.
+fn preview_place(source_tops: Vec<f32>, source_end: f32, heights: Vec<f32>, source_y: f32, at: f32, view: f32) -> PreviewPlace {
+    let count = heights.len()
+    if count == 0u64 { return PreviewPlace { first: 0u64, end: 0u64, anchor: 0u64, top: 0.0 } }
+    let total: f32 = 0.0
+    let anchor = 0u64
+    let anchor_y: f32 = 0.0
+    for i in 0..count {
+        if source_tops[i] <= source_y {
+            anchor = i
+            anchor_y = total
+        }
+        total += heights[i]
+    }
+    let from = source_tops[anchor]
+    let to = if anchor + 1u64 < count { source_tops[anchor + 1u64] } else { source_end }
+    let part = if to > from { ((source_y - from) / (to - from)).max(0.0).min(1.0) } else { 0.0 }
+    let most = (total - view).max(0.0)
+    let scroll = (anchor_y + part * heights[anchor] - at).max(0.0).min(most)
+    // At either end, hold on to the outer block so estimates cannot hide part of it.
+    if scroll <= 0.0 {
+        anchor = 0u64
+        anchor_y = 0.0
+    } else if scroll >= most {
+        anchor = count - 1u64
+        anchor_y = total - heights[anchor]
+    }
+    let first = 0u64
+    let end = 0u64
+    let y: f32 = 0.0
+    for i in 0..count {
+        if y + heights[i] < scroll - PREVIEW_MARGIN { first = i + 1u64 }
+        if y < scroll + view + PREVIEW_MARGIN { end = i + 1u64 }
+        y += heights[i]
+    }
+    PreviewPlace { first: std.num.min(first, anchor), end: std.num.max(end, anchor + 1u64), anchor, top: anchor_y - scroll }
+}
+
+/// The part of the source the preview follows: its offset in the content and in the pane.
+/// It moves from the pane's top to its bottom as the source scrolls from start to end. A source
+/// that fits on screen cannot scroll, so there the caret leads.
+fn preview_reading_point(content: f32, view: f32, top: f32, caret_y: f32) -> (f32, f32) {
+    let most = content - view
+    if most > 0.0 {
+        let at = view * (top / most).max(0.0).min(1.0)
+        return (top + at, at)
+    }
+    if content <= 0.0 { return (0.0, 0.0) }
+    (caret_y, view * (caret_y / content).max(0.0).min(1.0))
+}
+
+/// About how tall a block is drawn. Only positions far from the reading point depend on it.
+priv fn preview_height(text: str, block: sitecrafter.editor.VisualBlock, room: f32) -> f32 needs { serum.Appearance } {
+    let grow = serum.page_scale()
+    match block.kind {
+        .FrontMatter { .. } => 0.0,
+        .Rule => 15.0,
+        .Table => {
+            let rows = match sitecrafter.editor.visual_table(text, block) {
+                .Some(table) => table.row_count.saturating_sub(1u64),
+                .None => 1u64,
+            }
+            (24.0 + rows.to_f32() * 31.0) * grow
+        },
+        .Code { .. } | .Protected { .. } => {
+            let body = sitecrafter.editor.visual_content_text(text, block).trim_end()
+            46.0 + sitecrafter.editor.LineIndex.new(body).line_count().to_f32() * 16.0 * grow
+        },
+        .Container { .. } => {
+            let body = sitecrafter.editor.visual_container_body(text, block)
+            let height: f32 = 46.0
+            for child in sitecrafter.editor.parse_visual(body).blocks { height += preview_height(body, child, room - 26.0) }
+            height
+        },
+        _ => {
+            let size = match block.kind { .Heading { level } => visual_heading_size(level), _ => 14.0f32 } * grow
+            let height: f32 = if visual_is_card(block.kind) { 44.0 } else if block.kind is .ListItem { .. } || block.kind is .Task { .. } { 4.0 } else { 14.0 }
+            for line in sitecrafter.editor.visual_prose(text, block) {
+                height += (line.text.len().to_f32() * size * 0.5 / room.max(40.0)).ceil().max(1.0) * size * 1.35
+            }
+            height
+        },
+    }
+}
+
+/// Draw the page. Clicking a block goes to it in the source; a task's box ticks it.
+fn draw_source_preview<Msg>(
+    text: str,
+    blocks: Vec<sitecrafter.editor.VisualBlock>,
+    surface: SourceSurface,
+    top: f32,
+    caret_y: f32,
+    width: f32,
+    height: f32,
+    wrap: |SourceMsg| -> Msg from { wrap },
+    mut v: ui.View<Msg>,
+) needs { serum.Appearance } {
+    let p = serum.palette()
+    if blocks.is_empty() {
+        let muted = v.style(ui.Style { font: serum.page_font(12.5, ui.FACE_REGULAR), color: .Some(p.muted), pad: ui.Insets.all(12.0) })
+        v.text_box("preview_empty", "The page appears here as you write.", .Fill, .Hug, muted)
+        return
+    }
+    let room = visual_room(width + 16.0)
+    let tops: Vec<f32> = []
+    let heights: Vec<f32> = []
+    for block in blocks {
+        tops.push(source_caret(surface, text, block.span.start).y)
+        heights.push(preview_height(text, block, room))
+    }
+    heights[blocks.len() - 1u64] += PREVIEW_END_SPACE
+    let content = source_content_height(surface)
+    let (source_y, at) = preview_reading_point(content, height, top, caret_y)
+    let place = preview_place(tops, content, heights, source_y, at, height)
+    v.list("preview_list", ui.Box { w: .Fill, h: .Fill }, ui.ListAt {
+        first: place.first, end: place.end, anchor: place.anchor, top: place.top, sticky: .None, count: blocks.len(),
+    }) { mut v =>
+        for i in place.first..place.end {
+            let block = blocks[i]
+            let last = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: if i + 1u64 == blocks.len() { PREVIEW_END_SPACE } else { 0.0 } } })
+            v.col_ix(i, ui.Box { w: .Fill, h: .Hug, style: last }) { mut v =>
+                if block.kind is .FrontMatter { .. } { return }
+                let style = v.style(visual_block_style(block.kind))
+                v.col("preview_block", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style }) { mut v =>
+                    preview_block(text, block, i, room, wrap, mut v)
+                }
+                v.on_click(wrap(SourceMsg.Navigate { offset: block.span.start }))
+            }
+        }
+    }
+}
+
+/// A block as a reader sees it, without the editing controls of the Visual view. Blocks inside
+/// a container carry the container's `index`, so their task boxes change nothing.
+priv fn preview_block<Msg>(
+    text: str,
+    block: sitecrafter.editor.VisualBlock,
+    index: u64,
+    room: f32,
+    wrap: |SourceMsg| -> Msg from { wrap },
+    mut v: ui.View<Msg>,
+) needs { serum.Appearance } {
+    let p = serum.palette()
+    match block.kind {
+        .Container { .. } => {
+            let title = sitecrafter.editor.visual_detail_text(text, block)
+            let label = v.style(ui.Style { font: serum.page_font(13.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+            v.text("preview_title", if title.is_empty() { sitecrafter.editor.visual_block_label(block) } else { title }, label)
+            // Without its `:::` lines, or the container would hold itself.
+            let body = sitecrafter.editor.visual_container_body(text, block)
+            let children = sitecrafter.editor.parse_visual(body).blocks
+            for i in 0..children.len() {
+                let child = children[i]
+                let style = v.style(visual_block_style(child.kind))
+                v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style }) { mut v =>
+                    preview_block(body, child, index, room - 26.0, wrap, mut v)
+                }
+            }
+        },
+        .Table => {
+            let .Some(table) = sitecrafter.editor.visual_table(text, block) else {
+                visual_render_block(text, block, index, room, |msg: VisualMsg| -> Msg { wrap(SourceMsg.Page(msg)) }, mut v)
+                return
+            }
+            let line = v.style(ui.Style { bg: .Some(p.border) })
+            for row in 0..table.row_count {
+                if row == 1u64 { continue }
+                if row > 0u64 { v.rect("rule_${row}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line }) }
+                v.row("row_${row}", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                    for column in 0..table.columns {
+                        let raw = match sitecrafter.editor.visual_table_cell(table, row, column) {
+                            .Some(cell) => sitecrafter.editor.slice_text(text, cell.span) ?? "",
+                            .None => "",
+                        }
+                        let columns = std.num.max(table.columns, 1u64).to_f32()
+                        v.col("cell_${column}", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                            visual_inline_runs(sitecrafter.editor.inline_display_runs(raw.trim()), 13.0, row == 0u64,
+                                (room - 12.0 * (columns - 1.0)) / columns - 4.0, mut v)
+                        }
+                    }
+                }
+            }
+        },
+        _ => visual_render_block(text, block, index, room, |msg: VisualMsg| -> Msg { wrap(SourceMsg.Page(msg)) }, mut v),
+    }
+}

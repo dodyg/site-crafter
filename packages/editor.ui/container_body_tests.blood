@@ -1,0 +1,28 @@
+namespace sitecrafter.editor.ui
+
+test "visctl recursive body fields route deep edits and resume parent text" {
+    provide { serum.Appearance.Standard } {
+    let w = ui.Scene.open<VisctlTestMsg>(64u64, 800.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = "::::tabs[G]\n:::tab[A]\nIntro\n:::note[N]\nDeep\n:::\nTail\n:::\n::::\n"
+    let doc = sitecrafter.editor.parse_visual(text)
+    let app = VisctlTestState { text: text.clone(), blocks: doc.blocks.clone() }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, visctl_test_draw)
+    let base = ui.key("visual_root").child("visual_scroll").child("visual_block_0")
+    let deep = base.child("nested_container_0_1").child("nested_container_body_0_1")
+    let tail = base.child("nested_resume_0_3").child("nested_container_body_0_0")
+    let deep_rect = ui.Scene.rect_of(w, deep)
+    let tail_rect = ui.Scene.rect_of(w, tail)
+    assert deep_rect is .Some
+    assert tail_rect is .Some
+    if deep_rect is .Some(d) {
+        if tail_rect is .Some(t) { assert d.y < t.y }
+    }
+    w.input_with(mut app, .Focus { id: deep }, visctl_test_draw, visctl_test_on)
+    w.input_with(mut app, .Key { key: .Char { ch: 'X' } }, visctl_test_draw, visctl_test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, visctl_test_draw)
+    assert app.edits.len() > 0u64
+    assert app.edits[0u64] == .CommitContainerBody { index: 0u64, span: sitecrafter.editor.Span.new(39u64, 43u64), value: "DeepX" }
+    }
+}

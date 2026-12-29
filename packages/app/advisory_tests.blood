@@ -1,0 +1,101 @@
+namespace sitecrafter.app
+
+priv fn adv_test_has(warnings: Vec<AdvisoryWarning>, kind: AdvisoryKind, message_part: str) -> bool {
+    for item in warnings {
+        if item.kind == kind && item.message.contains(message_part) { return true }
+    }
+    false
+}
+
+test "advisory validation reports config unknown keys and inert keys with lines" {
+    let warnings = advisory_build(AdvisoryInput {
+        project_root: "C:/site"
+        source_path: "_content/page.md"
+        source_text: "---\ntitle: Home\n---\nBody\n"
+        config_path: "bouze.yml"
+        config_text: "site:\n  nav: x\n  theme: dark\n"
+    })
+    assert adv_test_has(warnings, .Config, "Unknown key 'nav'")
+    assert adv_test_has(warnings, .Config, "no documented effect")
+    let nav = for item in warnings {
+        if item.kind == .Config && item.message.contains("Unknown key 'nav'") { break item }
+    } else {
+        assert false
+        AdvisoryWarning { kind: .Config, path: "", line: 0u64, message: "", detail: "" }
+    }
+    assert nav.path == "bouze.yml"
+    assert nav.line == 2u64
+    assert nav.detail.contains("content")
+}
+
+test "advisory validation reports missing frontmatter.require keys from workflow steps" {
+    let config = "site:\n  url: https://example.com\nsteps:\n  pages:\n    uses: frontmatter\n    with:\n      require: [title, date]\n"
+    let top_reqs = adv_frontmatter_requirements("frontmatter:\n  require: [title, date]\n")
+    assert top_reqs.len() == 2u64
+    let reqs = adv_frontmatter_requirements(config)
+    assert reqs.len() == 2u64
+    let warnings = advisory_build(AdvisoryInput {
+        project_root: "C:/site"
+        source_path: "_content/post.md"
+        source_text: "---\ntitle: Hello\n---\n# Body\n"
+        config_path: "bouze.yml"
+        config_text: config
+    })
+    assert adv_test_has(warnings, .RequiredFrontMatter, "date")
+    assert !adv_test_has(warnings, .RequiredFrontMatter, "'title'")
+    let missing = for item in warnings {
+        if item.kind == .RequiredFrontMatter { break item }
+    } else {
+        assert false
+        AdvisoryWarning { kind: .RequiredFrontMatter, path: "", line: 0u64, message: "", detail: "" }
+    }
+    assert missing.path == "_content/post.md"
+    assert missing.line == 1u64
+    assert missing.detail.contains("bouze.yml:7")
+}
+
+test "advisory validation reports missing literal layout and include references" {
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        sitecrafter.editor.ContentFileInput.new("_includes/known.html", "<main>{{ content }}</main>\n"),
+    ]
+    let warnings = advisory_build(AdvisoryInput {
+        project_root: "C:/site"
+        source_path: "_content/page.md"
+        source_text: "---\nlayout: missing.html\n---\n{% include \"known.html\" %}\n{% include \"also-missing.html\" %}\n"
+        files
+    })
+    assert adv_test_has(warnings, .MissingLayout, "missing.html")
+    assert adv_test_has(warnings, .MissingInclude, "also-missing.html")
+    assert !adv_test_has(warnings, .MissingInclude, "known.html")
+    let layout = for item in warnings {
+        if item.kind == .MissingLayout { break item }
+    } else {
+        assert false
+        AdvisoryWarning { kind: .MissingLayout, path: "", line: 0u64, message: "", detail: "" }
+    }
+    assert layout.path == "_content/page.md"
+    assert layout.line == 2u64
+}
+
+test "advisory validation returns no findings for a clean page and config" {
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        sitecrafter.editor.ContentFileInput.new("_includes/post.html", "<main>{{ content }}</main>\n"),
+    ]
+    let config = "site:\n  url: https://example.com\nsteps:\n  pages:\n    uses: frontmatter\n    with:\n      require:\n        - title\n"
+    let warnings = advisory_build(AdvisoryInput {
+        project_root: "C:/site"
+        source_path: "_content/page.md"
+        source_text: "---\ntitle: Clean\nlayout: post.html\n---\n{% include \"post.html\" %}\n"
+        config_path: "bouze.yml"
+        config_text: config
+        files
+    })
+    assert warnings.len() == 0u64
+}
+
+test "advisory validation reports YAML mistakes in the open file" {
+    let data = advisory_build(AdvisoryInput { source_path: "_data/site.yml", source_text: "title: A\nurl: b\ntitle: C\n" })
+    assert data.len() == 1u64 && data[0].kind == .Yaml && data[0].line == 3u64 && data[0].path == "_data/site.yml"
+    let page = advisory_build(AdvisoryInput { source_path: "_content/a.md", source_text: "---\ntitle: One: two\n---\nBody\n" })
+    assert page.len() == 1u64 && page[0].kind == .Yaml && page[0].line == 2u64
+}

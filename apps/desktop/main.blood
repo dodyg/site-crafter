@@ -1,0 +1,2739 @@
+namespace sitecrafter.desktop
+
+const TICK_MS: i64 = 50i64
+
+/// The view buttons of a Markdown file.
+@derive(Copy, Eq, Show)
+enum ShellView {
+    Visual
+    Source
+    Split
+}
+
+@derive(Copy, Eq, Show)
+enum EditorMode {
+    Source
+    Visual
+}
+
+@derive(Copy, Eq, Show)
+enum ShellClipboardOp {
+    SelectAll
+    Copy
+    Cut
+    Paste
+}
+
+enum Msg {
+    Tick
+    Quit
+    Quitting(ShellQuitMsg)
+    Save
+    ShowView(ShellView)
+    /// Bring back the page the current notice says was deleted.
+    UndoDelete
+    ToggleSidebar
+    ToggleInsert
+    TogglePreviewPanel
+    OpenPreview
+    SetHighlighted(bool)
+    PreviewMode { production: bool }
+    PreviewDate { value: str }
+    PreviewParallelism { value: str }
+    PreviewClearOverrides
+    PreviewViewport { index: u64 }
+    Inline { tab: u64, input: sitecrafter.editor.ui.VisualInlineMsg }
+    ActivateBlock { index: u64 }
+    ToggleTask { index: u64 }
+    ActivateTableCell { index: u64, row: u64, column: u64 }
+    FormatTable { index: u64 }
+    AddTableRow { index: u64 }
+    CycleContainer { index: u64 }
+    EditContainerTitle { index: u64 }
+    Command(sitecrafter.editor.EditorCommand)
+    /// Source input together with where the pane was scrolled when it arrived. Holds one message.
+    Source { view: sitecrafter.editor.ui.SourceViewport, input: Vec<Msg> }
+    SourceScroll
+    MoveTo { offset: u64, extend: bool }
+    Text { text: str }
+    Key(sitecrafter.app.DocumentInputKey)
+    ExtendKey(sitecrafter.app.DocumentInputKey)
+    Caret { offset: u64, extend: bool }
+    SourceNavigate { offset: u64 }
+    ToggleFold { start: u64 }
+    Drag { offset: u64 }
+    Release
+    SourceFocus
+    Blur
+    Composing { text: str, caret: u64 }
+    Diagnostics(ShellDiagnosticMsg)
+    ContentBrowser(sitecrafter.editor.ui.ContentBrowserMsg)
+    VisctlEdit(sitecrafter.editor.ui.VisctlEditMsg)
+    DismissToast
+    Authoring(ShellAuthoringMsg)
+    Production(ShellProductionMsg)
+    Workspace(ShellWorkspaceMsg)
+    Media(ShellMediaMsg)
+    Library(ShellLibraryMsg)
+    /// Leave a full page and return to the open file.
+    ShowEditor
+    TogglePageMenu
+    Tab(sitecrafter.editor.ui.TabStripMsg)
+    Find(sitecrafter.editor.ui.FindBarMsg)
+    Template(ShellTemplateMsg)
+    Project(ShellProjectMsg)
+    SiteSettings(ShellSiteSettingsMsg)
+    Workflow(ShellWorkflowMsg)
+    History(ShellHistoryMsg)
+    RuntimeUpdate(ShellRuntimeUpdateMsg)
+    GitHubPages(ShellGitHubPagesMsg)
+    MissingPage(ShellMissingPageMsg)
+    Inspector(ShellInspectorMsg)
+    References(ShellReferencesMsg)
+    Advisory(ShellAdvisoryMsg)
+    Completion(ShellCompletionMsg)
+    Search(ShellSearchMsg)
+    Clipboard(ShellClipboardOp)
+    Panel(ShellPanelMsg)
+    ToggleOutline
+    Appearance(ShellAppearanceMsg)
+}
+
+@derive(Copy, Eq, Show)
+enum Win {
+    Main
+}
+
+struct ShellState {
+    url: str
+    status: sitecrafter.app.PreviewStatus
+    sidebar_open: bool = true
+    page: ShellPage = .Editor
+    page_menu_open: bool = false
+    preview_panel_open: bool = false
+    inserting: bool = false
+    generation: u64
+    project_root: str
+    workflow_arg: str
+    config_kind: sitecrafter.app.BouzeConfigKind
+    workflow_display: str
+    bouze_runtime: sitecrafter.app.BouzeRuntime
+    session: sitecrafter.app.TabSession
+    active_id: u64
+    book: ui.SharedDocument
+    pane: ui.authority.Owner
+    path: str
+    outline: Vec<sitecrafter.editor.OutlineItem>
+    folded: Vec<u64> = []
+    dirty: bool
+    mode: EditorMode
+    /// Show the page beside the source. Applies while `mode` is Source, and to pages opened next.
+    split: bool = false
+    highlighted: bool = true
+    source_focused: bool = false
+    source_view: sitecrafter.editor.ui.SourceViewport = sitecrafter.editor.ui.SourceViewport {}
+    /// Tab that `source_view` belongs to; another tab starts at its own caret.
+    source_view_tab: u64 = 0u64
+    preview: sitecrafter.app.PreviewControlState = sitecrafter.app.PreviewControlState.new()
+    preview_parallelism_text: str = ""
+    viewport: sitecrafter.app.PreviewViewportState = sitecrafter.app.PreviewViewportState.new()
+    rebuild_requested: bool = false
+    inline_state: sitecrafter.editor.ui.VisualInlineState = sitecrafter.editor.ui.VisualInlineState {}
+    visual_doc: sitecrafter.editor.VisualDocument
+    editor_note: str
+    editor_generation: u64
+    selection_anchor: u64
+    selection_caret: u64
+    dragging: bool
+    composition_text: str
+    composition_caret: u64
+    diagnostics: ShellDiagnostics
+    content: sitecrafter.editor.ui.ContentBrowserState
+    content_roots: sitecrafter.editor.ContentRoots
+    content_rules: sitecrafter.app.PreviewWatchRules
+    ui: ShellUiState
+    authoring: ShellAuthoringState
+    production: ShellProductionState
+    export_flow: sitecrafter.app.ProductionExportFlowState
+    data_dir: str
+    workspace: ShellWorkspaceState = ShellWorkspaceState {}
+    media: ShellMediaState = ShellMediaState {}
+    library: ShellLibraryState = ShellLibraryState {}
+    find: sitecrafter.editor.ui.FindBarState = sitecrafter.editor.ui.FindBarState {}
+    template: ShellTemplateState = ShellTemplateState {}
+    /// The page in the Sections view, and pages left with unsaved section edits.
+    sections: ShellTemplateState = ShellTemplateState {}
+    sections_kept: Vec<ShellTemplateState> = []
+    side: ShellSideState = ShellSideState {}
+    preview_root: str = ""
+    project: ShellProjectState = ShellProjectState {}
+    site_settings: ShellSiteSettingsState = ShellSiteSettingsState {}
+    workflow: ShellWorkflowState = ShellWorkflowState {}
+    history: ShellHistoryState = ShellHistoryState {}
+    runtime_update: ShellRuntimeUpdateState = ShellRuntimeUpdateState {}
+    github_pages: ShellGitHubPagesState = ShellGitHubPagesState {}
+    missing_page: ShellMissingPageState = ShellMissingPageState {}
+    inspector: ShellInspectorState = ShellInspectorState {}
+    references: ShellReferencesState = ShellReferencesState {}
+    advisory: ShellAdvisoryState = ShellAdvisoryState {}
+    completion: ShellCompletionState = ShellCompletionState {}
+    quit: ShellQuitState = ShellQuitState {}
+    search: ShellSearchState = ShellSearchState {}
+    bundled_program: str = ""
+    local_bouze_override: str = ""
+    local_workflow_override: str = ""
+    watched_workflow: str = ""
+    recovery_payload: str = ""
+    workspace_session_payload: str = ""
+    last_host_poll_ms: u64 = 0u64
+    host_handle: u64 = 0u64
+    appearance: ShellAppearanceState
+    appearance_checked_ms: u64 = 0u64
+    /// The typed font to look for in the window.
+    font_wanted: Option<ShellFontGroup> = .None
+}
+
+/// Everything beside the sidebar: a full page, or the open file with its tabs and toolbar.
+priv fn shell_main_area(s: ShellState, mut v: ui.View<Msg>) needs { serum.Appearance } {
+    if !shell_page_shows_file(s.page) {
+        shell_site_page_draw(s, mut v)
+        return
+    }
+    let p = serum.palette()
+    let muted = v.style(ui.Style { font: serum.font(13.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let card = v.style(ui.Style {
+        radius: 8.0
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        pad: ui.Insets.all(12.0)
+    })
+    let inset = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+    let visual_supported = sitecrafter.editor.supports_visual_mode(sitecrafter.editor.language_for_path(s.path))
+    let editor_text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+    v.col("editor_column", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+        if shell_has_tabs(s) {
+            sitecrafter.editor.ui.draw_tab_strip(shell_tab_strip_items(s),
+                |msg: sitecrafter.editor.ui.TabStripMsg| -> Msg { .Tab(msg) }, mut v)
+            shell_page_toolbar(s, visual_supported, mut v)
+        }
+        v.stack("editor_area", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+            v.row("editor_row", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+            v.col("editor_body", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+                if s.page is .History {
+                    shell_history_draw(mut v, s.history)
+                    return
+                }
+                if s.page is .Sections {
+                    shell_sections_draw(mut v, s.sections)
+                    return
+                }
+                v.col("editor_panels", ui.Box { h: .Hug, w: .Fill, gap: 8.0, style: inset }) { mut v =>
+                    shell_diagnostics_draw(mut v, s.diagnostics, card, muted)
+                    sitecrafter.editor.ui.draw_find_bar(s.find,
+                        |msg: sitecrafter.editor.ui.FindBarMsg| -> Msg { .Find(msg.clone()) }, mut v)
+                }
+                v.col("editor_host", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+                    if !shell_has_tabs(s) {
+                        shell_editor_empty(s, mut v)
+                    } else if s.mode == .Visual && visual_supported {
+                        sitecrafter.editor.ui.draw_visual_document(
+                            editor_text,
+                            s.visual_doc.blocks.clone(),
+                            |msg: sitecrafter.editor.ui.VisualMsg| -> Msg {
+                                match msg {
+                                    .ActivateBlock { index } => .ActivateBlock { index },
+                                    .ToggleTask { index } => .ToggleTask { index },
+                                    .ActivateTableCell { index, row, column } => .ActivateTableCell { index, row, column },
+                                    .FormatTable { index } => .FormatTable { index },
+                                    .AddTableRow { index } => .AddTableRow { index },
+                                    .CycleContainer { index } => .CycleContainer { index },
+                                    .EditContainerTitle { index } => .EditContainerTitle { index },
+                                    .Save => .Save,
+                                }
+                            },
+                            |move edit: sitecrafter.editor.ui.VisctlEditMsg| -> Msg { .VisctlEdit(move edit) },
+                            s.inline_state,
+                            shell_editor_width(s, mut v),
+                            |move input: sitecrafter.editor.ui.VisualInlineMsg| -> Option<Msg> {
+                                .Some(Msg.Inline { tab: s.active_id, input: move input })
+                            },
+                            mut v,
+                        )
+                    } else {
+                        sitecrafter.editor.ui.draw_source_polished(
+                            s.book,
+                            s.pane,
+                            s.path,
+                            s.outline,
+                            s.folded,
+                            editor_text,
+                            s.composition_text,
+                            s.highlighted,
+                            s.source_focused,
+                            s.inserting,
+                            s.appearance.prefs.show_outline,
+                            shell_editor_width(s, mut v),
+                            shell_source_view(s),
+                            shell_completion_popup(s.completion),
+                            if s.split && visual_supported { .Some(s.visual_doc.blocks.clone()) } else { .None },
+                            |show: bool| -> Msg { .SetHighlighted(show) },
+                            |msg: sitecrafter.editor.ui.SourceMsg| -> Msg {
+                                match msg {
+                                    .Command(command) => .Command(command),
+                                    .Navigate { offset } => .SourceNavigate { offset },
+                                    .ToggleFold { start } => .ToggleFold { start },
+                                    .ToggleInsert => .ToggleInsert,
+                                    .ToggleOutline => .ToggleOutline,
+                                    // Task boxes are the only controls in the page beside the source.
+                                    .Page(.ToggleTask { index }) => .ToggleTask { index },
+                                    .Page(_) => .SourceScroll,
+                                    .Pick { index } => .Completion(.Accept { index }),
+                                }
+                            },
+                            |move input: sitecrafter.editor.ui.SourceInput, view: sitecrafter.editor.ui.SourceViewport| -> ui.Reply<Msg> {
+                                if s.completion.open && shell_completion_key(input) is .Some(steer) { return .Send(.Completion(steer)) }
+                                match shell_source_input_reply(move input) {
+                                    .Send(msg) => .Send(Msg.Source { view, input: [move msg] }),
+                                    other => other,
+                                }
+                            },
+                            mut v,
+                        )
+                    }
+                }
+            }
+                if shell_panel_beside(s, mut v) { shell_panel_draw(s, mut v) }
+            }
+            if shell_panel_shown(s) && !shell_panel_beside(s, mut v) {
+                v.row("side_panel_over", ui.Box { h: .Fill, w: .Fill, justify: .End }) { mut v => shell_panel_draw(s, mut v) }
+            }
+            shell_page_menu(s, mut v)
+        }
+    }
+}
+
+priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) needs { serum.Appearance } {
+    let p = serum.palette()
+    let root = v.style(ui.Style { bg: .Some(p.bg) })
+
+    v.stack("shell_root_stack", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+        v.col("shell_root", ui.Box { h: .Fill, w: .Fill, style: root }) { mut v =>
+        if !shell_modal_open(s) {
+            v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { ctrl: true }, Msg.Quit)
+            v.key(ui.KeyIn.Char { ch: 112u32 }, ui.Mods { ctrl: true }, Msg.Search(ShellSearchMsg.Open))
+        }
+        shell_topbar(s, mut v)
+        shell_rule("header_rule", mut v)
+        shell_preview_panel(s, mut v)
+        shell_runtime_banner(s, mut v)
+        v.row("workspace", ui.Box { h: .Fill, w: .Fill }) { mut v =>
+            serum.components.collapsible_sidebar(mut v, "content_pane", s.sidebar_open, SHELL_SIDEBAR_WIDTH, p) { mut v =>
+                shell_sidebar_nav(s.page, mut v)
+                sitecrafter.editor.ui.draw_content_browser_mapped(
+                    s.content,
+                    |msg: sitecrafter.editor.ui.ContentBrowserMsg| -> Msg { .ContentBrowser(msg.clone()) },
+                    mut v,
+                )
+            }
+            if s.sidebar_open {
+                let line = v.style(ui.Style { bg: .Some(p.border) })
+                v.rect("side_rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
+            }
+            shell_main_area(s, mut v)
+        }
+        shell_status_bar(s, mut v)
+    }
+        shell_production_draw(mut v, s.production, s.export_flow)
+        shell_authoring_draw(mut v, s.authoring)
+        shell_workspace_draw(mut v, s.workspace)
+        shell_media_draw(mut v, s.media)
+        shell_runtime_update_draw(mut v, s.runtime_update)
+        shell_github_pages_draw(mut v, s.github_pages)
+        shell_search_draw(mut v, s.search)
+        shell_quit_draw(mut v, s.quit)
+        shell_ui_draw_toast(mut v, s.ui, Msg.DismissToast, Msg.UndoDelete)
+    }
+}
+
+priv fn shell_preview_color(status: sitecrafter.app.PreviewStatus, p: serum.Palette) -> ui.Color {
+    match status {
+        .Idle => p.muted,
+        .Building { .. } => p.warn,
+        .Ready { .. } => p.ok,
+        .Failed { .. } => p.danger,
+    }
+}
+
+priv fn shell_status_label(status: sitecrafter.app.PreviewStatus) -> str {
+    match status {
+        .Idle => "Idle"
+        .Building { generation } => "Building generation ${generation}"
+        .Ready { generation } => "Ready - generation ${generation}"
+        .Failed { generation, last_good } => match last_good {
+            .Some(good) => "Build ${generation} failed - still serving generation ${good}"
+            .None => "Build ${generation} failed - no successful preview yet"
+        }
+    }
+}
+
+priv fn shell_refresh_view(mut state: ShellState, runtime: sitecrafter.app.PreviewRuntime) {
+    state.status = sitecrafter.app.PreviewRuntime.status(runtime)
+    state.generation = sitecrafter.app.PreviewRuntime.reload_generation(runtime)
+}
+
+priv fn shell_config_label(kind: sitecrafter.app.BouzeConfigKind) -> str {
+    match kind {
+        .BouzeYml => "bouze.yml"
+        .DouzeYml => "douze.yml"
+        .InferredDefault => "inferred default workflow"
+        .ExplicitWorkflow => "explicit workflow"
+    }
+}
+
+priv fn shell_runtime_source_label(source: sitecrafter.app.BouzeRuntimeSource) -> str {
+    match source {
+        .Bundled => "bundled"
+        .LocalOverride => "local override"
+    }
+}
+
+priv fn shell_content_kind_label(kind: sitecrafter.editor.ContentPathKind) -> str {
+    match kind {
+        .Page => "page",
+        .Section => "section",
+        .Asset => "asset",
+        .FolderData => "folder data",
+        .SiteData => "site data",
+        .IncludeLayout => "include/layout",
+        .ConfigWorkflow => "config",
+        .Other => "file",
+    }
+}
+
+priv fn shell_current_date() -> str needs { std.sys.Clock } {
+    let rfc = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    if rfc.len() >= 10u64 { return rfc[0u64..10u64].clone() }
+    "1970-01-01"
+}
+
+priv fn shell_project_relative(project_root: str, path: str) -> str {
+    let root = sitecrafter.app.project_normalize_path(project_root)
+    let normalized = sitecrafter.app.project_normalize_path(path)
+    if root.is_empty() || root == "." {
+        if normalized.starts_with("./") { return normalized[2u64..normalized.len()].clone() }
+        return normalized
+    }
+    if normalized == root { return "" }
+    let prefix = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    if normalized.starts_with(prefix) { return normalized[prefix.len()..normalized.len()].clone() }
+    ""
+}
+
+priv fn shell_project_disk_path(project_root: str, relative_path: str) -> str {
+    if project_root.is_empty() || project_root == "." { return relative_path.clone() }
+    if project_root.ends_with("/") { "${project_root}${relative_path}" } else { "${project_root}/${relative_path}" }
+}
+
+priv fn shell_collect_content_files(
+    disk_dir: str,
+    rel_dir: str,
+    roots: sitecrafter.editor.ContentRoots,
+    rules: sitecrafter.app.PreviewWatchRules,
+    mut files: Vec<sitecrafter.editor.ContentFileInput>,
+) needs { std.sys.Fs } {
+    let list_opt: Option<Vec<std.sys.DirEntry>> = try {
+        Option.Some(std.sys.Fs.list(disk_dir)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let entries = match list_opt {
+        Option.Some(entries) => entries,
+        Option.None => return,
+    }
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let name = entry.name.clone()
+        // Tool folders at the project root (.git, .bouze) are not site content.
+        // Deeper dotfiles such as _content/.nojekyll are.
+        if rel_dir.is_empty() && name.starts_with(".") { continue }
+        let disk_child = if disk_dir.is_empty() || disk_dir == "." { name.clone() } else { "${disk_dir}/${name}" }
+        let rel_child = if rel_dir.is_empty() { name.clone() } else { "${rel_dir}/${name}" }
+        if !sitecrafter.app.preview_should_watch(rules, disk_child) { continue }
+        match entry.kind {
+            .Dir => shell_collect_content_files(disk_child, rel_child, roots, rules, mut files),
+            .File => {
+                let kind = sitecrafter.editor.content_classify_path_with_roots(rel_child, roots)
+                let text = if kind == .Page { sitecrafter.app.read_text_file(disk_child) ?? "" } else { "" }
+                files.push(sitecrafter.editor.ContentFileInput.new(rel_child, text))
+            },
+            .Symlink | .Other => (),
+        }
+    }
+}
+
+priv fn shell_load_content_entries(
+    project_root: str,
+    roots: sitecrafter.editor.ContentRoots,
+    rules: sitecrafter.app.PreviewWatchRules,
+    current_date: str,
+) -> Vec<sitecrafter.editor.ContentEntry> needs { std.sys.Fs } {
+    let files = Vec<sitecrafter.editor.ContentFileInput>.new()
+    shell_collect_content_files(project_root, "", roots, rules, mut files)
+    let tree = sitecrafter.editor.content_tree_build_with_roots(project_root, files, current_date, roots)
+    tree.entries
+}
+
+priv fn shell_refresh_content_tree(mut s: ShellState) needs { std.sys.Fs, std.sys.Clock } {
+    let roots = sitecrafter.editor.ContentRoots {
+        content: s.content_roots.content.clone(),
+        data: s.content_roots.data.clone(),
+        includes: s.content_roots.includes.clone(),
+    }
+    let rules = sitecrafter.app.PreviewWatchRules.duplicate(s.content_rules)
+    let entries = shell_load_content_entries(s.project_root, roots, rules, shell_current_date())
+    let previous: Option<str> = match s.content.selected {
+        Option.Some(path) => Option.Some(path.clone()),
+        Option.None => Option.None,
+    }
+    let selected: Option<str> = match previous {
+        Option.Some(path) => {
+            let exists = for i in 0..entries.len() {
+                if entries[i].path == path { break true }
+            } else { false }
+            if exists { Option.Some(path) } else { Option.None }
+        },
+        Option.None => Option.None,
+    }
+    s.content.entries = entries
+    s.content.selected = selected
+    shell_search_invalidate(mut s.search)
+}
+
+priv fn shell_activate_content_tab(mut s: ShellState, id: u64, label: str, location: Option<sitecrafter.app.DiagnosticNavLocation>, mut cmds: ui.Cmds<Msg>) {
+    if !sitecrafter.app.TabSession.activate(mut s.session, id) {
+        s.editor_note = "Could not activate ${label}."
+        return
+    }
+    s.active_id = id
+    s.page = .Editor
+    s.folded = []
+    let offset = match location {
+        Option.Some(target) => target.offset,
+        Option.None => 0u64,
+    }
+    s.selection_anchor = offset
+    s.selection_caret = offset
+    s.dragging = false
+    s.composition_text = ""
+    s.composition_caret = 0u64
+    let path = sitecrafter.app.TabSession.tab_path(s.session, id) ?? label.clone()
+    let language = sitecrafter.editor.language_for_path(path)
+    s.mode = if location is .None { shell_opening_mode(s, language) } else { EditorMode.Source }
+    if !shell_reload_editor(mut s, s.editor_generation + 1u64) {
+        s.editor_note = "Could not open ${label}."
+        return
+    }
+    let rel = shell_project_relative(s.project_root, path)
+    if !rel.is_empty() {
+        s.content.selected = Option.Some(rel)
+    }
+    if s.mode == .Source { cmds.focus(shell_editor_field_key()) }
+    s.editor_note = match location {
+        Option.Some(target) => {
+            let place = sitecrafter.app.diagnostic_nav_format_location(label, target.line, target.column)
+            if target.clamped { "Nearest available location in ${place}" } else { "Opened ${place}" }
+        },
+        Option.None => "Opened ${label}.",
+    }
+}
+
+priv fn shell_open_content_entry(
+    mut s: ShellState,
+    path: str,
+    kind: sitecrafter.editor.ContentPathKind,
+    is_dir: bool,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs } {
+    if is_dir {
+        s.editor_note = "Section: ${path}"
+        return
+    }
+    let disk_path = shell_project_disk_path(s.project_root, path)
+    let outcome = sitecrafter.app.open_file_tab(mut s.session, disk_path)
+    let id_opt: Option<u64> = match outcome {
+        .Opened { id } => Option.Some(id),
+        .Existing { id } => Option.Some(id),
+        .ReadFailed => Option.None,
+    }
+    match id_opt {
+        Option.Some(id) => shell_activate_content_tab(mut s, id, path, .None, mut cmds),
+        Option.None => s.editor_note = "Cannot open ${path} as text (selected ${shell_content_kind_label(kind)}).",
+    }
+}
+
+priv fn shell_content_browser_message(
+    mut s: ShellState,
+    move message: sitecrafter.editor.ui.ContentBrowserMsg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    match move message {
+        sitecrafter.editor.ui.ContentBrowserMsg.Refresh => shell_refresh_content_tree(mut s),
+        sitecrafter.editor.ui.ContentBrowserMsg.NewPage => shell_authoring_prepare_create(mut s.authoring, ""),
+        sitecrafter.editor.ui.ContentBrowserMsg.ToggleTree => {
+            let _ = sitecrafter.editor.ui.content_browser_update(mut s.content, .ToggleTree)
+        },
+        sitecrafter.editor.ui.ContentBrowserMsg.Select { path, kind, is_dir } => {
+            let select_msg = sitecrafter.editor.ui.ContentBrowserMsg.Select { path: path.clone(), kind, is_dir }
+            let _ = sitecrafter.editor.ui.content_browser_update(mut s.content, move select_msg)
+            if !is_dir && shell_library_shows(path, kind) && !shell_library_is_text(path) {
+                shell_library_open(mut s)
+                s.content.selected = Option.Some(path.clone())
+                shell_library_select_path(mut s.library, path)
+            } else {
+                shell_open_content_entry(mut s, path, kind, is_dir, mut cmds)
+            }
+        }
+    }
+}
+
+priv fn shell_auth_host_parent(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 || path.byte(i) == 92u8 { return path[0u64..i].clone() }
+    }
+    ""
+}
+
+priv fn shell_auth_host_optional(value: str) -> Option<str> {
+    let trimmed = value.trim()
+    if trimmed.is_empty() { return Option.None }
+    Option.Some(trimmed.clone())
+}
+
+priv fn shell_auth_host_csv(raw: str) -> Vec<str> {
+    let out = Vec<str>.new()
+    for part in raw.split(",") {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() { out.push(trimmed.clone()) }
+    }
+    out
+}
+
+priv fn shell_auth_host_relative_page(s: ShellState) -> str {
+    let rel = shell_project_relative(s.project_root, s.path)
+    if rel.is_empty() { return "" }
+    if sitecrafter.editor.content_classify_path_with_roots(rel, s.content_roots) == .Page { rel } else { "" }
+}
+
+priv fn shell_auth_host_collect(s: ShellState) -> (Vec<sitecrafter.editor.ContentFileInput>, Vec<str>) needs { std.sys.Fs } {
+    let files = Vec<sitecrafter.editor.ContentFileInput>.new()
+    shell_collect_content_files(s.project_root, "", s.content_roots, s.content_rules, mut files)
+    let paths = Vec<str>.new()
+    for i in 0..files.len() { paths.push(files[i].path.clone()) }
+    (files, paths)
+}
+
+priv fn shell_auth_host_write_new(s: ShellState, rel_path: str, text: str) -> bool needs { std.sys.Fs } {
+    let disk = shell_project_disk_path(s.project_root, rel_path)
+    let exists_opt: Option<bool> = try {
+        Option.Some(std.sys.Fs.exists(disk)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match exists_opt {
+        Option.Some(flag) => if flag { return false },
+        Option.None => return false,
+    }
+    let parent = shell_auth_host_parent(disk)
+    if !parent.is_empty() {
+        let made: bool = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !made { return false }
+    }
+    sitecrafter.app.write_text_atomic(disk, text)
+}
+
+priv fn shell_auth_host_move_disk(from: str, to: str) -> bool needs { std.sys.Fs } {
+    let parent = shell_auth_host_parent(to)
+    if !parent.is_empty() {
+        let made: bool = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !made { return false }
+    }
+    let renamed: bool = try {
+        std.sys.Fs.rename(from, to)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if renamed { return true }
+    let copied: bool = try {
+        let _ = std.sys.Fs.copy_file(from, to)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !copied { return false }
+    try {
+        std.sys.Fs.remove(from)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn shell_auth_host_remove_disk(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn shell_auth_host_disk_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn shell_auth_host_trash_rel(base: str, counter: u64) -> str {
+    if counter == 0u64 { return base.clone() }
+    let slash = base.len()
+    let i = base.len()
+    while i > 0u64 {
+        i -= 1u64
+        if base.byte(i) == 47u8 {
+            slash = i
+            break
+        }
+    }
+    let name = if slash < base.len() { base[slash + 1u64..base.len()].clone() } else { base.clone() }
+    let dot = name.len()
+    let j = name.len()
+    while j > 0u64 {
+        j -= 1u64
+        if name.byte(j) == 46u8 {
+            dot = j
+            break
+        }
+    }
+    let stem = if dot < name.len() { name[0u64..dot].clone() } else { name.clone() }
+    let ext = if dot < name.len() { name[dot..name.len()].clone() } else { "" }
+    let renamed = "${stem}-${counter}${ext}"
+    if slash < base.len() { "${base[0u64..slash]}/${renamed}" } else { renamed }
+}
+
+priv fn shell_auth_host_unique_trash_rel(s: ShellState, base: str) -> str needs { std.sys.Fs } {
+    let counter = 0u64
+    while true {
+        let candidate = shell_auth_host_trash_rel(base, counter)
+        let disk = shell_project_disk_path(s.project_root, candidate)
+        if !shell_auth_host_disk_exists(disk) { return candidate }
+        counter += 1u64
+    }
+    base.clone()
+}
+
+priv fn shell_auth_host_apply_patches(s: ShellState, patches: Vec<sitecrafter.app.PageOpsFilePatch>) -> u64 needs { std.sys.Fs } {
+    let applied = 0u64
+    for i in 0..patches.len() {
+        let patch = patches[i].clone()
+        let disk = shell_project_disk_path(s.project_root, patch.path)
+        let text_opt = sitecrafter.app.read_text_file(disk)
+        if text_opt is Option.Some(original) {
+            match sitecrafter.app.page_ops_apply_patch(original, patch) {
+                Option.Some(updated) => {
+                    if sitecrafter.app.write_text_atomic(disk, updated) { applied += 1u64 }
+                },
+                Option.None => (),
+            }
+        }
+    }
+    applied
+}
+
+priv fn shell_auth_host_submit_create(mut s: ShellState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let scanned = shell_auth_host_collect(s)
+    let paths = scanned.1
+    let spec = sitecrafter.app.PageOpsCreateSpec {
+        title: s.authoring.create_title.clone()
+        slug: s.authoring.create_slug.clone()
+        folder: s.authoring.create_folder.clone()
+        layout: shell_auth_host_optional(s.authoring.create_layout)
+        collection: shell_auth_host_optional(s.authoring.create_collection)
+        tags: shell_auth_host_csv(s.authoring.create_tags)
+        draft: s.authoring.create_draft
+        date: shell_auth_host_optional(s.authoring.create_date)
+        body: s.authoring.create_body.clone()
+        newline: if s.authoring.prefer_crlf { .Crlf } else { .Lf }
+    }
+    match sitecrafter.app.page_ops_plan_create(s.content_roots, shell_current_date(), paths, spec) {
+        .Planned(plan) => {
+            let rel = plan.source_path.clone()
+            if shell_auth_host_write_new(s, rel, plan.text) {
+                s.authoring.dialog = .None
+                s.authoring.error = ""
+                shell_refresh_content_tree(mut s)
+                shell_open_content_entry(mut s, rel, .Page, false, mut cmds)
+                shell_ui_show_toast(mut s.ui, .Success, "Page created", rel)
+            } else {
+                s.authoring.error = "Could not create ${plan.source_path}; the destination may already exist."
+            }
+        },
+        .Collision { requested_path, suggestion } => {
+            s.authoring.create_slug = suggestion.file_name.clone()
+            s.authoring.error = "A page already exists at ${requested_path}. The slug was changed to ${suggestion.file_name}; submit again to create it."
+        },
+        .Rejected(err) => s.authoring.error = shell_authoring_create_error_label(err),
+    }
+}
+
+priv fn shell_auth_host_duplicate(mut s: ShellState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    if s.authoring.tab_id != s.active_id || s.dirty {
+        s.authoring.error = "Save or discard changes before duplicating this page."
+        return
+    }
+    let rel = s.authoring.page_path.clone()
+    if rel.is_empty() {
+        s.authoring.error = "Open a page under the content folder first."
+        return
+    }
+    let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+    let scanned = shell_auth_host_collect(s)
+    let paths = scanned.1
+    match sitecrafter.app.page_ops_plan_duplicate(s.content_roots, paths, rel, text) {
+        .Planned(plan) => {
+            let dest = plan.destination_path.clone()
+            if shell_auth_host_write_new(s, dest, plan.text) {
+                s.authoring.dialog = .None
+                s.authoring.error = ""
+                shell_refresh_content_tree(mut s)
+                shell_open_content_entry(mut s, dest, .Page, false, mut cmds)
+                shell_ui_show_toast(mut s.ui, .Success, "Page duplicated", dest)
+            } else {
+                s.authoring.error = "Could not write ${plan.destination_path}."
+            }
+        },
+        .Rejected(err) => s.authoring.error = shell_authoring_page_error_label(err),
+    }
+}
+
+priv fn shell_auth_host_submit_relocate(mut s: ShellState, is_rename: bool) needs { std.sys.Fs } {
+    if s.authoring.tab_id != s.active_id || s.dirty {
+        s.authoring.error = "Save or discard changes before moving or renaming this page."
+        return
+    }
+    let rel = s.authoring.page_path.clone()
+    if rel.is_empty() {
+        s.authoring.error = "Open a page under the content folder first."
+        return
+    }
+    let scanned = shell_auth_host_collect(s)
+    let files = scanned.0
+    let outcome = if is_rename {
+        sitecrafter.app.page_ops_plan_rename(s.content_roots, files, rel, s.authoring.rename_name)
+    } else {
+        sitecrafter.app.page_ops_plan_move(s.content_roots, files, rel, s.authoring.move_folder)
+    }
+    match outcome {
+        .Planned(plan) => shell_authoring_prepare_relocate_confirm(mut s.authoring, plan),
+        .Rejected(err) => s.authoring.error = shell_authoring_page_error_label(err),
+    }
+}
+
+priv fn shell_auth_host_close_after_removal(mut s: ShellState, mut cmds: ui.Cmds<Msg>) {
+    let old_id = s.authoring.tab_id
+    let _ = sitecrafter.app.TabSession.close(mut s.session, old_id)
+    match sitecrafter.app.TabSession.active_id(s.session) {
+        Option.Some(next) => {
+            let label = sitecrafter.app.TabSession.tab_path(s.session, next) ?? ""
+            shell_activate_content_tab(mut s, next, label, .None, mut cmds)
+        },
+        Option.None => {
+            s.active_id = 0u64
+            s.path = ""
+            s.dirty = false
+            s.mode = .Source
+            let _ = shell_reload_editor(mut s, s.editor_generation + 1u64)
+            s.editor_note = "Page removed; no file open."
+        },
+    }
+}
+
+priv fn shell_auth_host_confirm_relocate(mut s: ShellState, update_links: bool, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let plan_opt: Option<sitecrafter.app.PageOpsRelocatePlan> = match s.authoring.relocate_plan {
+        Option.Some(plan) => Option.Some(plan.clone()),
+        Option.None => Option.None,
+    }
+    let plan = match plan_opt {
+        Option.Some(found) => found,
+        Option.None => {
+            s.authoring.error = "No relocation plan is available."
+            return
+        },
+    }
+    let decision = if update_links {
+        sitecrafter.app.PageOpsRelocateConfirm.MoveAndUpdateLinks
+    } else {
+        sitecrafter.app.PageOpsRelocateConfirm.MoveOnly
+    }
+    let action_opt = sitecrafter.app.page_ops_confirm_relocate(plan, decision)
+    let action = match action_opt {
+        Option.Some(found) => found,
+        Option.None => {
+            s.authoring.dialog = .None
+            return
+        },
+    }
+    let src_disk = shell_project_disk_path(s.project_root, action.source_path)
+    let dst_disk = shell_project_disk_path(s.project_root, action.destination_path)
+    if !shell_auth_host_move_disk(src_disk, dst_disk) {
+        s.authoring.error = "Could not move ${action.source_path} to ${action.destination_path}."
+        return
+    }
+    let updated = if update_links {
+        shell_auth_host_apply_patches(s, action.link_patches)
+    } else {
+        0u64
+    }
+    let dest = action.destination_path.clone()
+    let kind_label = if action.kind is sitecrafter.app.PageOpsRelocateKind.Rename { "renamed" } else { "moved" }
+    s.authoring.dialog = .None
+    s.authoring.error = ""
+    shell_auth_host_close_after_removal(mut s, mut cmds)
+    shell_refresh_content_tree(mut s)
+    shell_open_content_entry(mut s, dest, .Page, false, mut cmds)
+    let detail = if update_links { "${dest} · ${updated} file(s) updated" } else { dest }
+    shell_ui_show_toast(mut s.ui, .Success, "Page ${kind_label}", detail)
+}
+
+priv fn shell_auth_host_prepare_delete(mut s: ShellState) needs { std.sys.Fs } {
+    if s.authoring.tab_id != s.active_id || s.dirty {
+        s.authoring.error = "Save or discard changes before deleting this page."
+        return
+    }
+    let rel = s.authoring.page_path.clone()
+    if rel.is_empty() {
+        s.authoring.error = "Open a page under the content folder first."
+        return
+    }
+    let scanned = shell_auth_host_collect(s)
+    let files = scanned.0
+    let outcome = sitecrafter.app.page_ops_plan_delete(s.content_roots, files, rel, false, ".bouze/trash")
+    match outcome {
+        .Planned(plan) => shell_authoring_prepare_delete_confirm(mut s.authoring, plan),
+        .Rejected(err) => s.authoring.error = shell_authoring_page_error_label(err),
+    }
+}
+
+priv fn shell_auth_host_confirm_delete(mut s: ShellState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let plan_opt: Option<sitecrafter.app.PageOpsDeletePlan> = match s.authoring.delete_plan {
+        Option.Some(plan) => Option.Some(plan.clone()),
+        Option.None => Option.None,
+    }
+    let plan = match plan_opt {
+        Option.Some(found) => found,
+        Option.None => {
+            s.authoring.error = "No deletion plan is available."
+            return
+        },
+    }
+    let action_opt = sitecrafter.app.page_ops_confirm_delete(plan, true)
+    let action = match action_opt {
+        Option.Some(found) => found,
+        Option.None => {
+            s.authoring.dialog = .None
+            return
+        },
+    }
+    let src_disk = shell_project_disk_path(s.project_root, action.source_path)
+    match action.strategy {
+        sitecrafter.app.PageOpsDeleteStrategy.FallbackTrashFolder => {
+            let base = "${action.fallback_folder}/${action.source_path}"
+            let target_rel = shell_auth_host_unique_trash_rel(s, base)
+            let target_disk = shell_project_disk_path(s.project_root, target_rel)
+            if !shell_auth_host_move_disk(src_disk, target_disk) {
+                s.authoring.error = "Could not move ${action.source_path} to ${target_rel}."
+                return
+            }
+            s.authoring.dialog = .None
+            s.authoring.error = ""
+            shell_auth_host_close_after_removal(mut s, mut cmds)
+            shell_refresh_content_tree(mut s)
+            shell_ui_show_toast(mut s.ui, .Success, "Page moved to project trash", target_rel)
+            s.ui.toast_undo = Option.Some(ShellTrashedPage { root: s.project_root.clone(), page: action.source_path.clone(), copy: target_rel.clone() })
+        },
+        sitecrafter.app.PageOpsDeleteStrategy.PermanentDelete => {
+            if !shell_auth_host_remove_disk(src_disk) {
+                s.authoring.error = "Could not delete ${action.source_path}."
+                return
+            }
+            s.authoring.dialog = .None
+            s.authoring.error = ""
+            shell_auth_host_close_after_removal(mut s, mut cmds)
+            shell_refresh_content_tree(mut s)
+            shell_ui_show_toast(mut s.ui, .Success, "Page deleted", action.source_path)
+        },
+        sitecrafter.app.PageOpsDeleteStrategy.OsTrash => {
+            s.authoring.error = "OS trash is not available in this build; no file was changed."
+        },
+    }
+}
+
+/// Point the page actions at the open page. They act on the file on disk, so it must be saved.
+priv fn shell_auth_host_take_page(mut s: ShellState) -> bool {
+    if s.dirty {
+        shell_ui_show_toast(mut s.ui, .Danger, "Save this page first", "Page actions work on the saved file.")
+        return false
+    }
+    let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+    shell_authoring_set_page(mut s.authoring, shell_auth_host_relative_page(s), text, s.active_id)
+    true
+}
+
+/// Show a page action's error when no dialog is open to carry it.
+priv fn shell_auth_host_report(mut s: ShellState, title: str) {
+    if s.authoring.error.is_empty() || !(s.authoring.dialog is .None) { return }
+    shell_ui_show_toast(mut s.ui, .Danger, title, s.authoring.error.clone())
+}
+
+priv fn shell_authoring_host_handle(
+    mut s: ShellState,
+    move message: ShellAuthoringMsg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    match move message {
+        ShellAuthoringMsg.Close => {
+            s.authoring.dialog = .None
+            s.authoring.error = ""
+        },
+        ShellAuthoringMsg.MetaText { field, value } => shell_authoring_update_meta_text(mut s.authoring, field, value),
+        ShellAuthoringMsg.MetaBool { field, value } => shell_authoring_update_meta_bool(mut s.authoring, field, value),
+        ShellAuthoringMsg.MetaApply => {
+            let _ = shell_details_apply(mut s)
+        },
+        ShellAuthoringMsg.MetaDiscard => shell_details_discard(mut s.authoring),
+        ShellAuthoringMsg.PageCreateOpen => shell_authoring_prepare_create(mut s.authoring, ""),
+        ShellAuthoringMsg.PageDuplicate => {
+            if !shell_auth_host_take_page(mut s) { return }
+            shell_auth_host_duplicate(mut s, mut cmds)
+            shell_auth_host_report(mut s, "Page not duplicated")
+        },
+        ShellAuthoringMsg.PageRenameOpen => if shell_auth_host_take_page(mut s) { shell_authoring_prepare_rename(mut s.authoring) },
+        ShellAuthoringMsg.PageMoveOpen => if shell_auth_host_take_page(mut s) { shell_authoring_prepare_move(mut s.authoring) },
+        ShellAuthoringMsg.PageDeleteOpen => {
+            if !shell_auth_host_take_page(mut s) { return }
+            shell_auth_host_prepare_delete(mut s)
+            shell_auth_host_report(mut s, "Page not deleted")
+        },
+        ShellAuthoringMsg.PageText { field, value } => shell_authoring_update_page_text(mut s.authoring, field, value),
+        ShellAuthoringMsg.PageToggleDraft => s.authoring.create_draft = !s.authoring.create_draft,
+        ShellAuthoringMsg.PageTab { index } => s.authoring.create_tab = if index == 0u64 { 0u64 } else { 1u64 },
+        ShellAuthoringMsg.PageCreateSubmit => shell_auth_host_submit_create(mut s, mut cmds),
+        ShellAuthoringMsg.PageRenameSubmit => shell_auth_host_submit_relocate(mut s, true),
+        ShellAuthoringMsg.PageMoveSubmit => shell_auth_host_submit_relocate(mut s, false),
+        ShellAuthoringMsg.RelocateConfirm { update_links } => shell_auth_host_confirm_relocate(mut s, update_links, mut cmds),
+        ShellAuthoringMsg.DeleteConfirm => shell_auth_host_confirm_delete(mut s, mut cmds),
+    }
+}
+
+priv fn shell_move_reply(key: sitecrafter.app.DocumentInputKey, extend: bool) -> ui.Reply<Msg> {
+    if extend { return .Send(.ExtendKey(key)) }
+    .Send(.Key(key))
+}
+
+priv fn shell_source_input_reply(move input: sitecrafter.editor.ui.SourceInput) -> ui.Reply<Msg> {
+    match input {
+        .Caret { offset, extend } => .Send(.Caret { offset, extend }),
+        .Drag { offset } => .Send(.Drag { offset }),
+        .Release => .Send(.Release),
+        .MoveTo { offset, extend } => .Send(.MoveTo { offset, extend }),
+        .Scroll => .Send(.SourceScroll),
+        .Event(event) => match event.kind {
+            .Text { text } => .Send(.Text { text: text.clone() }),
+            .Composing { text, caret } => .Send(.Composing { text: text.clone(), caret }),
+            .Focus => .Send(.SourceFocus),
+            .Blur => .Send(.Blur),
+            .Key { key, .. } => {
+                if event.mods.ctrl || event.mods.cmd {
+                    if !event.mods.shift && !event.mods.opt {
+                        if key is .Char { ch: 97u32 } { return .Send(.Clipboard(.SelectAll)) }
+                        if key is .Char { ch: 99u32 } { return .Send(.Clipboard(.Copy)) }
+                        if key is .Char { ch: 120u32 } { return .Send(.Clipboard(.Cut)) }
+                        if key is .Char { ch: 118u32 } { return .Send(.Clipboard(.Paste)) }
+                        if key is .Char { ch: 47u32 } { return .Send(.Command(.ToggleComment)) }
+                        if key is .Char { ch: 100u32 } { return .Send(.Key(.DuplicateLine)) }
+                        if key is .Char { ch: 108u32 } { return .Send(.Key(.ToggleTask)) }
+                    }
+                    if key is .Space { return .Send(.Completion(ShellCompletionMsg.Open)) }
+                    if key is .Char { ch: 32u32 } { return .Send(.Completion(ShellCompletionMsg.Open)) }
+                    if key is .Char { ch: 115u32 } { return .Send(.Save) }
+                    if key is .Char { ch: 122u32 } {
+                        if event.mods.shift { return .Send(.Command(.Redo)) }
+                        return .Send(.Command(.Undo))
+                    }
+                    if key is .Char { ch: 121u32 } { return .Send(.Command(.Redo)) }
+                    return .Pass
+                }
+                if event.mods.opt && !event.mods.ctrl && !event.mods.cmd {
+                    if key is .Up { return .Send(.Key(.MoveLineUp)) }
+                    if key is .Down { return .Send(.Key(.MoveLineDown)) }
+                }
+                let extend = event.mods.shift
+                match key {
+                    .Backspace => .Send(.Key(.Backspace)),
+                    .Delete => .Send(.Key(.Delete)),
+                    .Enter => .Send(.Key(.Enter)),
+                    .Tab => if event.mods.shift { .Send(.Key(.Outdent)) } else { .Send(.Key(.Tab)) },
+                    .Space => .Send(.Key(.Space)),
+                    .Left => shell_move_reply(.Left, extend),
+                    .Right => shell_move_reply(.Right, extend),
+                    .Up => shell_move_reply(.Up, extend),
+                    .Down => shell_move_reply(.Down, extend),
+                    .Home => shell_move_reply(.Home, extend),
+                    .End => shell_move_reply(.End, extend),
+                    _ => .Pass,
+                }
+            },
+            _ => .Pass,
+        },
+    }
+}
+
+/// Width left for the editor beside the sidebar and, when there is room, the side panel.
+priv fn shell_editor_width(s: ShellState, mut v: ui.View<Msg>) -> f32 {
+    shell_main_width(s, mut v) - if shell_panel_beside(s, mut v) { SHELL_PANEL_WIDTH } else { 0.0 }
+}
+
+/// Width beside the sidebar and its rule.
+priv fn shell_main_width(s: ShellState, mut v: ui.View<Msg>) -> f32 {
+    v.width() - if s.sidebar_open { SHELL_SIDEBAR_WIDTH + 1.0 } else { 0.0 }
+}
+
+priv fn shell_source_view(s: ShellState) -> sitecrafter.editor.ui.SourceViewport {
+    if s.source_view_tab == s.active_id { return s.source_view }
+    sitecrafter.editor.ui.SourceViewport { height: s.source_view.height }
+}
+
+priv fn shell_move_caret(mut s: ShellState, offset: u64, extend: bool) {
+    if !extend { s.selection_anchor = offset }
+    s.selection_caret = offset
+    s.dragging = false
+    s.source_focused = true
+    let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: s.selection_anchor, caret: s.selection_caret }, 0.0)
+}
+
+priv fn shell_place_caret(mut s: ShellState, offset: u64, extend: bool, mut cmds: ui.Cmds<Msg>) {
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    let bounded = if offset > text.len() { text.len() } else { offset }
+    if !extend {
+        s.selection_anchor = bounded
+    }
+    s.selection_caret = bounded
+    s.dragging = true
+    s.source_focused = true
+    s.composition_text = ""
+    s.composition_caret = 0u64
+    let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: s.selection_anchor, caret: s.selection_caret }, 0.0)
+    cmds.focus(shell_editor_field_key())
+    s.editor_note = ""
+}
+
+priv fn shell_drag_selection(mut s: ShellState, offset: u64, mut cmds: ui.Cmds<Msg>) {
+    if !s.dragging { return }
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    let bounded = if offset > text.len() { text.len() } else { offset }
+    s.selection_caret = bounded
+    s.source_focused = true
+    let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: s.selection_anchor, caret: s.selection_caret }, 0.0)
+    cmds.focus(shell_editor_field_key())
+    s.editor_note = ""
+}
+
+priv fn shell_pointer_release(mut s: ShellState) {
+    if !s.dragging { return }
+    s.dragging = false
+    if s.selection_anchor != s.selection_caret {
+        s.editor_note = "Selection ready."
+    } else {
+        s.editor_note = ""
+    }
+}
+
+priv fn shell_reload_editor(mut s: ShellState, next_generation: u64) -> bool {
+    s.inline_state.active = .None
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    let path_opt = sitecrafter.app.TabSession.tab_path(s.session, s.active_id)
+    let path = path_opt ?? ""
+    let structure = sitecrafter.editor.structure_for(text, sitecrafter.editor.language_for_path(path))
+    let outline = structure.outline
+    let next_visual = sitecrafter.editor.parse_visual(text)
+    let book_key = "editor_book_${next_generation}"
+    let book_opt = ui.SharedDocument.new(ui.key(book_key), text, ui.doc.HistoryLimit {}, 1u64)
+    let book = match book_opt {
+        Option.Some(book) => book,
+        Option.None => return false,
+    }
+    let pane_key = "editor_pane_${next_generation}"
+    let pane_opt = book.mount(ui.key(pane_key), 1u64)
+    let pane = match pane_opt {
+        Option.Some(pane) => pane,
+        Option.None => return false,
+    }
+    s.book = book
+    s.pane = pane
+    s.path = path
+    s.outline = outline
+    s.visual_doc = next_visual
+    s.editor_generation = next_generation
+    let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: s.selection_anchor, caret: s.selection_caret }, 0.0)
+    match s.book.session(s.pane) {
+        Option.Some(session) => {
+            s.selection_anchor = session.selection.anchor
+            s.selection_caret = session.selection.caret
+        },
+        Option.None => (),
+    }
+    s.dirty = sitecrafter.app.TabSession.tab_is_dirty(s.session, s.active_id) ?? false
+    true
+}
+
+/// How a file opens: Markdown as a page, unless the page is wanted beside the source.
+fn shell_opening_mode(s: ShellState, lang: sitecrafter.editor.Language) -> EditorMode {
+    if sitecrafter.editor.supports_visual_mode(lang) && !s.split { .Visual } else { .Source }
+}
+
+priv fn shell_toggle_mode(mut s: ShellState, mut cmds: ui.Cmds<Msg>) {
+    s.inline_state.active = .None
+    let lang = sitecrafter.editor.language_for_path(s.path)
+    if !sitecrafter.editor.supports_visual_mode(lang) {
+        s.mode = .Source
+        s.editor_note = "Visual mode is available for Markdown files only."
+        return
+    }
+    s.dragging = false
+    s.composition_text = ""
+    s.composition_caret = 0u64
+    if s.mode == .Visual {
+        s.mode = .Source
+        s.source_focused = true
+        cmds.focus(shell_editor_field_key())
+        s.editor_note = "Source mode."
+    } else {
+        s.source_focused = false
+        let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+        s.visual_doc = sitecrafter.editor.parse_visual(text_opt ?? "")
+        s.mode = .Visual
+        s.editor_note = "Click a block to edit it."
+    }
+}
+
+priv fn shell_open_source_at(mut s: ShellState, offset: u64, note: str, mut cmds: ui.Cmds<Msg>) {
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    let bounded = if offset > text.len() { text.len() } else { offset }
+    s.selection_anchor = bounded
+    s.selection_caret = bounded
+    s.page = .Editor
+    s.mode = .Source
+    s.source_view.seen_caret = Option.None
+    s.source_focused = true
+    s.dragging = false
+    s.composition_text = ""
+    s.composition_caret = 0u64
+    if shell_reload_editor(mut s, s.editor_generation + 1u64) {
+        cmds.focus(shell_editor_field_key())
+        s.editor_note = note.clone()
+    } else {
+        s.mode = .Visual
+        s.source_focused = false
+        s.editor_note = "Could not open source location."
+    }
+}
+
+priv fn shell_activate_block(mut s: ShellState, index: u64, mut cmds: ui.Cmds<Msg>) {
+    if index >= s.visual_doc.blocks.len() {
+        s.editor_note = "Block is no longer available."
+        return
+    }
+    let span = s.visual_doc.blocks[index].span
+    shell_open_source_at(mut s, span.start, "Editing block in Source mode.", mut cmds)
+}
+
+priv fn shell_activate_table_cell(mut s: ShellState, index: u64, row: u64, column: u64, mut cmds: ui.Cmds<Msg>) {
+    if index >= s.visual_doc.blocks.len() {
+        s.editor_note = "Table is no longer available."
+        return
+    }
+    let block = s.visual_doc.blocks[index]
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    let table = match sitecrafter.editor.visual_table(text, block) {
+        .Some(found) => found,
+        .None => {
+            s.editor_note = "Could not resolve table cells."
+            return
+        },
+    }
+    let cell = match sitecrafter.editor.visual_table_cell(table, row, column) {
+        .Some(found) => found,
+        .None => {
+            s.editor_note = "Table cell is no longer available."
+            return
+        },
+    }
+    shell_open_source_at(mut s, cell.span.start, "Editing table cell in Source mode.", mut cmds)
+}
+
+priv fn shell_visual_edit_container_title(mut s: ShellState, index: u64, mut cmds: ui.Cmds<Msg>) {
+    if index >= s.visual_doc.blocks.len() {
+        s.editor_note = "Container is no longer available."
+        return
+    }
+    let block = s.visual_doc.blocks[index]
+    let offset = if block.detail_span.is_empty() { block.span.start } else { block.detail_span.start }
+    shell_open_source_at(mut s, offset, "Editing container title in Source mode.", mut cmds)
+}
+
+priv fn shell_apply_visual_edits(mut s: ShellState, edits: Vec<sitecrafter.editor.Edit>, note: str) {
+    let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+    match sitecrafter.app.TabSession.apply_edits(mut s.session, s.active_id, revision, edits) {
+        .Applied { .. } => {
+            if shell_reload_editor(mut s, s.editor_generation + 1u64) {
+                s.editor_note = note.clone()
+            } else {
+                s.editor_note = "Visual change applied, but the view could not refresh."
+            }
+        },
+        .Rejected(_) => s.editor_note = "Visual change was rejected because the document changed.",
+        .MissingTab => s.editor_note = "No active source tab.",
+    }
+}
+
+priv fn shell_visual_format_table(mut s: ShellState, index: u64, mut cmds: ui.Cmds<Msg>) {
+    if index >= s.visual_doc.blocks.len() {
+        s.editor_note = "Table is no longer available."
+        return
+    }
+    let block = s.visual_doc.blocks[index]
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    match sitecrafter.editor.visual_table_format(text, block) {
+        .Some(plan) => shell_apply_visual_edits(mut s, plan.edits, "Table formatted; Save writes the file and triggers preview."),
+        .None => s.editor_note = "Could not format this table safely.",
+    }
+}
+
+priv fn shell_visual_add_table_row(mut s: ShellState, index: u64, mut cmds: ui.Cmds<Msg>) {
+    if index >= s.visual_doc.blocks.len() {
+        s.editor_note = "Table is no longer available."
+        return
+    }
+    let block = s.visual_doc.blocks[index]
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    match sitecrafter.editor.visual_table_insert_row(text, block) {
+        .Some(plan) => shell_apply_visual_edits(mut s, plan.edits, "Row added; Save writes the file and triggers preview."),
+        .None => s.editor_note = "Could not add a row to this table.",
+    }
+}
+
+priv fn shell_visual_cycle_container(mut s: ShellState, index: u64, mut cmds: ui.Cmds<Msg>) {
+    if index >= s.visual_doc.blocks.len() {
+        s.editor_note = "Container is no longer available."
+        return
+    }
+    let block = s.visual_doc.blocks[index]
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    match sitecrafter.editor.visual_cycle_container_kind(text, block) {
+        .Some(edit) => shell_apply_visual_edits(mut s, [edit], "Container kind changed; Save writes the file and triggers preview."),
+        .None => s.editor_note = "This container does not support kind cycling.",
+    }
+}
+
+priv fn shell_apply_visctl_edit(mut s: ShellState, move edit: sitecrafter.editor.ui.VisctlEditMsg) {
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    match move edit {
+        sitecrafter.editor.ui.VisctlEditMsg.ChangeTableColumn { index, column, remove } => {
+            if index >= s.visual_doc.blocks.len() {
+                s.editor_note = "Table is no longer available."
+                return
+            }
+            let block = s.visual_doc.blocks[index]
+            match sitecrafter.editor.visctl_table_column_plan(text, block, column, remove) {
+                .Some(plan) => shell_apply_visual_edits(mut s, plan.edits, "Table columns updated."),
+                .None => s.editor_note = "Could not change this column safely.",
+            }
+        },
+        sitecrafter.editor.ui.VisctlEditMsg.CommitTableCell { index, row, column, value } => {
+            if index >= s.visual_doc.blocks.len() {
+                s.editor_note = "Table is no longer available."
+                return
+            }
+            let block = s.visual_doc.blocks[index]
+            match sitecrafter.editor.visctl_table_cell_plan(text, block, row, column, value) {
+                .Some(plan) => shell_apply_visual_edits(mut s, plan.edits, "Table cell updated; Save writes the file and triggers preview."),
+                .None => s.editor_note = "Could not update this table cell safely.",
+            }
+        },
+        sitecrafter.editor.ui.VisctlEditMsg.CommitContainerBody { index, span, value } => {
+            if index >= s.visual_doc.blocks.len() {
+                s.editor_note = "Container is no longer available."
+                return
+            }
+            match sitecrafter.editor.visctl_container_body_plan(text, s.visual_doc.blocks[index], span, value) {
+                .Some(plan) => shell_apply_visual_edits(mut s, plan.edits, "Container body updated."),
+                .None => s.editor_note = "Could not update this container body safely.",
+            }
+        },
+        sitecrafter.editor.ui.VisctlEditMsg.CommitContainerTitle { index, value } => {
+            if index >= s.visual_doc.blocks.len() {
+                s.editor_note = "Container is no longer available."
+                return
+            }
+            let block = s.visual_doc.blocks[index]
+            match sitecrafter.editor.visctl_container_title_plan(text, block, value) {
+                .Some(plan) => shell_apply_visual_edits(mut s, plan.edits, "Container title updated; Save writes the file and triggers preview."),
+                .None => s.editor_note = "Could not update this container title safely.",
+            }
+        },
+        sitecrafter.editor.ui.VisctlEditMsg.CommitNestedContainerTitle { index, child, value } => {
+            if index >= s.visual_doc.blocks.len() {
+                s.editor_note = "Container is no longer available."
+                return
+            }
+            match sitecrafter.editor.visctl_nested_container(text, s.visual_doc.blocks[index], child) {
+                .Some(nested) => match sitecrafter.editor.visctl_container_title_plan(text, nested, value) {
+                    .Some(plan) => shell_apply_visual_edits(mut s, plan.edits, "Nested container title updated; Save writes the file and triggers preview."),
+                    .None => s.editor_note = "Could not update this nested container title safely.",
+                },
+                .None => s.editor_note = "Nested container is no longer available.",
+            }
+        },
+        sitecrafter.editor.ui.VisctlEditMsg.CycleNestedContainer { index, child } => {
+            if index >= s.visual_doc.blocks.len() {
+                s.editor_note = "Container is no longer available."
+                return
+            }
+            match sitecrafter.editor.visctl_nested_container(text, s.visual_doc.blocks[index], child) {
+                .Some(nested) => match sitecrafter.editor.visual_cycle_container_kind(text, nested) {
+                    .Some(kind_edit) => shell_apply_visual_edits(mut s, [kind_edit], "Nested container kind changed; Save writes the file and triggers preview."),
+                    .None => s.editor_note = "This nested container does not support kind cycling.",
+                },
+                .None => s.editor_note = "Nested container is no longer available.",
+            }
+        },
+    }
+}
+
+priv fn shell_toggle_visual_task(mut s: ShellState, index: u64, mut cmds: ui.Cmds<Msg>) {
+    if index >= s.visual_doc.blocks.len() {
+        s.editor_note = "Task is no longer available."
+        return
+    }
+    let block = s.visual_doc.blocks[index]
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    let edit_opt = sitecrafter.editor.visual_toggle_task(text, block)
+    match edit_opt {
+        Option.Some(edit) => {
+            let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+            let offset = if block.span.start > text.len() { text.len() } else { block.span.start }
+            s.selection_anchor = offset
+            s.selection_caret = offset
+            match sitecrafter.app.TabSession.apply_edits(mut s.session, s.active_id, revision, [edit]) {
+                .Applied { .. } => {
+                    if shell_reload_editor(mut s, s.editor_generation + 1u64) {
+                        s.editor_note = "Task toggled in source; Save writes the file and triggers preview."
+                    } else {
+                        s.editor_note = "Task toggled, but Visual mode could not refresh."
+                    }
+                },
+                .Rejected(_) => s.editor_note = "Task toggle was rejected because the document changed.",
+                .MissingTab => s.editor_note = "No active source tab.",
+            }
+        },
+        Option.None => s.editor_note = "Could not locate the task checkbox in source.",
+    }
+}
+
+priv fn shell_apply_command(mut s: ShellState, command: sitecrafter.editor.EditorCommand) {
+    s.dragging = false
+    let start = if s.selection_anchor < s.selection_caret { s.selection_anchor } else { s.selection_caret }
+    let end = if s.selection_anchor < s.selection_caret { s.selection_caret } else { s.selection_anchor }
+    let selection = sitecrafter.editor.Span.new(start, end)
+    let outcome = sitecrafter.app.dispatch_command(mut s.session, s.active_id, selection, command, "")
+    match outcome {
+        .Applied { selection: next, .. } | .Unchanged { selection: next, .. } => {
+            s.selection_anchor = next.start
+            s.selection_caret = next.end
+            let next_generation = s.editor_generation + 1u64
+            if shell_reload_editor(mut s, next_generation) {
+                s.editor_note = "Command applied to the session; Save writes the file and triggers preview."
+            } else {
+                s.editor_note = "Command applied, but the source view could not refresh."
+            }
+        },
+        .Rejected(_) => s.editor_note = "Command rejected by the editor model.",
+        .NotApplicable => s.editor_note = "Command is not applicable at the current selection.",
+        .Unsupported => s.editor_note = "Command is not supported for this file.",
+        .MissingTab => s.editor_note = "No active source tab.",
+    }
+}
+
+priv fn shell_editor_body_key() -> ui.Id {
+    ui.key("shell_root_stack").child("shell_root").child("workspace").child("editor_column").child("editor_area").child("editor_row").child("editor_body")
+}
+
+priv fn shell_editor_field_key() -> ui.Id {
+    shell_editor_body_key().child("editor_host").child("source_root").child("source_body").child("editor_panel").child("editor_stack").child("source_editor")
+}
+
+priv fn shell_find_query_key() -> ui.Id {
+    shell_editor_body_key().child("editor_panels").child("find_bar").child("find_query")
+}
+
+priv fn shell_clipboard_selection_bounds(s: ShellState) -> (u64, u64) {
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    let limit = text.len()
+    let a = if s.selection_anchor > limit { limit } else { s.selection_anchor }
+    let c = if s.selection_caret > limit { limit } else { s.selection_caret }
+    if a < c { (a, c) } else { (c, a) }
+}
+
+priv fn shell_clipboard_action(
+    mut s: ShellState,
+    op: ShellClipboardOp,
+    mut cmds: ui.Cmds<Msg>,
+) needs { ui.WindowHost } {
+    let text_opt = sitecrafter.app.TabSession.tab_text(s.session, s.active_id)
+    let text = text_opt ?? ""
+    let (start, end) = shell_clipboard_selection_bounds(s)
+    match op {
+        .SelectAll => {
+            s.selection_anchor = 0u64
+            s.selection_caret = text.len()
+            s.dragging = false
+            let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: 0u64, caret: text.len() }, 0.0)
+            cmds.focus(shell_editor_field_key())
+            s.editor_note = "Selected all text."
+        },
+        .Copy => {
+            if start >= end { s.editor_note = "Nothing selected to copy."; return }
+            let selected = text[start..end].clone()
+            if s.host_handle == 0u64 || !ui.engine.host_clipboard_write(s.host_handle, selected) {
+                s.editor_note = "Clipboard is unavailable."
+                return
+            }
+            s.editor_note = "Copied the selection to the clipboard."
+        },
+        .Cut => {
+            if start >= end { s.editor_note = "Nothing selected to cut."; return }
+            let selected = text[start..end].clone()
+            if s.host_handle == 0u64 || !ui.engine.host_clipboard_write(s.host_handle, selected) {
+                s.editor_note = "Clipboard is unavailable."
+                return
+            }
+            shell_apply_document_input(mut s, .Text { text: "" }, mut cmds)
+            s.editor_note = "Cut the selection to the clipboard."
+        },
+        .Paste => {
+            if s.host_handle == 0u64 {
+                s.editor_note = "Clipboard is unavailable."
+                return
+            }
+            let clip_opt = ui.engine.host_clipboard_read(s.host_handle)
+            match clip_opt {
+                Option.Some(clip) => if clip.is_empty() {
+                    s.editor_note = "The clipboard is empty."
+                } else {
+                    shell_apply_document_input(mut s, .Text { text: clip }, mut cmds)
+                    s.editor_note = "Pasted from the clipboard."
+                },
+                Option.None => s.editor_note = "Clipboard is unavailable.",
+            }
+        },
+    }
+}
+
+priv fn shell_apply_document_input(mut s: ShellState, input: sitecrafter.app.DocumentInput, mut cmds: ui.Cmds<Msg>) {
+    s.dragging = false
+    let selection = sitecrafter.app.DocumentSelection { anchor: s.selection_anchor, caret: s.selection_caret }
+    match sitecrafter.app.document_input_apply(mut s.session, s.active_id, selection, input) {
+        Option.Some(outcome) => {
+            s.selection_anchor = outcome.selection.anchor
+            s.selection_caret = outcome.selection.caret
+            s.source_focused = true
+            if outcome.changed {
+                let next_generation = s.editor_generation + 1u64
+                if shell_reload_editor(mut s, next_generation) {
+                    cmds.focus(shell_editor_field_key())
+                    s.editor_note = "Edited; Save writes the file and triggers preview."
+                } else {
+                    s.editor_note = "Input applied, but the source view could not refresh."
+                }
+            } else {
+                let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: s.selection_anchor, caret: s.selection_caret }, 0.0)
+                s.editor_note = ""
+            }
+        },
+        Option.None => s.editor_note = "Input could not be applied.",
+    }
+}
+
+priv fn shell_save_active(mut s: ShellState) needs { std.sys.Fs, std.sys.Clock } {
+    match sitecrafter.app.save_tab(mut s.session, s.active_id) {
+        .Saved { .. } => {
+            shell_search_invalidate(mut s.search)
+            shell_history_record_save(mut s)
+            s.dirty = false
+            s.editor_note = "Saved; the preview watcher will rebuild."
+            shell_ui_show_toast(mut s.ui, .Success, "Saved", "The preview watcher will rebuild.")
+        },
+        .Missing => s.editor_note = "No active source tab to save.",
+        .Stale => {
+            s.editor_note = "The tab changed during save; try again."
+            shell_ui_show_toast(mut s.ui, .Danger, "Save failed", "The tab changed during save; try again.")
+        },
+        .IoFailed => {
+            s.editor_note = "Could not save the source file."
+            shell_ui_show_toast(mut s.ui, .Danger, "Save failed", "Could not write the source file.")
+        },
+    }
+}
+
+@derive(Eq, Show)
+enum BuildPoll {
+    Idle
+    Running
+    Completed { job: sitecrafter.app.PreviewBuildJob, exit_code: i64, stdout: str, stderr: str }
+}
+
+struct ActiveBuild {
+    job: sitecrafter.app.PreviewBuildJob
+    child: std.sys.IoChild
+    out: std.bytes.Bytes
+    err: std.bytes.Bytes
+}
+
+struct BuildSlot {
+    active: Option<ActiveBuild> = .None
+}
+
+priv fn shell_drain_stdout(mut child: std.sys.IoChild, mut out: std.bytes.Bytes) {
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let reading = true
+    while reading {
+        let read_opt: Option<u64> = try {
+            Option.Some(child.read_stdout_within(mut chunk, 0u64)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let n = match read_opt {
+            Option.Some(n) => n,
+            Option.None => 0u64,
+        }
+        if n == 0u64 {
+            reading = false
+        } else {
+            let start = chunk.len() - n
+            out.push_bytes(chunk.view_range(start, chunk.len()))
+        }
+    }
+}
+
+priv fn shell_drain_stderr(mut child: std.sys.IoChild, mut out: std.bytes.Bytes) {
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let reading = true
+    while reading {
+        let read_opt: Option<u64> = try {
+            Option.Some(child.read_stderr_within(mut chunk, 0u64)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let n = match read_opt {
+            Option.Some(n) => n,
+            Option.None => 0u64,
+        }
+        if n == 0u64 {
+            reading = false
+        } else {
+            let start = chunk.len() - n
+            out.push_bytes(chunk.view_range(start, chunk.len()))
+        }
+    }
+}
+
+priv fn shell_exit_code(exit: std.sys.Exit) -> i64 {
+    match exit {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128i64 + number.to_i64(),
+        .Unknown => -1i64,
+    }
+}
+
+priv fn shell_build_poll(mut slot: BuildSlot) -> BuildPoll needs { std.sys.Process } {
+    let current = slot.active
+    match current {
+        Option.None => {
+            slot.active = Option.None
+            .Idle
+        },
+        Option.Some(active) => {
+            shell_drain_stdout(mut active.child, mut active.out)
+            shell_drain_stderr(mut active.child, mut active.err)
+            let exit_opt: Option<std.sys.Exit> = try {
+                active.child.try_wait()?
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            match exit_opt {
+                Option.Some(exit) => {
+                    let exit_code = shell_exit_code(exit)
+                    let ActiveBuild { job, child, out, err } = active
+                    let _closed: Option<std.sys.Output> = try {
+                        Option.Some(child.close()?)
+                    } catch {
+                        std.sys.IoError { .. } => Option.None,
+                    }
+                    let stdout = out.into_str_lossy()
+                    let stderr = err.into_str_lossy()
+                    slot.active = Option.None
+                    .Completed { job, exit_code, stdout, stderr }
+                },
+                Option.None => {
+                    slot.active = Option.Some(active)
+                    .Running
+                },
+            }
+        },
+    }
+}
+
+priv fn shell_build_start(
+    mut slot: BuildSlot,
+    job: sitecrafter.app.PreviewBuildJob,
+    program: str,
+    project_root: str,
+    options: sitecrafter.app.PreviewOptions,
+) -> bool needs { std.sys.Process } {
+    let previous = move slot.active
+    match move previous {
+        Option.Some(old) => {
+            let ActiveBuild { job: _, child, out: _, err: _ } = old
+            std.sys.IoChild.abort(move child)
+        },
+        Option.None => (),
+    }
+    let child_opt = sitecrafter.app.preview_spawn_build_job(job, program, project_root, options)
+    match child_opt {
+        Option.Some(child) => {
+            slot.active = Option.Some(ActiveBuild {
+                job: sitecrafter.app.PreviewBuildJob {
+                    generation: job.generation,
+                    staging_root: job.staging_root.clone(),
+                },
+                child,
+                out: std.bytes.Bytes.new(),
+                err: std.bytes.Bytes.new(),
+            })
+            true
+        },
+        Option.None => {
+            slot.active = Option.None
+            false
+        },
+    }
+}
+
+priv fn shell_build_close(move slot: BuildSlot) needs { std.sys.Process } {
+    let BuildSlot { active } = move slot
+    match active {
+        Option.Some(active) => {
+            let ActiveBuild { job: _, child, out: _, err: _ } = active
+            std.sys.IoChild.abort(move child)
+        },
+        Option.None => (),
+    }
+}
+
+priv fn shell_try_start_build(
+    mut slot: BuildSlot,
+    mut runtime: sitecrafter.app.PreviewRuntime,
+    now_ms: u64,
+    program: str,
+    project_root: str,
+    options: sitecrafter.app.PreviewOptions,
+    runtime_ready: bool,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Process } {
+    let generation_opt = sitecrafter.app.PreviewRuntime.pump(mut runtime, now_ms)
+    match generation_opt {
+        Option.Some(generation) => {
+            if !runtime_ready {
+                let _ = sitecrafter.app.PreviewRuntime.complete_build(mut runtime, sitecrafter.app.PreviewBuildJob {
+                    generation
+                    staging_root: ""
+                }, false)
+                return
+            }
+            let job_opt = sitecrafter.app.PreviewRuntime.prepare_build_job(mut runtime, generation)
+            match job_opt {
+                Option.Some(job) => {
+                    if !shell_build_start(mut slot, job, program, project_root, options) {
+                        let _ = sitecrafter.app.PreviewRuntime.complete_build(mut runtime, job, false)
+                    }
+                },
+                Option.None => (),
+            }
+        },
+        Option.None => (),
+    }
+}
+
+priv fn shell_bouze_version_probe(program: str) -> Option<str> needs { std.sys.Process } {
+    let trimmed = program.trim()
+    if trimmed.is_empty() { return Option.None }
+    let command = std.sys.command(trimmed)
+    command.args = ["--version"]
+    let output_opt: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run(command)?)
+    } catch {
+        std.sys.Nonzero { output } => Option.Some(output),
+        std.sys.IoError { .. } => Option.None,
+    }
+    match output_opt {
+        Option.Some(output) => {
+            if !output.stdout.is_empty() {
+                .Some(output.stdout.clone())
+            } else {
+                .Some(output.stderr.clone())
+            }
+        },
+        Option.None => .None,
+    }
+}
+
+priv fn shell_draw_title(s: ShellState, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Main, "Site Crafter", shell_window_spec(s.appearance, 1200.0, 780.0))
+    // The window stays open until the app has asked about unsaved changes.
+    sh.on_close(.Quit)
+    sh.every("preview-tick", std.time.millis(TICK_MS), .Tick)
+}
+
+
+priv fn shell_close_tab(mut s: ShellState, id: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let was_active = s.active_id == id
+    if !sitecrafter.app.TabSession.close(mut s.session, id) { return }
+    shell_details_forget(mut s.authoring, id)
+    if was_active {
+        s.page = .Editor
+        match sitecrafter.app.TabSession.active_id(s.session) {
+            Option.Some(next) => {
+                s.active_id = next
+                let path = sitecrafter.app.TabSession.tab_path(s.session, next) ?? ""
+                let lang = sitecrafter.editor.language_for_path(path)
+                s.mode = shell_opening_mode(s, lang)
+                s.source_focused = s.mode == .Source
+                s.selection_anchor = 0u64
+                s.selection_caret = 0u64
+                s.inline_state.active = Option.None
+                let _ = shell_reload_editor(mut s, s.editor_generation + 1u64)
+                let rel = shell_project_relative(s.project_root, path)
+                if !rel.is_empty() { s.content.selected = Option.Some(rel) }
+                if s.mode == .Source { cmds.focus(shell_editor_field_key()) }
+                s.editor_note = "Closed tab; switched to ${path}."
+            },
+            Option.None => {
+                s.active_id = 0u64
+                s.path = ""
+                s.folded = []
+                s.mode = EditorMode.Source
+                s.source_focused = false
+                s.selection_anchor = 0u64
+                s.selection_caret = 0u64
+                s.inline_state.active = Option.None
+                s.content.selected = Option.None
+                let _ = shell_reload_editor(mut s, s.editor_generation + 1u64)
+                s.editor_note = "Closed the last tab."
+            },
+        }
+    } else {
+        s.editor_note = "Tab closed."
+    }
+    shell_refresh_content_tree(mut s)
+}
+
+/// Keep a copy of unsaved text on this computer, to offer when the site is opened again.
+fn shell_recovery_persist(mut s: ShellState) needs { std.sys.Fs } {
+    if s.workspace.recovery_open { return }
+    let recovery_tabs = sitecrafter.app.TabSession.recovery_tabs(s.session)
+    let payload = sitecrafter.app.encode_recovery(recovery_tabs)
+    if s.recovery_payload == payload { return }
+    if recovery_tabs.is_empty() {
+        let _ = shell_workspace_clear_recovery_file(s.data_dir, s.project_root)
+    } else {
+        let _ = sitecrafter.app.startup_state_save_project_recovery(s.data_dir, s.project_root, recovery_tabs)
+    }
+    s.recovery_payload = payload
+}
+
+/// Background host checks: persist recovery buffers and detect external file edits.
+priv fn shell_host_poll(mut s: ShellState, now_ms: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if now_ms < s.last_host_poll_ms + 1000u64 { return }
+    s.last_host_poll_ms = now_ms
+    shell_session_persist(mut s)
+    shell_recovery_persist(mut s)
+    if s.workspace.conflict_open { return }
+    let ids = sitecrafter.app.TabSession.tab_ids(s.session)
+    let reloaded = false
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let path = sitecrafter.app.TabSession.tab_path(s.session, id) ?? ""
+        if path.is_empty() { continue }
+        let disk_opt = sitecrafter.app.read_text_file(path)
+        if disk_opt is .None { continue }
+        let disk = disk_opt ?? ""
+        match sitecrafter.app.TabSession.external_changed(mut s.session, id, disk) {
+            .Reloaded { .. } => {
+                reloaded = true
+                if id == s.active_id {
+                    let _ = shell_reload_editor(mut s, s.editor_generation + 1u64)
+                }
+                s.editor_note = "Reloaded ${path} after an external change."
+            },
+            .Conflict => {
+                s.workspace.conflict_open = true
+                s.workspace.conflict_tab = id
+                s.workspace.conflict_path = path.clone()
+                s.workspace.conflict_disk = disk.clone()
+                s.workspace.conflict_note = "Choose which version to keep."
+                return
+            },
+            _ => (),
+        }
+    }
+    if reloaded { shell_refresh_content_tree(mut s) }
+}
+
+
+/// File name, with its folder when the name alone (index.md) does not identify the page.
+priv fn shell_tab_label(path: str) -> str {
+    let parts = path.split("/")
+    let count = parts.len()
+    if count == 0u64 { return path.clone() }
+    let name = parts[count - 1u64].clone()
+    if count > 2u64 && name.starts_with("index.") { "${parts[count - 2u64]}/${name}" } else { name }
+}
+
+priv fn shell_tab_strip_items(s: ShellState) -> Vec<sitecrafter.editor.ui.TabStripItem> {
+    let out: Vec<sitecrafter.editor.ui.TabStripItem> = []
+    let ids = sitecrafter.app.TabSession.tab_ids(s.session)
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let path = sitecrafter.app.TabSession.tab_path(s.session, id) ?? ""
+        let rel = shell_project_relative(s.project_root, path)
+        let label = shell_tab_label(if rel.is_empty() { path } else { rel })
+        let dirty = (sitecrafter.app.TabSession.tab_is_dirty(s.session, id) ?? false) || shell_details_pending(s.authoring, id)
+        out.push(sitecrafter.editor.ui.TabStripItem { id, label, dirty, active: id == s.active_id })
+    }
+    out
+}
+
+priv fn shell_tab_message(
+    mut s: ShellState,
+    move message: sitecrafter.editor.ui.TabStripMsg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    match move message {
+        sitecrafter.editor.ui.TabStripMsg.Activate(id) => {
+            shell_show_editor(mut s)
+            if id != s.active_id {
+                let path = sitecrafter.app.TabSession.tab_path(s.session, id) ?? ""
+                shell_activate_content_tab(mut s, id, path, Option.None, mut cmds)
+            }
+        },
+        sitecrafter.editor.ui.TabStripMsg.Close(id) => {
+            let dirty = (sitecrafter.app.TabSession.tab_is_dirty(s.session, id) ?? false) || shell_details_pending(s.authoring, id)
+            if dirty {
+                let path = sitecrafter.app.TabSession.tab_path(s.session, id) ?? ""
+                s.workspace.close_tab = Option.Some(id)
+                s.workspace.close_path = path
+            } else {
+                shell_close_tab(mut s, id, mut cmds)
+            }
+        },
+    }
+}
+
+priv fn shell_find_text(s: ShellState) -> str {
+    sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+}
+
+priv fn shell_find_command(
+    mut s: ShellState,
+    command: sitecrafter.editor.EditorCommand,
+    mut cmds: ui.Cmds<Msg>,
+) {
+    let text = shell_find_text(s)
+    match command {
+        .Find => {
+            sitecrafter.editor.ui.find_bar_open(mut s.find, false, text)
+            s.editor_note = "Find in the active file."
+            cmds.focus(shell_find_query_key())
+        },
+        .Replace => {
+            sitecrafter.editor.ui.find_bar_open(mut s.find, true, text)
+            s.editor_note = "Find and replace in the active file."
+            cmds.focus(shell_find_query_key())
+        },
+        .ToggleMatchCase => {
+            sitecrafter.editor.ui.find_bar_update(mut s.find, sitecrafter.editor.ui.FindBarMsg.ToggleCase, text)
+            cmds.focus(shell_find_query_key())
+        },
+        .ToggleRegex => {
+            sitecrafter.editor.ui.find_bar_update(mut s.find, sitecrafter.editor.ui.FindBarMsg.ToggleRegex, text)
+            cmds.focus(shell_find_query_key())
+        },
+        .ToggleWholeWord => {
+            sitecrafter.editor.ui.find_bar_update(mut s.find, sitecrafter.editor.ui.FindBarMsg.ToggleWholeWord, text)
+            cmds.focus(shell_find_query_key())
+        },
+        _ => (),
+    }
+}
+
+priv fn shell_find_apply_plan(
+    mut s: ShellState,
+    plan: sitecrafter.editor.EditPlan,
+    mut cmds: ui.Cmds<Msg>,
+) {
+    if plan.edits.is_empty() { return }
+    let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+    match sitecrafter.app.TabSession.apply_edits(mut s.session, s.active_id, revision, plan.edits) {
+        .Applied { .. } => {
+            s.selection_anchor = plan.selection.start
+            s.selection_caret = plan.selection.end
+            if shell_reload_editor(mut s, s.editor_generation + 1u64) {
+                let updated = shell_find_text(s)
+                sitecrafter.editor.ui.find_bar_refresh(mut s.find, updated)
+                s.editor_note = "Replaced text in the active file; Save writes the file and triggers preview."
+            }
+            if s.find.open { cmds.focus(shell_find_query_key()) }
+        },
+        .Rejected(_) => s.editor_note = "Replace was rejected because the document changed.",
+        .MissingTab => s.editor_note = "No active source tab.",
+    }
+}
+
+priv fn shell_find_select(mut s: ShellState, span: sitecrafter.editor.Span) {
+    s.selection_anchor = span.start
+    s.selection_caret = span.end
+    let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: span.start, caret: span.end }, 0.0)
+}
+
+priv fn shell_find_message(
+    mut s: ShellState,
+    move message: sitecrafter.editor.ui.FindBarMsg,
+    mut cmds: ui.Cmds<Msg>,
+) {
+    let text = shell_find_text(s)
+    match move message {
+        sitecrafter.editor.ui.FindBarMsg.Open { replace } => {
+            sitecrafter.editor.ui.find_bar_update(mut s.find, sitecrafter.editor.ui.FindBarMsg.Open { replace }, text)
+            cmds.focus(shell_find_query_key())
+        },
+        sitecrafter.editor.ui.FindBarMsg.Close => {
+            sitecrafter.editor.ui.find_bar_update(mut s.find, sitecrafter.editor.ui.FindBarMsg.Close, text)
+            if s.mode == .Source && sitecrafter.app.TabSession.count(s.session) > 0u64 {
+                cmds.focus(shell_editor_field_key())
+            }
+        },
+        sitecrafter.editor.ui.FindBarMsg.SetQuery(query) => {
+            sitecrafter.editor.ui.find_bar_update(mut s.find, sitecrafter.editor.ui.FindBarMsg.SetQuery(query), text)
+        },
+        sitecrafter.editor.ui.FindBarMsg.SetReplacement(replacement) => {
+            sitecrafter.editor.ui.find_bar_update(mut s.find, sitecrafter.editor.ui.FindBarMsg.SetReplacement(replacement), text)
+        },
+        sitecrafter.editor.ui.FindBarMsg.ToggleCase => {
+            sitecrafter.editor.ui.find_bar_update(mut s.find, sitecrafter.editor.ui.FindBarMsg.ToggleCase, text)
+            cmds.focus(shell_find_query_key())
+        },
+        sitecrafter.editor.ui.FindBarMsg.ToggleRegex => {
+            sitecrafter.editor.ui.find_bar_update(mut s.find, sitecrafter.editor.ui.FindBarMsg.ToggleRegex, text)
+            cmds.focus(shell_find_query_key())
+        },
+        sitecrafter.editor.ui.FindBarMsg.ToggleWholeWord => {
+            sitecrafter.editor.ui.find_bar_update(mut s.find, sitecrafter.editor.ui.FindBarMsg.ToggleWholeWord, text)
+            cmds.focus(shell_find_query_key())
+        },
+        sitecrafter.editor.ui.FindBarMsg.Next => {
+            sitecrafter.editor.ui.find_bar_update(mut s.find, sitecrafter.editor.ui.FindBarMsg.Next, text)
+            match sitecrafter.editor.ui.find_bar_selection(text, s.find) {
+                Option.Some(span) => shell_find_select(mut s, span),
+                Option.None => (),
+            }
+            cmds.focus(shell_find_query_key())
+        },
+        sitecrafter.editor.ui.FindBarMsg.Previous => {
+            sitecrafter.editor.ui.find_bar_update(mut s.find, sitecrafter.editor.ui.FindBarMsg.Previous, text)
+            match sitecrafter.editor.ui.find_bar_selection(text, s.find) {
+                Option.Some(span) => shell_find_select(mut s, span),
+                Option.None => (),
+            }
+            cmds.focus(shell_find_query_key())
+        },
+        sitecrafter.editor.ui.FindBarMsg.ReplaceCurrent => {
+            match sitecrafter.editor.ui.find_bar_replace_current_plan(text, s.find) {
+                Option.Some(plan) => shell_find_apply_plan(mut s, plan, mut cmds),
+                Option.None => s.editor_note = "No match to replace at the current selection.",
+            }
+        },
+        sitecrafter.editor.ui.FindBarMsg.ReplaceAll => {
+            match sitecrafter.editor.ui.find_bar_replace_all_plan(text, s.find) {
+                Option.Some(plan) => shell_find_apply_plan(mut s, plan, mut cmds),
+                Option.None => s.editor_note = "No matches to replace.",
+            }
+        },
+    }
+}
+
+/// Reload clean tabs whose files changed on disk, keeping dirty buffers and the active file view in sync.
+priv fn shell_sync_tabs_from_disk(mut s: ShellState) needs { std.sys.Fs, std.sys.Clock } {
+    let ids = sitecrafter.app.TabSession.tab_ids(s.session)
+    let reloaded_active = false
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if sitecrafter.app.TabSession.tab_is_dirty(s.session, id) ?? true { continue }
+        let path = sitecrafter.app.TabSession.tab_path(s.session, id) ?? ""
+        if path.is_empty() { continue }
+        let disk_opt = sitecrafter.app.read_text_file(path)
+        if disk_opt is .None { continue }
+        let disk = disk_opt ?? ""
+        let current = sitecrafter.app.TabSession.tab_text(s.session, id) ?? ""
+        if current == disk { continue }
+        if sitecrafter.app.TabSession.resolve_reload(mut s.session, id, disk) is Option.Some(_) {
+            if id == s.active_id { reloaded_active = true }
+        }
+    }
+    if reloaded_active {
+        let _ = shell_reload_editor(mut s, s.editor_generation + 1u64)
+    }
+    shell_refresh_content_tree(mut s)
+}
+
+priv fn shell_template_message(
+    mut s: ShellState,
+    move message: ShellTemplateMsg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    match move message {
+        ShellTemplateMsg.OpenSections => shell_sections_open(mut s),
+        ShellTemplateMsg.ApplySettings => {
+            let blocked = shell_template_blocked(s, shell_template_settings_plan(s.template))
+            if !blocked.is_empty() {
+                s.template.error = "${blocked} has unsaved edits in the editor. Save or close it first."
+                return
+            }
+            shell_template_update(mut s.template, .ApplySettings)
+            shell_sync_tabs_from_disk(mut s)
+        },
+        ShellTemplateMsg.ApplySections => {
+            let blocked = shell_template_blocked(s, shell_template_sections_plan(s.sections))
+            if !blocked.is_empty() {
+                s.sections.error = "${blocked} has unsaved edits in the editor. Save or close it first."
+                return
+            }
+            shell_template_update(mut s.sections, .ApplySections)
+            shell_sync_tabs_from_disk(mut s)
+        },
+        // Discarding also picks up what changed on disk since the form was read.
+        ShellTemplateMsg.ResetSettings => s.template = shell_template_load(s.project_root),
+        ShellTemplateMsg.ResetSections => s.sections = shell_template_load_page(s.project_root, s.sections.form.page_path),
+        other => {
+            let settings = other is .Setting { .. } | .NavLabel { .. } | .NavUrl { .. } | .NavAdd | .NavRemove { .. } | .NavMoveUp { .. } | .NavMoveDown { .. }
+            if settings {
+                s.template.error = ""
+                s.template.status = ""
+                shell_template_update(mut s.template, other)
+            } else {
+                s.sections.error = ""
+                s.sections.status = ""
+                shell_template_update(mut s.sections, other)
+            }
+        },
+    }
+}
+
+struct ExportPreviewSlot {
+    runtime: Option<sitecrafter.app.ExportPreviewRuntime> = Option.None
+}
+
+priv fn shell_export_preview_slot_close(move slot: ExportPreviewSlot) needs { std.sys.Net, std.sys.Poll } {
+    let ExportPreviewSlot { runtime } = move slot
+    match runtime {
+        Option.Some(preview) => sitecrafter.app.export_preview_close(move preview),
+        Option.None => (),
+    }
+}
+
+priv fn shell_export_preview_tick(
+    mut s: ShellState,
+    mut slot: ExportPreviewSlot,
+    now_ms: u64,
+) needs { std.sys.Fs, std.sys.Poll, std.sys.Net } {
+    let wanted_opt = s.production.export_preview_plan.clone()
+    let plan_opt: Option<sitecrafter.app.ExportHostPreviewPlan> = match wanted_opt {
+        Option.Some(plan) => if plan.ok { Option.Some(plan) } else { Option.None },
+        Option.None => Option.None,
+    }
+    let current = slot.runtime
+    match current {
+        Option.Some(runtime) => {
+            match plan_opt {
+                Option.None => {
+                    sitecrafter.app.export_preview_close(move runtime)
+                    slot.runtime = Option.None
+                    s.production.export_preview_running = false
+                    s.production.export_preview_url = ""
+                    s.production.export_note = "Exported site preview stopped."
+                },
+                Option.Some(_plan) => {
+                    let _ = sitecrafter.app.export_preview_pump(mut runtime, now_ms)
+                    slot.runtime = Option.Some(runtime)
+                },
+            }
+        },
+        Option.None => {
+            match plan_opt {
+                Option.None => {
+                    slot.runtime = Option.None
+                },
+                Option.Some(plan) => {
+                    match sitecrafter.app.export_preview_start_plan(plan, 0u16) {
+                        Option.Some(runtime) => {
+                            let url = sitecrafter.app.export_preview_url(runtime)
+                            slot.runtime = Option.Some(runtime)
+                            s.production.export_preview_running = true
+                            s.production.export_preview_url = url.clone()
+                            s.production.export_note = "Exported site preview running at ${url}"
+                        },
+                        Option.None => {
+                            slot.runtime = Option.None
+                            s.production.export_preview_running = false
+                            s.production.export_preview_url = ""
+                            s.production.export_preview_plan = Option.None
+                            s.production.export_note = "Could not start the exported site preview."
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn shell_default_initial_file(
+    project_root: str,
+    content_root: str,
+    entries: Vec<sitecrafter.editor.ContentEntry>,
+    explicit_file: Option<str>,
+) -> str {
+    match explicit_file {
+        Option.Some(file) => return file.clone(),
+        Option.None => (),
+    }
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if entry.is_dir || !(entry.kind is .Page) { continue }
+        if entry.path.ends_with("/index.md") || entry.path.ends_with("/index.html")
+            || entry.path == "index.md" || entry.path == "index.html" {
+            return shell_project_disk_path(project_root, entry.path)
+        }
+    }
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if !entry.is_dir && entry.kind is .Page {
+            return shell_project_disk_path(project_root, entry.path)
+        }
+    }
+    "${content_root}/page.md"
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        let data_dir = shell_workspace_data_dir()
+        let requested_project_root = match std.sys.Env.var_non_empty("SITECRAFTER_PROJECT") {
+            Option.Some(root) => root,
+            Option.None => {
+                if std.sys.Env.var_non_empty("SITECRAFTER_NO_LAUNCHER") is .Some(_) {
+                    shell_workspace_absolute(".")
+                } else {
+                    match shell_run_launcher(data_dir, ".") {
+                        LauncherOutcome.Open { project_root } => {
+                            if shell_workspace_spawn_project(project_root, data_dir) {
+                                return 0u8
+                            }
+                            project_root
+                        },
+                        LauncherOutcome.Quit => return 0u8,
+                    }
+                }
+            },
+        }
+        let env_workflow = std.sys.Env.var_non_empty("SITECRAFTER_WORKFLOW") ?? ""
+        let initial_project = sitecrafter.app.project_detect(requested_project_root, env_workflow)
+        let initial_root = initial_project.project_root.clone()
+        let stored_workflow = sitecrafter.app.local_project_settings_load(data_dir, initial_root).workflow_path
+        let stored_workflow_valid = if stored_workflow.trim().is_empty() {
+            false
+        } else {
+            try {
+                std.sys.Fs.exists(stored_workflow.trim())?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        let explicit_workflow = if !env_workflow.trim().is_empty() {
+            env_workflow.trim().clone()
+        } else if stored_workflow_valid {
+            stored_workflow.trim().clone()
+        } else {
+            ""
+        }
+        let project = if explicit_workflow.is_empty() || explicit_workflow == env_workflow.trim() {
+            initial_project
+        } else {
+            sitecrafter.app.project_detect(requested_project_root, explicit_workflow)
+        }
+        let project_root = project.project_root.clone()
+        let config_kind = project.config_kind
+        let workflow_display = project.workflow_path.clone()
+        let workflow_arg = match config_kind {
+            .InferredDefault => ""
+            .BouzeYml => "bouze.yml"
+            .DouzeYml => "douze.yml"
+            .ExplicitWorkflow => project.workflow_path.clone()
+        }
+        let local_workflow_override = if config_kind == .ExplicitWorkflow { project.workflow_path.clone() } else { "" }
+        let base_path = std.sys.Env.var_non_empty("SITECRAFTER_BASE_PATH") ?? ""
+        let staging_root = std.sys.Env.var_non_empty("SITECRAFTER_STAGING") ?? "${project_root}/.bouze/preview"
+        let output_root = std.sys.Env.var_non_empty("SITECRAFTER_OUTPUT") ?? sitecrafter.app.ProjectDetection.output_root(project)
+        let production_staging_root = shell_production_staging_root(project_root)
+        let production_record_path = shell_production_record_path(project_root)
+        let bundled_program = std.sys.Env.var_non_empty("SITECRAFTER_BOUZE") ?? shell_bundled_bouze()
+        let env_local = std.sys.Env.var_non_empty("SITECRAFTER_BOUZE_LOCAL") ?? ""
+        let stored_local = sitecrafter.app.local_runtime_settings_load(data_dir).local_bouze_path
+        let local_override = if !env_local.trim().is_empty() { env_local.trim().clone() } else { stored_local.trim().clone() }
+        let probe_program = sitecrafter.app.bouze_runtime_effective_program(bundled_program, local_override)
+        let probe_output = shell_bouze_version_probe(probe_program)
+        let bouze_runtime = sitecrafter.app.bouze_runtime_select(bundled_program, local_override, probe_output)
+        let content_roots = sitecrafter.editor.ContentRoots {
+            content: project.site.content.clone(),
+            data: project.site.data.clone(),
+            includes: project.site.includes.clone(),
+        }
+        let content_rules = sitecrafter.app.preview_watch_rules(sitecrafter.app.PreviewWatchPaths {
+            project_root: project_root.clone(),
+            source_root: ".",
+            staging_root: staging_root.clone(),
+            output_root: output_root.clone(),
+            workflow_path: workflow_display.clone(),
+        })
+
+        let content_entries = shell_load_content_entries(project_root, content_roots, content_rules, shell_current_date())
+        let initial_file = shell_default_initial_file(
+            project_root,
+            sitecrafter.app.ProjectDetection.content_root(project),
+            content_entries,
+            std.sys.Env.var_non_empty("SITECRAFTER_FILE"),
+        )
+        let explicit_file = std.sys.Env.var_non_empty("SITECRAFTER_FILE") is .Some(_)
+        let session = sitecrafter.app.TabSession.new()
+        let open_outcome = sitecrafter.app.open_file_tab(mut session, initial_file)
+        let active_id = match open_outcome {
+            .Opened { id } => id,
+            .Existing { id } => id,
+            .ReadFailed => match sitecrafter.app.TabSession.open(mut session, initial_file, "") {
+                .Opened { id } => id,
+                .Existing { id } => id,
+            },
+        }
+        // The fallback path is a guess: do not open a tab for a page that does not exist.
+        if open_outcome is .ReadFailed && !explicit_file {
+            let _ = sitecrafter.app.TabSession.close(mut session, active_id)
+            active_id = 0u64
+        }
+        let initial_text = sitecrafter.app.TabSession.tab_text(session, active_id) ?? ""
+        let initial_visual = sitecrafter.editor.parse_visual(initial_text)
+        let file_path = sitecrafter.app.TabSession.tab_path(session, active_id) ?? (if explicit_file { initial_file } else { "" })
+        let selected_content = shell_project_relative(project_root, file_path)
+        let content_selected: Option<str> = if selected_content.is_empty() { Option.None } else { Option.Some(selected_content) }
+        let initial_structure = sitecrafter.editor.structure_for(initial_text, sitecrafter.editor.language_for_path(file_path))
+        let outline = initial_structure.outline
+        let book_opt = ui.SharedDocument.new(ui.key("editor_book_0"), initial_text, ui.doc.HistoryLimit {}, 1u64)
+        let book = match book_opt {
+            Option.Some(book) => book,
+            Option.None => return 2u8,
+        }
+        let pane_opt = book.mount(ui.key("editor_pane_0"), 1u64)
+        let pane = match pane_opt {
+            Option.Some(pane) => pane,
+            Option.None => return 2u8,
+        }
+        let initial_dirty = sitecrafter.app.TabSession.tab_is_dirty(session, active_id) ?? false
+        let initial_language = sitecrafter.editor.language_for_path(file_path)
+        let initial_mode = if sitecrafter.editor.supports_visual_mode(initial_language) { EditorMode.Visual } else { EditorMode.Source }
+
+        let runtime_opt = sitecrafter.app.PreviewRuntime.start(sitecrafter.app.PreviewRuntimeConfig {
+            project_root: project_root.clone(),
+            source_root: ".",
+            staging_root: staging_root.clone(),
+            output_root: output_root.clone(),
+            workflow_path: workflow_display.clone(),
+            base_path,
+            port: 0u16,
+            debounce_ms: 300u64,
+            watch_interval_ms: 500u64,
+        })
+        let runtime = match runtime_opt {
+            Option.Some(runtime) => runtime,
+            Option.None => return 2u8,
+        }
+        let recovery_summary = sitecrafter.app.startup_state_load_recovery_summary(data_dir, project_root)
+        let initial_workspace = ShellWorkspaceState {
+            recovery_open: recovery_summary.available
+            recovery: recovery_summary
+        }
+        let _ = shell_workspace_record_recent(data_dir, project_root)
+        let state = ShellState {
+            export_flow: sitecrafter.app.ProductionExportFlowState.new(sitecrafter.app.ProductionHostConfig {
+                project_root: project_root.clone()
+                source_root: "."
+                output_root
+                staging_root: production_staging_root
+                record_path: production_record_path
+            }),
+            url: sitecrafter.app.PreviewRuntime.viewport_url(runtime),
+            status: .Idle,
+            generation: 0u64,
+            project_root: project_root.clone(),
+            workflow_arg,
+            config_kind,
+            workflow_display,
+            bouze_runtime,
+            bundled_program: bundled_program.clone(),
+            local_bouze_override: local_override.trim().clone(),
+            local_workflow_override,
+            preview: sitecrafter.app.PreviewControlState { workflow_path: workflow_arg.clone() },
+            session,
+            active_id,
+            book,
+            pane,
+            path: file_path,
+            outline,
+            dirty: initial_dirty,
+            mode: initial_mode,
+            source_focused: initial_mode == .Source && !file_path.is_empty(),
+            visual_doc: initial_visual,
+            editor_note: if initial_mode == .Visual { "Click a block to edit it." } else { "Save to refresh the preview." },
+            editor_generation: 0u64,
+            selection_anchor: 0u64,
+            selection_caret: 0u64,
+            dragging: false,
+            composition_text: "",
+            composition_caret: 0u64,
+            diagnostics: ShellDiagnostics {},
+            content: sitecrafter.editor.ui.ContentBrowserState {
+                entries: content_entries
+                selected: content_selected
+                tree: true
+            },
+            content_roots,
+            content_rules,
+            ui: ShellUiState {},
+            authoring: ShellAuthoringState {},
+            production: ShellProductionState {},
+            appearance: shell_appearance_load(data_dir),
+            data_dir,
+            workspace: initial_workspace,
+            preview_root: staging_root,
+        }
+        let _ = shell_session_restore(mut state)
+        sitecrafter.app.PreviewRuntime.request_initial_build(mut runtime, std.perf.now_ns() / 1_000_000u64)
+        let build_slot = BuildSlot {}
+        let preview_slot = ExportPreviewSlot {}
+
+        let runner = ui.app.Runner.open<Win, Msg>()
+        defer runner.close()
+        runner.set_fonts(shell_appearance_fonts(mut state.appearance))
+        while runner.next(
+            mut state,
+            |s: ShellState, mut sh: ui.app.Shell<Win, Msg>| {
+                shell_draw_title(s, mut sh)
+            },
+            |wid: Win, s: ShellState, mut v: ui.View<Msg>| {
+                provide { serum.Appearance.Of(shell_appearance_look(s.appearance)) } { shell_draw(wid, s, mut v) }
+            },
+            |mut s: ShellState, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
+                let msg = match move msg {
+                    .Source { view, input } => {
+                        s.source_view = view
+                        s.source_view_tab = s.active_id
+                        input.pop() ?? Msg.SourceScroll
+                    },
+                    other => other,
+                }
+                if !(msg is .Tick | .TogglePageMenu) { s.page_menu_open = false }
+                let completion = if s.completion.open { shell_completion_effect(msg) } else { ShellCompletionEffect.Keep }
+                if completion is .Close { s.completion = ShellCompletionState {} }
+                match msg {
+                    .Source { .. } | .SourceScroll => (),
+                    .ShowEditor => shell_show_editor(mut s),
+                    .TogglePageMenu => s.page_menu_open = !s.page_menu_open,
+                    .MoveTo { offset, extend } => shell_move_caret(mut s, offset, extend),
+                    .Tick => {
+                        let now_ms = std.perf.now_ns() / 1_000_000u64
+                        shell_host_poll(mut s, now_ms)
+                        shell_appearance_follow(mut s, now_ms)
+                        if s.watched_workflow != s.content_rules.workflow_path {
+                            sitecrafter.app.PreviewRuntime.update_watch_rules(mut runtime, s.content_rules)
+                            s.watched_workflow = s.content_rules.workflow_path.clone()
+                        }
+                        shell_export_preview_tick(mut s, mut preview_slot, now_ms)
+                        let preview_options = sitecrafter.app.preview_control_options(s.preview)
+                        if s.rebuild_requested {
+                            sitecrafter.app.PreviewRuntime.request_initial_build(mut runtime, now_ms)
+                            s.rebuild_requested = false
+                        }
+                        match shell_build_poll(mut build_slot) {
+                            .Completed { job, exit_code, stdout, stderr } => {
+                                let command = sitecrafter.app.preview_command_line(s.bouze_runtime.program, project_root, job.staging_root, preview_options)
+                                let output = sitecrafter.app.parse_build_output(command, exit_code, stdout, stderr, project_root)
+                                let ok = !output.failed
+                                shell_record_build_output(mut s.diagnostics, output, s.project_root)
+                                let _ = sitecrafter.app.PreviewRuntime.complete_build(mut runtime, job, ok)
+                                s.side.stale = true
+                                shell_try_start_build(mut build_slot, mut runtime, now_ms, s.bouze_runtime.program, project_root, preview_options, s.bouze_runtime.status is .Ready)
+                                shell_refresh_content_tree(mut s)
+                            },
+                            .Idle => shell_try_start_build(mut build_slot, mut runtime, now_ms, s.bouze_runtime.program, project_root, preview_options, s.bouze_runtime.status is .Ready),
+                            .Running => {
+                                let _ = sitecrafter.app.PreviewRuntime.pump(mut runtime, now_ms)
+                            },
+                        }
+                        shell_refresh_view(mut s, runtime)
+                        shell_side_tick(mut s, now_ms)
+                        if s.page is .Media { shell_library_load_next(mut s.library, s.project_root) }
+                    }
+                    .Quit => shell_quit(mut s, "", mut cmds),
+                    .Quitting(message) => shell_quit_handle(mut s, message, mut cmds),
+                    .UndoDelete => shell_restore_handle(mut s, mut cmds),
+                    .ShowView(view) => {
+                        shell_show_editor(mut s)
+                        s.split = view is .Split
+                        if (view is .Visual) != (s.mode == .Visual) { shell_toggle_mode(mut s, mut cmds) }
+                    },
+                    .ToggleInsert => s.inserting = !s.inserting,
+                    .ToggleOutline => shell_toggle_outline(mut s),
+                    .TogglePreviewPanel => s.preview_panel_open = !s.preview_panel_open,
+                    .OpenPreview => {
+                        s.editor_note = if shell_workspace_open_url(s.url) {
+                            "Opened the preview in your browser."
+                        } else {
+                            "Could not open a browser. The preview is at ${s.url}"
+                        }
+                    },
+                    .SetHighlighted(show) => {
+                        s.highlighted = show
+                        cmds.focus(shell_editor_field_key())
+                    },
+                    .ToggleSidebar => s.sidebar_open = !s.sidebar_open,
+                    .PreviewMode { production } => {
+                        let mode = if production {
+                            sitecrafter.app.PreviewControlMode.ProductionEquivalent
+                        } else {
+                            sitecrafter.app.PreviewControlMode.DraftPreview
+                        }
+                        if s.preview.mode == mode { return }
+                        sitecrafter.app.PreviewControlState.set_mode(mut s.preview, mode)
+                        s.rebuild_requested = true
+                        s.editor_note = sitecrafter.app.preview_control_status_summary(s.preview)
+                    },
+                    .PreviewDate { value } => {
+                        sitecrafter.app.PreviewControlState.set_build_date(mut s.preview, value)
+                        if sitecrafter.app.preview_control_validate(s.preview).valid { s.rebuild_requested = true }
+                        s.editor_note = sitecrafter.app.preview_control_status_summary(s.preview)
+                    },
+                    .PreviewParallelism { value } => {
+                        s.preview_parallelism_text = value.clone()
+                        let parsed = sitecrafter.app.PreviewControlState.apply_parallelism_text(mut s.preview, value)
+                        if parsed is .Invalid {
+                            s.editor_note = "Parallelism must be 0 for automatic or between 1 and 64."
+                        } else {
+                            s.rebuild_requested = true
+                            s.editor_note = sitecrafter.app.preview_control_status_summary(s.preview)
+                        }
+                    },
+                    .PreviewClearOverrides => {
+                        sitecrafter.app.PreviewControlState.clear_overrides(mut s.preview)
+                        s.preview_parallelism_text = ""
+                        s.rebuild_requested = true
+                        s.editor_note = sitecrafter.app.preview_control_status_summary(s.preview)
+                    },
+                    .PreviewViewport { index } => {
+                        if sitecrafter.app.preview_viewport_at(index) is .Some(preset) {
+                            sitecrafter.app.PreviewViewportState.select(mut s.viewport, preset)
+                            runtime.viewport = preset
+                            s.editor_note = "Preview size: ${sitecrafter.app.preview_viewport_option_label(preset)}"
+                        }
+                    },
+                    .Inline { tab, input } => {
+                        if tab == s.active_id && s.mode == .Visual {
+                            shell_inline_input(mut s, move input, mut cmds)
+                        }
+                    },
+                    .ActivateBlock { index } => shell_activate_block(mut s, index, mut cmds),
+                    .ToggleTask { index } => shell_toggle_visual_task(mut s, index, mut cmds),
+                    .ActivateTableCell { index, row, column } => shell_activate_table_cell(mut s, index, row, column, mut cmds),
+                    .FormatTable { index } => shell_visual_format_table(mut s, index, mut cmds),
+                    .AddTableRow { index } => shell_visual_add_table_row(mut s, index, mut cmds),
+                    .CycleContainer { index } => shell_visual_cycle_container(mut s, index, mut cmds),
+                    .EditContainerTitle { index } => shell_visual_edit_container_title(mut s, index, mut cmds),
+                    .Command(command) => {
+                        if command is .Find || command is .Replace
+                            || command is .ToggleMatchCase || command is .ToggleRegex || command is .ToggleWholeWord {
+                            shell_find_command(mut s, command, mut cmds)
+                        } else {
+                            shell_apply_command(mut s, command)
+                        }
+                    },
+                    .Save => {
+                        // Details typed in the panel are part of what the user means to save.
+                        if !shell_details_apply(mut s) {
+                            s.side.open = .Details
+                            shell_ui_show_toast(mut s.ui, .Danger, "Not saved", s.authoring.meta_error.clone())
+                            return
+                        }
+                        shell_save_active(mut s)
+                        shell_refresh_content_tree(mut s)
+                    },
+                    .Text { text } => {
+                        s.composition_text = ""
+                        s.composition_caret = 0u64
+                        shell_apply_document_input(mut s, .Text { text }, mut cmds)
+                    },
+                    .Key(key) => shell_apply_document_input(mut s, .Key(key), mut cmds),
+                    .ExtendKey(key) => shell_apply_document_input(mut s, .Extend(key), mut cmds),
+                    .SourceNavigate { offset } => {
+                        let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+                        let bounded = if offset > text.len() { text.len() } else { offset }
+                        s.selection_anchor = bounded
+                        s.selection_caret = bounded
+                        s.source_view.seen_caret = Option.None
+                        s.source_focused = true
+                        s.dragging = false
+                        let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: bounded, caret: bounded }, 0.0)
+                        cmds.focus(shell_editor_field_key())
+                        s.editor_note = ""
+                    },
+                    .ToggleFold { start } => {
+                        let kept: Vec<u64> = []
+                        let mut_found = false
+                        for value in s.folded {
+                            if value == start { mut_found = true } else { kept.push(value) }
+                        }
+                        if !mut_found { kept.push(start) }
+                        s.folded = kept
+                        cmds.focus(shell_editor_field_key())
+                        s.editor_note = if mut_found { "Expanded outline section." } else { "Collapsed outline section." }
+                    },
+                    .Caret { offset, extend } => shell_place_caret(mut s, offset, extend, mut cmds),
+                    .Drag { offset } => shell_drag_selection(mut s, offset, mut cmds),
+                    .Release => shell_pointer_release(mut s),
+                    .SourceFocus => {
+                        s.source_focused = true
+                        s.editor_note = ""
+                    },
+                    .Blur => {
+                        s.source_focused = false
+                        s.dragging = false
+                        s.composition_text = ""
+                        s.composition_caret = 0u64
+                    },
+                    .Composing { text, caret } => {
+                        s.composition_text = text
+                        s.composition_caret = caret
+                        s.editor_note = if s.composition_text.is_empty() { "" } else { "Composing text…" }
+                    },
+                    .Diagnostics(message) => shell_diagnostics_handle(mut s, message, mut cmds),
+                    .ContentBrowser(message) => shell_content_browser_message(mut s, move message, mut cmds),
+                    .DismissToast => shell_ui_dismiss_toast(mut s.ui),
+                    .VisctlEdit(edit) => shell_apply_visctl_edit(mut s, move edit),
+                    .Authoring(message) => shell_authoring_host_handle(mut s, move message, mut cmds),
+                    .Production(message) => shell_production_handle(mut s, move message),
+                    .Workspace(message) => shell_workspace_handle(mut s, move message, mut cmds),
+                    .Media(message) => shell_media_handle(mut s, move message, mut cmds),
+                    .Library(message) => shell_library_handle(mut s, move message, mut cmds),
+                    .Tab(message) => shell_tab_message(mut s, message, mut cmds),
+                    .Find(message) => shell_find_message(mut s, move message, mut cmds),
+                    .Template(message) => shell_template_message(mut s, move message, mut cmds),
+                    .Project(message) => shell_project_handle(mut s, move message, mut cmds),
+                    .SiteSettings(message) => shell_site_settings_handle(mut s, move message, mut cmds),
+                    .Workflow(message) => shell_workflow_handle(mut s, move message, mut cmds),
+                    .History(message) => shell_history_handle(mut s, move message),
+                    .RuntimeUpdate(message) => shell_runtime_update_handle(mut s, move message),
+                    .GitHubPages(message) => shell_github_pages_handle(mut s, move message),
+                    .MissingPage(message) => shell_missing_page_handle(mut s, message),
+                    .Inspector(message) => shell_inspector_handle(mut s, move message, mut cmds),
+                    .References(message) => shell_references_handle(mut s, message, mut cmds),
+                    .Advisory(message) => shell_advisory_handle(mut s, message, mut cmds),
+                    .Completion(message) => shell_completion_handle(mut s, message, mut cmds),
+                    .Search(message) => shell_search_handle(mut s, move message, mut cmds),
+                    .Clipboard(op) => shell_clipboard_action(mut s, op, mut cmds),
+                    .Panel(message) => shell_side_handle(mut s, message),
+                    .Appearance(.OtherUse(group)) => s.font_wanted = .Some(group),
+                    .Appearance(message) => shell_appearance_handle(mut s, move message),
+                }
+                if completion is .Narrow { shell_completion_narrow(mut s) }
+            },
+        ) {
+            state.host_handle = runner.window_handle(Win.Main)
+            if state.font_wanted is .Some(group) {
+                state.font_wanted = .None
+                let name = state.appearance.other[shell_font_index(group)].trim().clone()
+                let found = false
+                let _ = runner.with_window(Win.Main) { mut sh => found = sh.font(FONT_PROBE_FACE, name, 0u8) }
+                shell_appearance_use_other(mut state, group, found)
+                runner.invalidate(Win.Main)
+            }
+            if state.appearance.stale { runner.set_fonts(shell_appearance_fonts(mut state.appearance)) }
+            if shell_library_has_uploads(state.library) {
+                let _ = runner.with_window(Win.Main) { mut sh => shell_library_upload(mut state.library, mut sh) }
+                runner.invalidate(Win.Main)
+            }
+        }
+
+        shell_build_close(move build_slot)
+        shell_export_preview_slot_close(move preview_slot)
+        sitecrafter.app.PreviewRuntime.stop(move runtime)
+        0u8
+    }
+}

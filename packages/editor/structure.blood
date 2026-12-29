@@ -1,0 +1,666 @@
+namespace sitecrafter.editor
+
+/// Structural source ranges for outlines and folding.
+@derive(Copy, Eq, Show)
+pub enum StructureKind {
+    FrontMatter
+    Heading
+    CodeFence
+    Element
+    CssRule
+    LiquidBlock
+    JsonBlock
+    YamlSection
+    TomlSection
+}
+
+/// One outline entry with source title and region spans.
+@derive(Copy, Eq, Show)
+pub struct OutlineItem {
+    pub kind: StructureKind
+    pub title_span: Span
+    pub span: Span
+    pub level: u64
+    pub line: u64
+}
+
+/// One foldable multi-line region.
+@derive(Copy, Eq, Show)
+pub struct FoldRange {
+    pub kind: StructureKind
+    pub span: Span
+    pub start_line: u64
+    pub end_line: u64
+}
+
+/// Outline and fold data for one document.
+pub struct DocumentStructure {
+    pub outline: Vec<OutlineItem>
+    pub folds: Vec<FoldRange>
+}
+
+/// Build outline and fold data for a language.
+pub fn structure_for(text: str, lang: Language) -> DocumentStructure {
+    let outline: Vec<OutlineItem> = []
+    let folds: Vec<FoldRange> = []
+    let li = LineIndex.new(text)
+    match lang {
+        .Markdown => st_markdown(text, li, mut outline, mut folds),
+        .Html => {
+            st_markup(text, li, false, mut outline, mut folds)
+            st_liquid(text, li, mut outline, mut folds)
+        },
+        .Xml => {
+            st_markup(text, li, true, mut outline, mut folds)
+            st_liquid(text, li, mut outline, mut folds)
+        },
+        .Css => st_css(text, li, mut outline, mut folds),
+        .JavaScript => st_liquid(text, li, mut outline, mut folds),
+        .Yaml => st_yaml(text, li, mut outline, mut folds),
+        .Toml => st_toml(text, li, mut outline, mut folds),
+        .Json => {
+            st_json(text, li, mut folds)
+            st_liquid(text, li, mut outline, mut folds)
+        },
+        _ => (),
+    }
+    let oi = 1u64
+    while oi < outline.len() {
+        let current = outline[oi]
+        let j = oi
+        while j > 0u64 && st_outline_before(current, outline[j - 1u64]) {
+            outline[j] = outline[j - 1u64]
+            j -= 1u64
+        }
+        outline[j] = current
+        oi += 1u64
+    }
+    let fi = 1u64
+    while fi < folds.len() {
+        let current = folds[fi]
+        let j = fi
+        while j > 0u64 && st_fold_before(current, folds[j - 1u64]) {
+            folds[j] = folds[j - 1u64]
+            j -= 1u64
+        }
+        folds[j] = current
+        fi += 1u64
+    }
+    DocumentStructure { outline, folds }
+}
+
+pub fn outline_for(text: str, lang: Language) -> Vec<OutlineItem> {
+    structure_for(text, lang).outline
+}
+
+pub fn folds_for(text: str, lang: Language) -> Vec<FoldRange> {
+    structure_for(text, lang).folds
+}
+
+priv fn st_outline_before(a: OutlineItem, b: OutlineItem) -> bool {
+    if a.span.start != b.span.start { a.span.start < b.span.start } else { a.span.end > b.span.end }
+}
+
+priv fn st_fold_before(a: FoldRange, b: FoldRange) -> bool {
+    if a.span.start != b.span.start { a.span.start < b.span.start } else { a.span.end > b.span.end }
+}
+
+priv fn st_add_fold(mut folds: Vec<FoldRange>, li: LineIndex, kind: StructureKind, span: Span) {
+    if span.end <= span.start { return }
+    let start_line = LineIndex.line_of(li, span.start)
+    let end_line = LineIndex.line_of(li, span.end - 1u64)
+    if end_line > start_line {
+        folds.push(FoldRange { kind, span, start_line, end_line })
+    }
+}
+
+priv fn st_markdown(text: str, li: LineIndex, mut outline: Vec<OutlineItem>, mut folds: Vec<FoldRange>) {
+    let doc = parse_markdown(text)
+    if doc.front_matter is .Some(fm) {
+        let title_end = st_line_content_end(text, fm.span.start)
+        outline.push(OutlineItem {
+            kind: .FrontMatter,
+            title_span: Span.new(fm.span.start, title_end),
+            span: fm.span,
+            level: 0u64,
+            line: LineIndex.line_of(li, fm.span.start),
+        })
+        st_add_fold(mut folds, li, .FrontMatter, fm.span)
+    }
+
+    let headings: Vec<Span> = []
+    let levels: Vec<u64> = []
+    let code_infos: Vec<Span> = []
+    let code_starts: Vec<u64> = []
+    for i in 0..doc.blocks.len() {
+        let block = doc.blocks[i].clone()
+        match block.kind {
+            .Heading { level } => {
+                outline.push(OutlineItem {
+                    kind: .Heading,
+                    title_span: block.text_span,
+                    span: block.span,
+                    level,
+                    line: LineIndex.line_of(li, block.span.start),
+                })
+                headings.push(block.span)
+                levels.push(level)
+            },
+            .Code { .. } => {
+                code_infos.push(block.info_span)
+                code_starts.push(block.span.start)
+            },
+            _ => (),
+        }
+    }
+    for h in 0..headings.len() {
+        let level = levels[h]
+        let end = text.len()
+        let j = h + 1u64
+        while j < headings.len() {
+            if levels[j] <= level {
+                end = headings[j].start
+                break
+            }
+            j += 1u64
+        }
+        if end > headings[h].end {
+            st_add_fold(mut folds, li, .Heading, Span.new(headings[h].start, end))
+        }
+    }
+    for i in 0..doc.protected.len() {
+        let range = doc.protected[i]
+        if range.kind == .CodeFence {
+            let info = Span.new(0u64, 0u64)
+            for k in 0..code_starts.len() {
+                if code_starts[k] == range.span.start { info = code_infos[k] }
+            }
+            outline.push(OutlineItem {
+                kind: .CodeFence,
+                title_span: info,
+                span: range.span,
+                level: 0u64,
+                line: LineIndex.line_of(li, range.span.start),
+            })
+            st_add_fold(mut folds, li, .CodeFence, range.span)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct StTag {
+    start: u64
+    name_span: Span
+}
+
+priv fn st_markup(text: str, li: LineIndex, xml: bool, mut outline: Vec<OutlineItem>, mut folds: Vec<FoldRange>) {
+    let tokens = if xml { tokenize_xml(text, false) } else { tokenize_html(text, false) }
+    let stack: Vec<StTag> = []
+    let i = 0u64
+    while i < tokens.len() {
+        let token = tokens[i]
+        if token.style == .Delimiter {
+            let delim = slice_text(text, token.span) ?? ""
+            if (delim == "<" || delim == "</") && i + 1u64 < tokens.len() && tokens[i + 1u64].style == .Tag {
+                let closing = delim == "</"
+                let tag_start = token.span.start
+                let name_span = tokens[i + 1u64].span
+                let j = i + 2u64
+                let end = 0u64
+                let found = false
+                let self_closing = false
+                while j < tokens.len() {
+                    let probe = tokens[j]
+                    if probe.style == .Delimiter {
+                        let d = slice_text(text, probe.span) ?? ""
+                        if d == ">" {
+                            end = probe.span.end
+                            found = true
+                            break
+                        }
+                        if d == "/>" {
+                            end = probe.span.end
+                            found = true
+                            self_closing = true
+                            break
+                        }
+                    }
+                    j += 1u64
+                }
+                if found {
+                    if closing {
+                        let open_opt = st_find_open_tag(stack, text, name_span, xml)
+                        if open_opt is .Some(index) {
+                            let open = stack[index]
+                            while stack.len() > index { let _ = stack.pop() ?? open }
+                            let span = Span.new(open.start, end)
+                            let level = index + 1u64
+                            outline.push(OutlineItem {
+                                kind: .Element,
+                                title_span: open.name_span,
+                                span,
+                                level,
+                                line: LineIndex.line_of(li, open.start),
+                            })
+                            st_add_fold(mut folds, li, .Element, span)
+                        }
+                    } else if !self_closing && (xml || !st_is_void_tag(text, name_span)) {
+                        stack.push(StTag { start: tag_start, name_span })
+                    }
+                    i = j + 1u64
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn st_find_open_tag(stack: Vec<StTag>, text: str, name_span: Span, xml: bool) -> Option<u64> {
+    let k = stack.len()
+    while k > 0u64 {
+        k -= 1u64
+        if st_names_equal(text, stack[k].name_span, name_span, xml) { return .Some(k) }
+    }
+    .None
+}
+
+priv fn st_names_equal(text: str, a: Span, b: Span, xml: bool) -> bool {
+    if a.end - a.start != b.end - b.start { return false }
+    let len = a.end - a.start
+    for i in 0..len {
+        let x = text.byte(a.start + i)
+        let y = text.byte(b.start + i)
+        if xml {
+            if x != y { return false }
+        } else if st_lower(x) != st_lower(y) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn st_is_void_tag(text: str, name_span: Span) -> bool {
+    let names = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]
+    for name in names {
+        if st_name_is(text, name_span, name) { return true }
+    }
+    false
+}
+
+priv fn st_name_is(text: str, span: Span, expected: str) -> bool {
+    if span.end - span.start != expected.len() { return false }
+    for i in 0..expected.len() {
+        if st_lower(text.byte(span.start + i)) != expected.byte(i) { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct StBrace {
+    brace_start: u64
+    selector: Span
+}
+
+priv fn st_css(text: str, li: LineIndex, mut outline: Vec<OutlineItem>, mut folds: Vec<FoldRange>) {
+    let tokens = tokenize_css(text)
+    let opens: Vec<StBrace> = []
+    let boundary = 0u64
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        // A comment above a rule is not part of its selector.
+        if token.style == .Comment && st_trim_span(text, boundary, token.span.start).is_empty() { boundary = token.span.end }
+        if token.style != .Delimiter { continue }
+        let delim = slice_text(text, token.span) ?? ""
+        if delim == "{" {
+            let selector = st_trim_span(text, boundary, token.span.start)
+            opens.push(StBrace { brace_start: token.span.start, selector })
+            boundary = token.span.end
+        } else if delim == "}" {
+            if opens.len() > 0u64 {
+                let open = opens[opens.len() - 1u64]
+                let _ = opens.pop() ?? open
+                let start = if open.selector.is_empty() { open.brace_start } else { open.selector.start }
+                let span = Span.new(start, token.span.end)
+                let level = opens.len() + 1u64
+                if !open.selector.is_empty() {
+                    outline.push(OutlineItem {
+                        kind: .CssRule,
+                        title_span: open.selector,
+                        span,
+                        level,
+                        line: LineIndex.line_of(li, start),
+                    })
+                }
+                st_add_fold(mut folds, li, .CssRule, span)
+            }
+            boundary = token.span.end
+        } else if delim == ";" {
+            boundary = token.span.end
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum StLiquidKind {
+    If
+    Unless
+    Case
+    For
+    Tablerow
+    Capture
+    Raw
+    Comment
+    IfChanged
+    Other
+}
+
+@derive(Copy)
+priv struct StLiquid {
+    start: u64
+    name_span: Span
+    kind: StLiquidKind
+}
+
+priv fn st_liquid(text: str, li: LineIndex, mut outline: Vec<OutlineItem>, mut folds: Vec<FoldRange>) {
+    let tokens = tokenize_liquid(text)
+    let opens: Vec<StLiquid> = []
+    let i = 0u64
+    while i < tokens.len() {
+        let token = tokens[i]
+        if token.style == .Delimiter && st_starts_with(text, token.span, "{%") {
+            let tag_start = token.span.start
+            let j = i + 1u64
+            let name_span = Span.new(0u64, 0u64)
+            let close_pos = 0u64
+            let found = false
+            while j < tokens.len() {
+                let probe = tokens[j]
+                if probe.style == .Keyword && name_span.is_empty() {
+                    name_span = probe.span
+                }
+                if probe.style == .Delimiter && st_ends_with(text, probe.span, "%}") {
+                    close_pos = probe.span.end
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+            if found {
+                let kind = st_liquid_kind(text, name_span)
+                if kind is .Other {
+                    let end_kind = st_liquid_end_kind(text, name_span)
+                    if !(end_kind is .Other) && opens.len() > 0u64 {
+                        let open = opens[opens.len() - 1u64]
+                        if open.kind == end_kind {
+                            let _ = opens.pop() ?? open
+                            let span = Span.new(open.start, close_pos)
+                            let level = opens.len() + 1u64
+                            outline.push(OutlineItem {
+                                kind: .LiquidBlock,
+                                title_span: open.name_span,
+                                span,
+                                level,
+                                line: LineIndex.line_of(li, open.start),
+                            })
+                            st_add_fold(mut folds, li, .LiquidBlock, span)
+                        }
+                    }
+                } else {
+                    opens.push(StLiquid { start: tag_start, name_span, kind })
+                }
+                i = j + 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn st_liquid_kind(text: str, name_span: Span) -> StLiquidKind {
+    if st_name_is(text, name_span, "if") { return .If }
+    if st_name_is(text, name_span, "unless") { return .Unless }
+    if st_name_is(text, name_span, "case") { return .Case }
+    if st_name_is(text, name_span, "for") { return .For }
+    if st_name_is(text, name_span, "tablerow") { return .Tablerow }
+    if st_name_is(text, name_span, "capture") { return .Capture }
+    if st_name_is(text, name_span, "raw") { return .Raw }
+    if st_name_is(text, name_span, "comment") { return .Comment }
+    if st_name_is(text, name_span, "ifchanged") { return .IfChanged }
+    .Other
+}
+
+priv fn st_liquid_end_kind(text: str, name_span: Span) -> StLiquidKind {
+    if st_name_is(text, name_span, "endif") { return .If }
+    if st_name_is(text, name_span, "endunless") { return .Unless }
+    if st_name_is(text, name_span, "endcase") { return .Case }
+    if st_name_is(text, name_span, "endfor") { return .For }
+    if st_name_is(text, name_span, "endtablerow") { return .Tablerow }
+    if st_name_is(text, name_span, "endcapture") { return .Capture }
+    if st_name_is(text, name_span, "endraw") { return .Raw }
+    if st_name_is(text, name_span, "endcomment") { return .Comment }
+    if st_name_is(text, name_span, "endifchanged") { return .IfChanged }
+    .Other
+}
+
+@derive(Copy)
+priv struct StDelim {
+    start: u64
+    open: u8
+}
+
+priv fn st_json(text: str, li: LineIndex, mut folds: Vec<FoldRange>) {
+    let tokens = tokenize(text, .Json, false)
+    let stack: Vec<StDelim> = []
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        let s = slice_text(text, token.span) ?? ""
+        if s == "{" || s == "[" {
+            let open: u8 = if s == "{" { 123u8 } else { 91u8 }
+            stack.push(StDelim { start: token.span.start, open })
+        } else if s == "}" || s == "]" {
+            let want: u8 = if s == "}" { 123u8 } else { 91u8 }
+            if stack.len() > 0u64 {
+                let open = stack[stack.len() - 1u64]
+                if open.open == want {
+                    let _ = stack.pop() ?? open
+                    st_add_fold(mut folds, li, .JsonBlock, Span.new(open.start, token.span.end))
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct StYamlLine {
+    line_start: u64
+    indent: u64
+    has_key: bool
+    key_start: u64
+    key_end: u64
+}
+
+priv fn st_yaml(text: str, li: LineIndex, mut outline: Vec<OutlineItem>, mut folds: Vec<FoldRange>) {
+    let lines: Vec<StYamlLine> = []
+    let line = 0u64
+    while line < text.len() {
+        let end = st_line_content_end(text, line)
+        let indent_end = st_indent_end(text, line, end)
+        let indent = indent_end - line
+        let key_area = indent_end
+        if key_area + 1u64 < end && text.byte(key_area) == 45u8 && st_hspace(text.byte(key_area + 1u64)) {
+            key_area += 1u64
+            while key_area < end && st_hspace(text.byte(key_area)) { key_area += 1u64 }
+        }
+        if key_area < end && text.byte(key_area) != 35u8 {
+            let colon = st_find_colon(text, key_area, end)
+            if colon is .Some(pos) {
+                let valid = pos + 1u64 == end || st_hspace(text.byte(pos + 1u64))
+                if valid && pos > key_area {
+                    let key_end = st_trim_end_hspace(text, key_area, pos)
+                    lines.push(StYamlLine { line_start: line, indent, has_key: true, key_start: key_area, key_end })
+                }
+            }
+        }
+        let next = st_next_line_start(text, line)
+        if next <= line { break }
+        line = next
+    }
+    for i in 0..lines.len() {
+        if !lines[i].has_key { continue }
+        let end_line = text.len()
+        let j = i + 1u64
+        while j < lines.len() {
+            if lines[j].indent <= lines[i].indent {
+                end_line = lines[j].line_start
+                break
+            }
+            j += 1u64
+        }
+        let span = Span.new(lines[i].line_start, end_line)
+        let level = st_yaml_level(lines, i)
+        outline.push(OutlineItem {
+            kind: .YamlSection,
+            title_span: Span.new(lines[i].key_start, lines[i].key_end),
+            span,
+            level,
+            line: LineIndex.line_of(li, lines[i].line_start),
+        })
+        st_add_fold(mut folds, li, .YamlSection, span)
+    }
+}
+
+priv fn st_yaml_level(lines: Vec<StYamlLine>, at: u64) -> u64 {
+    let level = 1u64
+    let minimum = lines[at].indent
+    let k = at
+    while k > 0u64 {
+        k -= 1u64
+        if lines[k].has_key && lines[k].indent < minimum {
+            level += 1u64
+            minimum = lines[k].indent
+        }
+    }
+    level
+}
+
+priv fn st_toml(text: str, li: LineIndex, mut outline: Vec<OutlineItem>, mut folds: Vec<FoldRange>) {
+    let headers: Vec<Span> = []
+    let titles: Vec<Span> = []
+    let line = 0u64
+    while line < text.len() {
+        let end = st_line_content_end(text, line)
+        let indent_end = st_indent_end(text, line, end)
+        if indent_end < end && text.byte(indent_end) == 91u8 {
+            let open_len = if indent_end + 1u64 < end && text.byte(indent_end + 1u64) == 91u8 { 2u64 } else { 1u64 }
+            let title_start = indent_end + open_len
+            let title_end = st_trim_end_hspace(text, title_start, end)
+            let mut_close_ok = false
+            let mut_title_end = title_end
+            if open_len == 1u64 && title_end > title_start && text.byte(title_end - 1u64) == 93u8 {
+                mut_close_ok = true
+                mut_title_end = title_end - 1u64
+            }
+            if open_len == 2u64 && title_end > title_start + 1u64 && text.byte(title_end - 1u64) == 93u8 && text.byte(title_end - 2u64) == 93u8 {
+                mut_close_ok = true
+                mut_title_end = title_end - 2u64
+            }
+            if mut_close_ok {
+                headers.push(Span.new(line, end))
+                titles.push(Span.new(title_start, mut_title_end))
+            }
+        }
+        let next = st_next_line_start(text, line)
+        if next <= line { break }
+        line = next
+    }
+    for i in 0..headers.len() {
+        let section_end = if i + 1u64 < headers.len() { headers[i + 1u64].start } else { text.len() }
+        let span = Span.new(headers[i].start, section_end)
+        outline.push(OutlineItem {
+            kind: .TomlSection,
+            title_span: titles[i],
+            span,
+            level: 1u64,
+            line: LineIndex.line_of(li, headers[i].start),
+        })
+        st_add_fold(mut folds, li, .TomlSection, span)
+    }
+}
+
+priv fn st_starts_with(text: str, span: Span, prefix: str) -> bool {
+    if span.end - span.start < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if text.byte(span.start + i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn st_ends_with(text: str, span: Span, suffix: str) -> bool {
+    if span.end - span.start < suffix.len() { return false }
+    let base = span.end - suffix.len()
+    for i in 0..suffix.len() {
+        if text.byte(base + i) != suffix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn st_trim_span(text: str, from: u64, to: u64) -> Span {
+    let start = from
+    while start < to && st_space(text.byte(start)) { start += 1u64 }
+    let end = to
+    while end > start && st_space(text.byte(end - 1u64)) { end -= 1u64 }
+    Span.new(start, end)
+}
+
+priv fn st_line_content_end(text: str, line_start: u64) -> u64 {
+    let i = line_start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return i }
+        i += 1u64
+    }
+    i
+}
+
+priv fn st_next_line_start(text: str, line_start: u64) -> u64 {
+    let end = st_line_content_end(text, line_start)
+    if end >= text.len() { return end }
+    if text.byte(end) == 10u8 { return end + 1u64 }
+    if end + 1u64 < text.len() && text.byte(end + 1u64) == 10u8 { end + 2u64 } else { end + 1u64 }
+}
+
+priv fn st_indent_end(text: str, line_start: u64, line_end: u64) -> u64 {
+    let i = line_start
+    while i < line_end && st_hspace(text.byte(i)) { i += 1u64 }
+    i
+}
+
+priv fn st_trim_end_hspace(text: str, from: u64, to: u64) -> u64 {
+    let end = to
+    while end > from && st_hspace(text.byte(end - 1u64)) { end -= 1u64 }
+    end
+}
+
+priv fn st_find_colon(text: str, from: u64, to: u64) -> Option<u64> {
+    let i = from
+    while i < to {
+        let b = text.byte(i)
+        if b == 58u8 { return .Some(i) }
+        if b == 35u8 || b == 91u8 || b == 123u8 { return .None }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn st_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn st_hspace(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn st_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}

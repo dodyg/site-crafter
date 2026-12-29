@@ -1,0 +1,323 @@
+namespace sitecrafter.editor.ui
+
+/// Colour the punctuation that gives a Markdown line its meaning: list markers, task boxes,
+/// quote bars, callout names and table pipes. This is the lowest layer, so code wins over it.
+priv fn source_line_markers(text: str, front: Option<sitecrafter.editor.FrontMatter>) -> Vec<sitecrafter.editor.Token> {
+    let out: Vec<sitecrafter.editor.Token> = []
+    let len = text.len()
+    let start = if front is .Some(fm) { fm.span.end } else { 0u64 }
+    while start < len {
+        let end = start
+        while end < len && text.byte(end) != 10u8 { end += 1u64 }
+        let at = source_skip_spaces(text, start, end)
+        while at < end && text.byte(at) == 62u8 {
+            out.push(sitecrafter.editor.Token.new(at, at + 1u64, .Comment))
+            at = source_skip_spaces(text, at + 1u64, end)
+        }
+        if at + 1u64 < end && text.byte(at) == 91u8 && text.byte(at + 1u64) == 33u8 {
+            let close = at
+            while close < end && text.byte(close) != 93u8 { close += 1u64 }
+            if close < end { out.push(sitecrafter.editor.Token.new(at, close + 1u64, .Info)) }
+        } else if at < end && text.byte(at) == 124u8 {
+            for i in at..end {
+                if text.byte(i) == 124u8 && text.byte(i - (if i > at { 1u64 } else { 0u64 })) != 92u8 {
+                    out.push(sitecrafter.editor.Token.new(i, i + 1u64, .Comment))
+                }
+            }
+        } else {
+            let marker = source_list_marker(text, at, end)
+            if marker > at {
+                out.push(sitecrafter.editor.Token.new(at, marker, .Number))
+                let task = source_skip_spaces(text, marker, end)
+                if task + 2u64 < end && text.byte(task) == 91u8 && text.byte(task + 2u64) == 93u8 {
+                    out.push(sitecrafter.editor.Token.new(task, task + 3u64, .Info))
+                }
+            }
+        }
+        start = end + 1u64
+    }
+    out
+}
+
+priv fn source_skip_spaces(text: str, from: u64, end: u64) -> u64 {
+    let at = from
+    while at < end && (text.byte(at) == 32u8 || text.byte(at) == 9u8) { at += 1u64 }
+    at
+}
+
+/// End of a `-`, `*`, `+`, `1.` or `1)` marker at `at`, or `at` when there is none.
+priv fn source_list_marker(text: str, at: u64, end: u64) -> u64 {
+    if at >= end { return at }
+    let i = at
+    let b = text.byte(i)
+    if b == 45u8 || b == 42u8 || b == 43u8 {
+        i += 1u64
+    } else {
+        while i < end && text.byte(i) >= 48u8 && text.byte(i) <= 57u8 { i += 1u64 }
+        if i == at || i >= end || (text.byte(i) != 46u8 && text.byte(i) != 41u8) { return at }
+        i += 1u64
+    }
+    if i < end && text.byte(i) == 32u8 { i } else { at }
+}
+
+priv fn source_tokens(path: str, text: str) -> Vec<sitecrafter.editor.Token> {
+    let tokens = sitecrafter.editor.tokenize_path(path, text)
+    let language = sitecrafter.editor.language_for_path(path)
+    if language is .Markdown {
+        // The Markdown path lexer supplies Liquid. Keep it above the parser's source spans.
+        let md = sitecrafter.editor.parse_markdown(text)
+        let blocks: Vec<sitecrafter.editor.Token> = []
+        let inlines: Vec<sitecrafter.editor.Token> = []
+        if md.front_matter is .Some(fm) {
+            for token in sitecrafter.editor.tokenize_front_matter(text, fm) { blocks.push(token) }
+        }
+        for i in 0..md.blocks.len() {
+            let block = md.blocks[i].clone()
+            let style: sitecrafter.editor.TokenStyle = match block.kind {
+                .Heading { .. } => .Keyword,
+                .Code { .. } => .String,
+                .Rule => .Delimiter,
+                .Html => .Tag,
+                _ => continue,
+            }
+            blocks.push(sitecrafter.editor.Token { span: block.span, style })
+        }
+        for i in 0..md.inlines.len() {
+            let item = md.inlines[i]
+            let style: sitecrafter.editor.TokenStyle = match item.kind {
+                .InlineCode | .MathInline | .MathDisplay => .String,
+                .Link | .Image | .FootnoteReference => .Function,
+                .HardBreak | .SoftBreak => continue,
+                _ => .Keyword,
+            }
+            inlines.push(sitecrafter.editor.Token { span: item.span, style })
+        }
+        return sitecrafter.editor.merge_token_layers(sitecrafter.editor.merge_token_layers(
+            sitecrafter.editor.merge_token_layers(source_line_markers(text, md.front_matter), blocks), inlines), tokens)
+    }
+    if language is .Csv || language is .Tsv {
+        // Delimiters in quoted fields are data. Doubled quotes toggle twice.
+        let delimiter = if language is .Csv { 44u8 } else { 9u8 }
+        let fields: Vec<sitecrafter.editor.Token> = []
+        let quoted = false
+        let start = 0u64
+        let alternate = false
+        for i in 0..text.len() {
+            let b = text.byte(i)
+            if b == 34u8 { quoted = !quoted }
+            if quoted || (b != delimiter && b != 10u8 && b != 13u8) { continue }
+            if alternate && start < i { fields.push(sitecrafter.editor.Token.new(start, i, .String)) }
+            if b == delimiter { fields.push(sitecrafter.editor.Token.new(i, i + 1u64, .Delimiter)) }
+            alternate = b == delimiter && !alternate
+            start = i + 1u64
+        }
+        if alternate && start < text.len() { fields.push(sitecrafter.editor.Token.new(start, text.len(), .String)) }
+        return sitecrafter.editor.merge_token_layers(fields, tokens)
+    }
+    if language is .Html && sitecrafter.editor.detect_front_matter(text) is .Some(fm) {
+        let out = sitecrafter.editor.tokenize_front_matter(text, fm)
+        for token in tokens { if token.span.start >= fm.span.end { out.push(token) } }
+        return out
+    }
+    tokens
+}
+
+/// Lines that show how deep each YAML line is, one per step of its indentation.
+priv fn draw_source_guides<Msg>(text: str, surface: SourceSurface, extent: sitecrafter.editor.Span, top: f32, bottom: f32, mut v: ui.View<Msg>) needs { serum.Appearance } {
+    let color = serum.palette().border
+    let depths = source_yaml_depths(text, surface, extent)
+    let step = for depth in depths { if depth > 0u64 { break depth } } else { 2u64 }
+    for depth in depths { if depth > 0u64 { step = std.num.min(step, depth) } }
+    for row in 0..depths.len() {
+        let y = surface.pad_y + row.to_f32() * surface.line_height - top
+        if y + surface.line_height < 0.0 { continue }
+        if y > bottom { break }
+        let column = 0u64
+        while column < depths[row] {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: surface.pad_x + column.to_f32() * surface.cell_width + 1.0, y, w: 1.0, h: surface.line_height }
+                fill: color
+            })
+            column += step
+        }
+    }
+}
+
+/// Indentation of each row on screen. Empty lines take it from their neighbours; wrapped rows have none, since text starts at their edge.
+fn source_yaml_depths(text: str, surface: SourceSurface, extent: sitecrafter.editor.Span) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let waiting = 0u64
+    let above = 0u64
+    for line in surface.lines {
+        let inside = line.start >= extent.start && line.start <= extent.end
+        let first = line.start == 0u64 || text.byte(line.start - 1u64) == 10u8
+        if !inside { above = 0u64 }
+        if inside && first {
+            let at = line.start
+            while at < line.end && text.byte(at) == 32u8 { at += 1u64 }
+            let empty = at >= line.end || text.byte(at) == 13u8
+            if empty {
+                waiting += 1u64
+            } else {
+                let depth = at - line.start
+                // A gap is as deep as the shallower of the lines around it.
+                for i in out.len() - waiting..out.len() { out[i] = std.num.min(out[i], depth) }
+                waiting = 0u64
+                above = depth
+            }
+        } else if !inside {
+            for i in out.len() - waiting..out.len() { out[i] = 0u64 }
+            waiting = 0u64
+        }
+        out.push(if first { above } else { 0u64 })
+    }
+    for i in out.len() - waiting..out.len() { out[i] = 0u64 }
+    out
+}
+
+/// Underline likely mistakes, and say what is wrong where the line leaves room.
+priv fn draw_source_problems<Msg>(
+    text: str, surface: SourceSurface, problems: Vec<sitecrafter.editor.YamlProblem>, top: f32, bottom: f32, width: f32, mut v: ui.View<Msg>,
+) needs { serum.Appearance } {
+    let color = serum.palette().danger
+    let font = serum.font(11.5, ui.FACE_REGULAR)
+    let noted: Option<u64> = .None
+    for problem in problems {
+        let rects = source_selection_rects(surface, text, ui.doc.Selection { anchor: problem.span.start, caret: problem.span.end })
+        for r in rects {
+            let y = r.y + r.h - top - 2.0
+            if y < 0.0 || y > bottom { continue }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: r.x, y, w: r.w.max(4.0), h: 1.5 }, fill: color })
+        }
+        // The note goes after the last row of the line.
+        let row = source_line_index(surface, problem.span.start)
+        while row + 1u64 < surface.lines.len() && surface.lines[row].end == surface.lines[row + 1u64].start { row += 1u64 }
+        if noted == .Some(row) { continue }
+        noted = .Some(row)
+        let x = surface.pad_x + (surface.lines[row].cells + 3u64).to_f32() * surface.cell_width
+        let y = surface.pad_y + row.to_f32() * surface.line_height - top
+        let room = v.measure_text(problem.message, font) + 4.0
+        if y + surface.line_height < 0.0 || y > bottom || x + room > width - 12.0 { continue }
+        let _ = v.paint_text(problem.message, ui.PaintText { at: ui.Rect { x, y: y + 2.0, w: room, h: surface.line_height }, font, color })
+    }
+}
+
+/// Mistakes worth showing now. A line still being typed is left alone.
+fn source_problems(path: str, text: str, caret: u64) -> Vec<sitecrafter.editor.YamlProblem> {
+    let out: Vec<sitecrafter.editor.YamlProblem> = []
+    for problem in sitecrafter.editor.yaml_problems_for(path, text) {
+        let to = std.num.max(caret, problem.span.end)
+        let from = std.num.min(caret, problem.span.start)
+        let same_line = for i in from..std.num.min(to, text.len()) { if text.byte(i) == 10u8 { break false } } else { true }
+        if !problem.unfinished || !same_line { out.push(problem.clone()) }
+    }
+    out
+}
+
+priv fn source_color(style: sitecrafter.editor.TokenStyle, c: serum.Syntax) -> ui.Color {
+    match style {
+        .Comment => c.comment,
+        .Keyword | .Operator | .Delimiter => c.keyword,
+        .String | .Value | .Inserted => c.string,
+        .Number | .Unit | .Constant => c.number,
+        .Tag | .Selector | .Type | .Function | .Filter => c.tag,
+        .Attribute | .Property | .Parameter => c.attribute,
+        .Variable | .Info => c.variable,
+        .Deleted | .Invalid => c.invalid,
+        .Punctuation => c.punctuation,
+    }
+}
+
+// Walk ordered spans once. Leave a multiline token in place for the next row.
+priv fn source_run(text: str, tokens: Vec<sitecrafter.editor.Token>, index: u64, start: u64, end: u64, colors: serum.Syntax) -> (u64, u64, ui.Color) {
+    let i = index
+    let plain = colors.plain
+    while i < tokens.len() {
+        let token = tokens[i]
+        let span = token.span
+        if span.start >= end { break }
+        if span.end <= start || span.is_empty() || span.end > text.len()
+            || !sitecrafter.editor.is_utf8_boundary(text, span.start)
+            || !sitecrafter.editor.is_utf8_boundary(text, span.end) {
+            i += 1u64
+            continue
+        }
+        if span.start > start { return (i, span.start, plain) }
+        return (i, if span.end < end { span.end } else { end }, source_color(token.style, colors))
+    }
+    (i, end, plain)
+}
+
+/// Paint syntax-colored source runs, the active selection, and the caret into
+/// the enclosing source surface group. The native editable field stays mounted
+/// separately so focus, input, IME, and accessibility keep their native path.
+pub fn draw_source_surface<Msg>(
+    text: str,
+    surface: SourceSurface,
+    tokens: Vec<sitecrafter.editor.Token>,
+    selection: ui.doc.Selection,
+    focused: bool,
+    font: ui.Font,
+    extent: Option<sitecrafter.editor.Span>,
+    problems: Vec<sitecrafter.editor.YamlProblem>,
+    top: f32,
+    width: f32,
+    height: f32,
+    mut v: ui.View<Msg>,
+) needs { serum.Appearance } {
+    let colors = serum.syntax()
+    // Paint past `height`: it is one event behind when the window grows. The pane clips.
+    let bottom = v.height().max(height)
+    if extent is .Some(yaml) { draw_source_guides(text, surface, yaml, top, bottom, mut v) }
+    let rects = source_selection_rects(surface, text, selection)
+    for i in 0..rects.len() {
+        let r = rects[i]
+        if r.y + r.h < top || r.y > top + bottom { continue }
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect { x: r.x, y: r.y - top, w: r.w, h: r.h }
+            fill: colors.selection
+        })
+    }
+    if focused {
+        let caret = source_caret(surface, text, selection.caret)
+        let ch = if caret.height > 2.0 { caret.height - 2.0 } else { caret.height }
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect { x: caret.x, y: caret.y - top + 1.0, w: 1.5, h: ch }
+            fill: colors.plain
+        })
+    }
+    let index = 0u64
+    for row in 0..surface.lines.len() {
+        let line = surface.lines[row]
+        let start = line.start
+        let y = surface.pad_y + row.to_f32() * surface.line_height - top
+        if y + surface.line_height < 0.0 { continue }
+        if y > bottom { break }
+        let x = surface.pad_x
+        while start < line.end {
+            let run = source_run(text, tokens, index, start, line.end, colors)
+            let next = run.1
+            if next <= start { break }
+            let part = text[start..next]
+            let run_width = source_cells_between(text, start, next).to_f32() * surface.cell_width
+            let _ = v.paint_text(part, ui.PaintText {
+                at: ui.Rect { x: x, y: y, w: run_width + 2.0, h: surface.line_height }
+                font
+                color: run.2
+            })
+            x += run_width
+            index = run.0
+            start = next
+        }
+    }
+    draw_source_problems(text, surface, problems, top, bottom, width, mut v)
+    let content = source_content_height(surface)
+    if content > height {
+        let size = (height * height / content).max(28.0)
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect { x: width - 7.0, y: top / (content - height) * (height - size), w: 4.0, h: size }
+            radius: 2.0
+            fill: serum.palette().field_border
+        })
+    }
+}

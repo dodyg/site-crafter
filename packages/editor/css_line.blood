@@ -1,0 +1,252 @@
+namespace sitecrafter.editor
+
+/// Cross-line CSS highlighting state.
+@derive(Copy, Eq, Show)
+pub struct CssLineState {
+    pub in_comment: bool
+    pub quote: u8
+    pub depth: u64
+    pub in_value: bool
+    pub liquid: LiquidLineState
+}
+
+pub fn initial_css_line_state() -> CssLineState {
+    CssLineState { in_comment: false, quote: 0u8, depth: 0u64, in_value: false, liquid: .Normal }
+}
+
+/// Tokenize one CSS line and return its tokens and next-line state.
+pub fn tokenize_css_line(line: str, state: CssLineState, liquid_overlay: bool) -> (Vec<Token>, CssLineState) {
+    let out: Vec<Token> = []
+    let next = tokenize_css_segment(line, 0u64, line.len(), state, liquid_overlay, mut out)
+    (out, next)
+}
+
+/// Tokenize CSS within a byte segment of a line, appending line-relative tokens to out.
+pub fn tokenize_css_segment(line: str, from: u64, to: u64, state: CssLineState, liquid_overlay: bool, mut out: Vec<Token>) -> CssLineState {
+    let limit = if to > line.len() { line.len() } else { to }
+    let in_comment = state.in_comment
+    let quote = state.quote
+    let depth = state.depth
+    let in_value = state.in_value
+    let liquid = state.liquid
+    let i = if from > limit { limit } else { from }
+    while i < limit {
+        if liquid_overlay && !(liquid is .Normal) {
+            let scanned = scan_liquid_line_at(line, i, liquid, mut out)
+            i = scanned.0
+            liquid = scanned.1
+            if i >= limit { break }
+            continue
+        }
+        if in_comment {
+            let close = cl_find(line, i, limit, "*/")
+            if close is .Some(pos) {
+                out.push(Token.new(i, pos + 2u64, .Comment))
+                in_comment = false
+                i = pos + 2u64
+                continue
+            }
+            if i < limit { out.push(Token.new(i, limit, .Comment)) }
+            i = limit
+            break
+        }
+        if quote != 0u8 {
+            let close = cl_find_quote(line, i, limit, quote)
+            if close is .Some(pos) {
+                out.push(Token.new(i, pos + 1u64, .String))
+                quote = 0u8
+                i = pos + 1u64
+                continue
+            }
+            if i < limit { out.push(Token.new(i, limit, .String)) }
+            i = limit
+            break
+        }
+        let b = line.byte(i)
+        if cl_space(b) { i += 1u64; continue }
+        if liquid_overlay && i + 1u64 < limit && is_liquid_open_at(line, i) {
+            let scanned = scan_liquid_line_at(line, i, .Normal, mut out)
+            i = scanned.0
+            liquid = scanned.1
+            if !(liquid is .Normal) && i >= limit { break }
+            continue
+        }
+        if b == 47u8 && i + 1u64 < limit && line.byte(i + 1u64) == 42u8 {
+            let close = cl_find(line, i + 2u64, limit, "*/")
+            if close is .Some(pos) {
+                out.push(Token.new(i, pos + 2u64, .Comment))
+                i = pos + 2u64
+                continue
+            }
+            out.push(Token.new(i, limit, .Comment))
+            in_comment = true
+            i = limit
+            break
+        }
+        if b == 34u8 || b == 39u8 {
+            let close = cl_find_quote(line, i + 1u64, limit, b)
+            if close is .Some(pos) {
+                out.push(Token.new(i, pos + 1u64, .String))
+                i = pos + 1u64
+                continue
+            }
+            out.push(Token.new(i, limit, .String))
+            quote = b
+            i = limit
+            break
+        }
+        if b == 64u8 {
+            let start = i
+            i += 1u64
+            while i < limit && cl_name_continue(line.byte(i)) { i += 1u64 }
+            out.push(Token.new(start, i, .Keyword))
+            continue
+        }
+        if b == 123u8 {
+            out.push(Token.new(i, i + 1u64, .Delimiter))
+            depth += 1u64
+            in_value = false
+            i += 1u64
+            continue
+        }
+        if b == 125u8 {
+            out.push(Token.new(i, i + 1u64, .Delimiter))
+            if depth > 0u64 { depth -= 1u64 }
+            in_value = false
+            i += 1u64
+            continue
+        }
+        if b == 59u8 {
+            out.push(Token.new(i, i + 1u64, .Delimiter))
+            in_value = false
+            i += 1u64
+            continue
+        }
+        if b == 58u8 {
+            out.push(Token.new(i, i + 1u64, .Punctuation))
+            if depth > 0u64 && !in_value { in_value = true }
+            i += 1u64
+            continue
+        }
+        if b == 44u8 || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 62u8 || b == 43u8 || b == 126u8 || b == 61u8 || b == 42u8 || b == 47u8 || b == 33u8 {
+            out.push(Token.new(i, i + 1u64, .Punctuation))
+            i += 1u64
+            continue
+        }
+        if b == 35u8 {
+            let start = i
+            i += 1u64
+            while i < limit && cl_name_continue(line.byte(i)) { i += 1u64 }
+            out.push(Token.new(start, i, if in_value { .Value } else { .Selector }))
+            continue
+        }
+        if b == 46u8 && !in_value && i + 1u64 < limit && cl_name_start(line.byte(i + 1u64)) {
+            let start = i
+            i += 1u64
+            while i < limit && cl_name_continue(line.byte(i)) { i += 1u64 }
+            out.push(Token.new(start, i, .Selector))
+            continue
+        }
+        if b == 45u8 && i + 1u64 < limit && line.byte(i + 1u64) == 45u8 {
+            let start = i
+            i += 2u64
+            while i < limit && cl_name_continue(line.byte(i)) { i += 1u64 }
+            out.push(Token.new(start, i, if in_value { .Value } else { .Property }))
+            continue
+        }
+        if cl_number_start(line, i, limit) {
+            let start = i
+            if b == 45u8 || b == 43u8 { i += 1u64 }
+            while i < limit && cl_digit(line.byte(i)) { i += 1u64 }
+            if i + 1u64 < limit && line.byte(i) == 46u8 && cl_digit(line.byte(i + 1u64)) {
+                i += 1u64
+                while i < limit && cl_digit(line.byte(i)) { i += 1u64 }
+            }
+            out.push(Token.new(start, i, .Number))
+            if i < limit && line.byte(i) == 37u8 {
+                out.push(Token.new(i, i + 1u64, .Unit))
+                i += 1u64
+            } else if i < limit && cl_name_start(line.byte(i)) {
+                let unit_start = i
+                while i < limit && cl_name_continue(line.byte(i)) { i += 1u64 }
+                out.push(Token.new(unit_start, i, .Unit))
+            }
+            continue
+        }
+        if cl_name_start(b) {
+            let start = i
+            i += 1u64
+            while i < limit && cl_name_continue(line.byte(i)) { i += 1u64 }
+            let j = i
+            while j < limit && cl_space(line.byte(j)) { j += 1u64 }
+            let next = if j < limit { line.byte(j) } else { 0u8 }
+            let style: TokenStyle = if in_value {
+                .Value
+            } else if depth > 0u64 && next == 58u8 {
+                .Property
+            } else if next == 123u8 || next == 44u8 || next == 58u8 || next == 46u8 || next == 35u8 || depth == 0u64 {
+                .Selector
+            } else {
+                .Value
+            }
+            out.push(Token.new(start, i, style))
+            continue
+        }
+        i += 1u64
+    }
+    CssLineState { in_comment, quote, depth, in_value, liquid }
+}
+
+priv fn cl_find(line: str, from: u64, limit: u64, needle: str) -> Option<u64> {
+    if needle.is_empty() || from > limit || needle.len() > limit { return .None }
+    let i = from
+    while i + needle.len() <= limit {
+        let ok = for j in 0..needle.len() {
+            if line.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn cl_find_quote(line: str, from: u64, limit: u64, quote: u8) -> Option<u64> {
+    let i = from
+    while i < limit {
+        let b = line.byte(i)
+        if b == 92u8 {
+            i += if i + 1u64 < limit { 2u64 } else { 1u64 }
+            continue
+        }
+        if b == quote { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn cl_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn cl_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn cl_name_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8
+}
+
+priv fn cl_name_continue(b: u8) -> bool {
+    cl_name_start(b) || cl_digit(b)
+}
+
+priv fn cl_number_start(line: str, i: u64, limit: u64) -> bool {
+    let b = line.byte(i)
+    if cl_digit(b) { return true }
+    if (b == 45u8 || b == 43u8) && i + 1u64 < limit {
+        let next = line.byte(i + 1u64)
+        if cl_digit(next) { return true }
+        return next == 46u8 && i + 2u64 < limit && cl_digit(line.byte(i + 2u64))
+    }
+    b == 46u8 && i + 1u64 < limit && cl_digit(line.byte(i + 1u64))
+}

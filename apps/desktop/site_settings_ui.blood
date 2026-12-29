@@ -1,0 +1,552 @@
+namespace sitecrafter.desktop
+
+// CFG-01 site and Markdown settings page over sitecrafter.app.site_config.
+
+@derive(Copy, Eq, Show)
+enum ShellSiteFieldKind {
+    Text
+    Bool
+    List
+    Int
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShellSettingsSection {
+    Site
+    Markdown
+    /// From the template: name, logo and colours.
+    Look
+    Navigation
+    /// Kept in app data for this computer, not in the site's file.
+    Runtime
+}
+
+pub enum ShellSiteSettingsMsg {
+    Open
+    Section(ShellSettingsSection)
+    Discard
+    Field { index: u64, value: str }
+    Toggle(u64)
+    Apply
+    Confirm
+    CancelPending
+    EditSource
+}
+
+pub struct ShellSiteField {
+    pub key: str
+    pub label: str
+    pub kind: ShellSiteFieldKind = .Text
+    pub text: str = ""
+    pub flag: bool = false
+    pub original_text: str = ""
+    pub original_flag: bool = false
+}
+
+pub struct ShellSiteSettingsState {
+    pub section: ShellSettingsSection = .Site
+    pub fields: Vec<ShellSiteField> = []
+    pub config_path: str = ""
+    pub config_text: str = ""
+    pub project_root: str = ""
+    pub baseline: Option<sitecrafter.app.SiteConfigDocument> = Option.None
+    pub pending_text: str = ""
+    pub pending: bool = false
+    pub notice: str = ""
+    pub error: str = ""
+}
+
+priv fn shell_site_settings_specs() -> Vec<(str, ShellSiteFieldKind)> {
+    [
+        ("site.content", .Text),
+        ("site.data", .Text),
+        ("site.includes", .Text),
+        ("site.output", .Text),
+        ("site.url", .Text),
+        ("site.sitemap", .Bool),
+        ("site.parallelism", .Int),
+        ("markdown.extensions", .List),
+        ("markdown.aside.tag", .Text),
+        ("markdown.aside.class", .Text),
+        ("markdown.aside.kinds", .List),
+        ("markdown.code.class-prefix", .Text),
+        ("markdown.tabs", .Bool),
+        ("markdown.tabs.output", .Text),
+        ("markdown.tabs.url", .Text),
+        ("markdown.math", .Bool),
+        ("markdown.math.output", .Text),
+        ("markdown.mermaid", .Bool),
+        ("markdown.graphviz", .Bool),
+        ("markdown.charts", .Bool),
+        ("markdown.links", .Text),
+        ("markdown.broken-links", .Text),
+    ]
+}
+
+priv fn shell_site_field_label(key: str) -> str {
+    match key {
+        "site.content" => "Content folder"
+        "site.data" => "Data folder"
+        "site.includes" => "Includes folder"
+        "site.output" => "Output folder"
+        "site.url" => "Site URL"
+        "site.sitemap" => "Generate sitemap"
+        "site.parallelism" => "Parallelism (0 = automatic)"
+        "markdown.extensions" => "Markdown extensions (comma separated)"
+        "markdown.aside.tag" => "Aside wrapper tag"
+        "markdown.aside.class" => "Aside base class"
+        "markdown.aside.kinds" => "Aside kinds (comma separated)"
+        "markdown.code.class-prefix" => "Code language class prefix"
+        "markdown.tabs" => "Enable synced tabs"
+        "markdown.tabs.output" => "Tabs asset output folder"
+        "markdown.tabs.url" => "Tabs asset URL prefix"
+        "markdown.math" => "Enable MathML rendering"
+        "markdown.math.output" => "Math asset output folder"
+        "markdown.mermaid" => "Render Mermaid fences"
+        "markdown.graphviz" => "Render Graphviz fences"
+        "markdown.charts" => "Render chart fences"
+        "markdown.links" => "Relative link rewriting"
+        "markdown.broken-links" => "Broken relative link handling"
+        _ => key.clone(),
+    }
+}
+
+priv fn shell_site_field_section(key: str) -> str {
+    if key.starts_with("site.") { "Site" } else { "Markdown" }
+}
+
+priv fn shell_site_join(items: Vec<str>) -> str {
+    std.text.join(items, ", ")
+}
+
+priv fn shell_site_field_value(doc: sitecrafter.app.SiteConfigDocument, key: str) -> (str, bool) {
+    match key {
+        "site.content" => (doc.site.content.clone(), false)
+        "site.data" => (doc.site.data.clone(), false)
+        "site.includes" => (doc.site.includes.clone(), false)
+        "site.output" => (doc.site.output.clone(), false)
+        "site.url" => (doc.site.url.clone(), false)
+        "site.sitemap" => ("", doc.site.sitemap)
+        "site.parallelism" => ("${doc.site.parallelism}", false)
+        "markdown.extensions" => (shell_site_join(doc.markdown.extensions), false)
+        "markdown.aside.tag" => (doc.markdown.aside_tag.clone(), false)
+        "markdown.aside.class" => (doc.markdown.aside_class.clone(), false)
+        "markdown.aside.kinds" => (shell_site_join(doc.markdown.aside_kinds), false)
+        "markdown.code.class-prefix" => (doc.markdown.code_class_prefix.clone(), false)
+        "markdown.tabs" => ("", doc.markdown.tabs_enabled)
+        "markdown.tabs.output" => (doc.markdown.tabs_output.clone(), false)
+        "markdown.tabs.url" => (doc.markdown.tabs_url.clone(), false)
+        "markdown.math" => ("", doc.markdown.math_enabled)
+        "markdown.math.output" => (doc.markdown.math_output.clone(), false)
+        "markdown.mermaid" => ("", doc.markdown.mermaid)
+        "markdown.graphviz" => ("", doc.markdown.graphviz)
+        "markdown.charts" => ("", doc.markdown.charts)
+        "markdown.links" => (doc.markdown.links.clone(), false)
+        "markdown.broken-links" => (doc.markdown.broken_links.clone(), false)
+        _ => ("", false),
+    }
+}
+
+priv fn shell_site_settings_build_fields(doc: sitecrafter.app.SiteConfigDocument) -> Vec<ShellSiteField> {
+    let fields: Vec<ShellSiteField> = []
+    for i in 0..shell_site_settings_specs().len() {
+        let spec = shell_site_settings_specs()[i]
+        let (text, flag) = shell_site_field_value(doc, spec.0)
+        fields.push(ShellSiteField {
+            key: spec.0.clone()
+            label: shell_site_field_label(spec.0)
+            kind: spec.1
+            text: text.clone()
+            flag,
+            original_text: text
+            original_flag: flag,
+        })
+    }
+    fields
+}
+
+priv fn shell_site_settings_load_into(mut state: ShellSiteSettingsState, text: str) {
+    let doc = sitecrafter.app.site_config_parse(text, state.project_root)
+    state.config_text = text.clone()
+    state.fields = shell_site_settings_build_fields(doc)
+    state.baseline = Option.Some(doc)
+    state.pending_text = ""
+    state.pending = false
+}
+
+/// Read the file again but keep what the user typed and has not saved.
+priv fn shell_site_settings_reload(mut state: ShellSiteSettingsState, text: str) {
+    let typed = move state.fields
+    state.fields = []
+    shell_site_settings_load_into(mut state, text)
+    for old in typed {
+        if !shell_site_field_changed(old) { continue }
+        for i in 0..state.fields.len() {
+            if state.fields[i].key == old.key {
+                state.fields[i].text = old.text.clone()
+                state.fields[i].flag = old.flag
+            }
+        }
+    }
+}
+
+priv fn shell_site_field_changed(field: ShellSiteField) -> bool {
+    if field.kind is .Bool { field.flag != field.original_flag } else { field.text.trim() != field.original_text.trim() }
+}
+
+/// Number of settings that differ from the file, in one section or, with "", in all of them.
+priv fn shell_site_settings_changes(s: ShellSiteSettingsState, section: str) -> u64 {
+    let count = 0u64
+    for field in s.fields {
+        if shell_site_field_changed(field) && (section.is_empty() || shell_site_field_section(field.key) == section) { count += 1u64 }
+    }
+    count
+}
+
+priv fn shell_site_settings_sync(mut s: ShellState) needs { std.sys.Fs } {
+    let config_path = if !s.workflow_display.is_empty() {
+        s.workflow_display.clone()
+    } else {
+        sitecrafter.app.project_workflow_path(s.project_root, "", .BouzeYml)
+    }
+    s.site_settings.config_path = config_path
+    s.site_settings.project_root = s.project_root.clone()
+    let text = sitecrafter.app.read_text_file(s.site_settings.config_path) ?? ""
+    shell_site_settings_reload(mut s.site_settings, text)
+}
+
+/// Show the page. Edits that were left unsaved are still there.
+pub fn shell_site_settings_open(mut s: ShellState) needs { std.sys.Fs } {
+    shell_show_page(mut s, .SiteSettings)
+    s.site_settings.notice = ""
+    s.site_settings.error = ""
+    shell_site_settings_sync(mut s)
+    shell_project_seed(mut s)
+    let edited = s.template.settings_dirty || s.template.nav_dirty
+    if !edited {
+        let manifest = shell_template_disk_path(s.project_root, sitecrafter.app.template_manifest_file_path())
+        let managed = sitecrafter.app.read_text_file(manifest) is .Some(_)
+        s.template = if managed { shell_template_load(s.project_root) } else { ShellTemplateState {} }
+    }
+    if s.template.manifest_status is .Observed && s.site_settings.section is .Look | .Navigation { s.site_settings.section = .Site }
+}
+
+/// Section names carry a dot while they hold unsaved edits.
+priv fn shell_settings_mark(name: str, changed: bool) -> str {
+    if changed { "${name}  •" } else { name.clone() }
+}
+
+priv fn shell_site_settings_list_draw(mut v: ui.View<Msg>, s: ShellSiteSettingsState, template: ShellTemplateState, runtime_changed: bool) needs { serum.Appearance } {
+    serum.components.nav_item(mut v, "settings_site", shell_settings_mark("Site", shell_site_settings_changes(s, "Site") > 0u64),
+        s.section is .Site, Msg.SiteSettings(.Section(.Site)))
+    serum.components.nav_item(mut v, "settings_markdown", shell_settings_mark("Markdown", shell_site_settings_changes(s, "Markdown") > 0u64),
+        s.section is .Markdown, Msg.SiteSettings(.Section(.Markdown)))
+    if !(template.manifest_status is .Observed) {
+        shell_page_caption(mut v, "settings_template_caption", if template.manifest_name.is_empty() { "Template" } else { "Template: ${template.manifest_name}" })
+        serum.components.nav_item(mut v, "settings_look", shell_settings_mark("Name and look", template.settings_dirty),
+            s.section is .Look, Msg.SiteSettings(.Section(.Look)))
+        if shell_template_settings_available(template) {
+            serum.components.nav_item(mut v, "settings_navigation", shell_settings_mark("Navigation", template.nav_dirty),
+                s.section is .Navigation, Msg.SiteSettings(.Section(.Navigation)))
+        }
+    }
+    shell_page_caption(mut v, "settings_local_caption", "This computer only")
+    serum.components.nav_item(mut v, "settings_runtime", shell_settings_mark("Runtime", runtime_changed),
+        s.section is .Runtime, Msg.SiteSettings(.Section(.Runtime)))
+}
+
+priv fn shell_site_settings_fields_draw(mut v: ui.View<Msg>, s: ShellSiteSettingsState) needs { serum.Appearance } {
+    let theme = shell_ui_theme()
+    let section = if s.section is .Markdown { "Markdown" } else { "Site" }
+    shell_page_heading(mut v, "settings_heading", section)
+    if s.baseline is .Some(doc) && !doc.output_check.safe {
+        blood_ui.components.alert.alert(mut v, "site_settings_output_warning", "Check the output folder",
+            doc.output_check.guidance, .Destructive, theme)
+    }
+    v.col("settings_fields", ui.Box { w: .Fill, h: .Hug, gap: 14.0, max_w: 560.0 }) { mut v =>
+        for i in 0..s.fields.len() {
+            let field = s.fields[i]
+            if shell_site_field_section(field.key) != section { continue }
+            if field.kind is .Bool {
+                blood_ui.components.checkbox.checkbox_row(mut v, "site_setting_toggle_${i}", field.label, "",
+                    blood_ui.components.checkbox.from_bool(field.flag), false, theme,
+                    Msg.SiteSettings(.Toggle(i)))
+                continue
+            }
+            serum.components.labeled_field(mut v, "site_setting_${i}", field.label, field.text, .Fill,
+                |move value| Msg.SiteSettings(.Field { index: i, value: move value }))
+            if field.key == "site.url" && s.baseline is .Some(doc) && !doc.publication.message.is_empty() {
+                serum.components.hint(mut v, "site_settings_publication", doc.publication.message)
+            }
+        }
+    }
+    if s.baseline is .Some(doc) && !doc.inert_keys.is_empty() {
+        serum.components.hint(mut v, "site_settings_inert",
+            "Some keys in this file have no effect in this Bouze version. They are kept as they are.")
+    }
+}
+
+/// Stays under the fields, so saving never depends on where the page is scrolled to.
+priv fn shell_site_settings_save_bar(mut v: ui.View<Msg>, s: ShellSiteSettingsState) needs { serum.Appearance } {
+    let p = serum.palette()
+    let bar = v.style(ui.Style { bg: .Some(p.surface), pad: ui.Insets.xy(SHELL_PAGE_PAD, 10.0) })
+    let changes = shell_site_settings_changes(s, "")
+    shell_rule("settings_bar_rule", mut v)
+    v.col("settings_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: bar }) { mut v =>
+        shell_page_error(mut v, "site_settings_error", "Not saved", s.error)
+        v.row("site_settings_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            let status = if !s.notice.is_empty() { s.notice.clone() }
+                else if changes == 0u64 { "No unsaved changes" }
+                else if changes == 1u64 { "1 unsaved change" }
+                else { "${changes} unsaved changes" }
+            serum.components.hint(mut v, "site_settings_notice", status)
+            v.describe_live_polite()
+            if s.pending {
+                serum.components.action(mut v, "site_settings_cancel", "Cancel", .Secondary, Msg.SiteSettings(.CancelPending))
+                serum.components.action(mut v, "site_settings_confirm", "Confirm and save", .Primary, Msg.SiteSettings(.Confirm))
+            } else if changes > 0u64 {
+                serum.components.action(mut v, "site_settings_discard", "Discard", .Secondary, Msg.SiteSettings(.Discard))
+                serum.components.action(mut v, "site_settings_apply", "Save", .Primary, Msg.SiteSettings(.Apply))
+            } else {
+                blood_ui.components.button.button(mut v, "site_settings_apply", "Save",
+                    blood_ui.components.button.ButtonProps { size: .Sm, disabled: true }, shell_ui_theme(), Msg.SiteSettings(.Apply))
+            }
+        }
+    }
+}
+
+pub fn shell_site_settings_draw(mut v: ui.View<Msg>, s: ShellSiteSettingsState, template: ShellTemplateState, runtime: ShellProjectState, runtime_status: str) needs { serum.Appearance } {
+    let from_template = s.section is .Look | .Navigation
+    let detail = if s.section is .Runtime { "These choices stay on this computer and are not part of the site." }
+        else if from_template { "Saved in the site's own data and style files." } else {
+        "Saved in ${serum.components.one_line(s.config_path, 440.0, 6.4)}. Comments and other keys in the file are kept."
+    }
+    shell_page_frame(mut v, "Site settings", detail,
+        |mut v| {
+            if s.section is .Runtime || from_template { return }
+            serum.components.action(mut v, "site_settings_edit_source", "Edit file", .Secondary, Msg.SiteSettings(.EditSource))
+        },
+        |mut v| {
+            shell_page_split(mut v,
+                |mut v| shell_site_settings_list_draw(mut v, s, template, shell_project_changed(runtime)),
+                |mut v| {
+                    if s.section is .Runtime {
+                        shell_page_scroll(mut v, "settings_runtime_scroll", 14.0) { mut v =>
+                            shell_project_draw(mut v, runtime, runtime_status)
+                        }
+                        return
+                    }
+                    if from_template {
+                        shell_page_scroll(mut v, if s.section is .Look { "settings_look_scroll" } else { "settings_navigation_scroll" }, 14.0) { mut v =>
+                            if s.section is .Look { shell_template_look_draw(mut v, template) } else { shell_template_nav_draw(mut v, template) }
+                        }
+                        if shell_template_settings_available(template) {
+                            shell_template_save_bar(mut v, template, template.settings_dirty || template.nav_dirty, .ResetSettings, .ApplySettings)
+                        }
+                        return
+                    }
+                    shell_page_scroll(mut v, if s.section is .Site { "settings_site_scroll" } else { "settings_markdown_scroll" }, 14.0) { mut v =>
+                        shell_site_settings_fields_draw(mut v, s)
+                    }
+                    shell_site_settings_save_bar(mut v, s)
+                })
+        })
+}
+
+/// A planned save no longer matches once a field changes.
+priv fn shell_site_settings_edited(mut s: ShellSiteSettingsState) {
+    s.pending = false
+    s.pending_text = ""
+    s.notice = ""
+    s.error = ""
+}
+
+priv fn shell_site_settings_parse_u64(text: str) -> Option<u64> {
+    if text.is_empty() { return Option.None }
+    let value = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 { return Option.None }
+        if value > 1844674407370955161u64 { return Option.None }
+        value = value * 10u64 + (b - 48u8).to_u64()
+    }
+    Option.Some(value)
+}
+
+priv fn shell_site_settings_edits(s: ShellSiteSettingsState) -> Option<Vec<sitecrafter.app.SiteConfigEdit>> {
+    let edits: Vec<sitecrafter.app.SiteConfigEdit> = []
+    for i in 0..s.fields.len() {
+        let field = s.fields[i]
+        match field.kind {
+            .Bool => {
+                if field.flag != field.original_flag {
+                    edits.push(sitecrafter.app.SiteConfigEdit {
+                        key: field.key.clone()
+                        value: .Bool { value: field.flag }
+                    })
+                }
+            },
+            .List => {
+                if field.text.trim() != field.original_text.trim() {
+                    let items: Vec<str> = []
+                    for part in field.text.split(",") {
+                        let trimmed = part.trim()
+                        if !trimmed.is_empty() { items.push(trimmed.clone()) }
+                    }
+                    edits.push(sitecrafter.app.SiteConfigEdit {
+                        key: field.key.clone()
+                        value: .List { items }
+                    })
+                }
+            },
+            .Int => {
+                if field.text.trim() != field.original_text.trim() {
+                    match shell_site_settings_parse_u64(field.text.trim()) {
+                        Option.Some(value) => edits.push(sitecrafter.app.SiteConfigEdit {
+                            key: field.key.clone()
+                            value: .Integer { value }
+                        }),
+                        Option.None => return Option.None,
+                    }
+                }
+            },
+            .Text => {
+                if field.text.trim() != field.original_text.trim() {
+                    edits.push(sitecrafter.app.SiteConfigEdit {
+                        key: field.key.clone()
+                        value: .Text { value: field.text.trim().clone() }
+                    })
+                }
+            },
+        }
+    }
+    Option.Some(edits)
+}
+
+priv fn shell_site_settings_commit(mut s: ShellState, text: str) needs { std.sys.Fs, std.sys.Clock } {
+    if !sitecrafter.app.write_text_atomic(s.site_settings.config_path, text) {
+        s.site_settings.error = "Could not write ${s.site_settings.config_path}."
+        return
+    }
+    shell_search_invalidate(mut s.search)
+    shell_site_settings_load_into(mut s.site_settings, text)
+    s.site_settings.error = ""
+    s.site_settings.notice = "Saved. The preview will rebuild."
+    s.editor_note = "Saved site settings; preview will rebuild."
+    let workflow_error = shell_project_apply_workflow(mut s, s.local_workflow_override.clone())
+    if !workflow_error.is_empty() {
+        s.site_settings.error = workflow_error
+    } else if !s.workflow_display.is_empty() {
+        s.site_settings.config_path = s.workflow_display.clone()
+    }
+}
+
+pub fn shell_site_settings_handle(
+    mut s: ShellState,
+    move message: ShellSiteSettingsMsg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    match move message {
+        ShellSiteSettingsMsg.Open => shell_site_settings_open(mut s),
+        ShellSiteSettingsMsg.Section(section) => {
+            s.site_settings.section = section
+            s.site_settings.error = ""
+        },
+        ShellSiteSettingsMsg.Discard => {
+            s.site_settings.fields = []
+            shell_site_settings_sync(mut s)
+            s.site_settings.notice = ""
+            s.site_settings.error = ""
+        },
+        ShellSiteSettingsMsg.Field { index, value } => {
+            if index < s.site_settings.fields.len() {
+                s.site_settings.fields[index].text = value.clone()
+                shell_site_settings_edited(mut s.site_settings)
+            }
+        },
+        ShellSiteSettingsMsg.Toggle(index) => {
+            if index < s.site_settings.fields.len() {
+                s.site_settings.fields[index].flag = !s.site_settings.fields[index].flag
+                shell_site_settings_edited(mut s.site_settings)
+            }
+        },
+        ShellSiteSettingsMsg.CancelPending => {
+            s.site_settings.pending = false
+            s.site_settings.pending_text = ""
+            s.site_settings.notice = ""
+            s.site_settings.error = ""
+        },
+        ShellSiteSettingsMsg.Apply => {
+            // Plan against what is on disk now, which another page may have changed.
+            shell_site_settings_sync(mut s)
+            let edits_opt = shell_site_settings_edits(s.site_settings)
+            let edits = match edits_opt {
+                Option.Some(found) => found,
+                Option.None => {
+                    s.site_settings.error = "Parallelism must be a non-negative whole number."
+                    return
+                },
+            }
+            if edits.is_empty() {
+                s.site_settings.notice = "No setting changes to apply."
+                s.site_settings.error = ""
+                return
+            }
+            let plan = sitecrafter.app.site_config_plan_edits(s.site_settings.config_text, s.site_settings.project_root, edits)
+            if !plan.ok {
+                if plan.errors.len() > 0u64 {
+                    let issue = plan.errors[0u64]
+                    s.site_settings.error = "${issue.message} ${issue.guidance}"
+                } else {
+                    s.site_settings.error = "The settings could not be applied."
+                }
+                s.site_settings.notice = ""
+                return
+            }
+            if plan.requires_confirmation {
+                s.site_settings.pending = true
+                s.site_settings.pending_text = plan.text.clone()
+                s.site_settings.error = ""
+                if plan.directory_changes.len() > 0u64 {
+                    s.site_settings.notice = "${plan.directory_changes[0u64].message} Confirm to save."
+                } else {
+                    s.site_settings.notice = "Confirm the directory change to save."
+                }
+                return
+            }
+            shell_site_settings_commit(mut s, plan.text)
+        },
+        ShellSiteSettingsMsg.Confirm => {
+            if !s.site_settings.pending || s.site_settings.pending_text.is_empty() {
+                s.site_settings.error = "No pending directory change to confirm."
+                return
+            }
+            let text = s.site_settings.pending_text.clone()
+            if (sitecrafter.app.read_text_file(s.site_settings.config_path) ?? "") != s.site_settings.config_text {
+                shell_site_settings_sync(mut s)
+                s.site_settings.notice = ""
+                s.site_settings.error = "The file changed in the meantime. Your edits are still here; save again."
+                return
+            }
+            shell_site_settings_commit(mut s, text)
+        },
+        ShellSiteSettingsMsg.EditSource => {
+            let path = s.site_settings.config_path.clone()
+            let exists = try {
+                std.sys.Fs.exists(path)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !exists {
+                s.site_settings.error = "Save the settings first to create ${path}."
+                return
+            }
+            let outcome = sitecrafter.app.open_file_tab(mut s.session, path)
+            match outcome {
+                .Opened { id } => shell_activate_content_tab(mut s, id, path, Option.None, mut cmds),
+                .Existing { id } => shell_activate_content_tab(mut s, id, path, Option.None, mut cmds),
+                .ReadFailed => s.site_settings.error = "Could not open ${path} as text.",
+            }
+        },
+    }
+}

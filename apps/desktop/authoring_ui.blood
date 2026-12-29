@@ -1,0 +1,807 @@
+namespace sitecrafter.desktop
+
+/// Which authoring dialog is currently open in the shell root overlay stack.
+@derive(Copy, Eq)
+pub enum ShellAuthoringDialog {
+    None
+    PageCreate
+    PageRename
+    PageMove
+    RelocateConfirm
+    DeleteConfirm
+}
+
+/// Editable metadata form fields for the active Markdown file.
+@derive(Copy, Eq)
+pub enum ShellMetaField {
+    Title
+    Description
+    Date
+    Tags
+    Collection
+    Layout
+    Permalink
+    Robots
+    Draft
+    Future
+    Search
+    Sitemap
+    Noindex
+    CustomKey
+    CustomValue
+}
+
+/// Form fields for page creation/relocation.
+@derive(Copy, Eq)
+pub enum ShellPageField {
+    Title
+    Slug
+    Folder
+    Layout
+    Collection
+    Tags
+    Date
+    Body
+    RenameName
+    MoveFolder
+}
+
+/// Editable values captured from one front-matter form.
+@derive(Eq)
+pub struct ShellMetadataDraft {
+    pub title: str = ""
+    pub description: str = ""
+    pub date: str = ""
+    pub tags: str = ""
+    pub collection: str = ""
+    pub layout: str = ""
+    pub permalink: str = ""
+    pub robots: str = ""
+    pub draft: bool = false
+    pub future: bool = false
+    pub search: bool = false
+    pub sitemap: bool = false
+    pub noindex: bool = false
+}
+
+/// Messages emitted by the metadata and page-operation dialogs.
+@derive(Eq)
+pub enum ShellAuthoringMsg {
+    Close
+    MetaText { field: ShellMetaField, value: str }
+    MetaBool { field: ShellMetaField, value: bool }
+    MetaApply
+    MetaDiscard
+    PageCreateOpen
+    PageDuplicate
+    PageRenameOpen
+    PageMoveOpen
+    PageDeleteOpen
+    PageText { field: ShellPageField, value: str }
+    PageToggleDraft
+    PageTab { index: u64 }
+    PageCreateSubmit
+    PageRenameSubmit
+    PageMoveSubmit
+    RelocateConfirm { update_links: bool }
+    DeleteConfirm
+}
+
+/// Complete shell state for the authoring dialogs.
+@derive(Eq)
+pub struct ShellAuthoringState {
+    pub dialog: ShellAuthoringDialog = .None
+    pub tab_id: u64 = 0u64
+    pub page_path: str = ""
+    pub error: str = ""
+    pub prefer_crlf: bool = false
+
+    pub meta_status: sitecrafter.editor.MetadataFormStatus = .NoFrontMatter
+    pub meta_initial: ShellMetadataDraft = ShellMetadataDraft {}
+    pub meta_draft: ShellMetadataDraft = ShellMetadataDraft {}
+    pub meta_custom_key: str = ""
+    pub meta_custom_value: str = ""
+    pub meta_error: str = ""
+    /// Tab that the form was read from.
+    pub meta_tab_id: u64 = 0u64
+    pub meta_kept: Vec<ShellKeptDetails> = []
+
+    pub create_title: str = ""
+    pub create_slug: str = ""
+    pub create_folder: str = ""
+    pub create_layout: str = ""
+    pub create_collection: str = ""
+    pub create_tags: str = ""
+    pub create_date: str = ""
+    pub create_body: str = ""
+    pub create_draft: bool = false
+    pub create_tab: u64 = 0u64
+
+    pub rename_name: str = ""
+    pub move_folder: str = ""
+
+    pub relocate_plan: Option<sitecrafter.app.PageOpsRelocatePlan> = .None
+    pub delete_plan: Option<sitecrafter.app.PageOpsDeletePlan> = .None
+}
+
+/// Result of applying all changed metadata form fields to exact source text.
+pub struct ShellMetadataApplyResult {
+    pub ok: bool
+    pub text: str
+    pub error: str
+}
+
+priv struct ShellMetaStep {
+    ok: bool
+    text: str
+    error: str
+}
+
+pub fn shell_authoring_metadata_editable(status: sitecrafter.editor.MetadataFormStatus) -> bool {
+    status is sitecrafter.editor.MetadataFormStatus.Editable
+        || status is sitecrafter.editor.MetadataFormStatus.NoFrontMatter
+}
+
+pub fn shell_authoring_metadata_status_message(status: sitecrafter.editor.MetadataFormStatus) -> str {
+    match status {
+        sitecrafter.editor.MetadataFormStatus.Editable => "front matter is editable",
+        sitecrafter.editor.MetadataFormStatus.NoFrontMatter => "no front matter yet; applying fields creates one",
+        sitecrafter.editor.MetadataFormStatus.TomlRawOnly => "TOML front matter is raw-only; edit this file in Source mode.",
+        sitecrafter.editor.MetadataFormStatus.Unclosed => "front matter is unclosed; fix it in Source mode before using the form.",
+        sitecrafter.editor.MetadataFormStatus.Malformed => "front matter is malformed; fix it in Source mode before using the form.",
+        sitecrafter.editor.MetadataFormStatus.Unsupported => "this front matter structure is unsupported in the form; edit in Source mode.",
+    }
+}
+
+pub fn shell_authoring_meta_error_label(err: sitecrafter.editor.MetadataFormError) -> str {
+    match err {
+        sitecrafter.editor.MetadataFormError.RawOnly => "TOML front matter is raw-only.",
+        sitecrafter.editor.MetadataFormError.MalformedFrontMatter => "Front matter is malformed or unclosed.",
+        sitecrafter.editor.MetadataFormError.UnsupportedStructure => "This metadata structure cannot be edited as a form.",
+        sitecrafter.editor.MetadataFormError.InvalidKey => "Metadata keys must be simple field names without whitespace or colons.",
+        sitecrafter.editor.MetadataFormError.KeyExists => "That metadata field already exists.",
+        sitecrafter.editor.MetadataFormError.InvalidValue => "That metadata value contains unsupported line breaks or control characters.",
+        sitecrafter.editor.MetadataFormError.InvalidBoolean => "Boolean fields accept only true or false.",
+    }
+}
+
+pub fn shell_authoring_page_error_label(err: sitecrafter.app.PageOpsPageError) -> str {
+    match err {
+        sitecrafter.app.PageOpsPageError.InvalidContentRoot => "The configured content folder is invalid.",
+        sitecrafter.app.PageOpsPageError.InvalidSourcePath => "The current page path is invalid.",
+        sitecrafter.app.PageOpsPageError.SourceNotPage => "The current file is not a page.",
+        sitecrafter.app.PageOpsPageError.SourceOutsideContentRoot => "The current file is outside the configured content folder.",
+        sitecrafter.app.PageOpsPageError.InvalidDestination => "The destination name or folder is invalid.",
+        sitecrafter.app.PageOpsPageError.DestinationNotPage => "The destination must be a page file.",
+        sitecrafter.app.PageOpsPageError.DestinationOutsideContentRoot => "The destination must stay inside the configured content folder.",
+        sitecrafter.app.PageOpsPageError.Unchanged => "The page path is unchanged.",
+        sitecrafter.app.PageOpsPageError.Collision { path } => "A page already exists at ${path}.",
+        sitecrafter.app.PageOpsPageError.UnsupportedExtension { extension } => "Unsupported page extension '${extension}'.",
+        sitecrafter.app.PageOpsPageError.InvalidFallbackFolder => "The fallback trash folder is invalid.",
+    }
+}
+
+pub fn shell_authoring_create_error_label(err: sitecrafter.app.PageOpsCreateError) -> str {
+    match err {
+        sitecrafter.app.PageOpsCreateError.MissingTitle => "Enter a page title.",
+        sitecrafter.app.PageOpsCreateError.MissingSlug => "Enter a slug or title.",
+        sitecrafter.app.PageOpsCreateError.InvalidSlug => "The slug is invalid.",
+        sitecrafter.app.PageOpsCreateError.InvalidFolder => "The section folder is invalid.",
+        sitecrafter.app.PageOpsCreateError.InvalidContentRoot => "The configured content folder is invalid.",
+        sitecrafter.app.PageOpsCreateError.UnsupportedExtension { extension } => "Unsupported page extension '${extension}'.",
+        sitecrafter.app.PageOpsCreateError.InvalidLayout => "The layout name is invalid.",
+        sitecrafter.app.PageOpsCreateError.InvalidCollection => "The collection name is invalid.",
+        sitecrafter.app.PageOpsCreateError.InvalidTag => "One of the tags is invalid.",
+        sitecrafter.app.PageOpsCreateError.InvalidDate => "The date must be an ISO date (YYYY-MM-DD).",
+    }
+}
+
+priv fn shell_authoring_draft_from_form(text: str) -> (ShellMetadataDraft, sitecrafter.editor.MetadataFormStatus) {
+    let form = sitecrafter.editor.metadata_form_parse(text)
+    let draft = ShellMetadataDraft {}
+    let title = sitecrafter.editor.metadata_form_value(form, "title") ?? ""
+    let description = sitecrafter.editor.metadata_form_value(form, "description") ?? ""
+    let date = sitecrafter.editor.metadata_form_value(form, "date") ?? ""
+    let collection = sitecrafter.editor.metadata_form_value(form, "collection") ?? ""
+    let layout = sitecrafter.editor.metadata_form_value(form, "layout") ?? ""
+    let permalink = sitecrafter.editor.metadata_form_value(form, "permalink") ?? ""
+    let robots = sitecrafter.editor.metadata_form_value(form, "robots") ?? ""
+    let tags = ""
+    let tags_field_opt = sitecrafter.editor.metadata_form_field(form, "tags")
+    if tags_field_opt is .Some(tags_field) {
+        match sitecrafter.editor.metadata_form_list_items(tags_field) {
+            .Some(items) => {
+                let out = std.bytes.Bytes.with_capacity(tags_field.value.len() + 8u64)
+                for i in 0..items.len() {
+                    if i > 0u64 { out.push_str(", ") }
+                    out.push_str(items[i])
+                }
+                tags = out.to_str() ?? ""
+            },
+            .None => tags = tags_field.value.clone(),
+        }
+    }
+    draft.title = title
+    draft.description = description
+    draft.date = date
+    draft.tags = tags
+    draft.collection = collection
+    draft.layout = layout
+    draft.permalink = permalink
+    draft.robots = robots
+    draft.draft = sitecrafter.editor.metadata_form_bool_value(form, "draft") ?? false
+    draft.future = sitecrafter.editor.metadata_form_bool_value(form, "future") ?? false
+    draft.search = sitecrafter.editor.metadata_form_bool_value(form, "search") ?? false
+    draft.sitemap = sitecrafter.editor.metadata_form_bool_value(form, "sitemap") ?? false
+    draft.noindex = sitecrafter.editor.metadata_form_bool_value(form, "noindex") ?? false
+    (draft, form.status)
+}
+
+priv fn shell_authoring_copy_draft(draft: ShellMetadataDraft) -> ShellMetadataDraft {
+    ShellMetadataDraft {
+        title: draft.title.clone()
+        description: draft.description.clone()
+        date: draft.date.clone()
+        tags: draft.tags.clone()
+        collection: draft.collection.clone()
+        layout: draft.layout.clone()
+        permalink: draft.permalink.clone()
+        robots: draft.robots.clone()
+        draft: draft.draft
+        future: draft.future
+        search: draft.search
+        sitemap: draft.sitemap
+        noindex: draft.noindex
+    }
+}
+
+/// Name the page that the rename, move, duplicate and delete actions apply to.
+pub fn shell_authoring_set_page(mut state: ShellAuthoringState, page_path: str, text: str, tab_id: u64) {
+    state.page_path = page_path.clone()
+    state.tab_id = tab_id
+    state.prefer_crlf = text.contains("\r\n")
+    state.error = ""
+    state.dialog = .None
+}
+
+pub fn shell_authoring_prepare_create(mut state: ShellAuthoringState, folder: str) {
+    state.create_title = ""
+    state.create_slug = ""
+    state.create_folder = folder.clone()
+    state.create_layout = ""
+    state.create_collection = ""
+    state.create_tags = ""
+    state.create_date = ""
+    state.create_body = ""
+    state.create_draft = false
+    state.create_tab = 0u64
+    state.error = ""
+    state.dialog = .PageCreate
+}
+
+pub fn shell_authoring_prepare_rename(mut state: ShellAuthoringState) {
+    state.rename_name = ""
+    state.error = ""
+    state.dialog = .PageRename
+}
+
+pub fn shell_authoring_prepare_move(mut state: ShellAuthoringState) {
+    state.move_folder = ""
+    state.error = ""
+    state.dialog = .PageMove
+}
+
+pub fn shell_authoring_prepare_relocate_confirm(
+    mut state: ShellAuthoringState,
+    plan: sitecrafter.app.PageOpsRelocatePlan,
+) {
+    state.relocate_plan = .Some(plan.clone())
+    state.error = ""
+    state.dialog = .RelocateConfirm
+}
+
+pub fn shell_authoring_prepare_delete_confirm(
+    mut state: ShellAuthoringState,
+    plan: sitecrafter.app.PageOpsDeletePlan,
+) {
+    state.delete_plan = .Some(plan.clone())
+    state.error = ""
+    state.dialog = .DeleteConfirm
+}
+
+pub fn shell_authoring_update_meta_text(mut state: ShellAuthoringState, field: ShellMetaField, value: str) {
+    match field {
+        ShellMetaField.Title => state.meta_draft.title = value.clone(),
+        ShellMetaField.Description => state.meta_draft.description = value.clone(),
+        ShellMetaField.Date => state.meta_draft.date = value.clone(),
+        ShellMetaField.Tags => state.meta_draft.tags = value.clone(),
+        ShellMetaField.Collection => state.meta_draft.collection = value.clone(),
+        ShellMetaField.Layout => state.meta_draft.layout = value.clone(),
+        ShellMetaField.Permalink => state.meta_draft.permalink = value.clone(),
+        ShellMetaField.Robots => state.meta_draft.robots = value.clone(),
+        ShellMetaField.CustomKey => state.meta_custom_key = value.clone(),
+        ShellMetaField.CustomValue => state.meta_custom_value = value.clone(),
+        ShellMetaField.Draft | ShellMetaField.Future | ShellMetaField.Search | ShellMetaField.Sitemap | ShellMetaField.Noindex => (),
+    }
+}
+
+pub fn shell_authoring_update_meta_bool(mut state: ShellAuthoringState, field: ShellMetaField, value: bool) {
+    match field {
+        ShellMetaField.Draft => state.meta_draft.draft = value,
+        ShellMetaField.Future => state.meta_draft.future = value,
+        ShellMetaField.Search => state.meta_draft.search = value,
+        ShellMetaField.Sitemap => state.meta_draft.sitemap = value,
+        ShellMetaField.Noindex => state.meta_draft.noindex = value,
+        _ => (),
+    }
+}
+
+pub fn shell_authoring_update_page_text(mut state: ShellAuthoringState, field: ShellPageField, value: str) {
+    match field {
+        ShellPageField.Title => state.create_title = value.clone(),
+        ShellPageField.Slug => state.create_slug = value.clone(),
+        ShellPageField.Folder => state.create_folder = value.clone(),
+        ShellPageField.Layout => state.create_layout = value.clone(),
+        ShellPageField.Collection => state.create_collection = value.clone(),
+        ShellPageField.Tags => state.create_tags = value.clone(),
+        ShellPageField.Date => state.create_date = value.clone(),
+        ShellPageField.Body => state.create_body = value.clone(),
+        ShellPageField.RenameName => state.rename_name = value.clone(),
+        ShellPageField.MoveFolder => state.move_folder = value.clone(),
+    }
+}
+
+priv fn shell_meta_step_from_outcome(
+    text: str,
+    outcome: sitecrafter.editor.MetadataFormOutcome,
+) -> ShellMetaStep {
+    match outcome {
+        sitecrafter.editor.MetadataFormOutcome.Unchanged => ShellMetaStep { ok: true, text: text.clone(), error: "" },
+        sitecrafter.editor.MetadataFormOutcome.Planned(plan) => {
+            match sitecrafter.editor.apply_edits(text, plan.edits) {
+                Option.Some(updated) => ShellMetaStep { ok: true, text: updated, error: "" },
+                Option.None => ShellMetaStep { ok: false, text: text.clone(), error: "Could not apply metadata edit safely." },
+            }
+        },
+        sitecrafter.editor.MetadataFormOutcome.Rejected(err) => ShellMetaStep {
+            ok: false
+            text: text.clone()
+            error: shell_authoring_meta_error_label(err)
+        },
+    }
+}
+
+priv fn shell_meta_apply_string(
+    text: str,
+    key: str,
+    initial: str,
+    draft: str,
+) -> ShellMetaStep {
+    if draft == initial { return ShellMetaStep { ok: true, text: text.clone(), error: "" } }
+    if draft.trim().is_empty() {
+        if initial.trim().is_empty() { return ShellMetaStep { ok: true, text: text.clone(), error: "" } }
+        return shell_meta_step_from_outcome(text, sitecrafter.editor.metadata_form_remove_field(text, key))
+    }
+    shell_meta_step_from_outcome(text, sitecrafter.editor.metadata_form_set_field(text, key, draft))
+}
+
+priv fn shell_meta_split_tags(raw: str) -> Vec<str> {
+    let out = Vec<str>.new()
+    for part in raw.split(",") {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() { out.push(trimmed.clone()) }
+    }
+    out
+}
+
+priv fn shell_meta_apply_tags(text: str, initial: str, draft: str) -> ShellMetaStep {
+    if draft == initial { return ShellMetaStep { ok: true, text: text.clone(), error: "" } }
+    let items = shell_meta_split_tags(draft)
+    if items.len() == 0u64 {
+        if initial.trim().is_empty() { return ShellMetaStep { ok: true, text: text.clone(), error: "" } }
+        return shell_meta_step_from_outcome(text, sitecrafter.editor.metadata_form_remove_field(text, "tags"))
+    }
+    shell_meta_step_from_outcome(text, sitecrafter.editor.metadata_form_set_list_field(text, "tags", items))
+}
+
+priv fn shell_meta_apply_bool(
+    text: str,
+    key: str,
+    initial: bool,
+    draft: bool,
+) -> ShellMetaStep {
+    if draft == initial { return ShellMetaStep { ok: true, text: text.clone(), error: "" } }
+    shell_meta_step_from_outcome(text, sitecrafter.editor.metadata_form_set_bool_field(text, key, draft))
+}
+
+pub fn shell_authoring_apply_metadata(text: str, state: ShellAuthoringState) -> ShellMetadataApplyResult {
+    if !shell_authoring_metadata_editable(state.meta_status) {
+        return ShellMetadataApplyResult { ok: false, text: text.clone(), error: shell_authoring_metadata_status_message(state.meta_status) }
+    }
+    let current = text.clone()
+    let initial = state.meta_initial
+    let draft = state.meta_draft
+
+    let step = shell_meta_apply_string(current, "title", initial.title, draft.title)
+    if !step.ok { return ShellMetadataApplyResult { ok: false, text: step.text, error: step.error } }
+    current = step.text
+    let step = shell_meta_apply_string(current, "description", initial.description, draft.description)
+    if !step.ok { return ShellMetadataApplyResult { ok: false, text: step.text, error: step.error } }
+    current = step.text
+    let step = shell_meta_apply_string(current, "date", initial.date, draft.date)
+    if !step.ok { return ShellMetadataApplyResult { ok: false, text: step.text, error: step.error } }
+    current = step.text
+    let step = shell_meta_apply_tags(current, initial.tags, draft.tags)
+    if !step.ok { return ShellMetadataApplyResult { ok: false, text: step.text, error: step.error } }
+    current = step.text
+    let step = shell_meta_apply_string(current, "collection", initial.collection, draft.collection)
+    if !step.ok { return ShellMetadataApplyResult { ok: false, text: step.text, error: step.error } }
+    current = step.text
+    let step = shell_meta_apply_string(current, "layout", initial.layout, draft.layout)
+    if !step.ok { return ShellMetadataApplyResult { ok: false, text: step.text, error: step.error } }
+    current = step.text
+    let step = shell_meta_apply_string(current, "permalink", initial.permalink, draft.permalink)
+    if !step.ok { return ShellMetadataApplyResult { ok: false, text: step.text, error: step.error } }
+    current = step.text
+    let step = shell_meta_apply_string(current, "robots", initial.robots, draft.robots)
+    if !step.ok { return ShellMetadataApplyResult { ok: false, text: step.text, error: step.error } }
+    current = step.text
+
+    let step = shell_meta_apply_bool(current, "draft", initial.draft, draft.draft)
+    if !step.ok { return ShellMetadataApplyResult { ok: false, text: step.text, error: step.error } }
+    current = step.text
+    let step = shell_meta_apply_bool(current, "future", initial.future, draft.future)
+    if !step.ok { return ShellMetadataApplyResult { ok: false, text: step.text, error: step.error } }
+    current = step.text
+    let step = shell_meta_apply_bool(current, "search", initial.search, draft.search)
+    if !step.ok { return ShellMetadataApplyResult { ok: false, text: step.text, error: step.error } }
+    current = step.text
+    let step = shell_meta_apply_bool(current, "sitemap", initial.sitemap, draft.sitemap)
+    if !step.ok { return ShellMetadataApplyResult { ok: false, text: step.text, error: step.error } }
+    current = step.text
+    let step = shell_meta_apply_bool(current, "noindex", initial.noindex, draft.noindex)
+    if !step.ok { return ShellMetadataApplyResult { ok: false, text: step.text, error: step.error } }
+    current = step.text
+
+    let custom_key = state.meta_custom_key.trim()
+    if !custom_key.is_empty() {
+        let step = shell_meta_step_from_outcome(
+            current,
+            sitecrafter.editor.metadata_form_set_field(current, custom_key, state.meta_custom_value),
+        )
+        if !step.ok { return ShellMetadataApplyResult { ok: false, text: step.text, error: step.error } }
+        current = step.text
+    }
+    ShellMetadataApplyResult { ok: true, text: current, error: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Dialog drawing
+// ---------------------------------------------------------------------------
+
+priv fn shell_authoring_error_alert(
+    mut v: ui.View<Msg>,
+    error: str,
+    theme: blood_ui.styles.theme.Theme,
+) needs { serum.Appearance } {
+    if error.is_empty() { return }
+    blood_ui.components.alert.alert(
+        mut v,
+        "authoring_error",
+        "Could not complete that change",
+        error,
+        .Destructive,
+        theme,
+    )
+}
+
+priv fn shell_authoring_cancel_button(
+    mut v: ui.View<Msg>,
+    label: str,
+    theme: blood_ui.styles.theme.Theme,
+) needs { serum.Appearance } {
+    blood_ui.components.button.button(
+        mut v,
+        "cancel",
+        label,
+        blood_ui.components.button.ButtonProps { variant: .Outline, size: .Sm },
+        theme,
+        Msg.Authoring(ShellAuthoringMsg.Close),
+    )
+}
+
+priv fn shell_authoring_draw_page_create(
+    mut v: ui.View<Msg>,
+    s: ShellAuthoringState,
+    theme: blood_ui.styles.theme.Theme,
+) needs { serum.Appearance } {
+    blood_ui.components.dialog.dialog_header(
+        mut v,
+        "header",
+        "New page",
+        "Create a Markdown page under the configured content root.",
+        theme,
+    )
+    shell_authoring_error_alert(mut v, s.error, theme)
+    blood_ui.components.tabs.tabs(mut v, "create_tabs", |mut v| {
+        blood_ui.components.tabs.tabs_list(mut v, "list", theme, |mut v| {
+            blood_ui.components.tabs.tabs_trigger(
+                mut v, "create_tab_basics", "Basics", s.create_tab == 0u64, theme,
+                Msg.Authoring(ShellAuthoringMsg.PageTab { index: 0u64 }),
+            )
+            blood_ui.components.tabs.tabs_trigger(
+                mut v, "create_tab_content", "Content", s.create_tab == 1u64, theme,
+                Msg.Authoring(ShellAuthoringMsg.PageTab { index: 1u64 }),
+            )
+        })
+    })
+    if s.create_tab == 0u64 {
+        v.row("create_row_top", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+            blood_ui.components.input.input_field(
+                mut v, "create_title", "Title", "About us", s.create_title,
+                "", blood_ui.components.input.InputProps { size: .Sm }, theme,
+                |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.PageText { field: .Title, value: move value }) },
+            )
+            blood_ui.components.input.input_field(
+                mut v, "create_slug", "Slug or filename", "about", s.create_slug,
+                "", blood_ui.components.input.InputProps { size: .Sm }, theme,
+                |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.PageText { field: .Slug, value: move value }) },
+            )
+        })
+        v.row("create_row_dirs", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+            blood_ui.components.input.input_field(
+                mut v, "create_folder", "Section folder", "blog", s.create_folder,
+                "", blood_ui.components.input.InputProps { size: .Sm }, theme,
+                |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.PageText { field: .Folder, value: move value }) },
+            )
+            blood_ui.components.input.input_field(
+                mut v, "create_layout", "Layout", "post.html", s.create_layout,
+                "", blood_ui.components.input.InputProps { size: .Sm }, theme,
+                |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.PageText { field: .Layout, value: move value }) },
+            )
+        })
+        v.row("create_row_date", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .End }, |mut v| {
+            blood_ui.components.input.input_field(
+                mut v, "create_date", "Date", "YYYY-MM-DD", s.create_date,
+                "", blood_ui.components.input.InputProps { size: .Sm }, theme,
+                |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.PageText { field: .Date, value: move value }) },
+            )
+            blood_ui.components.checkbox.checkbox_row(mut v, "create_draft", "Draft", "", if s.create_draft { .Checked } else { .Unchecked }, false, theme, Msg.Authoring(ShellAuthoringMsg.PageToggleDraft))
+        })
+    } else {
+        v.row("create_row_taxonomy", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+            blood_ui.components.input.input_field(
+                mut v, "create_collection", "Collection", "post", s.create_collection,
+                "", blood_ui.components.input.InputProps { size: .Sm }, theme,
+                |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.PageText { field: .Collection, value: move value }) },
+            )
+            blood_ui.components.input.input_field(
+                mut v, "create_tags", "Tags (comma-separated)", "news, release", s.create_tags,
+                "", blood_ui.components.input.InputProps { size: .Sm }, theme,
+                |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.PageText { field: .Tags, value: move value }) },
+            )
+        })
+        blood_ui.components.textarea.textarea_field(
+            mut v, "create_body", "Body", "Start writing the page", s.create_body,
+            "Markdown body; front matter is generated from the fields above.",
+            blood_ui.components.textarea.TextareaProps { height: 94.0 }, theme,
+            |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.PageText { field: .Body, value: move value }) },
+        )
+    }
+    v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+        shell_authoring_cancel_button(mut v, "Cancel", theme)
+        blood_ui.components.button.button(
+            mut v, "create_submit", "Create page",
+            blood_ui.components.button.ButtonProps { size: .Sm }, theme,
+            Msg.Authoring(ShellAuthoringMsg.PageCreateSubmit),
+        )
+    })
+}
+
+priv fn shell_authoring_draw_single_field(
+    mut v: ui.View<Msg>,
+    s: ShellAuthoringState,
+    theme: blood_ui.styles.theme.Theme,
+    is_rename: bool,
+) needs { serum.Appearance } {
+    if is_rename {
+        blood_ui.components.dialog.dialog_header(
+            mut v,
+            "header",
+            "Rename page",
+            "Rename ${s.page_path}. References are previewed before any file or link changes.",
+            theme,
+        )
+    } else {
+        blood_ui.components.dialog.dialog_header(
+            mut v,
+            "header",
+            "Move page",
+            "Move ${s.page_path} to another section folder. References are previewed before changes.",
+            theme,
+        )
+    }
+    shell_authoring_error_alert(mut v, s.error, theme)
+    if is_rename {
+        blood_ui.components.input.input_field(
+            mut v,
+            "rename_name",
+            "New name",
+            "about-us",
+            s.rename_name,
+            "Bare name keeps the extension; a page filename may include .md or .html.",
+            blood_ui.components.input.InputProps { size: .Sm },
+            theme,
+            |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.PageText { field: .RenameName, value: move value }) },
+        )
+    } else {
+        blood_ui.components.input.input_field(
+            mut v,
+            "move_folder",
+            "Target section folder",
+            "docs/guides",
+            s.move_folder,
+            "Relative to the content root; empty means the root.",
+            blood_ui.components.input.InputProps { size: .Sm },
+            theme,
+            |move value| -> Msg { Msg.Authoring(ShellAuthoringMsg.PageText { field: .MoveFolder, value: move value }) },
+        )
+    }
+    v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+        shell_authoring_cancel_button(mut v, "Cancel", theme)
+        blood_ui.components.button.button(
+            mut v,
+            if is_rename { "rename_plan" } else { "move_plan" },
+            "Preview change",
+            blood_ui.components.button.ButtonProps { size: .Sm },
+            theme,
+            Msg.Authoring(if is_rename { ShellAuthoringMsg.PageRenameSubmit } else { ShellAuthoringMsg.PageMoveSubmit }),
+        )
+    })
+}
+
+priv fn shell_authoring_reference_summary(
+    report: sitecrafter.app.PageOpsReferenceReport,
+    patches: u64,
+) -> str {
+    "References: ${report.known.len()} simple, ${report.dynamic.len()} dynamic, ${report.unsupported.len()} unsupported; ${patches} file(s) can be updated."
+}
+
+priv fn shell_authoring_draw_relocate_confirm(
+    mut v: ui.View<Msg>,
+    s: ShellAuthoringState,
+    theme: blood_ui.styles.theme.Theme,
+) needs { serum.Appearance } {
+    blood_ui.components.dialog.dialog_header(
+        mut v,
+        "header",
+        "Confirm page change",
+        "Review references before moving the file. Dynamic and unsupported references are reported only.",
+        theme,
+    )
+    shell_authoring_error_alert(mut v, s.error, theme)
+    match s.relocate_plan {
+        Option.Some(plan) => {
+            v.text("relocate_paths", "${plan.source_path} -> ${plan.destination_path}", serum.body(mut v))
+            let old_url = plan.old_url ?? "(none)"
+            let new_url = plan.new_url ?? "(none)"
+            v.text("relocate_urls", "Expected URL: ${old_url} -> ${new_url}", serum.body(mut v))
+            v.text("relocate_refs", shell_authoring_reference_summary(plan.references, plan.link_updates.len()), serum.body(mut v))
+            if plan.references.dynamic.len() > 0u64 || plan.references.unsupported.len() > 0u64 {
+                blood_ui.components.alert.alert(
+                    mut v,
+                    "relocate_warning",
+                    "Some references cannot be rewritten safely",
+                    "Dynamic or unsupported references were left untouched. Review the source after the move.",
+                    .Info,
+                    theme,
+                )
+            }
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+                shell_authoring_cancel_button(mut v, "Cancel", theme)
+                blood_ui.components.button.button(
+                    mut v,
+                    "move_only",
+                    "Move without updating links",
+                    blood_ui.components.button.ButtonProps { variant: .Outline, size: .Sm },
+                    theme,
+                    Msg.Authoring(ShellAuthoringMsg.RelocateConfirm { update_links: false }),
+                )
+                if plan.link_updates.len() > 0u64 {
+                    blood_ui.components.button.button(
+                        mut v,
+                        "move_and_update",
+                        "Move and update links",
+                        blood_ui.components.button.ButtonProps { size: .Sm },
+                        theme,
+                        Msg.Authoring(ShellAuthoringMsg.RelocateConfirm { update_links: true }),
+                    )
+                }
+            })
+        },
+        Option.None => {
+            v.text("relocate_missing", "No relocation plan is available.", serum.body(mut v))
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+                shell_authoring_cancel_button(mut v, "Close", theme)
+            })
+        },
+    }
+}
+
+priv fn shell_authoring_draw_delete_confirm(
+    mut v: ui.View<Msg>,
+    s: ShellAuthoringState,
+    theme: blood_ui.styles.theme.Theme,
+) needs { serum.Appearance } {
+    blood_ui.components.dialog.dialog_header(
+        mut v,
+        "header",
+        "Confirm page deletion",
+        "Deletion requires explicit confirmation and reports known references first.",
+        theme,
+    )
+    shell_authoring_error_alert(mut v, s.error, theme)
+    match s.delete_plan {
+        Option.Some(plan) => {
+            v.text("delete_source", "Page: ${plan.source_path}", serum.body(mut v))
+            let url = plan.url ?? "(none)"
+            v.text("delete_url", "Expected URL: ${url}", serum.body(mut v))
+            v.text("delete_strategy", plan.description, serum.body(mut v))
+            v.text("delete_refs", shell_authoring_reference_summary(plan.references, 0u64), serum.body(mut v))
+            let action_label = match plan.strategy {
+                .FallbackTrashFolder => "Move to project trash",
+                .OsTrash => "Move to OS trash",
+                .PermanentDelete => "Delete permanently",
+            }
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+                shell_authoring_cancel_button(mut v, "Cancel", theme)
+                blood_ui.components.button.button(
+                    mut v,
+                    "delete_confirm",
+                    action_label,
+                    blood_ui.components.button.ButtonProps { variant: .Destructive, size: .Sm },
+                    theme,
+                    Msg.Authoring(ShellAuthoringMsg.DeleteConfirm),
+                )
+            })
+        },
+        Option.None => {
+            v.text("delete_missing", "No deletion plan is available.", serum.body(mut v))
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+                shell_authoring_cancel_button(mut v, "Close", theme)
+            })
+        },
+    }
+}
+
+/// Draw the page-operation dialog above the shell workspace.
+pub fn shell_authoring_draw(mut v: ui.View<Msg>, s: ShellAuthoringState) needs { serum.Appearance } {
+    if s.dialog is ShellAuthoringDialog.None { return }
+    let theme = shell_ui_theme()
+    let props = blood_ui.components.dialog.DialogProps {
+        open: true
+        variant: .Default
+        size: .Lg
+        modal: true
+        show_close_button: true
+        dismiss_on_escape: true
+        dismiss_on_outside: true
+    }
+    blood_ui.components.dialog.dialog(
+        mut v,
+        "shell_authoring_dialog",
+        props,
+        theme,
+        Msg.Authoring(ShellAuthoringMsg.Close),
+        |mut v| {
+            match s.dialog {
+                ShellAuthoringDialog.PageCreate => shell_authoring_draw_page_create(mut v, s, theme),
+                ShellAuthoringDialog.PageRename => shell_authoring_draw_single_field(mut v, s, theme, true),
+                ShellAuthoringDialog.PageMove => shell_authoring_draw_single_field(mut v, s, theme, false),
+                ShellAuthoringDialog.RelocateConfirm => shell_authoring_draw_relocate_confirm(mut v, s, theme),
+                ShellAuthoringDialog.DeleteConfirm => shell_authoring_draw_delete_confirm(mut v, s, theme),
+                ShellAuthoringDialog.None => (),
+            }
+        },
+    )
+}

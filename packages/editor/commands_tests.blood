@@ -1,0 +1,62 @@
+namespace sitecrafter.editor
+
+priv fn text_of(move outcome: EditOutcome) -> str {
+    match move outcome {
+        .Applied(doc) => TextDocument.text(doc),
+        .Rejected(_) => { assert false; "" },
+    }
+}
+
+test "wrap_selection adds markers and reports the inner selection" {
+    let source = "hello world"
+    let plan = wrap_selection(source, Span.new(6u64, 11u64), "**", "**") ?? EditPlan { edits: [], selection: Span.new(0u64, 0u64) }
+    assert plan.edits.len() == 2u64
+    let updated = apply_edits(source, plan.edits) ?? ""
+    assert updated == "hello **world**"
+    assert plan.selection == Span.new(8u64, 13u64)
+    assert slice_text(updated, plan.selection) == .Some("world")
+
+    let empty = wrap_selection("hello", Span.new(5u64, 5u64), "*", "*") ?? EditPlan { edits: [], selection: Span.new(0u64, 0u64) }
+    let inserted = apply_edits("hello", empty.edits) ?? ""
+    assert inserted == "hello**"
+    assert empty.selection == Span.new(6u64, 6u64)
+}
+
+test "unwrap_selection removes wrappers around or inside the selection" {
+    let outside_source = "hello **world**"
+    let outside = unwrap_selection(outside_source, Span.new(8u64, 13u64), "**", "**") ?? EditPlan { edits: [], selection: Span.new(0u64, 0u64) }
+    let plain = apply_edits(outside_source, outside.edits) ?? ""
+    assert plain == "hello world"
+    assert outside.selection == Span.new(6u64, 11u64)
+    assert slice_text(plain, outside.selection) == .Some("world")
+
+    let inside = unwrap_selection("**bold**", Span.new(0u64, 8u64), "**", "**") ?? EditPlan { edits: [], selection: Span.new(0u64, 0u64) }
+    let stripped = apply_edits("**bold**", inside.edits) ?? ""
+    assert stripped == "bold"
+    assert inside.selection == Span.new(0u64, 4u64)
+
+    let not_wrapped = unwrap_selection("plain", Span.new(0u64, 5u64), "**", "**")
+    assert not_wrapped is .None
+}
+
+test "wrap and unwrap reject invalid spans and preserve unicode boundaries" {
+    let source = "😀 text"
+    assert wrap_selection(source, Span.new(1u64, 2u64), "**", "**") is .None
+    let split = unwrap_selection(source, Span.new(1u64, 2u64), "*", "*")
+    assert split is .None
+
+    let plan = wrap_selection(source, Span.new(0u64, 4u64), "`", "`") ?? EditPlan { edits: [], selection: Span.new(0u64, 0u64) }
+    let updated = apply_edits(source, plan.edits) ?? ""
+    assert updated == "`😀` text"
+    assert slice_text(updated, plan.selection) == .Some("😀")
+}
+
+test "link_selection builds a markdown link and can be applied to a document" {
+    let source = "SiteCrafter"
+    let plan = link_selection(source, Span.new(0u64, 11u64), "https://example.com") ?? EditPlan { edits: [], selection: Span.new(0u64, 0u64) }
+    let doc = TextDocument.new(source)
+    let updated = text_of(plan.apply(doc, 0u64))
+    assert updated == "[SiteCrafter](https://example.com)"
+    assert plan.selection == Span.new(1u64, 12u64)
+    assert slice_text(updated, plan.selection) == .Some("SiteCrafter")
+}

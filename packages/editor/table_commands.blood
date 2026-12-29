@@ -1,0 +1,104 @@
+namespace sitecrafter.editor
+
+/// Split the Markdown table row starting at line_start into trimmed cell content spans.
+/// Escaped pipes (\\|) stay inside a cell; outer empty segments from leading/trailing pipes are dropped.
+pub fn table_cells(text: str, line_start: u64) -> Option<Vec<Span>> {
+    if line_start > text.len() { return .None }
+    let line_end = tc_line_content_end(text, line_start)
+    let segments: Vec<Span> = []
+    let seg_start = line_start
+    let i = line_start
+    while i < line_end {
+        let b = text.byte(i)
+        if b == 92u8 && i + 1u64 < line_end {
+            i += 2u64
+            continue
+        }
+        if b == 124u8 {
+            segments.push(Span.new(seg_start, i))
+            i += 1u64
+            seg_start = i
+            continue
+        }
+        i += 1u64
+    }
+    segments.push(Span.new(seg_start, line_end))
+    if segments.len() < 2u64 { return .None }
+
+    let cells: Vec<Span> = []
+    let last = segments.len() - 1u64
+    for k in 0..segments.len() {
+        let segment = segments[k]
+        if (k == 0u64 || k == last) && segment.is_empty() { continue }
+        let start_trim = segment.start
+        while start_trim < segment.end && tc_hspace(text.byte(start_trim)) { start_trim += 1u64 }
+        let end = segment.end
+        while end > start_trim && tc_hspace(text.byte(end - 1u64)) { end -= 1u64 }
+        cells.push(Span.new(start_trim, end))
+    }
+    if cells.is_empty() { .None } else { .Some(cells) }
+}
+
+/// Return the next table cell after offset on the same row, if any.
+pub fn table_next_cell(text: str, offset: u64) -> Option<Span> {
+    if offset > text.len() || !is_utf8_boundary(text, offset) { return .None }
+    let line_start = tc_line_start(text, offset)
+    let cells_opt = table_cells(text, line_start)
+    if cells_opt is .None { return .None }
+    let cells = cells_opt ?? []
+    for i in 0..cells.len() {
+        let cell = cells[i]
+        if offset < cell.start { return .Some(cell) }
+        if offset <= cell.end {
+            if i + 1u64 < cells.len() { return .Some(cells[i + 1u64]) }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Insert an empty table row after the row containing offset, preserving line endings.
+pub fn insert_table_row(text: str, offset: u64) -> Option<EditPlan> {
+    if offset > text.len() || !is_utf8_boundary(text, offset) { return .None }
+    let line_start = tc_line_start(text, offset)
+    let cells_opt = table_cells(text, line_start)
+    if cells_opt is .None { return .None }
+    let cells = cells_opt ?? []
+    if cells.is_empty() { return .None }
+    let line_end = tc_line_content_end(text, line_start)
+    let ending = document_line_ending(text)
+    let out = std.bytes.Bytes.with_capacity(cells.len() * 4u64 + 1u64)
+    out.push_byte(124u8)
+    for i in 0..cells.len() { out.push_str("  |") }
+    let row = out.to_str() ?? ""
+    let inserted = "${ending}${row}"
+    let caret = line_end + ending.len() + 2u64
+    .Some(EditPlan {
+        edits: [Edit.insert(line_end, inserted)],
+        selection: Span.new(caret, caret),
+    })
+}
+
+priv fn tc_line_start(text: str, offset: u64) -> u64 {
+    let i = offset
+    while i > 0u64 {
+        let b = text.byte(i - 1u64)
+        if b == 10u8 || b == 13u8 { return i }
+        i -= 1u64
+    }
+    0u64
+}
+
+priv fn tc_line_content_end(text: str, line_start: u64) -> u64 {
+    let i = line_start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return i }
+        i += 1u64
+    }
+    i
+}
+
+priv fn tc_hspace(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}

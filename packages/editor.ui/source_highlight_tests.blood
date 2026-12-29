@@ -1,0 +1,198 @@
+namespace sitecrafter.editor.ui
+
+test "source highlights use path lexers and Markdown source spans" {
+    assert source_tokens("post.md", "# Hello\n").len() > 0u64
+    assert source_tokens("post.md", "Some **bold** words").len() > 0u64
+    assert source_tokens("index.html", "<b>Hi</b>").len() > 0u64
+    assert source_tokens("layout.liquid", "{{ page.title }}").len() > 0u64
+    assert source_tokens("styles.css", "a { color: red; }").len() > 0u64
+    assert source_tokens("code.js", "const x = 42;").len() > 0u64
+    assert source_tokens("config.yml", "x: true\n").len() > 0u64
+    assert source_tokens("config.toml", "x = 42\n").len() > 0u64
+    assert source_tokens("data.json", "{\"x\": 42}").len() > 0u64
+    assert source_tokens("feed.xml", "<rss/>").len() > 0u64
+    assert source_tokens("rows.csv", "\"a,b\",c").len() == 2u64
+    assert source_tokens("rows.tsv", "a\tb").len() == 2u64
+    assert source_tokens("notes.txt", "plain text").len() == 0u64
+}
+
+test "source highlights preserve gaps and clip across CRLF without splitting UTF-8" {
+    provide { serum.Appearance.Standard } {
+    let colors = serum.syntax()
+    let text = "é /*a\r\nb*/ !"
+    let tokens: Vec<sitecrafter.editor.Token> = [sitecrafter.editor.Token.new(1u64, 2u64, .Invalid), sitecrafter.editor.Token.new(3u64, 11u64, .Comment)]
+    let gap = source_run(text, tokens, 0u64, 0u64, 6u64, colors)
+    assert gap.1 == 3u64
+    let first = source_run(text, tokens, gap.0, gap.1, 6u64, colors)
+    assert first.1 == 6u64
+    assert first.2 != gap.2
+    let second = source_run(text, tokens, first.0, 8u64, text.len(), colors)
+    assert second.1 == 11u64
+    assert second.2 == first.2
+    let tail = source_run(text, tokens, second.0, second.1, text.len(), colors)
+    assert tail.1 == text.len()
+    assert tail.2 == gap.2
+    }
+}
+
+priv fn source_highlight_draw(s: SourceState, mut v: ui.View<SourceMsg>) needs { serum.Appearance } {
+    draw_source_with_highlights(
+        s.book, s.pane, s.path, s.outline, "<b>hi</b>\n", "", true,
+        |_show: bool| -> SourceMsg { .Command(.Save) },
+        |msg: SourceMsg| -> SourceMsg { msg },
+        |move _input: SourceInput| -> ui.Reply<SourceMsg> { .Pass },
+        mut v,
+    )
+}
+
+test "source highlights keep the native editor mounted and editable" {
+    provide { serum.Appearance.Standard } {
+    let w = ui.Scene.open_in<SourceMsg>(1u64, 128u64, 800.0, 600.0)
+    let sh = ui.Window.headless(.Dark)
+    let .Some(book) = ui.SharedDocument.new(ui.key("book"), "<b>hi</b>\n", ui.doc.HistoryLimit {}, 1u64) else {
+        assert false
+        return
+    }
+    let .Some(pane) = book.mount(ui.key("editor"), 1u64) else { assert false; return }
+    let state = SourceState { book: move book, pane, path: "index.html", outline: [] }
+    let frame = w.step_with(state, mut sh, ui.OutlineText {}, source_highlight_draw)
+    assert frame != .Idle
+    let field = ui.key("source_root").child("source_body").child("editor_panel").child("editor_stack").child("source_editor")
+    let delta = w.edit_document(mut state.book, field, 0u64,
+        .Replace { selection: ui.doc.Selection { anchor: 3u64, caret: 5u64 }, text: "Hello" })
+    assert delta.is_some()
+    }
+}
+
+@derive(Copy, Eq)
+priv enum HighlightTestMsg {
+    Toggle(bool)
+    Source(SourceMsg)
+}
+
+priv struct HighlightTestState {
+    book: ui.SharedDocument
+    pane: ui.authority.Owner
+    highlighted: bool = false
+    toggles: Vec<bool> = []
+}
+
+priv fn highlight_test_draw(s: HighlightTestState, mut v: ui.View<HighlightTestMsg>) needs { serum.Appearance } {
+    draw_source_with_highlights(
+        s.book, s.pane, "post.md", [], "é **bold**\r\n<b>hi</b>\n", "", s.highlighted,
+        |show: bool| -> HighlightTestMsg { .Toggle(show) },
+        |msg: SourceMsg| -> HighlightTestMsg { .Source(msg) },
+        |move _input: SourceInput| -> ui.Reply<HighlightTestMsg> { .Pass },
+        mut v,
+    )
+}
+
+priv fn highlight_test_on(mut s: HighlightTestState, move msg: HighlightTestMsg, move cmds: ui.Cmds<HighlightTestMsg>) -> ui.Cmds<HighlightTestMsg> {
+    match move msg {
+        .Toggle(show) => {
+            s.toggles.push(show)
+            s.highlighted = show
+        },
+        .Source(_) => (),
+    }
+    cmds
+}
+
+test "source highlight toggle requests the next state and keeps the native field editable" {
+    provide { serum.Appearance.Standard } {
+    let w = ui.Scene.open_in<HighlightTestMsg>(1u64, 128u64, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = "é **bold**\r\n<b>hi</b>\n"
+    let .Some(book) = ui.SharedDocument.new(ui.key("hl_book"), text, ui.doc.HistoryLimit {}, 1u64) else {
+        assert false
+        return
+    }
+    let .Some(pane) = book.mount(ui.key("hl_editor"), 1u64) else { assert false; return }
+    let app = HighlightTestState { book: move book, pane }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, highlight_test_draw)
+    let panel = ui.key("source_root").child("source_body").child("editor_panel")
+    assert ui.Scene.rect_of(w, panel.child("editor_stack").child("source_rich")) is .Some
+    assert w.a11y_count() > 0u64
+    let toggle = ui.key("source_root").child("source_toolbar_scroll").child("toggle_highlights")
+    let first = ui.Scene.rect_of(w, toggle)
+    assert first is .Some
+    if first is .Some(rect) {
+        w.input_with(mut app, .Down { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, highlight_test_draw, highlight_test_on)
+        w.input_with(mut app, .Up { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, highlight_test_draw, highlight_test_on)
+    }
+    assert app.toggles.len() == 1u64
+    assert app.toggles[0u64]
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, highlight_test_draw)
+    assert ui.Scene.rect_of(w, panel.child("editor_stack").child("source_rich")) is .Some
+    let field = panel.child("editor_stack").child("source_editor")
+    let delta = w.edit_document(mut app.book, field, 0u64,
+        .Replace { selection: ui.doc.Selection { anchor: 5u64, caret: 9u64 }, text: "wow" })
+    assert delta.is_some()
+    let second = ui.Scene.rect_of(w, toggle)
+    assert second is .Some
+    if second is .Some(rect) {
+        w.input_with(mut app, .Down { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, highlight_test_draw, highlight_test_on)
+        w.input_with(mut app, .Up { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, highlight_test_draw, highlight_test_on)
+    }
+    assert app.toggles.len() == 2u64
+    assert !app.toggles[1u64]
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, highlight_test_draw)
+    assert ui.Scene.rect_of(w, panel.child("editor_stack").child("source_rich")) is .Some
+    assert w.a11y_count() > 0u64
+    }
+}
+
+test "source surface paints highlighted runs, selection, and caret" {
+    provide { serum.Appearance.Standard } {
+    let w = ui.Scene.open_in<HighlightTestMsg>(1u64, 128u64, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = "é **bold**\r\n<b>hi</b>\n"
+    let .Some(book) = ui.SharedDocument.new(ui.key("surface_book"), text, ui.doc.HistoryLimit {}, 1u64) else {
+        assert false
+        return
+    }
+    let .Some(pane) = book.mount(ui.key("surface_editor"), 1u64) else { assert false; return }
+    let _ = book.position(pane, 0u64, ui.doc.Selection { anchor: 0u64, caret: 5u64 }, 0.0)
+    let app = HighlightTestState { book: move book, pane, highlighted: true }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, highlight_test_draw)
+    assert sh.core.fb.runs.len() > 0u64
+    assert sh.core.fb.quads.len() >= 3u64
+    assert w.a11y_count() > 0u64
+    }
+}
+
+test "Markdown markers are coloured but code that looks like them is not" {
+    let text = "- [x] done\n12. two\n> [!TIP]\n| a |\n-not\n"
+    let tokens = source_line_markers(text, .None)
+    assert tokens[0u64].span == sitecrafter.editor.Span.new(0u64, 1u64) && tokens[0u64].style == .Number
+    assert tokens[1u64].span == sitecrafter.editor.Span.new(2u64, 5u64) && tokens[1u64].style == .Info
+    assert tokens[2u64].span == sitecrafter.editor.Span.new(11u64, 14u64)
+    assert tokens[3u64].style == .Comment && tokens[4u64].style == .Info
+    assert tokens.len() == 7u64
+    let layered = source_tokens("a.md", "```\n- x\n```\n")
+    assert layered.len() > 0u64
+    for i in 0..layered.len() { assert layered[i].style != .Number }
+}
+
+test "guides follow the indentation, and gaps take the shallower side" {
+    let text = "a:\n  b:\n    c: 1\n\n  d: 2\n\n"
+    let surface = source_surface_new(text, 400.0, 8.0, 20.0, 8.0, 6.0)
+    assert source_yaml_depths(text, surface, sitecrafter.editor.Span.new(0u64, text.len())) == [0u64, 2u64, 4u64, 2u64, 2u64, 0u64, 0u64]
+    let long = "a:\n  b: one two three four\n"
+    let wrapped = source_surface_new(long, 120.0, 8.0, 20.0, 8.0, 6.0)
+    let depths = source_yaml_depths(long, wrapped, sitecrafter.editor.Span.new(0u64, long.len()))
+    assert depths.len() > 3u64 && depths[1] == 2u64 && depths[2] == 0u64
+    let page = "---\na:\n  b: 1\n---\n  text\n"
+    let page_surface = source_surface_new(page, 400.0, 8.0, 20.0, 8.0, 6.0)
+    let .Some(yaml) = source_yaml_region("a.md", page) else { assert false; return }
+    assert source_yaml_depths(page, page_surface, yaml) == [0u64, 0u64, 2u64, 0u64, 0u64, 0u64]
+}
+
+test "a line still being typed is not called a mistake" {
+    let text = "a: 1\nb\nc: 2\n"
+    assert source_problems("x.yml", text, 6u64).is_empty()
+    assert source_problems("x.yml", text, 12u64).len() == 1u64
+    assert source_problems("x.yml", "a: 1\na: 2", 9u64).len() == 1u64
+}

@@ -1,0 +1,914 @@
+namespace sitecrafter.app
+
+// ---------------------------------------------------------------------------
+// Startup, recent projects, recovery summary, and conflict decisions (PRJ-05)
+// ---------------------------------------------------------------------------
+//
+// Pure startup decision model over preferences/recent projects, CLI-like
+// inputs, and project filesystem probes. Explicit CLI projects win over the
+// last project, which wins over recent entries in stored order; missing or
+// invalid candidates are surfaced and skipped before falling back to a
+// recent-project launcher. Nothing here touches editor sessions or writes
+// project source files. Fs helpers only read project shape or persist
+// per-project recovery buffers under the supplied app-data directory.
+
+pub const STARTUP_STATE_RECOVERY_DIR: str = "recovery"
+pub const STARTUP_STATE_RECOVERY_SUFFIX: str = ".recovery"
+
+/// Where a startup project candidate came from, in precedence order.
+@derive(Copy, Eq, Show)
+pub enum StartupStateSource {
+    ExplicitCli
+    LastProject
+    RecentProject
+}
+
+/// CLI-like startup inputs. `project` and `workflow` mirror explicit `-s`/`-w`
+/// style selections; `launcher` forces the recent-project launcher.
+@derive(Eq, Show)
+pub struct StartupStateCli {
+    pub project: str = ""
+    pub workflow: str = ""
+    pub launcher: bool = false
+    pub cwd: str = ""
+}
+
+pub fn StartupStateCli.default() -> StartupStateCli {
+    StartupStateCli { project: "", workflow: "", launcher: false, cwd: "" }
+}
+
+/// Parse startup arguments (excluding the executable) into CLI-like inputs.
+/// Supported forms are `-s/--site/--project <path>`, `-w/--workflow <path>`,
+/// `--launcher/--show-launcher`, and one positional project path. Unsupported
+/// options are ignored so callers can share argv with other startup flags.
+pub fn startup_state_parse_cli(args: Vec<str>) -> StartupStateCli {
+    let cli = StartupStateCli.default()
+    let i = 0u64
+    let literal = false
+    while i < args.len() {
+        let arg = args[i]
+        if !literal && arg == "--" {
+            literal = true
+        } else if !literal && (arg == "-s" || arg == "--site" || arg == "--project") {
+            if i + 1u64 < args.len() {
+                let value = args[i + 1u64].trim()
+                if !value.is_empty() { cli.project = value.clone() }
+                i += 1u64
+            }
+        } else if !literal && (arg == "-w" || arg == "--workflow") {
+            if i + 1u64 < args.len() {
+                let value = args[i + 1u64].trim()
+                if !value.is_empty() { cli.workflow = value.clone() }
+                i += 1u64
+            }
+        } else if !literal && (arg == "--launcher" || arg == "--show-launcher") {
+            cli.launcher = true
+        } else if !literal && arg.starts_with("-") {
+            // Other startup options belong to their own parsers.
+        } else if cli.project.is_empty() {
+            let value = arg.trim()
+            if !value.is_empty() { cli.project = value.clone() }
+        }
+        i += 1u64
+    }
+    cli
+}
+
+/// Normalize a project path, resolving a relative path against the supplied
+/// working directory. Empty input stays empty; absolute paths ignore `cwd`.
+pub fn startup_state_resolve_project_path(cwd: str, path: str) -> str {
+    let normalized = preferences_normalize_path(path)
+    if normalized.is_empty() { return "" }
+    if startup_state_normalized_absolute(normalized) { return normalized }
+    let base = preferences_normalize_path(cwd)
+    if base.is_empty() { return normalized }
+    if base.ends_with("/") {
+        preferences_normalize_path("${base}${normalized}")
+    } else {
+        preferences_normalize_path("${base}/${normalized}")
+    }
+}
+
+/// True for absolute POSIX, Windows drive, and UNC paths.
+pub fn startup_state_path_is_absolute(path: str) -> bool {
+    startup_state_normalized_absolute(preferences_normalize_path(path))
+}
+
+/// Case-folded canonical key for Windows-style paths (UNC or drive-letter),
+/// matching the recent-projects deduplication key.
+pub fn startup_state_path_key(path: str) -> str {
+    let normalized = preferences_normalize_path(path)
+    if normalized.is_empty() { return "" }
+    if startup_state_windows_style(normalized) {
+        startup_state_ascii_lower(normalized)
+    } else {
+        normalized
+    }
+}
+
+/// Stable filename-safe key for app-data state keyed by canonical project path.
+@overflow(wrap)
+pub fn startup_state_project_key(project_root: str) -> str {
+    let key = startup_state_path_key(project_root)
+    if key.is_empty() { return "" }
+    let hash = 14695981039346656037u64
+    let i = 0u64
+    while i < key.len() {
+        hash = hash ^ key.byte(i).to_u64()
+        hash = hash * 1099511628211u64
+        i += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for digit in 0..16u64 {
+        let shift = 60u64 - digit * 4u64
+        let nibble = ((hash >> shift) & 15u64).to_u8()
+        out.push_byte(startup_state_hex_digit(nibble))
+    }
+    out.to_str() ?? ""
+}
+
+/// Observed filesystem facts about a candidate project folder.
+@derive(Eq, Show)
+pub struct StartupStateProjectShape {
+    pub root: str = ""
+    pub explicit_workflow: str = ""
+    pub exists: bool = false
+    pub is_directory: bool = false
+    pub has_bouze_yml: bool = false
+    pub has_douze_yml: bool = false
+    pub explicit_workflow_exists: bool = false
+}
+
+pub fn StartupStateProjectShape.default() -> StartupStateProjectShape {
+    StartupStateProjectShape {
+        root: "",
+        explicit_workflow: "",
+        exists: false,
+        is_directory: false,
+        has_bouze_yml: false,
+        has_douze_yml: false,
+        explicit_workflow_exists: false,
+    }
+}
+
+/// Project shape validation problems in reporting order.
+@derive(Copy, Eq, Show)
+pub enum StartupStateProjectProblem {
+    EmptyPath
+    RelativePath
+    NotFound
+    NotDirectory
+    ExplicitWorkflowMissing
+}
+
+/// Validate a project folder shape. A folder without workflow files is valid
+/// (inferred default workflow, PRJ-02); an explicit workflow must exist.
+pub fn startup_state_validate_project_shape(shape: StartupStateProjectShape) -> Vec<StartupStateProjectProblem> {
+    let problems: Vec<StartupStateProjectProblem> = []
+    let root = preferences_normalize_path(shape.root)
+    if root.is_empty() {
+        problems.push(.EmptyPath)
+        return problems
+    }
+    if !startup_state_normalized_absolute(root) {
+        problems.push(.RelativePath)
+        return problems
+    }
+    if !shape.exists {
+        problems.push(.NotFound)
+        return problems
+    }
+    if !shape.is_directory {
+        problems.push(.NotDirectory)
+        return problems
+    }
+    let workflow = startup_state_workflow_value(shape.explicit_workflow)
+    if !workflow.is_empty() && !shape.explicit_workflow_exists {
+        problems.push(.ExplicitWorkflowMissing)
+    }
+    problems
+}
+
+pub fn startup_state_project_shape_valid(shape: StartupStateProjectShape) -> bool {
+    startup_state_validate_project_shape(shape).is_empty()
+}
+
+/// Read-only project shape probe for startup decisions. Never creates files.
+pub fn startup_state_probe_project(root: str, explicit_workflow: str) -> StartupStateProjectShape needs { std.sys.Fs } {
+    let normalized_root = preferences_normalize_path(root)
+    let workflow = startup_state_workflow_value(explicit_workflow)
+    let shape = StartupStateProjectShape {
+        root: normalized_root.clone(),
+        explicit_workflow: workflow.clone(),
+        exists: false,
+        is_directory: false,
+        has_bouze_yml: false,
+        has_douze_yml: false,
+        explicit_workflow_exists: false,
+    }
+    if normalized_root.is_empty() { return shape }
+    let stat_opt = startup_state_fs_stat(normalized_root)
+    let stat = match stat_opt {
+        .Some(stat) => stat,
+        .None => return shape,
+    }
+    shape.exists = true
+    if !(stat.kind is .Dir) { return shape }
+    shape.is_directory = true
+    shape.has_bouze_yml = startup_state_fs_exists(preferences_join_path(normalized_root, "bouze.yml"))
+    shape.has_douze_yml = startup_state_fs_exists(preferences_join_path(normalized_root, "douze.yml"))
+    if !workflow.is_empty() {
+        let workflow_path = project_workflow_path(normalized_root, workflow, .ExplicitWorkflow)
+        shape.explicit_workflow_exists = startup_state_fs_exists(workflow_path)
+    }
+    shape
+}
+
+/// Probe every startup candidate (explicit, last, unique recent) for decision
+/// and test inputs. Read-only under Fs.
+pub fn startup_state_probe_projects(cli: StartupStateCli, recent: PreferencesRecentState) -> Vec<StartupStateProjectShape> needs { std.sys.Fs } {
+    let shapes: Vec<StartupStateProjectShape> = []
+    let seen: Vec<str> = []
+    let workflow = startup_state_workflow_value(cli.workflow)
+    let explicit_raw = cli.project.trim()
+    if !explicit_raw.is_empty() {
+        let root = startup_state_resolve_project_path(cli.cwd, explicit_raw)
+        let key = startup_state_path_key(root)
+        if !key.is_empty() {
+            seen.push(key)
+            shapes.push(startup_state_probe_project(root, workflow))
+        }
+    }
+    let last = preferences_normalize_path(recent.last_project)
+    if !last.is_empty() {
+        let key = startup_state_path_key(last)
+        if !startup_state_str_list_contains(seen, key) {
+            seen.push(key)
+            shapes.push(startup_state_probe_project(last, workflow))
+        }
+    }
+    for entry in recent.entries {
+        let path = preferences_normalize_path(entry.path)
+        if path.is_empty() { continue }
+        let key = startup_state_path_key(path)
+        if startup_state_str_list_contains(seen, key) { continue }
+        seen.push(key)
+        shapes.push(startup_state_probe_project(path, workflow))
+    }
+    shapes
+}
+
+/// Chosen project target and the reason it was chosen.
+@derive(Eq, Show)
+pub struct StartupStateTarget {
+    pub source: StartupStateSource
+    pub project_root: str
+    pub name: str
+    pub config_kind: BouzeConfigKind
+    pub workflow_path: str
+    pub explicit_workflow: str
+}
+
+/// Missing or invalid candidate surfaced during fallback.
+@derive(Eq, Show)
+pub struct StartupStateMissing {
+    pub source: StartupStateSource
+    pub path: str
+    pub name: str
+    pub problem: StartupStateProjectProblem
+}
+
+@derive(Copy, Eq, Show)
+pub enum StartupStateLauncherReason {
+    Requested
+    NoRecentProjects
+    AllProjectsMissing
+}
+
+@derive(Eq, Show)
+pub struct StartupStateLauncherEntry {
+    pub path: str
+    pub name: str
+    pub last_opened_ms: u64
+    pub available: bool
+}
+
+/// Unsaved recovery draft summary for a project (no text contents copied).
+@derive(Eq, Show)
+pub struct StartupStateRecoveryDraft {
+    pub path: str
+    pub revision: u64
+    pub text_len: u64
+}
+
+@derive(Eq, Show)
+pub struct StartupStateRecoverySummary {
+    pub project_root: str = ""
+    pub available: bool = false
+    pub drafts: Vec<StartupStateRecoveryDraft> = []
+    pub skipped: u64 = 0u64
+}
+
+pub fn startup_state_empty_recovery_summary() -> StartupStateRecoverySummary {
+    StartupStateRecoverySummary {
+        project_root: "",
+        available: false,
+        drafts: [],
+        skipped: 0u64,
+    }
+}
+
+/// Summarize unsaved recovery buffers for a project without touching session
+/// files. Buffers outside the project, escaping paths, empty paths, and
+/// duplicate paths are skipped; duplicate paths keep the highest revision.
+pub fn startup_state_recovery_summary(project_root: str, tabs: Vec<RecoveryTab>) -> StartupStateRecoverySummary {
+    let root = preferences_normalize_path(project_root)
+    if root.is_empty() {
+        return StartupStateRecoverySummary {
+            project_root: "",
+            available: false,
+            drafts: [],
+            skipped: tabs.len(),
+        }
+    }
+    let drafts: Vec<StartupStateRecoveryDraft> = []
+    let keys: Vec<str> = []
+    let skipped = 0u64
+    for tab in tabs {
+        let relative_opt = startup_state_recovery_relative_path(root, tab.path)
+        if relative_opt is .None {
+            skipped += 1u64
+            continue
+        }
+        let relative = relative_opt ?? ""
+        let key = startup_state_relative_key(root, relative)
+        let existing = startup_state_str_list_index(keys, key)
+        if existing is .Some(_) {
+            skipped += 1u64
+            let index = existing ?? 0u64
+            if tab.revision >= drafts[index].revision {
+                drafts[index].path = relative
+                drafts[index].revision = tab.revision
+                drafts[index].text_len = tab.text.len()
+            }
+            continue
+        }
+        keys.push(key)
+        drafts.push(StartupStateRecoveryDraft {
+            path: relative,
+            revision: tab.revision,
+            text_len: tab.text.len(),
+        })
+    }
+    StartupStateRecoverySummary {
+        project_root: root,
+        available: !drafts.is_empty(),
+        drafts,
+        skipped,
+    }
+}
+
+/// App-data file for a project's recovery buffers (Section 8.5). Empty when
+/// the data directory or project root is empty.
+pub fn startup_state_recovery_file(data_dir: str, project_root: str) -> str {
+    let base = preferences_normalize_path(data_dir)
+    let key = startup_state_project_key(project_root)
+    if base.is_empty() || key.is_empty() { return "" }
+    preferences_join_path(base, "${STARTUP_STATE_RECOVERY_DIR}/p-${key}${STARTUP_STATE_RECOVERY_SUFFIX}")
+}
+
+pub fn startup_state_load_project_recovery(data_dir: str, project_root: str) -> Option<Vec<RecoveryTab>> needs { std.sys.Fs } {
+    let path = startup_state_recovery_file(data_dir, project_root)
+    if path.is_empty() { return .None }
+    load_recovery(path)
+}
+
+pub fn startup_state_load_recovery_summary(data_dir: str, project_root: str) -> StartupStateRecoverySummary needs { std.sys.Fs } {
+    let root = preferences_normalize_path(project_root)
+    let path = startup_state_recovery_file(data_dir, project_root)
+    if path.is_empty() {
+        return StartupStateRecoverySummary {
+            project_root: root,
+            available: false,
+            drafts: [],
+            skipped: 0u64,
+        }
+    }
+    let tabs_opt = load_recovery(path)
+    if tabs_opt is .None {
+        return StartupStateRecoverySummary {
+            project_root: root,
+            available: false,
+            drafts: [],
+            skipped: 0u64,
+        }
+    }
+    startup_state_recovery_summary(root, tabs_opt ?? [])
+}
+
+/// Persist recovery buffers under app-data; refuses any path inside project
+/// source. Creating app-data directories is allowed; project files are untouched.
+pub fn startup_state_save_project_recovery(data_dir: str, project_root: str, tabs: Vec<RecoveryTab>) -> bool needs { std.sys.Fs } {
+    let path = startup_state_recovery_file(data_dir, project_root)
+    if path.is_empty() { return false }
+    if startup_state_path_within(project_root, path) { return false }
+    if !startup_state_ensure_parent_dir(path) { return false }
+    save_recovery(path, tabs)
+}
+
+/// Classification of an external disk edit before choosing a conflict action.
+@derive(Copy, Eq, Show)
+pub enum StartupStateExternalEditAction {
+    Unchanged
+    AutoReload
+    Conflict
+}
+
+/// Classify an observed disk change for a buffer without touching the session.
+pub fn startup_state_external_edit_action(local_dirty: bool, disk_text: str, saved_text: str) -> StartupStateExternalEditAction {
+    if disk_text == saved_text { return .Unchanged }
+    if local_dirty { .Conflict } else { .AutoReload }
+}
+
+/// Choices offered when a dirty buffer conflicts with an external edit.
+@derive(Copy, Eq, Show)
+pub enum StartupStateConflictChoice {
+    ReloadDisk
+    KeepLocal
+    Cancel
+}
+
+pub fn startup_state_conflict_choices() -> Vec<StartupStateConflictChoice> {
+    [
+        StartupStateConflictChoice.ReloadDisk,
+        StartupStateConflictChoice.KeepLocal,
+        StartupStateConflictChoice.Cancel,
+    ]
+}
+
+/// Resulting session-facing state for a conflict choice. Nothing is written:
+/// callers apply ReloadDisk through TabSession.resolve_reload, KeepLocal through
+/// TabSession.resolve_keep_local, and Cancel by leaving the session untouched.
+@derive(Eq, Show)
+pub struct StartupStateConflictResolution {
+    pub choice: StartupStateConflictChoice,
+    pub buffer_text: str,
+    pub dirty: bool,
+    pub acknowledge_disk: bool
+}
+
+/// Resolve a dirty-buffer external-edit conflict purely by choice.
+pub fn startup_state_resolve_conflict(
+    choice: StartupStateConflictChoice,
+    local_text: str,
+    disk_text: str,
+    local_dirty: bool,
+) -> StartupStateConflictResolution {
+    match choice {
+        .ReloadDisk => StartupStateConflictResolution {
+            choice,
+            buffer_text: disk_text.clone(),
+            dirty: false,
+            acknowledge_disk: true,
+        },
+        .KeepLocal => StartupStateConflictResolution {
+            choice,
+            buffer_text: local_text.clone(),
+            dirty: true,
+            acknowledge_disk: true,
+        },
+        .Cancel => StartupStateConflictResolution {
+            choice,
+            buffer_text: local_text.clone(),
+            dirty: local_dirty,
+            acknowledge_disk: false,
+        },
+    }
+}
+
+@derive(Eq, Show)
+pub enum StartupStateOutcome {
+    OpenProject { target: StartupStateTarget }
+    Launcher { reason: StartupStateLauncherReason, entries: Vec<StartupStateLauncherEntry> }
+}
+
+@derive(Eq, Show)
+pub struct StartupStateDecision {
+    pub outcome: StartupStateOutcome,
+    pub missing: Vec<StartupStateMissing>,
+    pub recovery: StartupStateRecoverySummary
+}
+
+@derive(Eq, Show)
+pub struct StartupStateRequest {
+    pub cli: StartupStateCli
+    pub recent: PreferencesRecentState
+    pub projects: Vec<StartupStateProjectShape>
+    pub recovery_tabs: Vec<RecoveryTab>
+}
+
+pub fn StartupStateRequest.default() -> StartupStateRequest {
+    StartupStateRequest {
+        cli: StartupStateCli.default(),
+        recent: PreferencesRecentState.default(),
+        projects: [],
+        recovery_tabs: [],
+    }
+}
+
+/// Pure startup decision. Precedence: explicit CLI project, last project,
+/// recent projects in stored order, then launcher. Invalid candidates are
+/// skipped and reported in `missing`; a launcher lists recent entries with
+/// availability flags. The chosen project's recovery drafts are summarized.
+pub fn startup_state_decide(request: StartupStateRequest) -> StartupStateDecision {
+    let workflow = startup_state_workflow_value(request.cli.workflow)
+    let missing: Vec<StartupStateMissing> = []
+    let seen: Vec<str> = []
+
+    if request.cli.launcher {
+        let entries = startup_state_launcher_entries(
+            request.recent,
+            request.projects,
+            workflow,
+            mut missing,
+            mut seen,
+        )
+        return StartupStateDecision {
+            outcome: .Launcher { reason: .Requested, entries },
+            missing,
+            recovery: startup_state_empty_recovery_summary(),
+        }
+    }
+
+    let explicit_raw = request.cli.project.trim()
+    if !explicit_raw.is_empty() {
+        let root = startup_state_resolve_project_path(request.cli.cwd, explicit_raw)
+        let name = preferences_recent_name_from_path(root)
+        let shape = startup_state_shape_for(root, request.projects, workflow)
+        let problems = startup_state_validate_project_shape(shape)
+        if problems.is_empty() {
+            let target = startup_state_target(shape, .ExplicitCli, name, workflow)
+            let recovery = startup_state_recovery_summary(root, request.recovery_tabs)
+            return StartupStateDecision {
+                outcome: .OpenProject { target },
+                missing,
+                recovery,
+            }
+        }
+        startup_state_push_missing(mut missing, mut seen, .ExplicitCli, root, name, problems[0u64])
+    }
+
+    let last = preferences_normalize_path(request.recent.last_project)
+    if !last.is_empty() {
+        let name = startup_state_recent_name(request.recent, last)
+        let shape = startup_state_shape_for(last, request.projects, workflow)
+        let problems = startup_state_validate_project_shape(shape)
+        if problems.is_empty() {
+            let target = startup_state_target(shape, .LastProject, name, workflow)
+            let recovery = startup_state_recovery_summary(last, request.recovery_tabs)
+            return StartupStateDecision {
+                outcome: .OpenProject { target },
+                missing,
+                recovery,
+            }
+        }
+        startup_state_push_missing(mut missing, mut seen, .LastProject, last, name, problems[0u64])
+    }
+
+    for entry in request.recent.entries {
+        let path = preferences_normalize_path(entry.path)
+        if path.is_empty() { continue }
+        let key = startup_state_path_key(path)
+        if startup_state_str_list_contains(seen, key) { continue }
+        let name = startup_state_display_name(entry.name, path)
+        let shape = startup_state_shape_for(path, request.projects, workflow)
+        let problems = startup_state_validate_project_shape(shape)
+        if problems.is_empty() {
+            let target = startup_state_target(shape, .RecentProject, name, workflow)
+            let recovery = startup_state_recovery_summary(path, request.recovery_tabs)
+            return StartupStateDecision {
+                outcome: .OpenProject { target },
+                missing,
+                recovery,
+            }
+        }
+        startup_state_push_missing(mut missing, mut seen, .RecentProject, path, name, problems[0u64])
+    }
+
+    let had_candidates = !request.cli.project.trim().is_empty()
+        || !preferences_normalize_path(request.recent.last_project).is_empty()
+        || !request.recent.entries.is_empty()
+    let reason: StartupStateLauncherReason = if had_candidates { .AllProjectsMissing } else { .NoRecentProjects }
+    let entries = startup_state_launcher_entries(
+        request.recent,
+        request.projects,
+        workflow,
+        mut missing,
+        mut seen,
+    )
+    StartupStateDecision {
+        outcome: .Launcher { reason, entries },
+        missing,
+        recovery: startup_state_empty_recovery_summary(),
+    }
+}
+
+/// Host convenience: probe candidates through Fs (read-only), then decide.
+pub fn startup_state_decide_host(
+    cli: StartupStateCli,
+    recent: PreferencesRecentState,
+    recovery_tabs: Vec<RecoveryTab>,
+) -> StartupStateDecision needs { std.sys.Fs } {
+    let projects = startup_state_probe_projects(cli, recent)
+    startup_state_decide(StartupStateRequest {
+        cli: cli.clone(),
+        recent: recent.clone(),
+        projects,
+        recovery_tabs: recovery_tabs.clone(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers (StartupState/startup_state prefix for the shared namespace)
+// ---------------------------------------------------------------------------
+
+priv fn startup_state_shape_for(root: str, shapes: Vec<StartupStateProjectShape>, workflow: str) -> StartupStateProjectShape {
+    let normalized = preferences_normalize_path(root)
+    let key = startup_state_path_key(normalized)
+    if !key.is_empty() {
+        for shape in shapes {
+            if startup_state_path_key(shape.root) != key { continue }
+            let shape_workflow = startup_state_workflow_value(shape.explicit_workflow)
+            let matches_workflow = if workflow.is_empty() {
+                shape_workflow.is_empty()
+            } else {
+                shape_workflow == workflow
+            }
+            return StartupStateProjectShape {
+                root: preferences_normalize_path(shape.root),
+                explicit_workflow: workflow.clone(),
+                exists: shape.exists,
+                is_directory: shape.is_directory,
+                has_bouze_yml: shape.has_bouze_yml,
+                has_douze_yml: shape.has_douze_yml,
+                explicit_workflow_exists: matches_workflow && shape.explicit_workflow_exists,
+            }
+        }
+    }
+    StartupStateProjectShape {
+        root: normalized,
+        explicit_workflow: workflow.clone(),
+        exists: false,
+        is_directory: false,
+        has_bouze_yml: false,
+        has_douze_yml: false,
+        explicit_workflow_exists: false,
+    }
+}
+
+priv fn startup_state_target(
+    shape: StartupStateProjectShape,
+    source: StartupStateSource,
+    name: str,
+    workflow: str,
+) -> StartupStateTarget {
+    let root = preferences_normalize_path(shape.root)
+    let config_kind = project_select_config(workflow, ProjectConfigFiles {
+        has_bouze_yml: shape.has_bouze_yml,
+        has_douze_yml: shape.has_douze_yml,
+    })
+    let workflow_path = project_workflow_path(root, workflow, config_kind)
+    let display_name = startup_state_display_name(name, root)
+    StartupStateTarget {
+        source,
+        project_root: root,
+        name: display_name,
+        config_kind,
+        workflow_path,
+        explicit_workflow: workflow.clone(),
+    }
+}
+
+priv fn startup_state_launcher_entries(
+    recent: PreferencesRecentState,
+    shapes: Vec<StartupStateProjectShape>,
+    workflow: str,
+    mut missing: Vec<StartupStateMissing>,
+    mut seen: Vec<str>,
+) -> Vec<StartupStateLauncherEntry> {
+    let entries: Vec<StartupStateLauncherEntry> = []
+    let listed: Vec<str> = []
+    for entry in recent.entries {
+        let path = preferences_normalize_path(entry.path)
+        if path.is_empty() { continue }
+        let key = startup_state_path_key(path)
+        if startup_state_str_list_contains(listed, key) { continue }
+        listed.push(key)
+        let name = startup_state_display_name(entry.name, path)
+        let shape = startup_state_shape_for(path, shapes, workflow)
+        let problems = startup_state_validate_project_shape(shape)
+        let available = problems.is_empty()
+        if !available {
+            startup_state_push_missing(mut missing, mut seen, .RecentProject, path, name, problems[0u64])
+        }
+        entries.push(StartupStateLauncherEntry {
+            path: path.clone(),
+            name: name.clone(),
+            last_opened_ms: entry.last_opened_ms,
+            available,
+        })
+    }
+    entries
+}
+
+priv fn startup_state_push_missing(
+    mut missing: Vec<StartupStateMissing>,
+    mut seen: Vec<str>,
+    source: StartupStateSource,
+    path: str,
+    name: str,
+    problem: StartupStateProjectProblem,
+) {
+    let normalized = preferences_normalize_path(path)
+    let key = startup_state_path_key(normalized)
+    if key.is_empty() { return }
+    if startup_state_str_list_contains(seen, key) { return }
+    seen.push(key)
+    let display_name = startup_state_display_name(name, normalized)
+    missing.push(StartupStateMissing {
+        source,
+        path: normalized,
+        name: display_name,
+        problem,
+    })
+}
+
+priv fn startup_state_recent_name(recent: PreferencesRecentState, path: str) -> str {
+    let key = startup_state_path_key(path)
+    for entry in recent.entries {
+        let entry_path = preferences_normalize_path(entry.path)
+        if entry_path.is_empty() { continue }
+        if startup_state_path_key(entry_path) == key {
+            return startup_state_display_name(entry.name, path)
+        }
+    }
+    preferences_recent_name_from_path(path)
+}
+
+priv fn startup_state_display_name(name: str, path: str) -> str {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        preferences_recent_name_from_path(path)
+    } else {
+        trimmed.clone()
+    }
+}
+
+priv fn startup_state_workflow_value(value: str) -> str {
+    let trimmed = value.trim()
+    if trimmed.is_empty() { "" } else { trimmed.clone() }
+}
+
+priv fn startup_state_recovery_relative_path(root: str, raw_path: str) -> Option<str> {
+    let normalized = preferences_normalize_path(raw_path)
+    if normalized.is_empty() || normalized == "." { return .None }
+    if startup_state_normalized_absolute(normalized) {
+        let relative_opt = startup_state_relative_to(root, normalized)
+        if relative_opt is .None { return .None }
+        let relative = relative_opt ?? ""
+        if relative.is_empty() { return .None }
+        return .Some(relative)
+    }
+    if normalized == ".." || normalized.starts_with("../") { return .None }
+    .Some(normalized)
+}
+
+priv fn startup_state_relative_to(root: str, path: str) -> Option<str> {
+    let root_norm = preferences_normalize_path(root)
+    let path_norm = preferences_normalize_path(path)
+    if root_norm.is_empty() || path_norm.is_empty() { return .None }
+    let root_key = startup_state_path_key(root_norm)
+    let path_key = startup_state_path_key(path_norm)
+    if root_key == path_key { return .Some("") }
+    let prefix = if root_key.ends_with("/") { root_key } else { "${root_key}/" }
+    if !path_key.starts_with(prefix) { return .None }
+    let remaining = path_key.len() - prefix.len()
+    let start = path_norm.len() - remaining
+    .Some(path_norm[start..path_norm.len()].clone())
+}
+
+priv fn startup_state_relative_key(root: str, relative: str) -> str {
+    let root_norm = preferences_normalize_path(root)
+    if startup_state_windows_style(root_norm) {
+        startup_state_ascii_lower(relative)
+    } else {
+        relative.clone()
+    }
+}
+
+priv fn startup_state_path_within(base: str, path: str) -> bool {
+    let base_norm = preferences_normalize_path(base)
+    let path_norm = preferences_normalize_path(path)
+    if base_norm.is_empty() || path_norm.is_empty() { return false }
+    let base_key = startup_state_path_key(base_norm)
+    let path_key = startup_state_path_key(path_norm)
+    if base_key == path_key { return true }
+    let prefix = if base_key.ends_with("/") { base_key } else { "${base_key}/" }
+    path_key.starts_with(prefix)
+}
+
+priv fn startup_state_ensure_parent_dir(path: str) -> bool needs { std.sys.Fs } {
+    let parent = startup_state_parent_dir(path)
+    if parent.is_empty() { return true }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn startup_state_parent_dir(path: str) -> str {
+    let normalized = preferences_normalize_path(path)
+    if normalized.is_empty() { return "" }
+    let i = normalized.len()
+    while i > 0u64 {
+        if normalized.byte(i - 1u64) == 47u8 {
+            let cut = i - 1u64
+            if cut == 0u64 { return "/" }
+            let parent = normalized[0..cut].clone()
+            if parent.len() == 2u64 && parent.byte(1u64) == 58u8 { return "${parent}/" }
+            return parent
+        }
+        i -= 1u64
+    }
+    ""
+}
+
+priv fn startup_state_normalized_absolute(path: str) -> bool {
+    if path.starts_with("/") { return true }
+    path.len() >= 3u64
+        && startup_state_ascii_alpha(path.byte(0u64))
+        && path.byte(1u64) == 58u8
+        && path.byte(2u64) == 47u8
+}
+
+priv fn startup_state_windows_style(normalized: str) -> bool {
+    normalized.starts_with("//")
+        || (normalized.len() >= 2u64
+            && startup_state_ascii_alpha(normalized.byte(0u64))
+            && normalized.byte(1u64) == 58u8)
+}
+
+priv fn startup_state_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn startup_state_ascii_lower(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn startup_state_hex_digit(value: u8) -> u8 {
+    if value < 10u8 { 48u8 + value } else { 87u8 + value }
+}
+
+priv fn startup_state_str_list_contains(items: Vec<str>, value: str) -> bool {
+    for item in items {
+        if item == value { return true }
+    }
+    false
+}
+
+priv fn startup_state_str_list_index(items: Vec<str>, value: str) -> Option<u64> {
+    let i = 0u64
+    while i < items.len() {
+        if items[i] == value { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn startup_state_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn startup_state_fs_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+}

@@ -1,0 +1,91 @@
+namespace serum
+
+// What people can choose about the app's appearance. The host provides one `Look` around
+// each window it draws, and everything here reads colors, faces and sizes from it.
+
+pub const APP_TEXT_SIZE: f32 = 13.0
+pub const PAGE_TEXT_SIZE: f32 = 14.0
+pub const CODE_TEXT_SIZE: f32 = 13.0
+
+/// First font slot of each group. The app and page groups hold four weights each, regular first.
+pub const APP_FACES: u8 = 16u8
+pub const PAGE_FACES: u8 = 20u8
+pub const CODE_FACES: u8 = 24u8
+
+@derive(Copy, Eq, Show)
+pub struct Look {
+    pub preset: Preset = .Crafter
+    pub dark: bool = true
+    /// Point sizes of ordinary text; other sizes keep their proportion to it.
+    pub app_size: f32 = APP_TEXT_SIZE
+    pub page_size: f32 = PAGE_TEXT_SIZE
+    pub code_size: f32 = CODE_TEXT_SIZE
+    /// True once a chosen family is registered in the group's font slots.
+    pub app_font: bool = false
+    pub page_font: bool = false
+    pub code_font: bool = false
+}
+
+/// Gives the look in force to everything drawn inside it.
+pub service Appearance default Appearance.Standard {
+    fn look() -> Look
+}
+
+pub layer Appearance.Standard: Appearance {
+    fn look() -> Look { Look {} }
+}
+
+pub layer Appearance.Of(chosen: Look): Appearance {
+    fn look() -> Look { chosen }
+}
+
+priv fn face_in(look: Look, custom: bool, first: u8, face: u8) -> u8 {
+    if face == ui.FACE_MONO { return if look.code_font { CODE_FACES } else { face } }
+    if custom && face <= ui.FACE_BOLD { first + face } else { face }
+}
+
+/// Font for the app itself. `size` is the size at the standard text size.
+pub fn font(size: f32, face: u8) -> ui.Font needs { Appearance } {
+    font_aligned(size, face, .Left)
+}
+
+pub fn font_aligned(size: f32, face: u8, align: ui.TextAlign) -> ui.Font needs { Appearance } {
+    let look = Appearance.look()
+    ui.Font.aligned(size * look.app_size / APP_TEXT_SIZE, face_in(look, look.app_font, APP_FACES, face), align)
+}
+
+/// A length that holds app text, grown or shrunk with it.
+pub fn scaled(length: f32) -> f32 needs { Appearance } {
+    let look = Appearance.look()
+    (length * look.app_size / APP_TEXT_SIZE).round()
+}
+
+/// Font for the page as people read it, in Visual view and beside the source.
+pub fn page_font(size: f32, face: u8) -> ui.Font needs { Appearance } {
+    page_font_aligned(size, face, .Left)
+}
+
+pub fn page_font_aligned(size: f32, face: u8, align: ui.TextAlign) -> ui.Font needs { Appearance } {
+    let look = Appearance.look()
+    ui.Font.aligned(size * look.page_size / PAGE_TEXT_SIZE, face_in(look, look.page_font, PAGE_FACES, face), align)
+}
+
+/// How much larger or smaller than standard the page's text is.
+pub fn page_scale() -> f32 needs { Appearance } { Appearance.look().page_size / PAGE_TEXT_SIZE }
+
+/// Font of the source editor.
+pub fn code_font() -> ui.Font needs { Appearance } {
+    let look = Appearance.look()
+    ui.Font.sized(look.code_size, face_in(look, false, 0u8, ui.FACE_MONO))
+}
+
+/// Height of one row in the source editor.
+pub fn code_line_height() -> f32 needs { Appearance } {
+    let look = Appearance.look()
+    (look.code_size * 20.0 / CODE_TEXT_SIZE).round()
+}
+
+/// Plain app text in the theme's color.
+pub fn body<Msg>(mut v: ui.View<Msg>) -> ui.StyleId needs { Appearance } {
+    v.style(ui.Style { font: font(APP_TEXT_SIZE, ui.FACE_REGULAR), color: .Some(theme().text) })
+}

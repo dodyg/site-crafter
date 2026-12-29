@@ -1,0 +1,51 @@
+namespace sitecrafter.editor
+
+/// Byte offsets of every line start (LF-delimited, with an initial zero).
+pub struct LineIndex {
+    priv starts: Vec<u64>
+    pub text_len: u64 = 0u64
+}
+
+/// Build a line index over UTF-8 text. Offsets count bytes, not characters.
+pub fn LineIndex.new(text: str) -> LineIndex {
+    let starts: Vec<u64> = [0u64]
+    for i in 0..text.len() {
+        if text.byte(i) == 10u8 {
+            starts.push(i + 1u64)
+        }
+    }
+    LineIndex { starts, text_len: text.len() }
+}
+
+/// Number of lines, including the final empty line after a trailing LF.
+pub fn LineIndex.line_count(index: LineIndex) -> u64 {
+    index.starts.len()
+}
+
+/// Byte offset where a zero-based line starts. Offsets beyond the end clamp to text_len.
+pub fn LineIndex.line_start(index: LineIndex, line: u64) -> u64 {
+    if line < index.starts.len() { index.starts[line] } else { index.text_len }
+}
+
+/// Zero-based line containing a byte offset. Offsets beyond the end clamp to the last line.
+pub fn LineIndex.line_of(index: LineIndex, offset: u64) -> u64 {
+    let at = if offset > index.text_len { index.text_len } else { offset }
+    let lo: u64 = 0u64
+    let hi = index.starts.len()
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if index.starts[mid] <= at {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Zero-based line and zero-based byte column for an offset.
+pub fn LineIndex.line_col(index: LineIndex, offset: u64) -> (u64, u64) {
+    let line = index.line_of(offset)
+    let clamped = if offset > index.text_len { index.text_len } else { offset }
+    (line, clamped - index.line_start(line))
+}

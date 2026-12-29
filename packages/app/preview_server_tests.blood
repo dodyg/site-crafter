@@ -1,0 +1,110 @@
+namespace sitecrafter.app
+
+priv fn ps_test_read_all(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let data = std.bytes.Bytes.with_capacity(1024u64)
+    let reading = true
+    while reading {
+        let read_opt: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(fd, mut data, 4096u64)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let n = match read_opt {
+            Option.Some(n) => n,
+            Option.None => 0u64,
+        }
+        if n == 0u64 { reading = false }
+    }
+    data.into_str_lossy()
+}
+
+priv fn ps_test_exchange(
+    listener: std.os.Fd,
+    port: u16,
+    store: view PreviewSiteStore,
+    method: str,
+    target: str,
+) -> Option<str> needs { std.sys.Net, std.sys.Fs } {
+    let client_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let client = match client_opt {
+        Option.Some(fd) => fd,
+        Option.None => return Option.None,
+    }
+    defer { std.sys.Net.close_quiet(move client) }
+    let request = "${method} ${target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    let sent = try {
+        std.sys.Net.send(client, request)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !sent { return Option.None }
+    let accepted: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.accept(listener)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let conn = match accepted {
+        Option.Some(fd) => fd,
+        Option.None => return Option.None,
+    }
+    let _ = preview_serve_connection(move conn, PreviewSiteStore.snapshot(store))
+    Option.Some(ps_test_read_all(client))
+}
+
+test "preview server parses request heads" {
+    let parsed = parse_preview_request_head("GET /about/?x=1 HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert parsed is .Some(PreviewRequest { method: "GET", target: "/about/?x=1" })
+    assert parse_preview_request_head("BROKEN\r\n\r\n") is .None
+    assert parse_preview_request_head(" POST / HTTP/1.1\r\n\r\n") is .None
+}
+
+test "preview server adapter binds loopback and serves published snapshots" {
+    provide { std.sys.MemFs, std.sys.Net.Live } {
+        let files: Vec<str> = ["index.html"]
+        std.sys.Fs.create_dir("preview")?
+        assert write_text_atomic("preview/index.html", "<html><body>One</body></html>")
+        let store = PreviewSiteStore.new(PreviewSiteSnapshot {
+            staging_root: "preview",
+            files: files.clone(),
+            base_path: "",
+            generation: 1u64,
+        })
+        let server = match preview_listen(0u16) {
+            Option.Some(server) => server,
+            Option.None => {
+                assert false
+                return
+            },
+        }
+        assert server.port > 0u16
+        let port = server.port
+        let first = ps_test_exchange(server.listener, port, store, "GET", "/") ?? ""
+        assert first.starts_with("HTTP/1.1 200 OK\r\n")
+        assert first.contains("One")
+        assert first.contains("fetch(\"/__sitecrafter/reload\"")
+
+        assert write_text_atomic("preview/index.html", "<html><body>Two</body></html>")
+        PreviewSiteStore.publish(store, PreviewSiteSnapshot {
+            staging_root: "preview",
+            files: files.clone(),
+            base_path: "",
+            generation: 2u64,
+        })
+        let second = ps_test_exchange(server.listener, port, store, "GET", "/") ?? ""
+        assert second.contains("Two")
+        let reload = ps_test_exchange(server.listener, port, store, "GET", "/__sitecrafter/reload") ?? ""
+        assert reload.contains("\r\n\r\n2")
+
+        let head = ps_test_exchange(server.listener, port, store, "HEAD", "/") ?? ""
+        assert head.starts_with("HTTP/1.1 200 OK\r\n")
+        assert head.ends_with("\r\n\r\n")
+
+        PreviewServer.close(move server)
+        PreviewSiteStore.close(move store)
+    }
+}

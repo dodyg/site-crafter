@@ -1,0 +1,173 @@
+namespace sitecrafter.app
+
+// DEV-03 remembered per-project workspace state. This is machine-local app
+// data, never project source, and never required for a site to build.
+
+pub const WORKSPACE_SESSION_HEADER: str = "sitecrafter-workspace-session-v1\n"
+pub const WORKSPACE_SESSION_DIR: str = "workspace-state"
+pub const WORKSPACE_SESSION_SUFFIX: str = ".session"
+
+@derive(Eq, Show)
+pub struct WorkspaceSessionTab {
+    pub path: str
+    pub anchor: u64 = 0u64
+    pub caret: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct WorkspaceSession {
+    pub tabs: Vec<WorkspaceSessionTab> = []
+    pub active_index: u64 = 0u64
+    pub sidebar_open: bool = true
+    /// 0 for Source, 1 for Visual, 2 for the page beside the source.
+    pub mode: u8 = 0u8
+}
+
+/// Encode a deterministic, length-prefixed workspace session payload.
+pub fn encode_workspace_session(session: WorkspaceSession) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str(WORKSPACE_SESSION_HEADER)
+    out.push_u64(session.tabs.len())
+    out.push_byte(10u8)
+    for i in 0..session.tabs.len() {
+        let tab = session.tabs[i]
+        out.push_u64(tab.path.len())
+        out.push_byte(10u8)
+        out.push_str(tab.path)
+        out.push_u64(tab.anchor)
+        out.push_byte(10u8)
+        out.push_u64(tab.caret)
+        out.push_byte(10u8)
+    }
+    out.push_u64(session.active_index)
+    out.push_byte(10u8)
+    out.push_u64(if session.sidebar_open { 1u64 } else { 0u64 })
+    out.push_byte(10u8)
+    out.push_u64(session.mode.to_u64())
+    out.push_byte(10u8)
+    out.to_str() ?? ""
+}
+
+/// Decode and validate a workspace session payload. Malformed, truncated, or
+/// trailing payloads return None.
+pub fn decode_workspace_session(encoded: str) -> Option<WorkspaceSession> {
+    if !ws_starts_with(encoded, WORKSPACE_SESSION_HEADER) { return .None }
+    let pos = WORKSPACE_SESSION_HEADER.len()
+    let count_opt = ws_parse_u64(encoded, pos, encoded.len())
+    if count_opt is .None { return .None }
+    let (count, after_count) = count_opt ?? (0u64, 0u64)
+    if count > 128u64 { return .None }
+    pos = after_count
+    let tabs: Vec<WorkspaceSessionTab> = []
+    for _ in 0..count {
+        let path_len_opt = ws_parse_u64(encoded, pos, encoded.len())
+        if path_len_opt is .None { return .None }
+        let (path_len, after_len) = path_len_opt ?? (0u64, 0u64)
+        pos = after_len
+        if path_len == 0u64 || path_len > encoded.len() - pos { return .None }
+        if path_len > 4096u64 { return .None }
+        if !sitecrafter.editor.is_utf8_boundary(encoded, pos)
+            || !sitecrafter.editor.is_utf8_boundary(encoded, pos + path_len) { return .None }
+        let path = encoded[pos..pos + path_len].clone()
+        pos += path_len
+
+        let anchor_opt = ws_parse_u64(encoded, pos, encoded.len())
+        if anchor_opt is .None { return .None }
+        let (anchor, after_anchor) = anchor_opt ?? (0u64, 0u64)
+        pos = after_anchor
+
+        let caret_opt = ws_parse_u64(encoded, pos, encoded.len())
+        if caret_opt is .None { return .None }
+        let (caret, after_caret) = caret_opt ?? (0u64, 0u64)
+        pos = after_caret
+        tabs.push(WorkspaceSessionTab { path, anchor, caret })
+    }
+    let active_opt = ws_parse_u64(encoded, pos, encoded.len())
+    if active_opt is .None { return .None }
+    let (active_index, after_active) = active_opt ?? (0u64, 0u64)
+    pos = after_active
+    let sidebar_opt = ws_parse_u64(encoded, pos, encoded.len())
+    if sidebar_opt is .None { return .None }
+    let (sidebar_raw, after_sidebar) = sidebar_opt ?? (0u64, 0u64)
+    pos = after_sidebar
+    let mode_opt = ws_parse_u64(encoded, pos, encoded.len())
+    if mode_opt is .None { return .None }
+    let (mode_raw, after_mode) = mode_opt ?? (0u64, 0u64)
+    pos = after_mode
+    if pos != encoded.len() { return .None }
+    if mode_raw > 2u64 { return .None }
+    let clamped_active = if count == 0u64 { 0u64 } else if active_index < count { active_index } else { count - 1u64 }
+    .Some(WorkspaceSession {
+        tabs
+        active_index: clamped_active
+        sidebar_open: sidebar_raw != 0u64
+        mode: mode_raw.to_u8()
+    })
+}
+
+/// Machine-local app-data file for one project's session.
+pub fn workspace_session_file(data_dir: str, project_root: str) -> str {
+    let base = preferences_normalize_path(data_dir)
+    let key = startup_state_project_key(project_root)
+    if base.is_empty() || key.is_empty() { return "" }
+    preferences_join_path(base, "${WORKSPACE_SESSION_DIR}/p-${key}${WORKSPACE_SESSION_SUFFIX}")
+}
+
+pub fn workspace_session_save(data_dir: str, project_root: str, session: WorkspaceSession) -> bool needs { std.sys.Fs } {
+    let path = workspace_session_file(data_dir, project_root)
+    if path.is_empty() { return false }
+    if !ws_ensure_parent_dir(path) { return false }
+    write_text_atomic(path, encode_workspace_session(session))
+}
+
+priv fn ws_ensure_parent_dir(path: str) -> bool needs { std.sys.Fs } {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 || path.byte(i) == 92u8 {
+            if i == 0u64 { return true }
+            let dir = path[0u64..i].clone()
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+    true
+}
+
+pub fn workspace_session_load(data_dir: str, project_root: str) -> Option<WorkspaceSession> needs { std.sys.Fs } {
+    let path = workspace_session_file(data_dir, project_root)
+    if path.is_empty() { return .None }
+    let text_opt = read_text_file(path)
+    if text_opt is .None { return .None }
+    decode_workspace_session(text_opt ?? "")
+}
+
+priv fn ws_parse_u64(text: str, at: u64, limit: u64) -> Option<(u64, u64)> {
+    let i = at
+    let digits = 0u64
+    let value = 0u64
+    while i < limit && ws_digit(text.byte(i)) {
+        if digits >= 19u64 { return .None }
+        value = value * 10u64 + (text.byte(i) - 48u8).to_u64()
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 || i >= limit || text.byte(i) != 10u8 { return .None }
+    .Some((value, i + 1u64))
+}
+
+priv fn ws_starts_with(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if text.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn ws_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
