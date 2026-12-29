@@ -14,6 +14,15 @@ pub struct PluginSwitches {
     pub format: u64 = 1u64
     pub on: Vec<str> = []
     pub site_off: Vec<PluginSiteOff> = []
+    /// What the scripts of each plugin were allowed to see.
+    pub allowed: Vec<PluginAllowed> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginAllowed {
+    pub id: str = ""
+    /// `page` is the open page, `pages` the list of all pages.
+    pub sees: Vec<str> = []
 }
 
 @derive(Eq, Show, std.Json)
@@ -76,9 +85,35 @@ pub fn plugin_switch_site(mut s: PluginSwitches, site: str, id: str, on: bool) {
     s.site_off = others
 }
 
+priv fn pi_sees(plugin: Plugin) -> Vec<str> {
+    if !plugin_has_actions(plugin) { return [] }
+    if plugin_sees_pages(plugin) { ["page", "pages"] } else { ["page"] }
+}
+
+/// Record that the person agreed to what this plugin's scripts can see.
+pub fn plugin_allow(mut s: PluginSwitches, plugin: Plugin) {
+    let kept: Vec<PluginAllowed> = []
+    for entry in s.allowed { if entry.id != plugin.id { kept.push(entry.clone()) } }
+    let sees = pi_sees(plugin)
+    if !sees.is_empty() { kept.push(PluginAllowed { id: plugin.id.clone(), sees }) }
+    s.allowed = kept
+}
+
+/// Whether the scripts may run. They may not when the plugin's files were changed by hand to see
+/// more than was agreed to.
+pub fn plugin_is_allowed(s: PluginSwitches, plugin: Plugin) -> bool {
+    let sees = pi_sees(plugin)
+    let agreed: Vec<str> = for entry in s.allowed { if entry.id == plugin.id { break entry.sees.clone() } } else { [] }
+    for item in sees { if !agreed.contains(item) { return false } }
+    true
+}
+
 /// Forget a plugin that was removed.
 pub fn plugin_switch_forget(mut s: PluginSwitches, id: str) {
     s.on = pi_without(s.on, id)
+    let allowed: Vec<PluginAllowed> = []
+    for entry in s.allowed { if entry.id != id { allowed.push(entry.clone()) } }
+    s.allowed = allowed
     let kept: Vec<PluginSiteOff> = []
     for entry in s.site_off {
         let ids = pi_without(entry.ids, id)
@@ -162,6 +197,7 @@ pub fn plugin_review(data_dir: str, source: str) -> Result<PluginReview, str> ne
         .Err(problem) => .Err(problem),
         .Ok(files) => {
             let plugin = plugin_check(files)
+            plugin_try_script(mut plugin)
             let review = PluginReview { plugin, files, installed: "", changes: [] }
             if review.plugin.issues.is_empty() {
                 for item in plugins_installed(data_dir) {
@@ -186,6 +222,12 @@ pub fn plugin_changes(old: Plugin, new: Plugin) -> Vec<str> {
     pi_changes(old.starters, new.starters, "site starter", |it| it.id.clone(), |it| it.label.clone(), mut out)
     pi_changes(old.recipes, new.recipes, "recipe", |it| it.id.clone(), |it| it.label.clone(), mut out)
     pi_changes(old.help, new.help, "help topic", |it| it.id.clone(), |it| it.title.clone(), mut out)
+    pi_changes(old.commands, new.commands, "command", |it| it.id.clone(), |it| it.label.clone(), mut out)
+    pi_changes(old.checks, new.checks, "check", |it| it.id.clone(), |it| it.label.clone(), mut out)
+    pi_changes(old.suggestions, new.suggestions, "suggestion", |it| it.id.clone(), |it| it.label.clone(), mut out)
+    if !old.code.is_empty() && !new.code.is_empty() && old.code != new.code { out.push("Changes its script.") }
+    let before = plugin_sees(old)
+    for line in plugin_sees(new) { if !before.contains(line) { out.push("New: ${line}") } }
     out
 }
 

@@ -1,0 +1,221 @@
+namespace sitecrafter.plugins
+
+// Reads what a script returned. Anything that does not fit the text is refused as a whole, so a
+// refused result changes nothing.
+
+/// Edits in the order of the text, ready to apply as one step.
+@derive(Eq, Show)
+pub struct ScriptCommand {
+    pub edits: Vec<sitecrafter.editor.Edit> = []
+    /// Where the selection goes, in the text as it will be.
+    pub selection: sitecrafter.editor.Span = sitecrafter.editor.Span.new(0u64, 0u64)
+    pub message: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ScriptNote {
+    pub span: sitecrafter.editor.Span
+    pub message: str
+    /// Text to put in place of the range, when the script offers one.
+    pub fix: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct ScriptItem {
+    pub label: str
+    /// What to write.
+    pub insert: str
+    pub detail: str = ""
+}
+
+pub const SCRIPT_MESSAGE_MAX: u64 = 200u64
+pub const SCRIPT_NOTES_MAX: u64 = 200u64
+pub const SCRIPT_ITEMS_MAX: u64 = 50u64
+/// All the text a command may write in one go.
+priv const SR_TEXT_MAX: u64 = 5_242_880u64
+
+/// One line of plain text, cut at 200 characters.
+pub fn script_plain(text: str) -> str {
+    let out = ""
+    let count = 0u64
+    let gap = false
+    let next = 0u64
+    for code in text.chars() {
+        let at = next
+        next += if code < 128u32 { 1u64 } else if code < 2048u32 { 2u64 } else if code < 65536u32 { 3u64 } else { 4u64 }
+        // Control characters, and marks that change the direction or hide text.
+        let hidden = code < 32u32 || (code >= 127u32 && code < 160u32) || (code >= 8203u32 && code <= 8207u32)
+            || (code >= 8232u32 && code <= 8238u32) || (code >= 8294u32 && code <= 8297u32)
+        if hidden || code == 32u32 {
+            gap = !out.is_empty()
+            continue
+        }
+        if count >= SCRIPT_MESSAGE_MAX {
+            out.push("…")
+            break
+        }
+        if gap {
+            out.push(" ")
+            count += 1u64
+            gap = false
+        }
+        out.push(text[at..next])
+        count += 1u64
+    }
+    out
+}
+
+pub fn script_command_result(value: lua.Value, text: str, selection: sitecrafter.editor.Span) -> Result<ScriptCommand, str> {
+    if value is .Nil { return .Ok(ScriptCommand { selection }) }
+    if !(value is .Table(_)) { return .Err("A command must return a table, not a ${lua.Value.type_name(value)}.") }
+    if sr_unknown(value, ["replace", "edits", "message"]) is .Some(problem) { return .Err(problem) }
+    let message = match sr_text(value, "message") { .Ok(found) => script_plain(found ?? ""), .Err(problem) => return .Err(problem) }
+    let replace = match sr_written(value, "replace", text) { .Ok(found) => found, .Err(problem) => return .Err(problem) }
+    let list = sr_get(value, "edits")
+    let out = ScriptCommand { selection, message }
+    if replace is .Some(written) {
+        if !(list is .Nil) { return .Err("A command returns `replace` or `edits`, not both.") }
+        if written != text[selection.start..selection.end] {
+            out.selection = sitecrafter.editor.Span.new(selection.start, selection.start + written.len())
+            out.edits.push(sitecrafter.editor.Edit.replace(selection, written))
+        }
+        return .Ok(out)
+    }
+    if list is .Nil { return .Ok(out) }
+    let rows = match sr_rows(list, "edits", std.u64.MAX) { .Ok(found) => found, .Err(problem) => return .Err(problem) }
+    let size = 0u64
+    for row in rows {
+        if sr_unknown(row, ["first", "last", "text"]) is .Some(problem) { return .Err(problem) }
+        let span = match sr_span(row, text) { .Ok(found) => found, .Err(problem) => return .Err(problem) }
+        let written = match sr_written(row, "text", text) { .Ok(found) => found, .Err(problem) => return .Err(problem) }
+        let Option.Some(fresh) = written else { return .Err("An edit has no `text`.") }
+        size += fresh.len()
+        if size > SR_TEXT_MAX { return .Err("It returned too much text.") }
+        if fresh == text[span.start..span.end] { continue }
+        out.edits.push(sitecrafter.editor.Edit.replace(span, fresh))
+    }
+    out.edits.sort_by(|a: sitecrafter.editor.Edit, b: sitecrafter.editor.Edit| -> std.Ordering {
+        if a.span.start != b.span.start { return if a.span.start < b.span.start { .Less } else { .Greater } }
+        if a.span.end < b.span.end { .Less } else if a.span.end > b.span.end { .Greater } else { .Equal }
+    })
+    for i in 1..out.edits.len() {
+        if out.edits[i].span.start < out.edits[i - 1u64].span.end { return .Err("Two of its edits overlap.") }
+        if out.edits[i].span == out.edits[i - 1u64].span { return .Err("Two of its edits are in the same place.") }
+    }
+    let start = sitecrafter.editor.map_offset(selection.start, out.edits)
+    let end = sitecrafter.editor.map_offset(selection.end, out.edits)
+    out.selection = sitecrafter.editor.Span.new(start, std.num.max(start, end))
+    .Ok(out)
+}
+
+pub fn script_check_result(value: lua.Value, text: str) -> Result<Vec<ScriptNote>, str> {
+    let out: Vec<ScriptNote> = []
+    if value is .Nil { return .Ok(out) }
+    let rows = match sr_rows(value, "notes", SCRIPT_NOTES_MAX) { .Ok(found) => found, .Err(problem) => return .Err(problem) }
+    for row in rows {
+        if sr_unknown(row, ["first", "last", "message", "fix"]) is .Some(problem) { return .Err(problem) }
+        let span = match sr_span(row, text) { .Ok(found) => found, .Err(problem) => return .Err(problem) }
+        let message = match sr_text(row, "message") { .Ok(found) => script_plain(found ?? ""), .Err(problem) => return .Err(problem) }
+        if message.is_empty() { return .Err("A note has no `message`.") }
+        let fix = match sr_written(row, "fix", text) { .Ok(found) => found, .Err(problem) => return .Err(problem) }
+        out.push(ScriptNote { span, message, fix })
+    }
+    out.sort_by(|a: ScriptNote, b: ScriptNote| -> std.Ordering {
+        if a.span.start < b.span.start { .Less } else if a.span.start > b.span.start { .Greater } else { .Equal }
+    })
+    .Ok(out)
+}
+
+pub fn script_suggestion_result(value: lua.Value, text: str) -> Result<Vec<ScriptItem>, str> {
+    let out: Vec<ScriptItem> = []
+    if value is .Nil { return .Ok(out) }
+    let rows = match sr_rows(value, "suggestions", SCRIPT_ITEMS_MAX) { .Ok(found) => found, .Err(problem) => return .Err(problem) }
+    for row in rows {
+        if sr_unknown(row, ["label", "insert", "detail"]) is .Some(problem) { return .Err(problem) }
+        let label = match sr_text(row, "label") { .Ok(found) => script_plain(found ?? ""), .Err(problem) => return .Err(problem) }
+        if label.is_empty() { return .Err("A suggestion has no `label`.") }
+        let detail = match sr_text(row, "detail") { .Ok(found) => script_plain(found ?? ""), .Err(problem) => return .Err(problem) }
+        let insert = match sr_written(row, "insert", text) { .Ok(found) => found ?? label.clone(), .Err(problem) => return .Err(problem) }
+        if insert.is_empty() { return .Err("A suggestion has an empty `insert`.") }
+        out.push(ScriptItem { label, insert, detail })
+    }
+    .Ok(out)
+}
+
+priv fn sr_get(value: lua.Value, key: str) -> lua.Value {
+    let .Table(entries) = value else { return .Nil }
+    for entry in entries { if (lua.Value.to_str(entry.key) ?? "") == key { return entry.value.clone() } }
+    .Nil
+}
+
+/// A name the app does not know is more likely a typing mistake than something to leave out.
+priv fn sr_unknown(value: lua.Value, known: [str]) -> Option<str> {
+    let .Table(entries) = value else { return .Some("It returned a ${lua.Value.type_name(value)} where a table belongs.") }
+    for entry in entries {
+        let name = lua.Value.to_str(entry.key) ?? ""
+        let fine = for want in known { if want == name { break true } } else { false }
+        if fine { continue }
+        if name.is_empty() { return .Some("It returned a list where one entry belongs.") }
+        return .Some("It returned `${script_plain(name)}`, which the app does not know.")
+    }
+    .None
+}
+
+/// The first `most` entries of a list in their order. Holes are left out.
+priv fn sr_rows(value: lua.Value, what: str, most: u64) -> Result<Vec<lua.Value>, str> {
+    let .Table(entries) = value else { return .Err("The ${what} must be a list, not a ${lua.Value.type_name(value)}.") }
+    let order: Vec<(i64, u64)> = []
+    for i in 0..entries.len() {
+        let place = lua.Value.as_i64(entries[i].key) ?? 0i64
+        if place < 1i64 { return .Err("The ${what} must be a list of tables, with `{ { … }, { … } }`.") }
+        order.push((place, i))
+    }
+    order.sort_by(|a: (i64, u64), b: (i64, u64)| -> std.Ordering { if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+    let out: Vec<lua.Value> = []
+    for (_, i) in order {
+        if out.len() == most { break }
+        out.push(entries[i].value.clone())
+    }
+    .Ok(out)
+}
+
+priv fn sr_text(value: lua.Value, key: str) -> Result<Option<str>, str> {
+    let found = sr_get(value, key)
+    match found {
+        .Nil => .Ok(.None),
+        .Str(_) => match lua.Value.to_str(found) {
+            .Some(text) => .Ok(.Some(text)),
+            .None => .Err("`${key}` is not valid UTF-8 text."),
+        },
+        // Numbers are written as Lua does, without a decimal point when they are whole.
+        .Num(_) => match lua.Value.as_i64(found) { .Some(n) => .Ok(.Some("${n}")), .None => .Ok(.Some("${lua.Value.as_num(found) ?? 0.0}")) },
+        _ => .Err("`${key}` must be text, not a ${lua.Value.type_name(found)}."),
+    }
+}
+
+/// Text for the file, with the line endings the file has.
+priv fn sr_written(value: lua.Value, key: str, text: str) -> Result<Option<str>, str> {
+    let found = match sr_text(value, key) { .Ok(read) => read, .Err(problem) => return .Err(problem) }
+    let Option.Some(raw) = found else { return .Ok(.None) }
+    if raw.len() > SR_TEXT_MAX { return .Err("It returned too much text.") }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if (b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8) || b == 127u8 { return .Err("`${key}` has a control character in it.") }
+    }
+    if !raw.contains("\n") { return .Ok(.Some(raw)) }
+    let ending = sitecrafter.editor.document_line_ending(text)
+    if ending == "\n" { return .Ok(.Some(raw)) }
+    .Ok(.Some(raw.replace("\r\n", "\n").replace("\n", ending)))
+}
+
+/// `first` and `last` count bytes from 1 and are both part of the range.
+priv fn sr_span(value: lua.Value, text: str) -> Result<sitecrafter.editor.Span, str> {
+    let first = match lua.Value.as_i64(sr_get(value, "first")) { .Some(n) => n, .None => return .Err("`first` must be a whole number.") }
+    let last = match lua.Value.as_i64(sr_get(value, "last")) { .Some(n) => n, .None => return .Err("`last` must be a whole number.") }
+    let size = text.len().to_i64()
+    if first < 1i64 || first > size + 1i64 || last < first - 1i64 || last > size { return .Err("A position is outside the text (${first} to ${last}, in ${size} bytes).") }
+    let start = (first - 1i64).to_u64()
+    let end = last.to_u64()
+    if !sitecrafter.editor.is_utf8_boundary(text, start) || !sitecrafter.editor.is_utf8_boundary(text, end) { return .Err("A position is in the middle of a character (${first} to ${last}).") }
+    .Ok(sitecrafter.editor.Span.new(start, end))
+}

@@ -1,0 +1,414 @@
+namespace sitecrafter.desktop
+
+// Runs the scripts of plugins that are on: commands from the search window, checks after a pause
+// in typing, and suggestions beside the caret. A script only proposes; what it returns has been
+// checked in packages/plugins before anything here uses it.
+
+/// A command, check or suggestion that is offered for the open file.
+@derive(Eq, Show)
+struct ShellScriptAction {
+    /// `kind/plugin/id`, to tell it from all others.
+    key: str
+    kind: sitecrafter.plugins.ScriptKind
+    plugin: str
+    /// The plugin's name, as shown.
+    source: str
+    item: sitecrafter.app.PluginAction
+}
+
+/// One plugin's interpreter.
+priv struct ShellScriptRunner {
+    plugin: str
+    runner: sitecrafter.plugins.ScriptRunner
+}
+
+/// Something that failed the last time it ran.
+@derive(Eq, Show)
+struct ShellScriptTrouble {
+    key: str
+    plugin: str
+    label: str
+    problem: str
+    /// Failures in a row. At `SCRIPT_FAILURES_MAX` it is off until it is turned on again.
+    failures: u64
+}
+
+@derive(Eq, Show)
+struct ShellScriptNote {
+    source: str
+    label: str
+    line: u64
+    note: sitecrafter.plugins.ScriptNote
+}
+
+pub struct ShellScriptsState {
+    runners: Vec<ShellScriptRunner> = []
+    troubles: Vec<ShellScriptTrouble> = []
+    /// Notes on the open file, and the tab and revision they are about.
+    notes: Vec<ShellScriptNote> = []
+    tab: u64 = 0u64
+    revision: u64 = 0u64
+    /// Checks still to run, and what they found so far. The notes change once all have run.
+    waiting: Vec<ShellScriptAction> = []
+    found: Vec<ShellScriptNote> = []
+    /// Look at the file again even though it is the same.
+    stale: bool = true
+    /// The file is too long to check.
+    skipped: bool = false
+}
+
+fn shell_script_off(s: ShellScriptsState, key: str) -> bool {
+    for trouble in s.troubles { if trouble.key == key { return trouble.failures >= sitecrafter.plugins.SCRIPT_FAILURES_MAX } }
+    false
+}
+
+/// What plugins offer for a file: only those that are on for the site, whose scripts were agreed to.
+fn shell_script_actions(plugins: ShellPluginsState, scripts: ShellScriptsState, site: str, path: str, kind: sitecrafter.plugins.ScriptKind) -> Vec<ShellScriptAction> {
+    let out: Vec<ShellScriptAction> = []
+    if plugins.items.is_empty() { return out }
+    let language = sitecrafter.app.plugin_language_for_path(path)
+    for entry in plugins.items {
+        if !shell_script_plugin_runs(plugins, entry, site) { continue }
+        let list = match kind { .Command => entry.plugin.commands, .Check => entry.plugin.checks, .Suggestion => entry.plugin.suggestions }
+        for item in list {
+            let key = "${sitecrafter.plugins.script_group(kind)}/${entry.id}/${item.id}"
+            if !item.languages.contains(language) || shell_script_off(scripts, key) { continue }
+            out.push(ShellScriptAction { key, kind, plugin: entry.id.clone(), source: entry.plugin.name.clone(), item: item.clone() })
+        }
+    }
+    out
+}
+
+priv fn shell_script_plugin_runs(plugins: ShellPluginsState, entry: sitecrafter.app.PluginInstalled, site: str) -> bool {
+    entry.problem.is_empty() && !entry.plugin.code.is_empty() && sitecrafter.app.plugin_is_on(plugins.switches, entry.id)
+        && !sitecrafter.app.plugin_is_off_for_site(plugins.switches, site, entry.id)
+        && sitecrafter.app.plugin_is_allowed(plugins.switches, entry.plugin)
+}
+
+/// The place of a plugin's interpreter in the list. It is made when first needed.
+priv fn shell_script_runner(mut s: ShellState, plugin: str) -> u64 {
+    for i in 0..s.scripts.runners.len() { if s.scripts.runners[i].plugin == plugin { return i } }
+    let code = for entry in s.plugins.items { if entry.id == plugin { break entry.plugin.code.clone() } } else { "" }
+    s.scripts.runners.push(ShellScriptRunner { plugin: plugin.clone(), runner: sitecrafter.plugins.ScriptRunner.new(code) })
+    s.scripts.runners.len() - 1u64
+}
+
+/// Plugins changed: start their scripts afresh and check the file again.
+fn shell_scripts_reset(mut s: ShellScriptsState) {
+    s.runners = []
+    s.waiting = []
+    s.stale = true
+}
+
+/// Forget earlier failures of one plugin, so that all of it is tried again.
+fn shell_scripts_forgive(mut s: ShellScriptsState, plugin: str) {
+    let kept: Vec<ShellScriptTrouble> = []
+    for trouble in s.troubles { if trouble.plugin != plugin { kept.push(trouble.clone()) } }
+    s.troubles = kept
+    s.stale = true
+}
+
+/// The site's pages changed, so scripts need a new list of them.
+fn shell_scripts_drop_site(mut s: ShellScriptsState) {
+    for i in 0..s.runners.len() { sitecrafter.plugins.ScriptRunner.drop_site(mut s.runners[i].runner) }
+}
+
+fn shell_script_worked(mut s: ShellScriptsState, key: str) {
+    let kept: Vec<ShellScriptTrouble> = []
+    for trouble in s.troubles { if trouble.key != key { kept.push(trouble.clone()) } }
+    s.troubles = kept
+}
+
+/// Count a failure. Returns how many there were in a row.
+fn shell_script_failed(mut s: ShellScriptsState, action: ShellScriptAction, problem: str) -> u64 {
+    for i in 0..s.troubles.len() {
+        if s.troubles[i].key != action.key { continue }
+        s.troubles[i].failures += 1u64
+        s.troubles[i].problem = problem.clone()
+        return s.troubles[i].failures
+    }
+    s.troubles.push(ShellScriptTrouble { key: action.key.clone(), plugin: action.plugin.clone(), label: action.item.label.clone(), problem: problem.clone(), failures: 1u64 })
+    1u64
+}
+
+/// Say that something failed: the first time, and when it is switched off. A command says so each time.
+priv fn shell_script_report(mut s: ShellState, action: ShellScriptAction, problem: str) {
+    let failures = shell_script_failed(mut s.scripts, action, problem)
+    if failures == sitecrafter.plugins.SCRIPT_FAILURES_MAX {
+        shell_ui_show_toast(mut s.ui, .Danger, "${action.item.label} is off now", "It failed ${failures} times in a row. You can turn it on again on the Plugins page.")
+    } else if failures == 1u64 || action.kind == .Command {
+        shell_ui_show_toast(mut s.ui, .Danger, "${action.item.label} did not work", "${action.source}: ${shell_plugin_quotes(problem)}")
+    }
+}
+
+priv fn shell_script_page(s: ShellState, text: str, range: sitecrafter.editor.Span) -> sitecrafter.plugins.ScriptPage {
+    sitecrafter.plugins.ScriptPage {
+        path: shell_project_relative(s.project_root, s.path), language: sitecrafter.app.plugin_language_for_path(s.path), text: text.clone(), range
+    }
+}
+
+// Commands
+
+priv const SCRIPT_COMMAND: str = "plugin:"
+
+/// The app's commands, then those of plugins for the open file.
+fn shell_script_palette(s: ShellState) -> Vec<sitecrafter.app.ProjectPaletteCommand> {
+    let out = sitecrafter.app.project_palette_catalog()
+    if !shell_has_tabs(s) { return out }
+    for action in shell_script_actions(s.plugins, s.scripts, s.project_root, s.path, .Command) {
+        out.push(sitecrafter.app.ProjectPaletteCommand {
+            id: "${SCRIPT_COMMAND}${action.key}", label: action.item.label.clone(), shortcut: "", keywords: ["plugin", action.source.clone()], source: action.source.clone()
+        })
+    }
+    out
+}
+
+/// Run a plugin's command from the search window. Returns false when `id` is not one.
+fn shell_script_command(mut s: ShellState, id: str, mut cmds: ui.Cmds<Msg>) -> bool {
+    if !id.starts_with(SCRIPT_COMMAND) { return false }
+    if s.mode != .Source || !(s.page is .Editor) {
+        s.search.notice = "Commands of plugins work on the text. Switch to Source first."
+        return true
+    }
+    s.search.open = false
+    for action in shell_script_actions(s.plugins, s.scripts, s.project_root, s.path, .Command) {
+        if "${SCRIPT_COMMAND}${action.key}" == id { shell_script_run_command(mut s, action, mut cmds) }
+    }
+    true
+}
+
+priv fn shell_script_run_command(mut s: ShellState, action: ShellScriptAction, mut cmds: ui.Cmds<Msg>) {
+    let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+    let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+    let end = std.num.min(std.num.max(s.selection_anchor, s.selection_caret), text.len())
+    let start = std.num.min(std.num.min(s.selection_anchor, s.selection_caret), end)
+    let page = shell_script_page(s, text, sitecrafter.editor.Span.new(start, end))
+    let at = shell_script_runner(mut s, action.plugin)
+    cmds.focus(shell_editor_field_key())
+    let done = match sitecrafter.plugins.ScriptRunner.command(mut s.scripts.runners[at].runner, action.item.id, page) {
+        .Ok(found) => found,
+        .Err(failure) => {
+            shell_script_report(mut s, action, failure.message)
+            return
+        },
+    }
+    shell_script_worked(mut s.scripts, action.key)
+    if !done.edits.is_empty() && !shell_script_apply(mut s, revision, done.edits, done.selection) { return }
+    s.editor_note = if done.edits.is_empty() { "${action.item.label}: nothing to change." } else { "${action.item.label}: done. Undo takes it back." }
+    if !done.message.is_empty() { shell_ui_show_toast(mut s.ui, .Info, action.item.label, done.message) }
+}
+
+/// Apply a script's edits as one step that Undo takes back.
+priv fn shell_script_apply(mut s: ShellState, revision: u64, edits: Vec<sitecrafter.editor.Edit>, selection: sitecrafter.editor.Span) -> bool {
+    match sitecrafter.app.TabSession.apply_edits(mut s.session, s.active_id, revision, edits) {
+        .Applied { .. } => {
+            s.selection_anchor = selection.start
+            s.selection_caret = selection.end
+            let _ = shell_reload_editor(mut s, s.editor_generation + 1u64)
+            true
+        },
+        .Rejected(_) | .MissingTab => {
+            s.editor_note = "The text changed at the same moment. Try again."
+            false
+        },
+    }
+}
+
+// Checks
+
+/// Check the open file once typing has paused: one check each time, so the window stays quick.
+fn shell_scripts_tick(mut s: ShellState) {
+    if !shell_has_tabs(s) { return }
+    let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+    if s.scripts.tab != s.active_id {
+        s.scripts.notes = []
+        s.scripts.skipped = false
+    }
+    if s.scripts.stale || s.scripts.tab != s.active_id || s.scripts.revision != revision {
+        // The side panel waits for the same pause, and reads the site first.
+        if s.side.stale || s.side.tab != s.active_id || s.side.revision != revision { return }
+        s.scripts.stale = false
+        s.scripts.tab = s.active_id
+        s.scripts.revision = revision
+        s.scripts.found = []
+        s.scripts.waiting = shell_script_actions(s.plugins, s.scripts, s.project_root, s.path, .Check)
+        let size = if s.scripts.waiting.is_empty() { 0u64 } else { (sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? "").len() }
+        s.scripts.skipped = size > sitecrafter.plugins.SCRIPT_CHECK_TEXT_MAX
+        if s.scripts.skipped { s.scripts.waiting = [] }
+        if s.scripts.waiting.is_empty() { s.scripts.notes = [] }
+        return
+    }
+    if s.scripts.waiting.is_empty() { return }
+    let action = s.scripts.waiting[0u64].clone()
+    s.scripts.waiting = s.scripts.waiting[1u64..].to_vec()
+    let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+    let page = shell_script_page(s, text, sitecrafter.editor.Span.new(0u64, 0u64))
+    let at = shell_script_runner(mut s, action.plugin)
+    match sitecrafter.plugins.ScriptRunner.check(mut s.scripts.runners[at].runner, action.item.id, page) {
+        .Ok(notes) => {
+            shell_script_worked(mut s.scripts, action.key)
+            let lines = sitecrafter.editor.LineIndex.new(text)
+            for note in notes {
+                s.scripts.found.push(ShellScriptNote {
+                    source: action.source.clone(), label: action.item.label.clone()
+                    line: sitecrafter.editor.LineIndex.line_of(lines, note.span.start) + 1u64, note: note.clone()
+                })
+            }
+        },
+        .Err(failure) => shell_script_report(mut s, action, failure.message),
+    }
+    if s.scripts.waiting.is_empty() { s.scripts.notes = std.mem.take(mut s.scripts.found) }
+}
+
+/// The note at `index`, when the text is still the one it is about.
+priv fn shell_script_note(mut s: ShellState, index: u64) -> Option<ShellScriptNote> {
+    let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+    if index >= s.scripts.notes.len() { return .None }
+    if s.scripts.tab != s.active_id || s.scripts.revision != revision {
+        s.editor_note = "The text has changed. The checks run again in a moment."
+        return .None
+    }
+    .Some(s.scripts.notes[index].clone())
+}
+
+/// Select what a note is about.
+fn shell_script_open_note(mut s: ShellState, index: u64, mut cmds: ui.Cmds<Msg>) {
+    let Option.Some(found) = shell_script_note(mut s, index) else { return }
+    let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+    let place = sitecrafter.app.diagnostic_nav_locate(text, found.line, 1u64)
+    shell_activate_content_tab(mut s, s.active_id, shell_project_relative(s.project_root, s.path), Option.Some(place), mut cmds)
+    s.selection_anchor = found.note.span.start
+    s.selection_caret = found.note.span.end
+    let _ = s.book.position(s.pane, 0u64, ui.doc.Selection { anchor: s.selection_anchor, caret: s.selection_caret }, 0.0)
+}
+
+/// Write the text that a note offers. The other notes move along, so they can be used at once.
+fn shell_script_fix_note(mut s: ShellState, index: u64, mut cmds: ui.Cmds<Msg>) {
+    let Option.Some(found) = shell_script_note(mut s, index) else { return }
+    let Option.Some(fix) = found.note.fix else { return }
+    let span = found.note.span
+    let edits = [sitecrafter.editor.Edit.replace(span, fix)]
+    if !shell_script_apply(mut s, s.scripts.revision, edits.to_vec(), sitecrafter.editor.Span.new(span.start, span.start + fix.len())) { return }
+    if s.mode == .Source { cmds.focus(shell_editor_field_key()) }
+    s.editor_note = "${found.label}: fixed. Undo takes it back."
+    s.scripts.notes = shell_script_notes_after(s.scripts.notes, index, edits.to_vec())
+    s.scripts.revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+    s.scripts.stale = true
+}
+
+/// The notes that are left after an edit, without those it touched.
+fn shell_script_notes_after(notes: Vec<ShellScriptNote>, index: u64, edits: Vec<sitecrafter.editor.Edit>) -> Vec<ShellScriptNote> {
+    let out: Vec<ShellScriptNote> = []
+    let gone = notes[index].note.span
+    for i in 0..notes.len() {
+        let span = notes[i].note.span
+        if i == index || (span.start < gone.end && span.end > gone.start) { continue }
+        let kept = notes[i].clone()
+        if span.start >= gone.end {
+            let start = sitecrafter.editor.map_offset(span.start, edits)
+            kept.note.span = sitecrafter.editor.Span.new(start, start + span.end - span.start)
+        }
+        out.push(kept)
+    }
+    out
+}
+
+/// Plugin notes, under the app's own in the Checks panel.
+fn shell_script_notes_draw(mut v: ui.View<Msg>, s: ShellScriptsState) needs { serum.Appearance } {
+    if s.skipped { serum.components.hint(mut v, "scripts_skipped", "Checks of plugins skip files over ${sitecrafter.plugins.SCRIPT_CHECK_TEXT_MAX / 1024u64} KB.") }
+    if s.notes.is_empty() { return }
+    serum.components.hint(mut v, "scripts_help", "From your plugins:")
+    for i in 0..s.notes.len() {
+        let item = s.notes[i]
+        v.row("script_note_${i}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.col("text", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                serum.components.choice_row(mut v, "open", item.note.message, "Line ${item.line}, ${item.source}", false, Msg.Plugins(.Note(i)))
+            }
+            if item.note.fix is .Some(fix) {
+                serum.components.action(mut v, "fix", "Fix", .Secondary, Msg.Plugins(.Fix(i)))
+                let brief = sitecrafter.plugins.script_plain(fix)
+                v.describe(0u8, if brief.is_empty() { "Remove it, on line ${item.line}" } else { "Change it to “${brief}”, on line ${item.line}" })
+            }
+        }
+    }
+}
+
+// Suggestions
+
+/// Suggestions of plugins that apply at the caret, with the word each is about. `asked` is for
+/// Ctrl+Space, which also runs those that would be too slow or too eager while typing.
+fn shell_script_suggesters(plugins: ShellPluginsState, scripts: ShellScriptsState, site: str, path: str, text: str, caret: u64, pages: u64, asked: bool) -> Vec<(ShellScriptAction, sitecrafter.editor.Span)> {
+    let out: Vec<(ShellScriptAction, sitecrafter.editor.Span)> = []
+    for action in shell_script_actions(plugins, scripts, site, path, .Suggestion) {
+        if !asked && (action.item.after.is_empty() || (action.item.pages && pages > sitecrafter.plugins.SCRIPT_SITE_PAGES_AUTO)) { continue }
+        if sitecrafter.app.plugin_word_at(text, caret, action.item.after) is .Some(word) { out.push((action.clone(), word)) }
+    }
+    out
+}
+
+priv fn shell_script_page_count(entries: Vec<sitecrafter.editor.ContentEntry>) -> u64 {
+    let count = 0u64
+    for entry in entries { if entry.kind == .Page && !entry.is_dir { count += 1u64 } }
+    count
+}
+
+priv fn shell_script_suggesters_now(s: ShellState, text: str, asked: bool) -> Vec<(ShellScriptAction, sitecrafter.editor.Span)> {
+    shell_script_suggesters(s.plugins, s.scripts, s.project_root, s.path, text, s.selection_caret, shell_script_page_count(s.content.entries), asked)
+}
+
+/// Whether a plugin has suggestions for what was just typed.
+fn shell_script_suggests(s: ShellState, text: str) -> bool { !shell_script_suggesters_now(s, text, false).is_empty() }
+
+/// Ask the plugins for suggestions. Those about the same word share a list.
+fn shell_script_suggest(mut s: ShellState, asked: bool, replace: bool) -> Option<sitecrafter.app.EditorCompletionPlan> {
+    let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+    let plan: Option<sitecrafter.app.EditorCompletionPlan> = .None
+    for (action, word) in shell_script_suggesters_now(s, text, asked) {
+        let at = shell_script_runner(mut s, action.plugin)
+        let site: Vec<sitecrafter.plugins.ScriptSitePage> = if action.item.pages && sitecrafter.plugins.ScriptRunner.needs_site(s.scripts.runners[at].runner) {
+            sitecrafter.app.plugin_site_pages(s.content.entries)
+        } else { [] }
+        let page = shell_script_page(s, text, word)
+        let found = match sitecrafter.plugins.ScriptRunner.suggest(mut s.scripts.runners[at].runner, action.item.id, page, action.item.pages, site) {
+            .Ok(items) => items,
+            .Err(failure) => {
+                shell_script_report(mut s, action, failure.message)
+                continue
+            },
+        }
+        shell_script_worked(mut s.scripts, action.key)
+        if found.is_empty() { continue }
+        let more = sitecrafter.app.EditorCompletionPlan {
+            kind: .Plugin, start: word.start, end: if replace { sitecrafter.app.plugin_word_end(text, word.end) } else { word.end }
+            query: text[word.start..word.end].clone()
+        }
+        for item in found {
+            more.items.push(sitecrafter.app.EditorCompletionItem {
+                label: item.label.clone(), detail: if item.detail.is_empty() { action.source.clone() } else { item.detail.clone() }, kind: .Plugin, insert: item.insert.clone()
+            })
+        }
+        plan = shell_script_join(move plan, .Some(more))
+    }
+    plan
+}
+
+/// Add the second list to the first, when both are about the same word.
+fn shell_script_join(move first: Option<sitecrafter.app.EditorCompletionPlan>, move second: Option<sitecrafter.app.EditorCompletionPlan>) -> Option<sitecrafter.app.EditorCompletionPlan> {
+    let Option.Some(more) = second else { return first }
+    let Option.Some(plan) = first else { return .Some(more) }
+    if plan.start == more.start { for item in more.items { plan.items.push(item.clone()) } }
+    .Some(plan)
+}
+
+/// What failed in a plugin, on its card on the Plugins page.
+fn shell_script_troubles_draw(mut v: ui.View<Msg>, s: ShellScriptsState, plugin: str) needs { serum.Appearance } {
+    let off = false
+    for i in 0..s.troubles.len() {
+        let trouble = s.troubles[i]
+        if trouble.plugin != plugin { continue }
+        let stopped = trouble.failures >= sitecrafter.plugins.SCRIPT_FAILURES_MAX
+        off = off || stopped
+        serum.components.problem(mut v, "trouble_${i}", "${trouble.label} ${if stopped { "is off, as it failed ${trouble.failures} times in a row" } else { "did not work the last time" }}. ${shell_plugin_quotes(trouble.problem)}")
+    }
+    if off { serum.components.action(mut v, "retry", "Turn it on again", .Secondary, Msg.Plugins(.Retry(plugin.clone()))) }
+}

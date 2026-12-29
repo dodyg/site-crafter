@@ -22,7 +22,7 @@ If you quit with unsaved work, the app asks first. If it crashes, it offers to b
 
 Press **F1** for help with whatever is on screen. The Help page also explains every setting in `bouze.yml`, each build step, and how to add things like a blog, a feed or site search.
 
-The **Plugins** page installs things that other people made: themes, snippets, site starters, recipes and help. There are four small ones to try, or to copy, in [examples/plugins](examples/plugins).
+The **Plugins** page installs things that other people made: themes, snippets, site starters, recipes, help, and scripts that check or change your text. There are five small ones to try, or to copy, in [examples/plugins](examples/plugins).
 
 ### Shortcuts
 
