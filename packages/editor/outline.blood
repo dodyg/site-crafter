@@ -1,0 +1,182 @@
+namespace sitecrafter.editor
+
+// The outline as people read it: a tree of named parts, without the inline tags that make up
+// most of an HTML file.
+
+/// One row of the outline tree.
+@derive(Eq, Show)
+pub struct OutlineRow {
+    pub label: str
+    /// What tells this part from others of its kind: an id, a class, a condition or a value.
+    pub detail: str
+    pub depth: u64
+    /// Where the part starts, and where everything under it ends.
+    pub start: u64
+    pub end: u64
+    pub has_children: bool
+}
+
+/// Build the tree rows for `items`, which are ordered by where they start.
+pub fn outline_rows(text: str, items: [OutlineItem]) -> Vec<OutlineRow> {
+    let rows: Vec<OutlineRow> = []
+    let open: Vec<u64> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        // Spans from older, longer text would point past the end.
+        if item.span.end > text.len() || !ol_worth_listing(text, item) { continue }
+        while open.len() > 0u64 && rows[open[open.len() - 1u64]].end <= item.span.start { let _ = open.pop() ?? 0u64 }
+        if open.len() > 0u64 { rows[open[open.len() - 1u64]].has_children = true }
+        let (label, detail) = ol_name(text, item)
+        rows.push(OutlineRow {
+            label
+            detail
+            depth: open.len()
+            start: item.span.start
+            end: ol_end(text, items, i)
+            has_children: false
+        })
+        open.push(rows.len() - 1u64)
+    }
+    rows
+}
+
+/// Rows that show while the parts starting at `folded` are closed.
+pub fn outline_visible(rows: [OutlineRow], folded: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let hidden_to = 0u64
+    for i in 0..rows.len() {
+        if rows[i].start < hidden_to { continue }
+        out.push(i)
+        if rows[i].has_children && folded.contains(rows[i].start) { hidden_to = rows[i].end }
+    }
+    out
+}
+
+/// The innermost of the `visible` rows that holds `offset`.
+pub fn outline_current(rows: [OutlineRow], visible: [u64], offset: u64) -> Option<u64> {
+    let found: Option<u64> = Option.None
+    for i in visible {
+        if rows[i].start > offset { break }
+        if offset < rows[i].end { found = Option.Some(i) }
+    }
+    found
+}
+
+/// A heading holds everything up to the next heading of its level; other parts have their own end.
+priv fn ol_end(text: str, items: [OutlineItem], at: u64) -> u64 {
+    if items[at].kind != .Heading { return items[at].span.end }
+    for j in at + 1u64..items.len() {
+        if items[j].kind == .Heading && items[j].level <= items[at].level { return items[j].span.start }
+    }
+    // The end of the file still belongs to the last heading.
+    text.len() + 1u64
+}
+
+/// Tags and blocks within one line are details of that line, except the ones that name a part.
+priv fn ol_worth_listing(text: str, item: OutlineItem) -> bool {
+    if !(item.kind is .Element | .LiquidBlock) { return true }
+    if (slice_text(text, item.span) ?? "").contains("\n") { return true }
+    item.kind == .Element && (ol_is_heading(text, item.title_span) || ol_is_landmark(text, item.title_span))
+}
+
+priv fn ol_is_heading(text: str, name: Span) -> bool {
+    for tag in ["title", "h1", "h2", "h3", "h4", "h5", "h6"] { if st_name_is(text, name, tag) { return true } }
+    false
+}
+
+priv fn ol_is_landmark(text: str, name: Span) -> bool {
+    for tag in ["header", "nav", "main", "section", "article", "aside", "footer", "form"] { if st_name_is(text, name, tag) { return true } }
+    false
+}
+
+priv fn ol_name(text: str, item: OutlineItem) -> (str, str) {
+    let title = (slice_text(text, item.title_span) ?? "").trim()
+    match item.kind {
+        .FrontMatter => ("Front matter", ""),
+        .CodeFence => ("Code", title),
+        .Element => (title, if ol_is_heading(text, item.title_span) { ol_inner_text(text, item.span) } else { ol_selector(text, item) }),
+        .LiquidBlock => (title, ol_condition(text, item)),
+        .YamlSection => (title, ol_value(text, item)),
+        .CssRule => (ol_single_line(title), ""),
+        _ => (title, ""),
+    }
+}
+
+/// `#id` or the first `.class` of an element.
+priv fn ol_selector(text: str, item: OutlineItem) -> str {
+    let class = ""
+    let i = item.title_span.end
+    while i < item.span.end && text.byte(i) != 62u8 {
+        let start = i
+        while i < item.span.end && !st_space(text.byte(i)) && text.byte(i) != 61u8 && text.byte(i) != 62u8 { i += 1u64 }
+        let name = Span.new(start, i)
+        if i >= item.span.end || text.byte(i) != 61u8 {
+            if i < item.span.end && text.byte(i) != 62u8 { i += 1u64 }
+            continue
+        }
+        i += 1u64
+        if i >= item.span.end { break }
+        let quote = text.byte(i)
+        let quoted = quote == 34u8 || quote == 39u8
+        if quoted { i += 1u64 }
+        let value_start = i
+        while i < item.span.end && (if quoted { text.byte(i) != quote } else { !st_space(text.byte(i)) && text.byte(i) != 62u8 }) { i += 1u64 }
+        let value = (slice_text(text, Span.new(value_start, i)) ?? "").trim()
+        if quoted && i < item.span.end { i += 1u64 }
+        // Computed names say little and are long.
+        if value.is_empty() || value.contains("{") { continue }
+        if st_name_is(text, name, "id") { return "#${value}" }
+        if st_name_is(text, name, "class") && class.is_empty() { class = ".${value.split(" ")[0]}" }
+    }
+    class
+}
+
+/// The words after a Liquid tag's name, such as `post in collections.post`.
+priv fn ol_condition(text: str, item: OutlineItem) -> str {
+    let i = item.title_span.end
+    while i + 1u64 < item.span.end && !(text.byte(i) == 37u8 && text.byte(i + 1u64) == 125u8) { i += 1u64 }
+    if i > item.title_span.end && text.byte(i - 1u64) == 45u8 { i -= 1u64 }
+    ol_single_line(slice_text(text, Span.new(item.title_span.end, i)) ?? "")
+}
+
+/// The value beside a YAML key, when it is on the same line.
+priv fn ol_value(text: str, item: OutlineItem) -> str {
+    let from = item.title_span.end
+    while from < text.len() && text.byte(from) != 58u8 { from += 1u64 }
+    if from >= text.len() { return "" }
+    let value = (slice_text(text, Span.new(from + 1u64, st_line_content_end(text, from))) ?? "").trim()
+    if value == "\"\"" || value == "''" { "" } else { value }
+}
+
+/// What an element says, without its tags. Empty when Liquid decides it.
+priv fn ol_inner_text(text: str, span: Span) -> str {
+    let out = ""
+    let from = span.start
+    let in_tag = false
+    for i in span.start..span.end {
+        let b = text.byte(i)
+        if b == 60u8 && !in_tag {
+            out = "${out}${slice_text(text, Span.new(from, i)) ?? ""}"
+            in_tag = true
+        } else if b == 62u8 && in_tag {
+            in_tag = false
+            from = i + 1u64
+        }
+    }
+    if out.contains("{%") { "" } else { ol_single_line(out) }
+}
+
+priv fn ol_single_line(text: str) -> str {
+    let out = ""
+    let gap = false
+    let from = 0u64
+    for i in 0..text.len() + 1u64 {
+        if i < text.len() && !st_space(text.byte(i)) { continue }
+        if i > from {
+            out = if gap { "${out} ${text[from..i]}" } else { text[from..i].clone() }
+            gap = true
+        }
+        from = i + 1u64
+    }
+    out
+}

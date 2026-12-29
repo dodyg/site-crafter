@@ -1,0 +1,72 @@
+namespace sitecrafter.editor.ui
+
+const OUTLINE_INDENT: f32 = 12.0
+const OUTLINE_MARKER: f32 = 16.0
+
+/// The document's parts as a tree beside the source. The part holding the caret is marked.
+fn draw_source_outline<Msg>(
+    rows: Vec<sitecrafter.editor.OutlineRow>,
+    folded: Vec<u64>,
+    caret: u64,
+    width: f32,
+    wrap: |SourceMsg| -> Msg from { wrap },
+    mut v: ui.View<Msg>,
+) {
+    let p = serum.palette(.Dark)
+    let heading = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
+        color: .Some(p.muted)
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    let name_font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let name = v.style(ui.Style { font: name_font, color: .Some(p.text) })
+    let meta = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(p.muted), pad: ui.Insets { left: 5.0, top: 0.0, right: 0.0, bottom: 0.0 } })
+    let arrow = v.style(ui.Style {
+        font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center)
+        color: .Some(p.muted)
+        hover_color: .Some(p.text)
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.border)
+        pressed_bg: .Some(p.border)
+        border: .Some(ui.Color.clear())
+        radius: 4.0
+        pad: ui.Insets.all(0.0)
+    })
+    let visible = sitecrafter.editor.outline_visible(rows, folded)
+    let current = sitecrafter.editor.outline_current(rows, visible, caret)
+    v.col("outline_panel", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: 2.0 }) { mut v =>
+        v.text("outline_title", "Outline", heading)
+        v.scroll("outline_scroll", ui.Box { h: .Fill, w: .Fill, gap: 1.0 }, |mut v| {
+            for i in visible {
+                let row = rows[i]
+                let active = current == .Some(i)
+                let indent = std.num.min(row.depth, 6u64).to_f32() * OUTLINE_INDENT
+                let style = v.style(ui.Style {
+                    bg: .Some(if active { p.selected } else { ui.Color.clear() })
+                    hover_bg: .Some(if active { p.selected } else { p.raised })
+                    radius: 5.0
+                    pad: ui.Insets { left: 2.0 + indent, top: 0.0, right: 6.0, bottom: 0.0 }
+                })
+                v.row("outline_row_${i}", ui.Box { h: .Fixed { pt: 24.0 }, w: .Fill, gap: 2.0, align: .Center, style }) { mut v =>
+                    v.on_click(wrap(SourceMsg.Navigate { offset: row.start }))
+                    v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "${row.label} ${row.detail}")
+                    if row.has_children {
+                        let open = !folded.contains(row.start)
+                        v.button_box("outline_fold_${i}", if open { "▾" } else { "▸" }, .Fixed { pt: OUTLINE_MARKER }, .Fixed { pt: 18.0 }, arrow,
+                            wrap(SourceMsg.ToggleFold { start: row.start }))
+                        v.describe(if open { ui.EXPANDED } else { 0u8 }, if open { "Collapse" } else { "Expand" })
+                    } else {
+                        v.spacer("outline_leaf", .Fixed { pt: OUTLINE_MARKER }, .Fixed { pt: 1.0 })
+                    }
+                    let room = width - indent - OUTLINE_MARKER - 20.0
+                    let label = ui.tokens.fit(row.label, (room / 6.4).max(6.0).to_u64(), .Right)
+                    v.text("outline_name", label, name)
+                    let left = room - v.measure_text(label, name_font) - 10.0
+                    if !row.detail.is_empty() && left > 24.0 {
+                        v.text("outline_detail", ui.tokens.fit(row.detail, (left / 5.8).to_u64(), .Right), meta)
+                    }
+                }
+            }
+        })
+    }
+}

@@ -1,20 +1,5 @@
 namespace sitecrafter.editor.ui
 
-test "source outline exposes clickable entries and fold toggles" {
-    let text = "# One\nbody\n## Two\nmore\n"
-    let structure = sitecrafter.editor.structure_for(text, .Markdown)
-    assert structure.outline.len() >= 2u64
-    assert structure.folds.len() >= 1u64
-    let fold = structure.folds[0u64]
-    assert source_fold_at_start(fold.span.start, structure.folds) is .Some(_)
-    assert source_outline_hidden(fold.span.start + 1u64, structure.folds, [fold.span.start])
-    assert !source_outline_hidden(fold.span.start, structure.folds, [fold.span.start])
-    let long = source_outline_title("A very long heading that should be shortened")
-    assert long.ends_with("...")
-    assert long.len() <= 31u64
-    assert source_outline_title("Short") == "Short"
-}
-
 priv struct PolishState {
     book: ui.SharedDocument
     pane: ui.authority.Owner
@@ -28,7 +13,6 @@ priv fn polish_draw(s: PolishState, mut v: ui.View<SourceMsg>) {
         s.pane,
         "post.md",
         s.structure.outline,
-        s.structure.folds,
         [],
         s.text,
         "",
@@ -45,7 +29,7 @@ priv fn polish_draw(s: PolishState, mut v: ui.View<SourceMsg>) {
     )
 }
 
-test "source view renders clickable outline and fold controls" {
+test "source view renders clickable outline rows and fold controls" {
     let w = ui.Scene.open_in<SourceMsg>(1u64, 128u64, 800.0, 600.0)
     let sh = ui.Window.headless(.Dark)
     let text = "# One\nbody\n## Two\nmore\n"
@@ -58,8 +42,12 @@ test "source view renders clickable outline and fold controls" {
     let state = PolishState { book: move book, pane, text, structure }
     let _ = w.step_with(state, mut sh, ui.OutlineText {}, polish_draw)
     let scroll = ui.key("source_root").child("source_body").child("outline_panel").child("outline_scroll")
-    assert w.rect_of(scroll.child("outline_row_0").child("outline_0")) is .Some
+    let .Some(first) = w.rect_of(scroll.child("outline_row_0").child("outline_name")) else { assert false; return }
+    let .Some(second) = w.rect_of(scroll.child("outline_row_1").child("outline_name")) else { assert false; return }
+    // A heading with parts under it has an arrow, and those parts sit further in.
+    assert second.x > first.x
     assert w.rect_of(scroll.child("outline_row_0").child("outline_fold_0")) is .Some
+    assert w.rect_of(scroll.child("outline_row_1").child("outline_fold_1")) is .None
     assert w.rect_of(ui.key("source_root").child("source_toolbar_scroll")) is .Some
     assert w.rect_of(ui.key("source_root").child("source_inserts").child("insert_row_0").child("insert_0")) is .Some
 }
@@ -67,7 +55,7 @@ test "source view renders clickable outline and fold controls" {
 test "source text wraps to the editor pane rather than the window" {
     let w = ui.Scene.open_in<SourceMsg>(1u64, 128u64, 900.0, 600.0)
     let sh = ui.Window.headless(.Dark)
-    let text = "word word\n"
+    let text = "# word word\n"
     let .Some(book) = ui.SharedDocument.new(ui.key("pane_book"), text.clone(), ui.doc.HistoryLimit {}, 1u64) else { assert false; return }
     let .Some(pane) = book.mount(ui.key("pane_editor"), 1u64) else { assert false; return }
     let state = PolishState { book: move book, pane, text, structure: sitecrafter.editor.structure_for(text, .Markdown) }
@@ -75,5 +63,59 @@ test "source text wraps to the editor pane rather than the window" {
     let stack = ui.key("source_root").child("source_body").child("editor_panel").child("editor_stack")
     let .Some(rect) = w.rect_of(stack) else { assert false; return }
     // draw_source_core derives the wrap width from these fixed parts.
-    assert rect.w == 900.0 - 16.0 - 180.0 - 8.0
+    assert rect.w == 900.0 - 16.0 - 210.0 - 8.0
+}
+
+priv struct OutlineClickState {
+    outline: Vec<sitecrafter.editor.OutlineRow>
+    moved: Option<u64> = Option.None
+    folded: Vec<u64> = []
+}
+
+priv fn outline_click_draw(s: OutlineClickState, mut v: ui.View<SourceMsg>) {
+    draw_source_outline(s.outline, s.folded, 0u64, 210.0, |msg: SourceMsg| -> SourceMsg { msg }, mut v)
+}
+
+priv fn outline_click_on(mut s: OutlineClickState, move msg: SourceMsg, move cmds: ui.Cmds<SourceMsg>) -> ui.Cmds<SourceMsg> {
+    match move msg {
+        .Navigate { offset } => s.moved = Option.Some(offset),
+        .ToggleFold { start } => s.folded = [start],
+        _ => (),
+    }
+    cmds
+}
+
+test "an outline row goes to its part and its arrow only closes it" {
+    let text = "# One\nbody\n## Two\nmore\n"
+    let app = OutlineClickState { outline: sitecrafter.editor.outline_rows(text, sitecrafter.editor.outline_for(text, .Markdown)) }
+    let w = ui.Scene.open_in<SourceMsg>(1u64, 64u64, 300.0, 300.0)
+    let sh = ui.Window.headless(.Dark)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, outline_click_draw)
+    let scroll = ui.key("outline_panel").child("outline_scroll")
+    let .Some(row) = w.rect_of(scroll.child("outline_row_1")) else { assert false; return }
+    w.input_with(mut app, .Down { x: row.x + row.w - 10.0, y: row.y + 10.0 }, outline_click_draw, outline_click_on)
+    w.input_with(mut app, .Up { x: row.x + row.w - 10.0, y: row.y + 10.0 }, outline_click_draw, outline_click_on)
+    assert app.moved == Option.Some(11u64)
+    app.moved = Option.None
+    let .Some(arrow) = w.rect_of(scroll.child("outline_row_0").child("outline_fold_0")) else { assert false; return }
+    w.input_with(mut app, .Down { x: arrow.x + 5.0, y: arrow.y + 10.0 }, outline_click_draw, outline_click_on)
+    w.input_with(mut app, .Up { x: arrow.x + 5.0, y: arrow.y + 10.0 }, outline_click_draw, outline_click_on)
+    assert app.moved is .None && app.folded == [0u64]
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, outline_click_draw)
+    assert w.rect_of(scroll.child("outline_row_1")) is .None
+}
+
+test "a file with nothing to list gives the outline's room to the editor" {
+    let w = ui.Scene.open_in<SourceMsg>(1u64, 128u64, 900.0, 600.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = "just words\n"
+    let .Some(book) = ui.SharedDocument.new(ui.key("bare_book"), text.clone(), ui.doc.HistoryLimit {}, 1u64) else { assert false; return }
+    let .Some(pane) = book.mount(ui.key("bare_editor"), 1u64) else { assert false; return }
+    let state = PolishState { book: move book, pane, text, structure: sitecrafter.editor.structure_for(text, .Markdown) }
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, polish_draw)
+    let body = ui.key("source_root").child("source_body")
+    assert w.rect_of(body.child("outline_panel")) is .None
+    let .Some(rect) = w.rect_of(body.child("editor_panel").child("editor_stack")) else { assert false; return }
+    assert rect.w == 900.0 - 16.0
 }
