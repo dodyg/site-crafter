@@ -1,0 +1,150 @@
+namespace sitecrafter.editor
+
+priv fn ff_test_file(path: str, front: str) -> ContentFileInput {
+    ContentFileInput { path: path.clone(), text: "---\n${front}---\nBody\n" }
+}
+
+priv fn ff_test_set(front: str, others: Vec<str>) -> FrontFieldSet {
+    let files: Vec<ContentFileInput> = [ContentFileInput { path: "_content/posts/posts.yml", text: "collection: post\nmood: calm\n" }]
+    for i in 0..others.len() { files.push(ff_test_file("_content/posts/${i}.md", others[i])) }
+    front_fields_for_page("_content/posts/open.md", "---\n${front}---\nBody\n", files, ContentRoots.new())
+}
+
+priv fn ff_test_kind(set: FrontFieldSet, key: str) -> str {
+    for field in set.fields { if field.key == key { return "${field.kind}".replace("FrontFieldKind.", "") } }
+    "missing"
+}
+
+priv fn ff_test_write(front: str, key: str, kind: FrontFieldKind, value: str) -> str {
+    let text = "---\n${front}---\nBody\n"
+    match front_field_set(text, key, kind, value) {
+        .Unchanged => "unchanged",
+        .Planned(plan) => apply_edits(text, plan.edits) ?? "failed",
+        .Rejected(_) => "rejected",
+    }
+}
+
+test "fields come from the pages of the same collection" {
+    let files: Vec<ContentFileInput> = [
+        ContentFileInput { path: "_content/posts/posts.yml", text: "collection: post\n" },
+        ff_test_file("_content/posts/a.md", "title: A\nauthor: Ada\n"),
+        ff_test_file("_content/posts/b.md", "collection: note\nmood: calm\n"),
+        ff_test_file("_content/c.md", "collection: [news, post]\nrating: 4\n"),
+        ff_test_file("_content/d.md", "color: red\n"),
+    ]
+    let set = front_fields_for_page("_content/posts/open.md", "---\ntitle: Open\n---\n", files, ContentRoots.new())
+    assert set.collections == ["post"] && set.pages == 3u64
+    let keys = [field.key.clone() for field in set.fields]
+    assert keys == ["author", "rating"]
+    let none = front_fields_for_page("_content/d.md", files[4u64].text, files, ContentRoots.new())
+    assert none.collections.is_empty() && none.fields.is_empty()
+}
+
+test "the open page counts with the text in the editor" {
+    let files: Vec<ContentFileInput> = [ff_test_file("_content/a.md", "collection: post\nold: 1\n")]
+    let set = front_fields_for_page("_content/a.md", "---\ncollection: post\nnew: 1\n---\n", files, ContentRoots.new())
+    assert set.pages == 1u64 && ff_test_kind(set, "new") == "Number" && ff_test_kind(set, "old") == "missing"
+}
+
+test "each kind of value is recognized" {
+    let set = ff_test_set("", ["n: 4\nf: -0.5\nt: true\nd: 2026-01-02\ndt: 2026-01-02T10:00:00\nl: [a, b]\nb:\n  - x\n  - y\ns: hello\nq: \"5\"\nz: 007\np: +31\nyes: yes\ne:\nnull: ~\n"])
+    let expected = [("n", "Number"), ("f", "Number"), ("t", "Toggle"), ("d", "Date"), ("dt", "Date"), ("l", "List"), ("b", "List"),
+        ("s", "Text"), ("q", "Text"), ("z", "Text"), ("p", "Text"), ("yes", "Text"), ("e", "Text"), ("null", "Text")]
+    for (key, kind) in expected { assert ff_test_kind(set, key) == kind }
+}
+
+test "values the form would damage are left to Source" {
+    let set = ff_test_set("", ["map: {a: b}\nnest:\n  a: b\ntext: |\n  one\n  two\npeople:\n  - name: Ada\nyears: [2024, 2025]\ncomma: [\"a, b\"]\nalias: *x\nescaped: \"a\\nb\"\nlong: one\n  two\n"])
+    for key in ["map", "nest", "text", "people", "years", "comma", "alias", "escaped", "long"] {
+        assert ff_test_kind(set, key) == "Source"
+    }
+}
+
+test "pages that differ share the widest kind" {
+    let set = ff_test_set("", ["a: 1\nb: x\nc: x\n", "a: one\nb: [x]\nc: x\n", "c: {x: y}\n"])
+    assert ff_test_kind(set, "a") == "Text"
+    assert ff_test_kind(set, "b") == "Source"
+    assert ff_test_kind(set, "c") == "Text"
+    let own = ff_test_set("c: {x: y}\n", ["c: x\n", "c: x\n"])
+    assert ff_test_kind(own, "c") == "Source"
+}
+
+test "a rare field shows only on the page that has it" {
+    let others: Vec<str> = []
+    for i in 0..20u64 { others.push(if i == 0u64 { "autor: Ada\nauthor: Ada\n" } else { "author: Ada\n" }) }
+    assert ff_test_kind(ff_test_set("", others), "autor") == "missing"
+    assert ff_test_kind(ff_test_set("autor: Bob\n", others), "autor") == "Text"
+}
+
+test "values that several pages have are offered" {
+    let set = ff_test_set("", ["author: Ada\ntopics: [x, y]\n", "author: Bob\ntopics: [y]\n", "author: Bob\n", "author: Bob\n", "author: Ada\n", "author: Cy\n"])
+    assert set.fields[0u64].key == "author" && set.fields[0u64].used == 6u64
+    assert set.fields[0u64].common == ["Bob", "Ada"]
+    assert set.fields[1u64].common == ["y"]
+}
+
+test "a page whose front matter cannot be read is not counted" {
+    let set = ff_test_set("", ["author: Ada\n", "broken\n"])
+    assert set.pages == 2u64
+}
+
+test "writing a field keeps its type and everything around it" {
+    assert ff_test_write("# note\nrating: 4 # of 5\nx: y\n", "rating", .Number, "5") == "---\n# note\nrating: 5 # of 5\nx: y\n---\nBody\n"
+    assert ff_test_write("rating: \"4\"\n", "rating", .Text, "5") == "---\nrating: \"5\"\n---\nBody\n"
+    assert ff_test_write("rating: 4\n", "rating", .Text, "5") == "---\nrating: 5\n---\nBody\n"
+    assert ff_test_write("x: y\n", "rating", .Number, "5") == "---\nx: y\nrating: 5\n---\nBody\n"
+    assert ff_test_write("x: y\n", "code", .Text, "5") == "---\nx: y\ncode: \"5\"\n---\nBody\n"
+    assert ff_test_write("on: true\n", "on", .Toggle, "false") == "---\non: false\n---\nBody\n"
+    assert ff_test_write("at: 2026-01-02\n", "at", .Date, "2026-01-02T10:00:00") == "---\nat: 2026-01-02T10:00:00\n---\nBody\n"
+    assert ff_test_write("rating: 4\n", "rating", .Number, "four") == "---\nrating: four\n---\nBody\n"
+    assert ff_test_write("rating: 4\nx: y\n", "rating", .Number, " ") == "---\nx: y\n---\nBody\n"
+    assert ff_test_write("l: [a]\n", "l", .List, "a, b,") == "---\nl: [a, b]\n---\nBody\n"
+}
+
+test "writing never replaces a value of another shape" {
+    assert ff_test_write("m: {a: b}\n", "m", .Text, "x") == "rejected"
+    assert ff_test_write("m: {a: b}\n", "m", .Text, "") == "rejected"
+    assert ff_test_write("l: [a]\n", "l", .Text, "x") == "rejected"
+    assert ff_test_write("s: a\n", "s", .List, "x") == "rejected"
+}
+
+test "field names read as labels" {
+    assert front_field_label("author") == "Author"
+    assert front_field_label("cover_image") == "Cover image"
+    assert front_field_label("coverImage") == "Cover image"
+    assert front_field_label("read-time") == "Read time"
+    assert front_field_label("ogURL") == "OgURL"
+}
+
+test "filling in a field does not move it" {
+    let others: Vec<str> = ["author: Ada\nrating: 4\ncover: a\n", "author: Ada\nrating: 5\ncover: b\n"]
+    let before = [field.key.clone() for field in ff_test_set("", others).fields]
+    let after = [field.key.clone() for field in ff_test_set("rating: 3\n", others).fields]
+    assert before == ["author", "cover", "rating"] && after == before
+}
+
+priv fn ff_test_write_as(text: str, key: str, kind: FrontFieldKind, value: str, keep: bool = false) -> str {
+    match front_field_write(text, key, kind, value, keep) {
+        .Planned(plan) => apply_edits(text, plan.edits) ?? "bad edit",
+        .Unchanged => text.clone(),
+        .Rejected(_) => "rejected",
+    }
+}
+
+test "text that looks like a number or date stays text" {
+    let text = "---\na: x\nn: 1e5\nz: null\n---\n"
+    for value in ["1e5", "-1.5E+3", "2026-01-31", "42", "true"] {
+        assert ff_test_write_as(text, "a", .Text, value) == text.replace("a: x", "a: \"${value}\"")
+    }
+    assert ff_test_write_as(text, "n", .Number, "2e5") == text.replace("1e5", "2e5")
+    assert ff_test_write_as(text, "z", .Text, "null", true) == text.replace("z: null", "z: \"null\"")
+    assert ff_test_write_as(text, "a", .Text, "1e5 km") == text.replace("a: x", "a: 1e5 km")
+    let dates = "---\nd: ['2026-01-31', a]\n---\n"
+    assert ff_test_write_as(dates, "d", .List, "2026-01-31, b") == "---\nd: [\"2026-01-31\", b]\n---\n"
+    assert ff_shape(metadata_form_parse(dates.replace("'", "")).fields[0u64]) == .Some(.Source)
+}
+
+test "escapes in quotes are read" {
+    let form = metadata_form_parse("---\na: \"Caf\\u00e9 \\x41\\U0001F600 \\ud83d\\ude00 \\/\\e\\q\\u12\"\n---\n")
+    assert form.fields[0u64].value.replace("\u{1b}", "^") == "Café A😀 😀 /^qu12"
+}

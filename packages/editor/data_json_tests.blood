@@ -1,0 +1,87 @@
+namespace sitecrafter.editor
+
+const JS_TEAM: str = "[\n    { \"name\": \"Ana\", \"age\": 41, \"on\": true },\n    { \"name\": \"Ben\", \"links\": [ { \"a\": 1.50 } ] }\n]\n"
+const JS_SITE: str = "{\n\t\"title\": \"Caf\\u00e9 \\ud83d\\ude00\",\n\t\"year\": 2026,\n\t\"rate\": 1e5,\n\t\"none\": null,\n\t\"tags\": [\n\t\t\"a\",\n\t\t\"b\"\n\t],\n\t\"social\": { \"x\": \"/x\" }\n}\n"
+
+priv fn js_test_set(text: str, index: u64, key: str, kind: FrontFieldKind, value: str, keep: bool = false) -> str {
+    let front = data_form_read(text, .Json).entries[index].front
+    let next = match front_field_write(front, key, kind, value, keep) {
+        .Planned(plan) => apply_edits(front, plan.edits) ?? "bad edit",
+        .Unchanged => front.clone(),
+        .Rejected(_) => return "rejected",
+    }
+    data_form_replace(text, index, next, .Json) ?? "none"
+}
+
+priv fn js_test_front(fields: str) -> str { "---\n${fields}---\n" }
+
+priv fn js_step(index: u64, key: str) -> DataStep { DataStep { index, key: key.clone() } }
+
+test "JSON files are read as values or a list" {
+    let site = data_form_read(JS_SITE, .Json)
+    assert site.shape == .Values
+    let form = metadata_form_parse(site.entries[0u64].front)
+    assert front_field_value(form, "title") == "Café 😀" && front_field_value(form, "tags") == "a, b" && front_field_value(form, "none") == ""
+    let team = data_form_read(JS_TEAM, .Json)
+    assert team.shape == .List && team.entries[0u64].title == "Ana" && team.entries[0u64].detail == "41"
+    let kinds = ["${field.key}=${field.kind}".replace("FrontFieldKind.", "").clone() for field in data_form_fields(team, .Some(0u64)).fields]
+    assert kinds == ["name=Text", "age=Number", "on=Toggle", "links=Source"]
+    for text in ["", "[]", " {} "] { assert data_form_read(text, .Json).shape == .Empty }
+    for text in ["3", "[1,]", "{\"a\":1", "{a: 1}", "[01]", "[1] x", "{\"a\":1,\"a\":2}", "[\"\\q\"]", "tru"] {
+        assert data_form_read(text, .Json).shape == .Source
+    }
+}
+
+test "only the changed JSON value is written" {
+    assert js_test_set(JS_TEAM, 0u64, "name", .Text, "A \"q\" \\") == JS_TEAM.replace("\"Ana\"", "\"A \\\"q\\\" \\\\\"")
+    assert js_test_set(JS_TEAM, 0u64, "age", .Number, "42") == JS_TEAM.replace("41", "42")
+    assert js_test_set(JS_TEAM, 0u64, "age", .Number, "old") == JS_TEAM.replace("41", "\"old\"")
+    assert js_test_set(JS_TEAM, 0u64, "on", .Toggle, "false") == JS_TEAM.replace("true", "false")
+    assert js_test_set(JS_TEAM, 0u64, "age", .Number, "") == JS_TEAM.replace("\"age\": 41, ", "")
+    assert js_test_set(JS_TEAM, 0u64, "on", .Toggle, "") == JS_TEAM.replace(", \"on\": true", "")
+    assert js_test_set(JS_TEAM, 1u64, "age", .Number, "7") == JS_TEAM.replace("1.50 } ]", "1.50 } ], \"age\": 7")
+    assert js_test_set(JS_SITE, 0u64, "rate", .Text, "2e5", true) == JS_SITE.replace("1e5", "2e5")
+    assert js_test_set(JS_SITE, 0u64, "tags", .List, "a, b, c", true) == JS_SITE.replace("\t\t\"b\"", "\t\t\"b\",\n\t\t\"c\"")
+    assert js_test_set(JS_SITE, 0u64, "title", .Text, "", true) == JS_SITE.replace("Caf\\u00e9 \\ud83d\\ude00", "")
+    assert js_test_set(JS_SITE, 0u64, "none", .Text, "x", true) == JS_SITE.replace("null", "\"x\"")
+    assert js_test_set("{\"zip\": \"1234\"}", 0u64, "zip", .Text, "5678") == "{\"zip\": \"5678\"}"
+    assert data_form_replace("[{\"a\": 1}]", 0u64, "---\n---\n", .Json) is .None
+}
+
+test "JSON entries are added, moved and removed" {
+    let added = data_form_append("[\n  {\n    \"a\": 1\n  }\n]", js_test_front("a: 2\nb: x y\n"), .Json) ?? ""
+    assert added == "[\n  {\n    \"a\": 1\n  },\n  {\n    \"a\": 2,\n    \"b\": \"x y\"\n  }\n]"
+    assert data_form_append("[\"a\",\"b\"]", js_test_front("value: c\n"), .Json) == .Some("[\"a\",\"b\",\"c\"]")
+    let three = "[1, {\"a\":2},\n 3]\n"
+    assert data_form_move(three, 0u64, false, .Json) == .Some("[{\"a\":2}, 1,\n 3]\n")
+    assert data_form_move(three, 2u64, true, .Json) == .Some("[1, 3,\n {\"a\":2}]\n")
+    assert data_form_move(three, 2u64, false, .Json) is .None
+    assert data_form_remove(three, 0u64, .Json) == .Some("[{\"a\":2},\n 3]\n")
+    assert data_form_remove(three, 2u64, .Json) == .Some("[1, {\"a\":2}]\n")
+    assert data_form_remove("[ 1 ]\n", 0u64, .Json) == .Some("[]\n")
+}
+
+test "lists inside JSON entries are read and written" {
+    let path: Vec<DataStep> = [js_step(1u64, "links")]
+    let inner = data_form_at(JS_TEAM, path, .Json) ?? "none"
+    assert inner == "[ { \"a\": 1.50 } ]" && data_form_put(JS_TEAM, path, inner, .Json) == .Some(JS_TEAM.clone())
+    assert data_form_put(JS_TEAM, path, js_test_set(inner, 0u64, "a", .Number, "2"), .Json) == .Some(JS_TEAM.replace("1.50", "2"))
+    assert data_form_put(JS_TEAM, path, "[]", .Json) == .Some(JS_TEAM.replace(", \"links\": [ { \"a\": 1.50 } ]", ""))
+    let social: Vec<DataStep> = [js_step(0u64, "social")]
+    let group = data_form_at(JS_SITE, social, .Json) ?? "none"
+    assert data_form_put(JS_SITE, social, js_test_set(group, 0u64, "x", .Text, "/y", true), .Json) == .Some(JS_SITE.replace("/x", "/y"))
+    assert data_form_at("[{\"n\": [1, 2]}]", [js_step(0u64, "n")], .Json) == .Some("[1, 2]")
+    assert data_form_at("[{\"n\": \"x\"}]", [js_step(0u64, "n")], .Json) is .None
+}
+
+test "a new list in JSON gets the indentation of the file" {
+    let text = "[\r\n    {\r\n        \"a\": 1\r\n    }\r\n]"
+    let first = data_form_append("", js_test_front("b: x\n"), .Json) ?? ""
+    let path: Vec<DataStep> = [js_step(0u64, "l")]
+    assert data_form_put(text, path, first, .Json) == .Some("[\r\n    {\r\n        \"a\": 1,\r\n        \"l\": [\r\n            {\r\n                \"b\": \"x\"\r\n            }\r\n        ]\r\n    }\r\n]")
+    let plain = data_form_append("", js_test_front("value: 3\n"), .Json, true) ?? ""
+    assert data_form_put("{\n  \"l\": [],\n  \"m\": 1\n}\n", path, plain, .Json) == .Some("{\n  \"l\": [\n    3\n  ],\n  \"m\": 1\n}\n")
+    assert data_form_append("", js_test_front("value: 3\n"), .Yaml, true) == .Some("- 3\n")
+    let out: Vec<DataStep> = [js_step(1u64, "links")]
+    assert data_form_alike(JS_TEAM.replace("41", "[ { \"b\": 1 } ]").replace("age", "links"), out, .Json).entries.len() == 1u64
+}

@@ -1,0 +1,162 @@
+namespace sitecrafter.editor
+
+const DF_TEAM: str = "# People on the About page.\n- name: Ana # founder\n  age: 41\n\n# Joined in May.\n- name: Ben\n  role: Photos\n  links: [a, b]\n"
+
+priv fn df_test_set(text: str, index: u64, key: str, kind: FrontFieldKind, value: str) -> str {
+    let form = data_form_read(text)
+    let front = form.entries[index].front.clone()
+    match front_field_write(front, key, kind, value, form.shape == .Values) {
+        .Planned(plan) => data_form_replace(text, index, apply_edits(front, plan.edits) ?? "") ?? "none",
+        .Unchanged => "unchanged",
+        .Rejected(_) => "rejected",
+    }
+}
+
+priv fn df_test_append(text: str, key: str, value: str) -> str {
+    let front = data_form_new_front(text)
+    match front_field_set(front, key, .Text, value) {
+        .Planned(plan) => data_form_append(text, apply_edits(front, plan.edits) ?? "") ?? "none",
+        _ => "failed",
+    }
+}
+
+test "a list of entries is read with titles and shared fields" {
+    let form = data_form_read(DF_TEAM)
+    assert form.shape == .List && form.entries.len() == 2u64
+    assert form.entries[0u64].title == "Ana" && form.entries[0u64].detail == "41"
+    assert form.entries[1u64].title == "Ben" && form.entries[1u64].detail == "Photos"
+    let keys = [field.key.clone() for field in data_form_fields(form, .None).fields]
+    assert keys == ["name", "age", "role", "links"]
+    assert data_form_fields(form, .Some(0u64)).fields[1u64].kind == .Number
+}
+
+test "changing an entry leaves the rest of the file alone" {
+    assert df_test_set(DF_TEAM, 0u64, "age", .Number, "42") == DF_TEAM.replace("41", "42")
+    assert df_test_set(DF_TEAM, 0u64, "role", .Text, "Editor") == DF_TEAM.replace("  age: 41\n", "  age: 41\n  role: Editor\n")
+    assert df_test_set(DF_TEAM, 1u64, "role", .Text, "") == DF_TEAM.replace("  role: Photos\n", "")
+    assert df_test_set("- a: 1\n- a: 2", 1u64, "a", .Number, "3") == "- a: 1\n- a: 3"
+    assert df_test_set("- a: 1\r\n  b: x\r\n- a: 2\r\n", 1u64, "b", .Text, "z") == "- a: 1\r\n  b: x\r\n- a: 2\r\n  b: z\r\n"
+    assert df_test_set("  -   a: 1\n      b: x\n", 0u64, "b", .Text, "z") == "  -   a: 1\n      b: z\n"
+    assert df_test_set("- a: 1\n", 0u64, "a", .Number, "") == "none"
+}
+
+test "names that pages use in their own way are plain values here" {
+    let text = "title: Notes\nsearch: /search/\ndraft: soon\n"
+    assert df_test_set(text, 0u64, "search", .Text, "/find/") == text.replace("/search/", "/find/")
+}
+
+test "entries move with their comments and spacing stays" {
+    let moved = data_form_move(DF_TEAM, 1u64, true) ?? ""
+    assert moved == "# People on the About page.\n# Joined in May.\n- name: Ben\n  role: Photos\n  links: [a, b]\n\n- name: Ana # founder\n  age: 41\n"
+    assert data_form_move(DF_TEAM, 0u64, false) == .Some(moved)
+    assert data_form_move("- a\n- b", 0u64, false) == .Some("- b\n- a")
+    assert data_form_move(DF_TEAM, 0u64, true) is .None && data_form_move(DF_TEAM, 1u64, false) is .None
+}
+
+test "entries are added at the end and removed" {
+    assert df_test_append(DF_TEAM, "name", "Cy: C") == "${DF_TEAM}\n- name: \"Cy: C\"\n"
+    assert df_test_append("- a: 1\n- a: 2\n# end\n", "a", "x") == "- a: 1\n- a: 2\n- a: x\n# end\n"
+    assert df_test_append("- red\n- blue", "value", "green") == "- red\n- blue\n- green"
+    assert data_form_append(DF_TEAM, data_form_new_front(DF_TEAM)) is .None
+    assert data_form_remove(DF_TEAM, 0u64) == .Some("# People on the About page.\n# Joined in May.\n- name: Ben\n  role: Photos\n  links: [a, b]\n")
+    assert data_form_remove(DF_TEAM, 1u64) == .Some("# People on the About page.\n- name: Ana # founder\n  age: 41\n")
+    assert data_form_remove("# x\n- a: 1\n", 0u64) == .Some("# x\n[]\n")
+    assert data_form_read("# x\n[]\n").shape == .Empty
+}
+
+test "a list of plain values has one field" {
+    let form = data_form_read("- red\n- https://x.org\n- \"a: b\" # c\n- 5\n")
+    assert form.shape == .List
+    assert [entry.title.clone() for entry in form.entries] == ["red", "https://x.org", "a: b", "5"]
+    assert df_test_set("- red\n- \"a: b\" # c\n", 1u64, "value", .Text, "c") == "- red\n- c # c\n"
+}
+
+test "names with values keep a field that is emptied" {
+    let text = "---\n# Site\ntitle: Notes\nlogo: \"\"\nyear: 2026\ntags: [a]\nsocial:\n  x: y\n"
+    let form = data_form_read(text)
+    assert form.shape == .Values
+    let kinds = ["${field.key} ${field.kind}".replace("FrontFieldKind.", "") for field in data_form_fields(form, .Some(0u64)).fields]
+    assert kinds == ["title Text", "logo Text", "year Number", "tags List", "social Source"]
+    assert df_test_set(text, 0u64, "title", .Text, "") == text.replace("title: Notes", "title: \"\"")
+    assert df_test_set(text, 0u64, "tags", .List, "") == text.replace("[a]", "[]")
+    let blank = df_test_set(text, 0u64, "year", .Number, "")
+    assert blank == text.replace("2026", "null")
+    assert df_test_set(blank, 0u64, "year", .Text, "2027") == text.replace("2026", "2027")
+    assert df_test_set(text, 0u64, "logo", .Text, "5") == text.replace("logo: \"\"", "logo: \"5\"")
+    assert df_test_set("a: 1", 0u64, "a", .Number, "2") == "a: 2"
+}
+
+test "what the form can't show stays for Source" {
+    let form = data_form_read("- { label: A, link }\n- label: B\n  items:\n    - label: C\n- - x\n-\n  a: 1\n- |\n  text\n")
+    let open = [!entry.front.is_empty() for entry in form.entries]
+    assert open == [false, true, false, false, false]
+    assert form.entries[0u64].title == "{ label: A, link }"
+    for text in ["a: 1\n---\nb: 2\n", "a: 1\na: 2\n", "- a\nb: 1\n", "just words\n", "http://x.org\n", "{a: 1}\n", "a:\n\tb: 1\n"] {
+        assert data_form_read(text).shape == .Source
+    }
+    for text in ["", "# only a note\n", "---\n", "{}\n"] { assert data_form_read(text).shape == .Empty }
+}
+
+test "a comment or text inside an entry is not taken for the next one" {
+    let text = "- a: |\n    # one\n    - two\n  b: 1\n- a: x\n"
+    let form = data_form_read(text)
+    assert form.entries.len() == 2u64
+    assert df_test_set(text, 0u64, "b", .Number, "2") == text.replace("b: 1", "b: 2")
+}
+
+const DF_SIDE: str = "# Sidebar\n- label: Guide\n  items:\n    - label: Overview\n      items:\n        - { label: Home, link: /guide/ }\n        - { label: Start, link: /start/ } # first\n- label: Reference\n"
+
+priv fn df_test_step(index: u64, key: str) -> DataStep { DataStep { index, key: key.clone() } }
+
+test "an entry in braces is edited in place" {
+    let text = "- { label: Home, link: /guide/ } # c\n- {a: \"x, y\", b: [1, 2], c: it's}\n"
+    let form = data_form_read(text)
+    assert form.entries[0u64].title == "Home" && !form.entries[0u64].roomy
+    assert df_test_set(text, 0u64, "label", .Text, "Start") == text.replace("Home", "Start")
+    assert df_test_set(text, 0u64, "link", .Text, "") == text.replace(", link: /guide/", "")
+    assert df_test_set(text, 0u64, "note", .Text, "a, b") == text.replace("/guide/ }", "/guide/, note: \"a, b\" }")
+    assert df_test_set(text, 1u64, "c", .Text, "no more") == text.replace("it's", "no more")
+    assert df_test_append("- { a: x } # c\n", "a", "z") == "- { a: x } # c\n- { a: z }\n"
+}
+
+test "a list inside an entry is read and written like a file" {
+    let path: Vec<DataStep> = [df_test_step(0u64, "items"), df_test_step(0u64, "items")]
+    let inner = data_form_at(DF_SIDE, path) ?? "none"
+    assert inner == "- { label: Home, link: /guide/ }\n- { label: Start, link: /start/ } # first\n"
+    assert data_form_put(DF_SIDE, path, inner) == .Some(DF_SIDE.clone())
+    let moved = data_form_move(inner, 0u64, false) ?? ""
+    let out = data_form_put(DF_SIDE, path, moved) ?? ""
+    assert out == DF_SIDE.replace("        - { label: Home, link: /guide/ }\n        - { label: Start, link: /start/ } # first\n", "        - { label: Start, link: /start/ } # first\n        - { label: Home, link: /guide/ }\n")
+}
+
+test "a list can be started and emptied inside an entry" {
+    let path: Vec<DataStep> = [df_test_step(1u64, "items")]
+    assert data_form_at(DF_SIDE, path) == .Some("")
+    let first = data_form_append("", "---\nlabel: Intro\nlink: /r/\n---\n") ?? ""
+    let out = data_form_put(DF_SIDE, path, first) ?? ""
+    assert out == "${DF_SIDE}  items:\n    - label: Intro\n      link: /r/\n"
+    assert data_form_put(out, path, data_form_remove(first, 0u64) ?? "") == .Some(DF_SIDE.clone())
+    let deep: Vec<DataStep> = [df_test_step(1u64, "items"), df_test_step(0u64, "items")]
+    let alike = data_form_alike(out, deep)
+    assert alike.shape == .List && alike.entries.len() == 2u64 && alike.entries[1u64].title == "Start"
+    assert data_form_put("- a: x\n  l: [] # none\n  b: y\n", [df_test_step(0u64, "l")], "- c: 1\n") == .Some("- a: x\n  l: # none\n    - c: 1\n  b: y\n")
+    assert data_form_put("- l:\n  - c: 1\n", [df_test_step(0u64, "l")], "[]\n") is .None
+}
+
+test "lists and groups under a name keep their indentation and line breaks" {
+    let text = "team:\r\n- name: Ana\r\n\r\n# last\r\n- name: Ben\r\nsocial:\r\n   x: a\r\n   y: b"
+    let team: Vec<DataStep> = [df_test_step(0u64, "team")]
+    let inner = data_form_at(text, team) ?? "none"
+    assert data_form_read(inner).entries.len() == 2u64
+    assert data_form_put(text, team, df_test_set(inner, 1u64, "name", .Text, "Cy")) == .Some(text.replace("Ben", "Cy"))
+    assert data_form_put(text, team, "[]\n") == .Some("team: []\r\nsocial:\r\n   x: a\r\n   y: b")
+    let social: Vec<DataStep> = [df_test_step(0u64, "social")]
+    let group = data_form_at(text, social) ?? "none"
+    assert data_form_put(text, social, df_test_set(group, 0u64, "y", .Text, "c")) == .Some(text.replace("y: b", "y: c"))
+}
+
+test "a field with other content has no list to open" {
+    let form = data_form_read("- a: text\n  b: |\n    - x\n  c: [{d: 1}]\n  e:\n    - f: 1\n   # odd\n  g: ~\n")
+    for key in ["a", "b", "c", "e"] { assert data_form_inner(form, df_test_step(0u64, key)) is .None }
+    assert data_form_inner(form, df_test_step(0u64, "g")) == .Some("")
+}

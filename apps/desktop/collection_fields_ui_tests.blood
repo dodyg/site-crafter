@@ -1,0 +1,79 @@
+namespace sitecrafter.desktop
+
+const FIELDS_TEST_TEXT: str = "---\ntitle: Open\ncollection: post\nrating: 4\n---\nBody\n"
+
+priv fn fields_test_set(text: str) -> sitecrafter.editor.FrontFieldSet {
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        sitecrafter.editor.ContentFileInput { path: "_content/a.md", text: "---\ncollection: post\nauthor: Ada\nrating: 3\ntopics: [web]\n---\n" },
+        sitecrafter.editor.ContentFileInput { path: "_content/b.md", text: "---\ncollection: post\nauthor: Ada\nrating: 5\ntopics: [web]\n---\n" },
+    ]
+    sitecrafter.editor.front_fields_for_page("_content/open.md", text, files, sitecrafter.editor.ContentRoots.new())
+}
+
+priv fn fields_test_state() -> ShellAuthoringState {
+    let a = ShellAuthoringState {}
+    shell_details_sync(mut a, FIELDS_TEST_TEXT, 1u64)
+    shell_fields_take(mut a.meta_fields, fields_test_set(FIELDS_TEST_TEXT), FIELDS_TEST_TEXT)
+    a
+}
+
+priv fn fields_test_item(kind: sitecrafter.editor.FrontFieldKind, initial: str, draft: str) -> ShellCollectionField {
+    ShellCollectionField {
+        field: sitecrafter.editor.FrontField { key: "x", kind, used: 9u64, common: ["Ada", "Bob"] }
+        initial: initial.clone()
+        draft: draft.clone()
+    }
+}
+
+test "collection fields that were typed in are written and the rest is left alone" {
+    let a = fields_test_state()
+    assert !shell_details_changed(a)
+    shell_fields_type(mut a.meta_fields, "author", "Bob")
+    shell_fields_type(mut a.meta_fields, "rating", "5")
+    assert shell_details_pending(a, 1u64)
+    let applied = shell_authoring_apply_metadata(FIELDS_TEST_TEXT, a)
+    assert applied.ok
+    assert applied.text == "---\ntitle: Open\ncollection: post\nrating: 5\nauthor: Bob\n---\nBody\n"
+}
+
+test "a typed collection field survives an edit, another tab and a changed collection" {
+    let a = fields_test_state()
+    shell_fields_type(mut a.meta_fields, "author", "Bob")
+    let edited = FIELDS_TEST_TEXT.replace("rating: 4", "rating: 1")
+    shell_details_sync(mut a, edited, 1u64)
+    shell_details_sync(mut a, "---\ntitle: Second\n---\n", 2u64)
+    assert a.meta_fields.fields.is_empty() && shell_details_pending(a, 1u64)
+    shell_details_sync(mut a, edited, 1u64)
+    let moved = edited.replace("collection: post", "collection: note")
+    shell_fields_take(mut a.meta_fields, fields_test_set(moved), moved)
+    let applied = shell_authoring_apply_metadata(moved, a)
+    assert applied.ok && applied.text.contains("author: Bob") && applied.text.contains("rating: 1")
+    shell_details_discard(mut a)
+    assert !shell_details_pending(a, 1u64)
+}
+
+test "a switch goes back to what the page gets without it" {
+    assert shell_fields_flip(fields_test_item(.Toggle, "", ""), false) == "true"
+    assert shell_fields_flip(fields_test_item(.Toggle, "", "true"), false) == ""
+    assert shell_fields_flip(fields_test_item(.Toggle, "", ""), true) == "false"
+    assert shell_fields_flip(fields_test_item(.Toggle, "", "false"), true) == ""
+    assert shell_fields_flip(fields_test_item(.Toggle, "true", "true"), false) == "false"
+}
+
+test "a note says where a value comes from or how it differs" {
+    assert shell_fields_note(fields_test_item(.Text, "", ""), 10u64, "pages", "Ada", "_content/posts/posts.yml") == "Ada, from _content/posts/posts.yml"
+    assert shell_fields_note(fields_test_item(.Text, "", ""), 10u64, "pages", "", "") == "9 of 10 pages have this."
+    assert shell_fields_note(fields_test_item(.Text, "", ""), 20u64, "pages", "", "").is_empty()
+    assert shell_fields_note(fields_test_item(.Number, "", "four"), 10u64, "pages", "", "") == "Other pages have a number."
+    assert shell_fields_note(fields_test_item(.Number, "", "4"), 10u64, "pages", "", "").is_empty()
+    assert shell_fields_note(fields_test_item(.Date, "", "soon"), 10u64, "pages", "", "").starts_with("Other pages have a date")
+}
+
+test "offered values leave out what the page has and join a list" {
+    assert shell_fields_offers(fields_test_item(.Text, "", "Ada")) == ["Bob"]
+    assert shell_fields_offers(fields_test_item(.List, "", "Bob, Cy")) == ["Ada"]
+    assert shell_fields_choose(fields_test_item(.Text, "", "Ada"), "Bob") == "Bob"
+    assert shell_fields_choose(fields_test_item(.List, "", ""), "Bob") == "Bob"
+    assert shell_fields_choose(fields_test_item(.List, "", "Ada"), "Bob") == "Ada, Bob"
+    assert shell_fields_choose(fields_test_item(.List, "", "Ada, "), "Bob") == "Ada, Bob"
+}

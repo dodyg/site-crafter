@@ -1,0 +1,358 @@
+namespace sitecrafter.editor
+
+// The front matter fields that the pages of a collection use, worked out from the pages
+// themselves. It is a guess: it decides which control to show and never refuses a value.
+
+/// How a front matter field is edited.
+@derive(Copy, Eq, Show)
+pub enum FrontFieldKind {
+    Text
+    Number
+    Toggle
+    Date
+    List
+    /// Nested, over several lines, or not the same shape on every page.
+    Source
+}
+
+/// One field of a collection, apart from the ones every page can have.
+@derive(Eq, Show)
+pub struct FrontField {
+    pub key: str
+    pub kind: FrontFieldKind
+    /// Pages that have the field, the open one included.
+    pub used: u64
+    /// Values that more than one page has, the most used first.
+    pub common: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct FrontFieldSet {
+    /// The collections of the open page.
+    pub collections: Vec<str> = []
+    /// Pages in those collections, the open one included.
+    pub pages: u64 = 0u64
+    pub fields: Vec<FrontField> = []
+}
+
+priv const FF_COMMON_MAX: u64 = 6u64
+priv const FF_COMMON_LEN: u64 = 40u64
+/// Different values remembered for one field. More than this and it is not a choice from a few.
+priv const FF_VALUES_MAX: u64 = 200u64
+
+priv struct FfValue {
+    text: str
+    count: u64
+}
+
+priv struct FfTally {
+    key: str
+    used: u64
+    text: u64
+    number: u64
+    toggle: u64
+    date: u64
+    list: u64
+    source: u64
+    /// Shape on the open page, when it has a value there.
+    own: Option<FrontFieldKind>
+    on_page: bool
+    values: Vec<FfValue>
+}
+
+/// The fields used by the pages that share a collection with the open page. `page_text` is the
+/// text in the editor and counts instead of the file. A page in no collection gives no fields.
+pub fn front_fields_for_page(page_path: str, page_text: str, files: Vec<ContentFileInput>, roots: ContentRoots) -> FrontFieldSet {
+    let sources: Vec<CtSourceFile> = []
+    for file in files {
+        if ct_classify_rel(file.path, false, roots) == .FolderData {
+            sources.push(CtSourceFile { path: file.path.clone(), text: file.text.clone() })
+        }
+    }
+    let folder_data = ct_collect_folder_data(sources, roots)
+    let names = ff_collections(page_path, page_text, folder_data, roots)
+    if names.is_empty() { return FrontFieldSet {} }
+    let tallies: Vec<FfTally> = []
+    let pages = 0u64
+    if ff_count(mut tallies, page_text, true) { pages += 1u64 }
+    for file in files {
+        if file.path == page_path || ct_classify_rel(file.path, false, roots) != .Page { continue }
+        if !ff_shares(names, ff_collections(file.path, file.text, folder_data, roots)) { continue }
+        if ff_count(mut tallies, file.text, false) { pages += 1u64 }
+    }
+    // Without the open page, so that filling a field in does not move it.
+    tallies.sort_by(|a: FfTally, b: FfTally| -> std.Ordering {
+        if ff_elsewhere(a) > ff_elsewhere(b) { return .Less }
+        if ff_elsewhere(a) < ff_elsewhere(b) { return .Greater }
+        ct_path_order(a.key, b.key)
+    })
+    FrontFieldSet { collections: names, pages, fields: ff_fields(tallies, pages) }
+}
+
+/// What the form shows for a field: a list joined with commas, a switch as true or false, and
+/// nothing for a field that is missing or null.
+pub fn front_field_value(form: MetadataForm, key: str) -> str {
+    let field = match metadata_form_field(form, key) {
+        .Some(found) => found,
+        .None => return "",
+    }
+    match ff_shape(field) {
+        .None => "",
+        .Some(.List) => std.text.join(metadata_form_list_items(field) ?? [], ", "),
+        .Some(.Toggle) => mf_ascii_lower(field.value),
+        .Some(_) => field.value.clone(),
+    }
+}
+
+/// Plan writing a field. An empty value removes it. Numbers, dates and switches are written
+/// without quotes where the field has those, so templates keep getting the same type.
+pub fn front_field_set(text: str, key: str, kind: FrontFieldKind, value: str) -> MetadataFormOutcome {
+    front_field_write(text, key, kind, value, false)
+}
+
+/// The same, but with `keep` a field that is emptied stays, with an empty value. Data files need
+/// that: the field would be gone from the form, and a layout may count on it.
+pub fn front_field_write(text: str, key: str, kind: FrontFieldKind, value: str, keep: bool) -> MetadataFormOutcome {
+    if !mf_valid_key_input(key) { return .Rejected(.InvalidKey) }
+    if !mf_valid_value_input(value) { return .Rejected(.InvalidValue) }
+    let form = metadata_form_parse(text)
+    if metadata_form_status_error(form.status) is .Some(err) { return .Rejected(err) }
+    let shape: Option<FrontFieldKind> = match metadata_form_field(form, key) {
+        .Some(field) => ff_shape(field),
+        .None => .None,
+    }
+    if kind == .Source || shape == .Some(.Source) { return .Rejected(.UnsupportedStructure) }
+    let clean = value.trim().clone()
+    if clean.is_empty() && !keep { return metadata_form_remove_field(text, key) }
+    if clean.is_empty() && kind != .List {
+        return mf_set_prepared(text, ff_set_op(key, "", if (shape ?? kind) == .Text { "\"\"" } else { "null" }))
+    }
+    if shape is .Some(now) && (now == .List) != (kind == .List) { return .Rejected(.UnsupportedStructure) }
+    if kind == .List {
+        let items: Vec<str> = []
+        for part in clean.split(",") {
+            let item = part.trim()
+            if !item.is_empty() { items.push(item.clone()) }
+        }
+        if items.is_empty() && !keep { return metadata_form_remove_field(text, key) }
+        let written = [if front_field_plain_kind(item) == .Text { mf_format_scalar_for_key(.None, item) } else { mf_quote(item) } for item in items]
+        return mf_set_list_prepared(text, key, items, "[${std.text.join(written, ", ")}]")
+    }
+    let typed = front_field_plain_kind(clean)
+    // With nothing to go by, a kept field gets what YAML makes of the value.
+    let open = keep && shape is .None && kind == .Text
+    let bare = typed != .Text && (open || (shape ?? kind) == typed)
+    // Without quotes a number or date would not stay text.
+    let written = if bare { clean.clone() } else if typed != .Text { mf_quote(clean) } else { mf_format_scalar_for_key(.None, clean) }
+    // A field that is null now is not the text `null` yet.
+    mf_set_prepared(text, ff_set_op(key, if shape is .None { written.clone() } else { clean.clone() }, written))
+}
+
+priv fn ff_set_op(key: str, logical: str, serialized: str) -> MfSetOp {
+    MfSetOp { key: key.clone(), logical: logical.clone(), serialized: serialized.clone(), is_bool: false, bool_flag: false, add_only: false }
+}
+
+/// What YAML reads in a value written without quotes. `007` and `+31` stay text.
+pub fn front_field_plain_kind(value: str) -> FrontFieldKind {
+    let lower = mf_ascii_lower(value)
+    if lower == "true" || lower == "false" { return .Toggle }
+    if ff_is_number(value) { return .Number }
+    if ff_is_date(value) { return .Date }
+    .Text
+}
+
+/// A field's name as a label: `cover_image` and `coverImage` become `Cover image`.
+pub fn front_field_label(key: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(key.len() + 4u64)
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        let upper = b >= 65u8 && b <= 90u8
+        if b == 95u8 || b == 45u8 {
+            out.push_byte(32u8)
+        } else if i == 0u64 {
+            out.push_byte(if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b })
+        } else if upper && ff_is_lower(key.byte(i - 1u64)) && (i + 1u64 >= key.len() || ff_is_lower(key.byte(i + 1u64))) {
+            out.push_byte(32u8)
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? key.clone()
+}
+
+priv fn ff_is_lower(b: u8) -> bool { b >= 97u8 && b <= 122u8 }
+
+priv fn ff_collections(path: str, text: str, folder_data: Vec<CtFolderDataFile>, roots: ContentRoots) -> Vec<str> {
+    let cascade = ct_folder_cascade_for(folder_data, path, roots)
+    let parsed = ct_parse_page_metadata(text, "")
+    ct_cascade_apply(mut cascade, parsed.1)
+    [name.clone() for name in cascade.collections if !name.is_empty()]
+}
+
+priv fn ff_shares(a: Vec<str>, b: Vec<str>) -> bool {
+    for name in b { if ct_seen_has(a, name) { return true } }
+    false
+}
+
+/// Add one page to the tallies. False for a page whose front matter can't be read.
+priv fn ff_count(mut tallies: Vec<FfTally>, text: str, own: bool) -> bool {
+    let form = metadata_form_parse(text)
+    if form.status == .NoFrontMatter { return true }
+    if form.status != .Editable { return false }
+    ff_count_form(mut tallies, form, own, false)
+    true
+}
+
+priv fn ff_count_form(mut tallies: Vec<FfTally>, form: MetadataForm, own: bool, known: bool) {
+    for field in form.fields {
+        if !known && field.known_key is .Some(_) { continue }
+        let at = ff_tally_index(mut tallies, field.key)
+        tallies[at].used += 1u64
+        if own { tallies[at].on_page = true }
+        let shape = match ff_shape(field) {
+            .Some(found) => found,
+            .None => continue,
+        }
+        if own { tallies[at].own = .Some(shape) }
+        match shape {
+            .Text => {
+                tallies[at].text += 1u64
+                ff_add_value(mut tallies[at].values, field.value)
+            },
+            .Number => tallies[at].number += 1u64,
+            .Toggle => tallies[at].toggle += 1u64,
+            .Date => tallies[at].date += 1u64,
+            .List => {
+                tallies[at].list += 1u64
+                for item in metadata_form_list_items(field) ?? [] { ff_add_value(mut tallies[at].values, item) }
+            },
+            .Source => tallies[at].source += 1u64,
+        }
+    }
+}
+
+priv fn ff_tally_index(mut tallies: Vec<FfTally>, key: str) -> u64 {
+    for i in 0..tallies.len() { if tallies[i].key == key { return i } }
+    tallies.push(FfTally {
+        key: key.clone(), used: 0u64, text: 0u64, number: 0u64, toggle: 0u64, date: 0u64, list: 0u64, source: 0u64,
+        own: .None, on_page: false, values: [],
+    })
+    tallies.len() - 1u64
+}
+
+priv fn ff_add_value(mut values: Vec<FfValue>, text: str) {
+    if text.is_empty() || text.len() > FF_COMMON_LEN { return }
+    for i in 0..values.len() {
+        if values[i].text == text {
+            values[i].count += 1u64
+            return
+        }
+    }
+    if values.len() < FF_VALUES_MAX { values.push(FfValue { text: text.clone(), count: 1u64 }) }
+}
+
+/// Pages other than the open one that have the field.
+priv fn ff_elsewhere(tally: FfTally) -> u64 { if tally.on_page { tally.used - 1u64 } else { tally.used } }
+
+/// The fields to show. One that is on few pages is likely a slip or a
+/// one-off, so it only shows on a page that has it.
+priv fn ff_fields(tallies: Vec<FfTally>, pages: u64) -> Vec<FrontField> {
+    let out: Vec<FrontField> = []
+    for tally in tallies {
+        if !tally.on_page && tally.used * 10u64 < pages { continue }
+        let kind = ff_kind(tally)
+        out.push(FrontField {
+            key: tally.key.clone()
+            kind
+            used: tally.used
+            common: if kind == .Text || kind == .List { ff_common(tally.values) } else { [] }
+        })
+    }
+    out
+}
+
+/// The shape most pages use. The open page's own value must have it too, or it can't be shown.
+priv fn ff_kind(tally: FfTally) -> FrontFieldKind {
+    let single = tally.text + tally.number + tally.toggle + tally.date
+    if single + tally.list + tally.source == 0u64 { return .Text }
+    let kind = if single > tally.list && single > tally.source {
+        if tally.number == single { FrontFieldKind.Number }
+        else if tally.toggle == single { FrontFieldKind.Toggle }
+        else if tally.date == single { FrontFieldKind.Date }
+        else { FrontFieldKind.Text }
+    } else if tally.list > single && tally.list > tally.source {
+        FrontFieldKind.List
+    } else {
+        FrontFieldKind.Source
+    }
+    if tally.own is .Some(own) && (own == .Source || (own == .List) != (kind == .List)) { return .Source }
+    kind
+}
+
+priv fn ff_common(values: Vec<FfValue>) -> Vec<str> {
+    let out: Vec<str> = []
+    let count = 0u64
+    for value in values { if value.count > count { count = value.count } }
+    while count > 1u64 && out.len() < FF_COMMON_MAX {
+        let next = 0u64
+        for value in values {
+            if value.count == count && out.len() < FF_COMMON_MAX { out.push(value.text.clone()) }
+            if value.count < count && value.count > next { next = value.count }
+        }
+        count = next
+    }
+    out
+}
+
+/// The shape of one value, or None when there is none.
+priv fn ff_shape(field: MetadataFormField) -> Option<FrontFieldKind> {
+    match field.kind {
+        .Empty => .None,
+        .Flow | .Block => if ff_simple_list(field) { .Some(.List) } else { .Some(.Source) },
+        .Scalar => {
+            let first = field.raw_value.byte(0u64)
+            if first == 34u8 || first == 39u8 {
+                // A line break or tab in quotes can't be typed in a one-line field.
+                return .Some(if mf_valid_value_input(field.value) { .Text } else { .Source })
+            }
+            if ff_is_reference(field.value) { return .Some(.Source) }
+            let lower = mf_ascii_lower(field.value)
+            if lower == "null" || lower == "~" { return .None }
+            .Some(front_field_plain_kind(field.value))
+        },
+    }
+}
+
+/// An anchor, alias or tag.
+priv fn ff_is_reference(value: str) -> bool { value.starts_with("&") || value.starts_with("*") || value.starts_with("!") }
+
+/// A list that comes back the same after it is typed with commas and written again.
+priv fn ff_simple_list(field: MetadataFormField) -> bool {
+    let items = match metadata_form_list_items(field) {
+        .Some(found) => found,
+        .None => return false,
+    }
+    for item in items {
+        if item.trim().len() != item.len() || item.is_empty() || item.contains(",") || !mf_valid_value_input(item) { return false }
+        let kind = front_field_plain_kind(item)
+        if field.source.contains("\"${item}\"") || field.source.contains("'${item}'") { continue }
+        // Without quotes these are not text, and writing the list would make them text.
+        if kind != .Text || mf_ascii_lower(item) == "null" || item == "~" { return false }
+        if ff_is_reference(item) || item.contains(": ") || item.ends_with(":") || item.starts_with("- ") { return false }
+    }
+    true
+}
+
+/// A number as JSON has it, which YAML reads the same way.
+priv fn ff_is_number(value: str) -> bool { js_number_end(value, 0u64) == .Some(value.len()) }
+
+/// A date, with a time or without.
+priv fn ff_is_date(value: str) -> bool {
+    if ct_iso_date_prefix(value) is .None || !mf_plain_safe_date(value) { return false }
+    if value.len() == 10u64 { return true }
+    let mark = value.byte(10u64)
+    if value.len() < 12u64 || (mark != 84u8 && mark != 32u8) { return false }
+    let digit = value.byte(11u64)
+    digit >= 48u8 && digit <= 57u8
+}

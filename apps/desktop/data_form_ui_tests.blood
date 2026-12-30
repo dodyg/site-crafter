@@ -1,0 +1,175 @@
+namespace sitecrafter.desktop
+
+const DATA_TEST_NAV: str = "# Menu\n- label: Home\n  url: /\n- label: About\n  url: /about/\n"
+
+/// A state with `open` picked, as after a click on it.
+priv fn data_test_open(text: str, open: ShellDataOpen) -> ShellAuthoringState {
+    let a = ShellAuthoringState {}
+    shell_data_sync(mut a, text, 1u64)
+    shell_data_reopen(mut a, text, open)
+    if open is .New { a.meta_data.open = .New }
+    shell_data_sync(mut a, text, 1u64)
+    a
+}
+
+test "only some files in the data folder have a data form" {
+    let roots = sitecrafter.editor.ContentRoots.new()
+    assert shell_data_format("_data/a.JSON", roots) == .Some(.Json) && shell_data_format("_data/x/t.csv", roots) == .Some(.Csv)
+    assert shell_data_format("_data/t.tsv", roots) == .Some(.Tsv)
+    assert shell_data_file("_data/nav.yml", roots) && shell_data_file("_data/i18n/en.YAML", roots)
+    for path in ["_data/team.xml", "_data/a.toml", "_content/a.json", "bouze.yml", "_content/posts/posts.yml", "_content/a.md", ""] {
+        assert !shell_data_file(path, roots)
+    }
+}
+
+test "an open entry is changed in place" {
+    let a = data_test_open(DATA_TEST_NAV, ShellDataOpen.Entry { index: 1u64 })
+    assert !shell_details_changed(a)
+    shell_fields_type(mut a.meta_fields, "label", "Team")
+    assert shell_details_pending(a, 1u64)
+    let done = shell_data_apply(DATA_TEST_NAV, a)
+    assert done.ok && done.text == DATA_TEST_NAV.replace("About", "Team")
+}
+
+test "a new entry needs a value and goes at the end" {
+    let a = data_test_open(DATA_TEST_NAV, .New)
+    assert a.meta_fields.fields.len() == 2u64
+    assert !shell_data_apply(DATA_TEST_NAV, a).ok
+    shell_fields_type(mut a.meta_fields, "url", "/x/")
+    shell_fields_type(mut a.meta_fields, "label", "X")
+    let done = shell_data_apply(DATA_TEST_NAV, a)
+    assert done.ok && done.text == "${DATA_TEST_NAV}- label: X\n  url: /x/\n"
+    shell_data_reopen(mut a, done.text, .New)
+    assert a.meta_data.open == (ShellDataOpen.Entry { index: 2u64 })
+}
+
+test "typed text follows its entry when the list changes in Source" {
+    let a = data_test_open(DATA_TEST_NAV, ShellDataOpen.Entry { index: 1u64 })
+    shell_fields_type(mut a.meta_fields, "label", "Team")
+    let longer = DATA_TEST_NAV.replace("# Menu\n", "# Menu\n- label: New\n")
+    shell_data_sync(mut a, longer, 1u64)
+    assert a.meta_data.open == (ShellDataOpen.Entry { index: 2u64 })
+    assert shell_data_apply(longer, a).text == longer.replace("About", "Team")
+    shell_data_sync(mut a, "# Menu\n- label: New\n", 1u64)
+    assert a.meta_data.open is .None && !a.meta_error.is_empty() && !shell_details_changed(a)
+}
+
+test "typed values wait while a page is open" {
+    let text = "title: Notes\nyear: 2026\n"
+    let a = data_test_open(text, .None)
+    assert a.meta_data.open == (ShellDataOpen.Entry { index: 0u64 }) && a.meta_fields.keep
+    shell_fields_type(mut a.meta_fields, "year", "2027")
+    shell_details_sync(mut a, "---\ntitle: Page\n---\n", 2u64)
+    assert !a.meta_data.on && a.meta_draft.title == "Page" && shell_details_pending(a, 1u64)
+    shell_data_sync(mut a, text, 1u64)
+    assert a.meta_draft.title.is_empty()
+    assert shell_data_apply(text, a).text == "title: Notes\nyear: 2027\n"
+}
+
+const DATA_TEST_SIDE: str = "- label: Guide\n  items:\n    - { label: Home, link: / }\n    - { label: Start, link: /start/ }\n- label: Reference\n"
+
+/// A state inside the list `key` of the entry at `index`, with `open` picked in it.
+priv fn data_test_inside(text: str, index: u64, key: str, open: ShellDataOpen) -> ShellAuthoringState {
+    let a = data_test_open(text, ShellDataOpen.Entry { index })
+    a.meta_data.path.push(shell_data_step(a.meta_data.form, sitecrafter.editor.DataStep { index, key: key.clone() }))
+    a.meta_fields = ShellCollectionFields {}
+    shell_data_reopen(mut a, text, open)
+    if open is .New { a.meta_data.open = .New }
+    shell_data_sync(mut a, text, 1u64)
+    a
+}
+
+test "an entry shows the lists it holds and the ones it can get" {
+    let guide = data_test_open(DATA_TEST_SIDE, ShellDataOpen.Entry { index: 0u64 })
+    assert guide.meta_fields.nested.len() == 1u64 && guide.meta_fields.nested[0u64].detail == "2 entries"
+    let reference = data_test_open(DATA_TEST_SIDE, ShellDataOpen.Entry { index: 1u64 })
+    assert reference.meta_fields.nested[0u64].detail == "No entries yet" && reference.meta_fields.nested[0u64].ready
+    assert !data_test_open(DATA_TEST_SIDE, .New).meta_fields.nested[0u64].ready
+}
+
+test "an entry of an inner list is changed in place" {
+    let a = data_test_inside(DATA_TEST_SIDE, 0u64, "items", ShellDataOpen.Entry { index: 1u64 })
+    assert a.meta_data.path[0u64].title == "Guide" && a.meta_data.form.entries.len() == 2u64
+    shell_fields_type(mut a.meta_fields, "label", "Begin")
+    let done = shell_data_apply(DATA_TEST_SIDE, a)
+    assert done.ok && done.text == DATA_TEST_SIDE.replace("Start", "Begin")
+}
+
+test "an empty inner list offers the fields of the others" {
+    let a = data_test_inside(DATA_TEST_SIDE, 1u64, "items", .New)
+    assert a.meta_fields.fields.len() == 2u64
+    shell_fields_type(mut a.meta_fields, "label", "API")
+    let done = shell_data_apply(DATA_TEST_SIDE, a)
+    assert done.ok && done.text == "${DATA_TEST_SIDE}  items:\n    - label: API\n"
+}
+
+test "typed text in an inner list follows the entry around it" {
+    let a = data_test_inside(DATA_TEST_SIDE, 0u64, "items", ShellDataOpen.Entry { index: 0u64 })
+    shell_fields_type(mut a.meta_fields, "label", "Top")
+    let longer = "- label: New\n${DATA_TEST_SIDE}"
+    shell_data_sync(mut a, longer, 1u64)
+    assert a.meta_data.path[0u64].step.index == 1u64
+    assert shell_data_apply(longer, a).text == longer.replace("Home", "Top")
+    shell_data_sync(mut a, "- label: New\n", 1u64)
+    assert a.meta_data.path.is_empty() && a.meta_data.open is .None && !a.meta_error.is_empty()
+}
+
+test "a long file with inner lists is read quickly" {
+    let parts: Vec<str> = []
+    for i in 0..1000u64 { parts.push("- label: G${i}\n  items:\n    - { label: A${i}, link: /a/ }\n    - { label: B${i}, link: /b/ }\n") }
+    let text = std.text.join(parts, "")
+    let a = data_test_inside(text, 500u64, "items", ShellDataOpen.Entry { index: 1u64 })
+    assert a.meta_data.form.entries.len() == 2u64 && a.meta_data.path[0u64].title == "G500"
+}
+
+/// Like `data_test_inside`, for a file at its top level in any format.
+priv fn data_test_as(text: str, format: sitecrafter.editor.DataFormat, open: ShellDataOpen) -> ShellAuthoringState {
+    let a = ShellAuthoringState {}
+    shell_data_sync(mut a, text, 1u64, format)
+    a.meta_data.open = open
+    if open is .Entry { index } { a.meta_data.front = a.meta_data.form.entries[index].front.clone() }
+    shell_data_sync(mut a, text, 1u64, format)
+    a
+}
+
+test "a JSON file has the same form" {
+    let text = "[\n  { \"label\": \"A\", \"items\": [{ \"n\": 1 }] },\n  { \"label\": \"B\" }\n]\n"
+    let a = data_test_as(text, .Json, ShellDataOpen.Entry { index: 1u64 })
+    assert a.meta_fields.nested[0u64].ready && a.meta_fields.nested[0u64].detail == "No entries yet"
+    shell_fields_type(mut a.meta_fields, "label", "C")
+    assert shell_data_apply(text, a).text == text.replace("B", "C")
+    let fresh = data_test_as(text, .Json, .New)
+    shell_fields_type(mut fresh.meta_fields, "label", "D")
+    assert shell_data_apply(text, fresh).text == text.replace("\"B\" }", "\"B\" },\n  { \"label\": \"D\" }")
+}
+
+test "a CSV file is a table with rows to edit" {
+    let text = "name,role,age,on\nAna,Text,41,true\nBen,,,\n"
+    let a = data_test_as(text, .Csv, ShellDataOpen.Entry { index: 1u64 })
+    assert shell_data_rows_label(a.meta_data.form) == "2 rows, 3 of 4 columns shown"
+    assert !shell_details_changed(a) && a.meta_fields.fields.len() == 4u64
+    shell_fields_type(mut a.meta_fields, "role", "Photos, film")
+    assert shell_data_apply(text, a).text == text.replace("Ben,,,", "Ben,\"Photos, film\",,")
+    let fresh = data_test_as("name,role\n", .Csv, .New)
+    assert !shell_data_apply("name,role\n", fresh).ok
+    shell_fields_type(mut fresh.meta_fields, "role", "x")
+    assert shell_data_apply("name,role\n", fresh).text == "name,role\n,x\n"
+}
+
+test "canceling a new entry drops what was typed" {
+    let a = data_test_open(DATA_TEST_NAV, .New)
+    shell_fields_type(mut a.meta_fields, "label", "X")
+    shell_data_cancel(mut a)
+    shell_data_sync(mut a, DATA_TEST_NAV, 1u64)
+    assert !shell_details_changed(a) && a.meta_data.open is .None && a.meta_error.is_empty()
+}
+
+test "of two entries that are the same, the open one stays open" {
+    let text = "- label: A\n- label: A\n- label: B\n"
+    let a = data_test_open(text, ShellDataOpen.Entry { index: 0u64 })
+    shell_data_sync(mut a, "- label: C\n- label: A\n- label: B\n", 1u64)
+    assert a.meta_data.open == (ShellDataOpen.Entry { index: 0u64 })
+    let inside = data_test_inside("- l:\n    - x: 1\n- l:\n    - x: 1\n", 0u64, "l", .None)
+    shell_data_sync(mut inside, "- l:\n    - x: 2\n- l:\n    - x: 1\n", 1u64)
+    assert inside.meta_data.path[0u64].step.index == 0u64
+}
