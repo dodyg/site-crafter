@@ -22,6 +22,12 @@ test "only some files in the data folder have a data form" {
     }
 }
 
+test "a data file opens as a form when there is something to show" {
+    assert shell_data_opens_as_form(DATA_TEST_NAV, .Yaml) && shell_data_opens_as_form("title: A\n", .Yaml)
+    assert shell_data_opens_as_form("name,role\n", .Csv) && shell_data_opens_as_form("[{ \"a\": 1 }]", .Json)
+    assert !shell_data_opens_as_form("", .Yaml) && !shell_data_opens_as_form("# Later\n", .Yaml) && !shell_data_opens_as_form("{ \"a\": ", .Json)
+}
+
 test "an open entry is changed in place" {
     let a = data_test_open(DATA_TEST_NAV, ShellDataOpen.Entry { index: 1u64 })
     assert !shell_details_changed(a)
@@ -146,7 +152,8 @@ test "a JSON file has the same form" {
 test "a CSV file is a table with rows to edit" {
     let text = "name,role,age,on\nAna,Text,41,true\nBen,,,\n"
     let a = data_test_as(text, .Csv, ShellDataOpen.Entry { index: 1u64 })
-    assert shell_data_rows_label(a.meta_data.form) == "2 rows, 3 of 4 columns shown"
+    assert shell_data_rows_label(a.meta_data.form, 370.0) == "2 rows, 3 of 4 columns shown"
+    assert shell_data_rows_label(a.meta_data.form, 700.0) == "2 rows" && shell_data_columns_shown(4u64, 50.0) == 1u64
     assert !shell_details_changed(a) && a.meta_fields.fields.len() == 4u64
     shell_fields_type(mut a.meta_fields, "role", "Photos, film")
     assert shell_data_apply(text, a).text == text.replace("Ben,,,", "Ben,\"Photos, film\",,")

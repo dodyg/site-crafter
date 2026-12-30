@@ -2,9 +2,10 @@ namespace sitecrafter.desktop
 
 const TICK_MS: i64 = 50i64
 
-/// The view buttons of a Markdown file.
+/// The view buttons of a Markdown file, and of a data file: Form and Source.
 @derive(Copy, Eq, Show)
 enum ShellView {
+    Form
     Visual
     Source
     Split
@@ -14,6 +15,8 @@ enum ShellView {
 enum EditorMode {
     Source
     Visual
+    /// A data file as fields, lists and tables.
+    Form
 }
 
 @derive(Copy, Eq, Show)
@@ -236,12 +239,17 @@ priv fn shell_main_area(s: ShellState, mut v: ui.View<Msg>) needs { serum.Appear
                 }
                 v.col("editor_panels", ui.Box { h: .Hug, w: .Fill, gap: 8.0, style: inset }) { mut v =>
                     shell_diagnostics_draw(mut v, s.diagnostics, card, muted)
-                    sitecrafter.editor.ui.draw_find_bar(s.find,
-                        |msg: sitecrafter.editor.ui.FindBarMsg| -> Msg { .Find(msg.clone()) }, mut v)
+                    // Searching and replacing work on the text.
+                    if s.mode != .Form {
+                        sitecrafter.editor.ui.draw_find_bar(s.find,
+                            |msg: sitecrafter.editor.ui.FindBarMsg| -> Msg { .Find(msg.clone()) }, mut v)
+                    }
                 }
                 v.col("editor_host", ui.Box { h: .Fill, w: .Fill }) { mut v =>
                     if !shell_has_tabs(s) {
                         shell_editor_empty(s, mut v)
+                    } else if s.mode == .Form {
+                        shell_data_draw(mut v, s.authoring, shell_editor_width(s, mut v))
                     } else if s.mode == .Visual && visual_supported {
                         sitecrafter.editor.ui.draw_visual_document(
                             editor_text,
@@ -540,8 +548,7 @@ priv fn shell_activate_content_tab(mut s: ShellState, id: u64, label: str, locat
     s.composition_text = ""
     s.composition_caret = 0u64
     let path = sitecrafter.app.TabSession.tab_path(s.session, id) ?? label.clone()
-    let language = sitecrafter.editor.language_for_path(path)
-    s.mode = if location is .None { shell_opening_mode(s, language) } else { EditorMode.Source }
+    s.mode = if location is .None { shell_opening_mode(s, path) } else { EditorMode.Source }
     if !shell_reload_editor(mut s, s.editor_generation + 1u64) {
         s.editor_note = "Could not open ${label}."
         return
@@ -1230,9 +1237,14 @@ priv fn shell_reload_editor(mut s: ShellState, next_generation: u64) -> bool {
     true
 }
 
-/// How a file opens: Markdown as a page, unless the page is wanted beside the source.
-fn shell_opening_mode(s: ShellState, lang: sitecrafter.editor.Language) -> EditorMode {
-    if sitecrafter.editor.supports_visual_mode(lang) && !s.split { .Visual } else { .Source }
+/// How the active tab opens: a data file as a form when it can be shown as one, and Markdown as
+/// a page, unless the page is wanted beside the source.
+fn shell_opening_mode(s: ShellState, path: str) -> EditorMode {
+    if shell_data_format(shell_project_relative(s.project_root, path), s.content_roots) is .Some(format) {
+        let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+        return if shell_data_opens_as_form(text, format) { .Form } else { .Source }
+    }
+    if sitecrafter.editor.supports_visual_mode(sitecrafter.editor.language_for_path(path)) && !s.split { .Visual } else { .Source }
 }
 
 priv fn shell_toggle_mode(mut s: ShellState, mut cmds: ui.Cmds<Msg>) {
@@ -1866,8 +1878,7 @@ priv fn shell_close_tab(mut s: ShellState, id: u64, mut cmds: ui.Cmds<Msg>) need
             Option.Some(next) => {
                 s.active_id = next
                 let path = sitecrafter.app.TabSession.tab_path(s.session, next) ?? ""
-                let lang = sitecrafter.editor.language_for_path(path)
-                s.mode = shell_opening_mode(s, lang)
+                s.mode = shell_opening_mode(s, path)
                 s.source_focused = s.mode == .Source
                 s.selection_anchor = 0u64
                 s.selection_caret = 0u64
@@ -2493,7 +2504,12 @@ pub fn main() -> u8 {
             preview_root: staging_root,
         }
         shell_plugins_refresh(mut state)
+        if !state.path.is_empty() {
+            state.mode = shell_opening_mode(state, state.path)
+            state.source_focused = state.mode == .Source
+        }
         let _ = shell_session_restore(mut state)
+        shell_data_follow_text(mut state)
         sitecrafter.app.PreviewRuntime.request_initial_build(mut runtime, std.perf.now_ns() / 1_000_000u64)
         let build_slot = BuildSlot {}
         let preview_slot = ExportPreviewSlot {}
@@ -2510,6 +2526,8 @@ pub fn main() -> u8 {
                 provide { serum.Appearance.Of(shell_appearance_look(s.appearance)) } { shell_draw(wid, s, mut v) }
             },
             |mut s: ShellState, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
+                // Whatever changed the text or the tab, the form shows it at the next draw.
+                defer shell_data_follow_text(mut s)
                 let msg = match move msg {
                     .Source { view, input } => {
                         s.source_view = view
@@ -2567,6 +2585,10 @@ pub fn main() -> u8 {
                     .UndoDelete => shell_restore_handle(mut s, mut cmds),
                     .ShowView(view) => {
                         shell_show_editor(mut s)
+                        if shell_data_available(s) {
+                            shell_data_show(mut s, view is .Form, mut cmds)
+                            return
+                        }
                         s.split = view is .Split
                         if (view is .Visual) != (s.mode == .Visual) { shell_toggle_mode(mut s, mut cmds) }
                     },
@@ -2645,9 +2667,9 @@ pub fn main() -> u8 {
                         }
                     },
                     .Save => {
-                        // Details typed in the panel are part of what the user means to save.
+                        // Values typed in a form are part of what the user means to save.
                         if !shell_details_apply(mut s) {
-                            s.side.open = .Details
+                            if shell_data_available(s) { s.mode = .Form } else { s.side.open = .Details }
                             shell_ui_show_toast(mut s.ui, .Danger, "Not saved", s.authoring.meta_error.clone())
                             return
                         }

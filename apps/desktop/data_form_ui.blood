@@ -1,8 +1,7 @@
 namespace sitecrafter.desktop
 
-// The Data form panel: a YAML, JSON or CSV file in the data folder as a form. It is the Page details panel for
-// data files and keeps what was typed in the same place, so Save, closing and quitting treat both
-// alike. Of a list, one entry is open at a time. A list or group inside an entry opens in its place.
+// The Form view of a YAML, JSON or CSV file in the data folder, beside its Source view. What was
+// typed is kept where Page details keeps it, so Save, closing and quitting treat both alike. Of a list, one entry is open at a time. A list or group inside an entry opens in its place.
 // The entries of a CSV file are the rows of a table.
 
 @derive(Copy, Eq, Show)
@@ -48,12 +47,16 @@ pub struct ShellDataForm {
     /// The open entry when it was last read, to find it again after an edit in Source.
     pub front: str = ""
     pub format: sitecrafter.editor.DataFormat = .Yaml
+    /// Revision of the text that the form was read from.
+    pub revision: u64 = 0u64
     /// The first entry of this list starts it as a list of values without names.
     pub plain: bool = false
 }
 
-/// Columns of a table that fit side by side.
-const SHELL_DATA_COLUMNS: u64 = 3u64
+/// Fields and entries are no wider than this, so they stay easy to read. A table takes the whole width.
+const SHELL_DATA_WIDTH: f32 = 720.0
+/// Least width of a table column.
+const SHELL_DATA_CELL: f32 = 120.0
 /// Entries drawn at once. A longer list stays quick to scroll.
 const SHELL_DATA_ROWS: u64 = 200u64
 
@@ -74,6 +77,33 @@ fn shell_data_available(s: ShellState) -> bool { shell_data_file(shell_project_r
 
 fn shell_data_format_open(s: ShellState) -> sitecrafter.editor.DataFormat {
     shell_data_format(shell_project_relative(s.project_root, s.path), s.content_roots) ?? .Yaml
+}
+
+/// True for a file with values or entries to show. An empty one starts in Source.
+fn shell_data_opens_as_form(text: str, format: sitecrafter.editor.DataFormat) -> bool {
+    let shape = sitecrafter.editor.data_form_read(text, format).shape
+    shape == .Values || shape == .List
+}
+
+/// Read the form again when it is on screen and the tab or its text changed.
+fn shell_data_follow_text(mut s: ShellState) needs { std.sys.Fs } {
+    if s.mode != .Form || !shell_data_available(s) { return }
+    let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+    if s.authoring.meta_tab_id == s.active_id && s.authoring.meta_data.on && s.authoring.meta_data.revision == revision { return }
+    shell_details_refresh(mut s)
+}
+
+/// Switch a data file between Form and Source. What was typed in the form goes into the text first.
+fn shell_data_show(mut s: ShellState, form: bool, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    if form == (s.mode == .Form) { return }
+    if !form && !shell_details_apply(mut s) { return }
+    s.mode = if form { .Form } else { .Source }
+    s.source_focused = !form
+    s.dragging = false
+    s.composition_text = ""
+    s.composition_caret = 0u64
+    s.editor_note = ""
+    if !form { cmds.focus(shell_editor_field_key()) }
 }
 
 fn shell_data_steps(path: Vec<ShellDataStep>) -> Vec<sitecrafter.editor.DataStep> { [part.step.clone() for part in path] }
@@ -200,11 +230,18 @@ priv fn shell_data_nested(
 
 fn shell_data_is_table(form: sitecrafter.editor.DataForm) -> bool { !form.columns.is_empty() }
 
-fn shell_data_rows_label(form: sitecrafter.editor.DataForm) -> str {
+/// How many columns of a table fit in `room`.
+fn shell_data_columns_shown(count: u64, room: f32) -> u64 {
+    let fit = (room / SHELL_DATA_CELL).max(1.0).to_u64()
+    if count < fit { count } else { fit }
+}
+
+fn shell_data_rows_label(form: sitecrafter.editor.DataForm, room: f32) -> str {
     let count = form.entries.len()
     if !shell_data_is_table(form) { return if count == 0u64 { "No entries yet" } else { shell_data_count(count) } }
     let rows = if count == 0u64 { "No rows yet" } else if count == 1u64 { "1 row" } else { "${count} rows" }
-    if form.columns.len() > SHELL_DATA_COLUMNS { "${rows}, ${SHELL_DATA_COLUMNS} of ${form.columns.len()} columns shown" } else { rows }
+    let shown = shell_data_columns_shown(form.columns.len(), room)
+    if form.columns.len() > shown { "${rows}, ${shown} of ${form.columns.len()} columns shown" } else { rows }
 }
 
 fn shell_data_count(count: u64) -> str { if count == 1u64 { "1 entry" } else { "${count} entries" } }
@@ -266,7 +303,6 @@ fn shell_data_handle(mut s: ShellState, move message: ShellDataMsg) needs { std.
         shell_details_refresh(mut s)
         return
     }
-    // The panel follows Source with a delay, and the open entry may have moved since.
     let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
     s.authoring.meta_error = ""
     shell_data_sync(mut s.authoring, text, s.active_id, shell_data_format_open(s))
@@ -343,19 +379,42 @@ priv fn shell_data_change(mut s: ShellState, text: str, inner: Option<str>) -> O
     if shell_details_write(mut s, text, next) { .Some(next) } else { .None }
 }
 
-fn shell_data_draw(mut v: ui.View<Msg>, a: ShellAuthoringState) needs { serum.Appearance } {
-    shell_panel_head(mut v, "Data form", "", false)
+fn shell_data_draw(mut v: ui.View<Msg>, a: ShellAuthoringState, width: f32) needs { serum.Appearance } {
+    let most = if shell_data_is_table(a.meta_data.form) { width } else { SHELL_DATA_WIDTH + 32.0 }
+    let room = width.min(most) - 32.0
+    v.col("data_form", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+        v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { ctrl: true }, Msg.Save)
+        v.col("data_page", ui.Box { w: .Fill, h: .Fill, max_w: most }) { mut v => shell_data_page(mut v, a, room) }
+    }
+}
+
+priv fn shell_data_hint(form: sitecrafter.editor.DataForm) -> str {
+    match form.shape {
+        .Values => "The values in this file",
+        .List => if form.entries.is_empty() { "" } else if shell_data_is_table(form) { "Click a row to edit it" } else { "Click an entry to edit it" },
+        .Source | .Empty => "",
+    }
+}
+
+priv fn shell_data_page(mut v: ui.View<Msg>, a: ShellAuthoringState, room: f32) needs { serum.Appearance } {
     let form = a.meta_data.form
-    shell_panel_scroll(mut v, "data_body", 12.0) { mut v =>
+    let head = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 0.0 } })
+    v.row("data_head", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, style: head }) { mut v =>
+        serum.components.hint(mut v, "data_hint", shell_data_hint(form))
+        serum.components.icon_action(mut v, serum.components.IconAction { key: "undo", label: "Undo", icon: .Undo }, Msg.Command(.Undo))
+        serum.components.icon_action(mut v, serum.components.IconAction { key: "redo", label: "Redo", icon: .Redo, tip: .End }, Msg.Command(.Redo))
+    }
+    // Each file starts at its top.
+    shell_panel_scroll(mut v, "data_body_${a.meta_tab_id}", 12.0) { mut v =>
         shell_data_trail(mut v, a.meta_data.path)
         match form.shape {
             .Source => blood_ui.components.alert.alert(mut v, "data_source", "Edit this file in Source",
                 "It has a mistake, or it is written in a way the form can't show.", .Info, shell_ui_theme()),
-            .Empty => if !a.meta_data.path.is_empty() { shell_data_list(mut v, a) } else { serum.components.hint(mut v, "data_empty", if form.format == .Csv || form.format == .Tsv {
+            .Empty => if !a.meta_data.path.is_empty() { shell_data_list(mut v, a, room) } else { serum.components.hint(mut v, "data_empty", if form.format == .Csv || form.format == .Tsv {
                 "Write the column names on the first line in Source. Then you can add rows here."
             } else { "There are no values here yet. Write the first one in Source, and the form follows." }) },
             .Values => shell_fields_list(mut v, a.meta_fields, Option.None),
-            .List => shell_data_list(mut v, a),
+            .List => shell_data_list(mut v, a, room),
         }
     }
     shell_details_bar(mut v, a)
@@ -378,12 +437,12 @@ priv fn shell_data_trail(mut v: ui.View<Msg>, path: Vec<ShellDataStep>) needs { 
     if !names.is_empty() { serum.components.hint(mut v, "data_trail_from", "In ${std.text.join(names, ", ")}") }
 }
 
-priv fn shell_data_list(mut v: ui.View<Msg>, a: ShellAuthoringState) needs { serum.Appearance } {
+priv fn shell_data_list(mut v: ui.View<Msg>, a: ShellAuthoringState, room: f32) needs { serum.Appearance } {
     let form = a.meta_data.form
     let table = shell_data_is_table(form)
     let adding = a.meta_data.open is .New
     v.row("data_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-        serum.components.hint(mut v, "data_count", shell_data_rows_label(form))
+        serum.components.hint(mut v, "data_count", shell_data_rows_label(form, room))
         shell_data_action(mut v, "data_add", if adding { "Cancel" } else if table { "Add row" } else { "Add entry" }, .New)
     }
     if adding {
@@ -396,41 +455,41 @@ priv fn shell_data_list(mut v: ui.View<Msg>, a: ShellAuthoringState) needs { ser
     }
     if table {
         v.col("data_table", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            shell_data_cells(mut v, "data_columns", form.columns, true, false)
-            shell_data_entries(mut v, a)
+            shell_data_cells(mut v, "data_columns", form.columns, room, true, false)
+            shell_data_entries(mut v, a, room)
         }
-    } else { shell_data_entries(mut v, a) }
+    } else { shell_data_entries(mut v, a, room) }
 }
 
-priv fn shell_data_entries(mut v: ui.View<Msg>, a: ShellAuthoringState) needs { serum.Appearance } {
+priv fn shell_data_entries(mut v: ui.View<Msg>, a: ShellAuthoringState, room: f32) needs { serum.Appearance } {
     let form = a.meta_data.form
     let table = shell_data_is_table(form)
     for i in 0..form.entries.len() {
         if i == SHELL_DATA_ROWS { break }
-        shell_data_line(mut v, a, i, table)
+        shell_data_line(mut v, a, i, room)
     }
     if form.entries.len() <= SHELL_DATA_ROWS { return }
     serum.components.hint(mut v, "data_more", "Only the first ${SHELL_DATA_ROWS} ${if table { "rows" } else { "entries" }} are listed. Edit the others in Source.")
     // One that was just added or moved there stays in view.
-    if a.meta_data.open is .Entry { index } && index >= SHELL_DATA_ROWS && index < form.entries.len() { shell_data_line(mut v, a, index, table) }
+    if a.meta_data.open is .Entry { index } && index >= SHELL_DATA_ROWS && index < form.entries.len() { shell_data_line(mut v, a, index, room) }
 }
 
-priv fn shell_data_line(mut v: ui.View<Msg>, a: ShellAuthoringState, i: u64, table: bool) needs { serum.Appearance } {
+priv fn shell_data_line(mut v: ui.View<Msg>, a: ShellAuthoringState, i: u64, room: f32) needs { serum.Appearance } {
     let open = a.meta_data.open == (ShellDataOpen.Entry { index: i })
     let entry = a.meta_data.form.entries[i]
     let message = Msg.Authoring(ShellAuthoringMsg.Data(.Open { index: i }))
-    if table {
-        shell_data_cells(mut v, "data_entry_${i}", entry.cells, false, open, Option.Some(message))
+    if shell_data_is_table(a.meta_data.form) {
+        shell_data_cells(mut v, "data_entry_${i}", entry.cells, room, false, open, Option.Some(message))
     } else {
-        serum.components.choice_row(mut v, "data_entry_${i}", serum.components.one_line(entry.title, 270.0, 6.8),
-            serum.components.one_line(entry.detail, 270.0, 6.2), open, move message)
+        serum.components.choice_row(mut v, "data_entry_${i}", serum.components.one_line(entry.title, room - 38.0, 6.8),
+            serum.components.one_line(entry.detail, room - 38.0, 6.2), open, move message)
     }
     if open { shell_data_entry(mut v, a, i) }
 }
 
 /// One line of a table: the column names, or a row to click.
 priv fn shell_data_cells(
-    mut v: ui.View<Msg>, key: str, cells: Vec<str>, head: bool, open: bool, move message: Option<Msg> = .None,
+    mut v: ui.View<Msg>, key: str, cells: Vec<str>, room: f32, head: bool, open: bool, move message: Option<Msg> = .None,
 ) needs { serum.Appearance } {
     let p = serum.palette()
     let style = v.style(ui.Style {
@@ -443,8 +502,8 @@ priv fn shell_data_cells(
         font: serum.font(12.0, if head { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
         color: .Some(if head { p.muted } else { p.text })
     })
-    let shown = if cells.len() < SHELL_DATA_COLUMNS { cells.len() } else { SHELL_DATA_COLUMNS }
-    let width = 284.0 / shown.to_f32() - 4.0
+    let shown = shell_data_columns_shown(cells.len(), room)
+    let width = (room - 16.0) / shown.to_f32() - 8.0
     v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style }) { mut v =>
         if move message is .Some(msg) {
             v.on_click(move msg)
