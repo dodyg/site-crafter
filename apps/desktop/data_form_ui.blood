@@ -1,7 +1,7 @@
 namespace sitecrafter.desktop
 
-// The Form view of a YAML, JSON or CSV file in the data folder, beside its Source view. What was
-// typed is kept where Page details keeps it, so Save, closing and quitting treat both alike. Of a list, one entry is open at a time. A list or group inside an entry opens in its place.
+// The Form view of a YAML, JSON or CSV file in the data folder, or of settings for
+// a folder of pages, beside its Source view. What was typed is kept where Page details keeps it, so Save, closing and quitting treat both alike. Of a list, one entry is open at a time. A list or group inside an entry opens in its place.
 // The entries of a CSV file are the rows of a table.
 
 @derive(Copy, Eq, Show)
@@ -22,6 +22,8 @@ pub enum ShellDataMsg {
     Enter { key: str }
     /// Back to the entry that the list on screen belongs to.
     Leave
+    /// Write a first schema for the file.
+    Schema
 }
 
 /// An entry stepped into, with what it takes to find it again after an edit in Source.
@@ -47,6 +49,16 @@ pub struct ShellDataForm {
     /// The open entry when it was last read, to find it again after an edit in Source.
     pub front: str = ""
     pub format: sitecrafter.editor.DataFormat = .Yaml
+    /// The file holds settings for the pages in its folder.
+    pub folder: bool = false
+    /// The schema of the file. Only its name and note are kept.
+    pub schema: sitecrafter.editor.DataSchema = sitecrafter.editor.DataSchema {}
+    /// What the lists and groups on the way are called.
+    pub labels: Vec<str> = []
+    /// The file is empty and the schema says that it holds a list.
+    pub starts_list: bool = false
+    /// Something else was on screen since the form was read. That can have been its schema.
+    pub away: bool = false
     /// Revision of the text that the form was read from.
     pub revision: u64 = 0u64
     /// The first entry of this list starts it as a list of values without names.
@@ -64,7 +76,9 @@ fn shell_data_file(rel: str, roots: sitecrafter.editor.ContentRoots) -> bool { s
 
 /// How a data file is written. None for a file without a form.
 fn shell_data_format(rel: str, roots: sitecrafter.editor.ContentRoots) -> Option<sitecrafter.editor.DataFormat> {
-    if rel.is_empty() || sitecrafter.editor.content_classify_path_with_roots(rel, roots) != .SiteData { return .None }
+    if rel.is_empty() { return .None }
+    let kind = sitecrafter.editor.content_classify_path_with_roots(rel, roots)
+    if kind != .SiteData && kind != .FolderData { return .None }
     let lower = rel.lower()
     if lower.ends_with(".yml") || lower.ends_with(".yaml") { return .Some(.Yaml) }
     if lower.ends_with(".json") { return .Some(.Json) }
@@ -79,17 +93,45 @@ fn shell_data_format_open(s: ShellState) -> sitecrafter.editor.DataFormat {
     shell_data_format(shell_project_relative(s.project_root, s.path), s.content_roots) ?? .Yaml
 }
 
-/// True for a file with values or entries to show. An empty one starts in Source.
-fn shell_data_opens_as_form(text: str, format: sitecrafter.editor.DataFormat) -> bool {
+fn shell_data_folder(rel: str, roots: sitecrafter.editor.ContentRoots) -> bool {
+    !rel.is_empty() && sitecrafter.editor.content_classify_path_with_roots(rel, roots) == .FolderData
+}
+
+fn shell_data_folder_open(s: ShellState) -> bool { shell_data_folder(shell_project_relative(s.project_root, s.path), s.content_roots) }
+
+/// The schema that the open file names, when it is a file in this site.
+fn shell_data_schema(s: ShellState) -> sitecrafter.editor.DataSchema needs { std.sys.Fs } {
+    let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+    let reference = sitecrafter.editor.data_schema_ref(text, shell_data_format_open(s))
+    if reference.is_empty() { return sitecrafter.editor.DataSchema {} }
+    let from = match sitecrafter.editor.data_schema_path(shell_project_relative(s.project_root, s.path), reference) {
+        .Some(path) => path,
+        .None => return sitecrafter.editor.DataSchema { note: "The schema ${reference} is not used. It has to be a file in this site." },
+    }
+    let schema = match sitecrafter.app.read_text_file(shell_project_disk_path(s.project_root, from)) {
+        .Some(found) => found,
+        .None => return sitecrafter.editor.DataSchema { note: "The schema ${from} was not found." },
+    }
+    if !sitecrafter.editor.data_schema_valid(schema) { return sitecrafter.editor.DataSchema { note: "The schema ${from} has a mistake, so it is not used." } }
+    sitecrafter.editor.DataSchema { text: schema, from }
+}
+
+/// True for a file with values or entries to show. An empty one starts in Source, unless settings
+/// can be added to it or it names a schema. So does a list where Bouze only takes settings for a folder.
+fn shell_data_opens_as_form(text: str, format: sitecrafter.editor.DataFormat, folder: bool = false) -> bool {
     let shape = sitecrafter.editor.data_form_read(text, format).shape
-    shape == .Values || shape == .List
+    if shape == .Empty && !sitecrafter.editor.data_schema_ref(text, format).is_empty() { return true }
+    shape == .Values || shape == (if folder { sitecrafter.editor.DataFormShape.Empty } else { sitecrafter.editor.DataFormShape.List })
 }
 
 /// Read the form again when it is on screen and the tab or its text changed.
 fn shell_data_follow_text(mut s: ShellState) needs { std.sys.Fs } {
-    if s.mode != .Form || !shell_data_available(s) { return }
+    if s.mode != .Form || !shell_data_available(s) {
+        s.authoring.meta_data.away = true
+        return
+    }
     let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
-    if s.authoring.meta_tab_id == s.active_id && s.authoring.meta_data.on && s.authoring.meta_data.revision == revision { return }
+    if s.authoring.meta_tab_id == s.active_id && s.authoring.meta_data.on && !s.authoring.meta_data.away && s.authoring.meta_data.revision == revision { return }
     shell_details_refresh(mut s)
 }
 
@@ -109,12 +151,19 @@ fn shell_data_show(mut s: ShellState, form: bool, mut cmds: ui.Cmds<Msg>) needs 
 fn shell_data_steps(path: Vec<ShellDataStep>) -> Vec<sitecrafter.editor.DataStep> { [part.step.clone() for part in path] }
 
 /// Read the form from `text`. What was typed in the open entry stays with that entry.
-fn shell_data_sync(mut a: ShellAuthoringState, text: str, tab_id: u64, format: sitecrafter.editor.DataFormat = .Yaml) {
+fn shell_data_sync(mut a: ShellAuthoringState, text: str, tab_id: u64, format: sitecrafter.editor.DataFormat = .Yaml, folder: bool = false,
+    schema: sitecrafter.editor.DataSchema = sitecrafter.editor.DataSchema {}) {
     shell_details_switch(mut a, tab_id)
     let path = shell_data_follow(a.meta_data.path, text, format)
     let lost = path.len() != a.meta_data.path.len()
     let steps = shell_data_steps(path)
     let form = sitecrafter.editor.data_form_read(sitecrafter.editor.data_form_at(text, steps, format) ?? "", format)
+    let place = sitecrafter.editor.data_schema_at(schema.text, [part.step.key.clone() for part in path])
+    // A schema for something else than what is here says nothing.
+    if form.shape != .Empty && place.list != (form.shape == .List) { place = sitecrafter.editor.DataSchemaPlace {} }
+    if form.shape == .Empty && !path.is_empty() && !place.list { place = sitecrafter.editor.DataSchemaPlace {} }
+    let starts_list = form.shape == .Empty && path.is_empty() && !folder && place.list && !place.node.is_empty()
+    if form.shape == .Empty && path.is_empty() && format == .Yaml && !place.list && !place.node.is_empty() { form = sitecrafter.editor.data_form_started(text) }
     let open = if lost && form.shape != .Values { ShellDataOpen.None } else { shell_data_find(a.meta_data, form) }
     if lost || (open is .None && !(a.meta_data.open is .None)) {
         if shell_fields_changed(a.meta_fields) { a.meta_error = "The entry you were editing is no longer in the file." }
@@ -134,14 +183,23 @@ fn shell_data_sync(mut a: ShellAuthoringState, text: str, tab_id: u64, format: s
         let all = form.clone()
         let alike = sitecrafter.editor.data_form_alike(text, steps, format)
         plain = !alike.entries.is_empty() && alike.entries[0u64].plain
+        if form.shape == .Empty && place.plain { plain = true }
         if form.shape == .Empty || form.shape == alike.shape { for entry in alike.entries { all.entries.push(entry.clone()) } }
-        let set = sitecrafter.editor.data_form_fields(all, at)
+        let set = sitecrafter.editor.data_schema_fields(sitecrafter.editor.data_form_fields(all, at), schema.text, place, front)
         a.meta_fields.nested = shell_data_nested(text, steps, form, at, set)
         shell_fields_take(mut a.meta_fields, move set, front)
         a.meta_fields.others = if form.shape == .Values { "" } else { "entries" }
-        a.meta_fields.keep = form.shape == .Values
+        // An empty setting of a folder would switch off the one from further up, so it is taken out.
+        a.meta_fields.keep = form.shape == .Values && !(folder && steps.is_empty())
     }
-    a.meta_data = ShellDataForm { on: true, form: move form, path: move path, open, front, format, plain }
+    let labels: Vec<str> = []
+    let keys: Vec<str> = []
+    for part in path {
+        labels.push(sitecrafter.editor.data_schema_label(schema.text, sitecrafter.editor.data_schema_at(schema.text, keys), part.step.key))
+        keys.push(part.step.key.clone())
+    }
+    let named = sitecrafter.editor.DataSchema { from: schema.from.clone(), note: schema.note.clone() }
+    a.meta_data = ShellDataForm { on: true, form: move form, path: move path, open, front, format, folder, plain, schema: named, labels, starts_list }
 }
 
 /// The steps that still lead somewhere, each to the entry it led to before.
@@ -217,7 +275,8 @@ priv fn shell_data_nested(
             if at is .Some(index) && !form.entries[index].roomy { continue }
             let longer = steps.clone()
             longer.push(move step)
-            if sitecrafter.editor.data_form_alike(text, longer, form.format).shape != .List { continue }
+            let ruled = field.rule is .Some(rule) && rule.groups
+            if !ruled && sitecrafter.editor.data_form_alike(text, longer, form.format).shape != .List { continue }
         }
         let detail = if at is .None { "Add the entry first. Then you can fill this list." }
             else if held.shape == .Values { "A group of values" }
@@ -246,9 +305,88 @@ fn shell_data_rows_label(form: sitecrafter.editor.DataForm, room: f32) -> str {
 
 fn shell_data_count(count: u64) -> str { if count == 1u64 { "1 entry" } else { "${count} entries" } }
 
-/// The file's text with what was typed.
+/// Settings of a folder can be added in the form. A data file gets its values in Source.
+fn shell_data_can_add(data: ShellDataForm) -> bool {
+    data.folder && data.path.is_empty() && (data.form.shape == .Values || data.form.shape == .Empty)
+}
+
+/// True for a whole file that can name a schema and doesn't.
+fn shell_data_can_make(data: ShellDataForm) -> bool {
+    if !data.path.is_empty() || !data.schema.from.is_empty() || !data.schema.note.is_empty() { return false }
+    data.form.shape == .Values && (data.format == .Yaml || data.format == .Json) || data.form.shape == .List && data.format == .Yaml
+}
+
+/// The folder for schemas: beside the data folder, or beside the content folder when that has the
+/// data in it. In there a schema would become settings.
+fn shell_data_schema_folder(roots: sitecrafter.editor.ContentRoots) -> str {
+    let beside = shell_data_beside(roots.data)
+    if sitecrafter.editor.content_classify_path_with_roots("${beside}/x.json", roots) == .Other { beside } else { shell_data_beside(roots.content) }
+}
+
+priv fn shell_data_beside(folder: str) -> str {
+    let parts = [part.clone() for part in folder.replace("\\", "/").split("/") if !part.is_empty() && part != "."]
+    if parts.len() < 2u64 { return "_schemas" }
+    parts.truncate(parts.len() - 1u64)
+    "${std.text.join(parts, "/")}/_schemas"
+}
+
+/// Write a schema for the open file and name it in the file's text. False, with a message, when
+/// that can't be done. A schema that is there already stays as it is.
+priv fn shell_data_make_schema(mut s: ShellState, text: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let format = s.authoring.meta_data.format
+    let file = shell_project_relative(s.project_root, s.path)
+    let made = match sitecrafter.editor.data_schema_make(text, format) {
+        .Some(schema) => schema,
+        .None => {
+            s.authoring.meta_error = "A schema can't be made from this file."
+            return false
+        },
+    }
+    let base = "${shell_data_schema_folder(s.content_roots)}/${sitecrafter.editor.data_schema_name(file)}"
+    for n in 1..100u64 {
+        let place = if n == 1u64 { "${base}.json" } else { "${base}-${n}.json" }
+        let next = match sitecrafter.editor.data_schema_link(text, sitecrafter.editor.data_schema_way(file, place), format) {
+            .Some(linked) => linked,
+            .None => {
+                s.authoring.meta_error = "This file can't name a schema."
+                return false
+            },
+        }
+        // The same one can be left from a schema that was made and undone.
+        let ready = sitecrafter.app.read_text_file(shell_project_disk_path(s.project_root, place)) == .Some(made.clone())
+        if !ready && !shell_auth_host_write_new(s, place, made) { continue }
+        if !shell_details_write(mut s, text, next) { return false }
+        s.editor_note = "Schema made in ${place}. Save to keep the link to it."
+        return true
+    }
+    s.authoring.meta_error = "The schema could not be written in ${shell_data_schema_folder(s.content_roots)}."
+    false
+}
+
+/// The file's text with what was typed, a new setting included.
 fn shell_data_apply(text: str, a: ShellAuthoringState) -> ShellMetadataApplyResult {
-    let entry = shell_fields_apply(a.meta_data.front, a.meta_fields)
+    let done = shell_data_apply_fields(text, a)
+    let key = a.meta_custom_key.trim()
+    let value = a.meta_custom_value.trim()
+    if !done.ok || !shell_data_can_add(a.meta_data) || (key.is_empty() && value.is_empty()) { return done }
+    let error = if key.is_empty() { "Give the new setting a name." } else if value.is_empty() { "Give ${key} a value." } else {
+        // The schema has it, so its field checks the value.
+        for item in a.meta_fields.fields { if item.field.key == key && item.field.rule is .Some(_) {
+            return ShellMetadataApplyResult { ok: false, text: text.clone(), error: "The form has a field for ${key}. Fill in that one instead." }
+        } }
+        match sitecrafter.editor.data_form_add(done.text, key, value, a.meta_data.format) {
+            .Done(next) => return ShellMetadataApplyResult { ok: true, text: next, error: "" },
+            .Exists => "The file has a setting named ${key}. Change that one instead.",
+            .BadName => "The name has a character that can't be used here.",
+            .BadValue => "The value has a character that can't be used here.",
+            .Refused => "This setting can't be added here. Add it in Source.",
+        }
+    }
+    ShellMetadataApplyResult { ok: false, text: text.clone(), error }
+}
+
+priv fn shell_data_apply_fields(text: str, a: ShellAuthoringState) -> ShellMetadataApplyResult {
+    let entry = shell_fields_apply(a.meta_data.front, a.meta_fields, a.meta_data.open is .New)
     if !entry.ok { return entry }
     let steps = shell_data_steps(a.meta_data.path)
     let format = a.meta_data.format
@@ -257,6 +395,10 @@ fn shell_data_apply(text: str, a: ShellAuthoringState) -> ShellMetadataApplyResu
         .Entry { index } => sitecrafter.editor.data_form_replace(level, index, entry.text, format),
         .New => sitecrafter.editor.data_form_append(level, entry.text, format, a.meta_data.plain),
         .None => Option.Some(level.clone()),
+    }
+    // A folder without settings is fine, so the last one can go too.
+    if made is .None && a.meta_data.folder && format == .Yaml && steps.is_empty() && a.meta_data.form.shape == .Values {
+        return ShellMetadataApplyResult { ok: true, text: "", error: "" }
     }
     if made is .Some(inner) {
         if sitecrafter.editor.data_form_put(text, steps, inner, format) is .Some(done) { return ShellMetadataApplyResult { ok: true, text: done, error: "" } }
@@ -305,7 +447,7 @@ fn shell_data_handle(mut s: ShellState, move message: ShellDataMsg) needs { std.
     }
     let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
     s.authoring.meta_error = ""
-    shell_data_sync(mut s.authoring, text, s.active_id, shell_data_format_open(s))
+    shell_data_sync(mut s.authoring, text, s.active_id, shell_data_format_open(s), shell_data_folder_open(s), shell_data_schema(s))
     // Stepping to another entry keeps what was typed in this one.
     if !s.authoring.meta_error.is_empty() { return }
     if !shell_details_apply(mut s) { return }
@@ -355,6 +497,11 @@ fn shell_data_handle(mut s: ShellState, move message: ShellDataMsg) needs { std.
             s.authoring.meta_data.path.truncate(depth - 1u64)
             ShellDataOpen.Entry { index }
         },
+        .Schema => {
+            if !shell_data_can_make(s.authoring.meta_data) || !shell_data_make_schema(mut s, text) { return }
+            text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+            if was is .New { ShellDataOpen.None } else { was }
+        },
     }
     s.authoring.meta_fields = ShellCollectionFields {}
     shell_data_reopen(mut s.authoring, text, next)
@@ -388,9 +535,9 @@ fn shell_data_draw(mut v: ui.View<Msg>, a: ShellAuthoringState, width: f32) need
     }
 }
 
-priv fn shell_data_hint(form: sitecrafter.editor.DataForm) -> str {
+priv fn shell_data_hint(form: sitecrafter.editor.DataForm, folder: bool) -> str {
     match form.shape {
-        .Values => "The values in this file",
+        .Values => if folder { "Settings for the pages in this folder and the folders below" } else { "The values in this file" },
         .List => if form.entries.is_empty() { "" } else if shell_data_is_table(form) { "Click a row to edit it" } else { "Click an entry to edit it" },
         .Source | .Empty => "",
     }
@@ -400,33 +547,58 @@ priv fn shell_data_page(mut v: ui.View<Msg>, a: ShellAuthoringState, room: f32) 
     let form = a.meta_data.form
     let head = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 0.0 } })
     v.row("data_head", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, style: head }) { mut v =>
-        serum.components.hint(mut v, "data_hint", shell_data_hint(form))
+        serum.components.hint(mut v, "data_hint", shell_data_hint(form, a.meta_data.folder))
+        if shell_data_can_make(a.meta_data) { serum.components.action(mut v, "make_schema", "Make a schema", .Ghost, Msg.Authoring(ShellAuthoringMsg.Data(.Schema))) }
         serum.components.icon_action(mut v, serum.components.IconAction { key: "undo", label: "Undo", icon: .Undo }, Msg.Command(.Undo))
         serum.components.icon_action(mut v, serum.components.IconAction { key: "redo", label: "Redo", icon: .Redo, tip: .End }, Msg.Command(.Redo))
     }
     // Each file starts at its top.
     shell_panel_scroll(mut v, "data_body_${a.meta_tab_id}", 12.0) { mut v =>
-        shell_data_trail(mut v, a.meta_data.path)
+        shell_data_trail(mut v, a.meta_data.path, a.meta_data.labels)
+        if a.meta_data.path.is_empty() {
+            if !a.meta_data.schema.note.is_empty() { shell_panel_problem(mut v, "data_schema", "No schema", a.meta_data.schema.note, true) }
+            else if !a.meta_data.schema.from.is_empty() { serum.components.hint(mut v, "data_schema", "Follows ${a.meta_data.schema.from}") }
+        }
         match form.shape {
             .Source => blood_ui.components.alert.alert(mut v, "data_source", "Edit this file in Source",
                 "It has a mistake, or it is written in a way the form can't show.", .Info, shell_ui_theme()),
-            .Empty => if !a.meta_data.path.is_empty() { shell_data_list(mut v, a, room) } else { serum.components.hint(mut v, "data_empty", if form.format == .Csv || form.format == .Tsv {
+            .Empty => if shell_data_can_add(a.meta_data) {
+                serum.components.hint(mut v, "data_empty", "There are no settings here yet.")
+            } else if !a.meta_data.path.is_empty() || a.meta_data.starts_list { shell_data_list(mut v, a, room) } else { serum.components.hint(mut v, "data_empty", if form.format == .Csv || form.format == .Tsv {
                 "Write the column names on the first line in Source. Then you can add rows here."
             } else { "There are no values here yet. Write the first one in Source, and the form follows." }) },
-            .Values => shell_fields_list(mut v, a.meta_fields, Option.None),
+            .Values => {
+                if a.meta_data.folder && a.meta_data.path.is_empty() {
+                    serum.components.hint(mut v, "data_folder", "Empty a field to take it out. The pages then use the setting from a folder further up, if there is one.")
+                }
+                shell_fields_list(mut v, a.meta_fields, Option.None)
+            },
             .List => shell_data_list(mut v, a, room),
         }
+        if shell_data_can_add(a.meta_data) { shell_data_add(mut v, a) }
     }
     shell_details_bar(mut v, a)
 }
 
+/// Two boxes for a setting that the file doesn't have yet.
+priv fn shell_data_add(mut v: ui.View<Msg>, a: ShellAuthoringState) needs { serum.Appearance } {
+    v.spacer("data_add_gap", .Fill, .Fixed { pt: 4.0 })
+    shell_page_heading(mut v, "data_add_heading", "Add a setting")
+    v.row("data_add_boxes", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        shell_details_field(mut v, "name", "Name", a.meta_custom_key, .CustomKey)
+        shell_details_field(mut v, "value", "Value", a.meta_custom_value, .CustomValue)
+    }
+    serum.components.hint(mut v, "data_add_help", "For example layout, collection or author. Write a list with commas in square brackets: [red, blue].")
+}
+
 /// Where the list on screen belongs, and the way back.
-priv fn shell_data_trail(mut v: ui.View<Msg>, path: Vec<ShellDataStep>) needs { serum.Appearance } {
+priv fn shell_data_trail(mut v: ui.View<Msg>, path: Vec<ShellDataStep>, labels: Vec<str>) needs { serum.Appearance } {
     if path.is_empty() { return }
     let names: Vec<str> = []
-    for part in path {
+    for i in 0..path.len() {
+        let part = path[i]
         if !part.title.is_empty() { names.push(part.title.clone()) }
-        names.push(sitecrafter.editor.front_field_label(part.step.key))
+        names.push(if i < labels.len() { labels[i].clone() } else { sitecrafter.editor.front_field_label(part.step.key) })
     }
     let last = names.len() - 1u64
     v.row("data_trail", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>

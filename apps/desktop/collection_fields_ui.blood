@@ -75,19 +75,63 @@ fn shell_fields_take(mut c: ShellCollectionFields, move set: sitecrafter.editor.
     shell_fields_read(mut c, text)
 }
 
-/// Write the fields that were typed in into the page's text.
-fn shell_fields_apply(text: str, c: ShellCollectionFields) -> ShellMetadataApplyResult {
+/// Write the fields that were typed in into the page's text. A `fresh` entry also needs the fields
+/// that its schema requires.
+fn shell_fields_apply(text: str, c: ShellCollectionFields, fresh: bool = false) -> ShellMetadataApplyResult {
     let current = text.clone()
-    for item in c.fields {
+    for i in 0..c.fields.len() {
+        let item = c.fields[i].clone()
+        // A switch that was left alone is off.
+        if fresh && item.field.kind == .Toggle && item.draft.is_empty() && item.field.rule is .Some(rule) && rule.required { item.draft = "false" }
+        if item.draft == item.initial && !fresh { continue }
+        let problem = sitecrafter.editor.front_field_problem(item.field, item.draft)
+        if !problem.is_empty() { return ShellMetadataApplyResult { ok: false, text: text.clone(), error: problem } }
         if item.draft == item.initial { continue }
         let step = shell_meta_step_from_outcome(current,
-            sitecrafter.editor.front_field_write(current, item.field.key, item.field.kind, item.draft, c.keep))
+            sitecrafter.editor.front_field_put(current, item.field, item.draft, c.keep))
         if !step.ok {
-            return ShellMetadataApplyResult { ok: false, text: step.text, error: "${sitecrafter.editor.front_field_label(item.field.key)}: ${step.error}" }
+            return ShellMetadataApplyResult { ok: false, text: step.text, error: "${shell_fields_label(item)}: ${step.error}" }
         }
         current = step.text
     }
     ShellMetadataApplyResult { ok: true, text: current, error: "" }
+}
+
+/// The title in the schema, or the name written as one.
+fn shell_fields_label(item: ShellCollectionField) -> str {
+    if item.field.rule is .Some(rule) { return rule.label.clone() }
+    sitecrafter.editor.front_field_label(item.field.key)
+}
+
+/// The label with what to know before typing.
+fn shell_fields_caption(item: ShellCollectionField) -> str {
+    let notes: Vec<str> = []
+    if item.field.kind == .List { notes.push("comma separated") }
+    if item.field.kind == .Date { notes.push("YYYY-MM-DD") }
+    if item.field.rule is .Some(rule) && rule.required && item.field.kind != .Toggle { notes.push("required") }
+    if notes.is_empty() { shell_fields_label(item) } else { "${shell_fields_label(item)} (${std.text.join(notes, ", ")})" }
+}
+
+/// The allowed values in rows of buttons, when they are few enough to replace typing.
+fn shell_fields_choices(item: ShellCollectionField) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let rule = item.field.rule ?? return out
+    if item.field.kind == .List || rule.allowed.is_empty() || rule.allowed.len() > 12u64 { return out }
+    let names = [allowed.text.clone() for allowed in rule.allowed]
+    if !rule.required { names.push("") }
+    let row: Vec<str> = []
+    let size = 0u64
+    for name in names {
+        let next = name.len() + 5u64
+        if size + next > 48u64 && !row.is_empty() {
+            out.push(std.mem.take(mut row))
+            size = 0u64
+        }
+        size += next
+        row.push(name.clone())
+    }
+    out.push(row)
+    out
 }
 
 /// The value a page gets for `key` when it has none itself, and the file it comes from.
@@ -112,12 +156,16 @@ fn shell_fields_flip(item: ShellCollectionField, inherited: bool) -> str {
 /// The line under a field: where its value comes from, or how it differs from the `others`.
 fn shell_fields_note(item: ShellCollectionField, pages: u64, others: str, inherited: str, from: str) -> str {
     let kind = item.field.kind
+    if !item.draft.trim().is_empty() && item.field.rule is .Some(_) {
+        let problem = sitecrafter.editor.front_field_problem(item.field, item.draft)
+        if !problem.is_empty() { return problem }
+    }
     if item.draft.trim().is_empty() {
         if !inherited.is_empty() { return "${inherited}, from ${from}" }
         if kind == .Toggle || !item.initial.is_empty() || item.field.used < 2u64 || item.field.used * 10u64 < pages * 8u64 { return "" }
         return "${item.field.used} of ${pages} ${others} have this."
     }
-    if kind != .Number && kind != .Date { return "" }
+    if (kind != .Number && kind != .Date) || item.field.rule is .Some(_) { return "" }
     if sitecrafter.editor.front_field_plain_kind(item.draft.trim()) == kind { return "" }
     let what = if kind == .Number { "a number" } else { "a date, such as 2026-01-31" }
     if others.is_empty() { "This used to be ${what}." } else { "Other ${others} have ${what}." }
@@ -128,7 +176,12 @@ fn shell_fields_offers(item: ShellCollectionField) -> Vec<str> {
     let has = [part.trim().clone() for part in item.draft.split(",")]
     let out: Vec<str> = []
     let room = 34u64
+    // Of many allowed values, the ones that go with what is typed so far.
+    let ruled = item.field.rule is .Some(rule) && !rule.allowed.is_empty()
+    let part = if has.is_empty() { "" } else { has[has.len() - 1u64].lower() }
+    if ruled && item.field.common.contains(if has.is_empty() { "" } else { has[has.len() - 1u64].clone() }) { part = "" }
     for value in item.field.common {
+        if ruled && !part.is_empty() && !value.lower().contains(part) { continue }
         let taken = if item.field.kind == .List { has.contains(value) } else { item.draft.trim() == value }
         let size = value.len() + 4u64
         if taken || size > room { continue }
@@ -142,6 +195,15 @@ fn shell_fields_offers(item: ShellCollectionField) -> Vec<str> {
 fn shell_fields_choose(item: ShellCollectionField, value: str) -> str {
     let before = item.draft.trim()
     if item.field.kind != .List || before.is_empty() { return value.clone() }
+    // What was typed to find an allowed value makes room for it.
+    if item.field.rule is .Some(rule) && !rule.allowed.is_empty() && !before.ends_with(",") {
+        let parts = [part.trim().clone() for part in before.split(",")]
+        let last = parts.len() - 1u64
+        if !item.field.common.contains(parts[last]) {
+            parts[last] = value.clone()
+            return std.text.join(parts, ", ")
+        }
+    }
     if before.ends_with(",") { "${before} ${value}" } else { "${before}, ${value}" }
 }
 
@@ -158,8 +220,9 @@ fn shell_fields_list(mut v: ui.View<Msg>, c: ShellCollectionFields, inspection: 
     for item in c.fields {
         let (inherited, from) = shell_fields_inherited(inspection, item.field.key)
         v.col("collection_${item.field.key}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-            if item.field.kind == .Source { shell_fields_source(mut v, c, item.field.key) } else { shell_fields_control(mut v, item, inherited == "true") }
+            if item.field.kind == .Source { shell_fields_source(mut v, c, item.field.key, shell_fields_label(item)) } else { shell_fields_control(mut v, item, inherited == "true") }
             let note = shell_fields_note(item, c.pages, c.others, inherited, from)
+            if item.field.rule is .Some(rule) && !rule.detail.is_empty() { serum.components.hint(mut v, "detail", rule.detail) }
             if !note.is_empty() { serum.components.hint(mut v, "note", note) }
         }
     }
@@ -170,8 +233,7 @@ priv fn shell_fields_message(key: str, move value: str) -> Msg {
 }
 
 /// A field without a control of its own: a list to step into, or one for Source.
-priv fn shell_fields_source(mut v: ui.View<Msg>, c: ShellCollectionFields, key: str) needs { serum.Appearance } {
-    let label = sitecrafter.editor.front_field_label(key)
+priv fn shell_fields_source(mut v: ui.View<Msg>, c: ShellCollectionFields, key: str, label: str) needs { serum.Appearance } {
     for nested in c.nested {
         if nested.key != key { continue }
         if nested.ready {
@@ -185,19 +247,29 @@ priv fn shell_fields_source(mut v: ui.View<Msg>, c: ShellCollectionFields, key: 
 
 priv fn shell_fields_control(mut v: ui.View<Msg>, item: ShellCollectionField, inherited: bool) needs { serum.Appearance } {
     let key = item.field.key
-    let label = sitecrafter.editor.front_field_label(key)
     match item.field.kind {
         .Source => (),
         .Toggle => {
             let on = if item.draft.is_empty() { inherited } else { item.draft == "true" }
-            blood_ui.components.checkbox.checkbox_row(mut v, "toggle", label, "", blood_ui.components.checkbox.from_bool(on), false,
+            blood_ui.components.checkbox.checkbox_row(mut v, "toggle", shell_fields_label(item), "", blood_ui.components.checkbox.from_bool(on), false,
                 shell_ui_theme(), shell_fields_message(key, shell_fields_flip(item, inherited)))
         },
         .Text | .Number | .Date | .List => {
-            let caption = match item.field.kind {
-                .List => "${label} (comma separated)",
-                .Date => "${label} (YYYY-MM-DD)",
-                _ => label.clone(),
+            let caption = shell_fields_caption(item)
+            let choices = shell_fields_choices(item)
+            if !choices.is_empty() {
+                serum.components.hint(mut v, "caption", caption)
+                for r in 0..choices.len() {
+                    v.row("choices_${r}", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        for choice in choices[r] {
+                            let chosen = item.draft.trim() == choice
+                            serum.components.action(mut v, "choice_${choice}", if choice.is_empty() { "Not set" } else { choice.clone() },
+                                if chosen { .Primary } else { .Secondary }, shell_fields_message(key, choice.clone()))
+                            v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, caption)
+                        }
+                    }
+                }
+                return
             }
             serum.components.labeled_field(mut v, "field", caption, item.draft, .Fill, |move next| shell_fields_message(key, move next))
             let offers = shell_fields_offers(item)

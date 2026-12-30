@@ -163,6 +163,75 @@ pub fn data_form_replace(text: str, index: u64, front: str, format: DataFormat =
     .Some(if df_ends_open(text) { df_trim_break(out) } else { out })
 }
 
+/// What came of adding a value to a file.
+@derive(Eq, Show)
+pub enum DataFormAdded {
+    Done(str)
+    /// The file has a value with this name.
+    Exists
+    BadName
+    BadValue
+    /// The file is a list, or has a mistake.
+    Refused
+}
+
+/// Add a named value at the end of a file with values, or to an empty one. Numbers, dates and
+/// `true` or `false` are written as such. `tags`, and a value in square brackets, become a list.
+pub fn data_form_add(text: str, key: str, value: str, format: DataFormat = .Yaml) -> DataFormAdded {
+    if format == .Csv || format == .Tsv { return .Refused }
+    let base = text.clone()
+    let form = data_form_read(text, format)
+    let front = if form.shape == .Values {
+        if metadata_form_field(metadata_form_parse(form.entries[0u64].front), key) is .Some(_) { return .Exists }
+        form.entries[0u64].front.clone()
+    } else if form.shape == .Empty {
+        if format == .Json {
+            if !text.contains("{") { base = "{}\n" }
+            data_form_new_front("")
+        } else {
+            base = df_without_empty(text)
+            df_wrap(base[df_content_start(base)..base.len()], mf_newline_from(text, 0u64))
+        }
+    } else { return .Refused }
+    let clean = value.trim()
+    let bracketed = clean.len() > 1u64 && clean.starts_with("[") && clean.ends_with("]")
+    let written = if bracketed { clean[1u64..clean.len() - 1u64].clone() } else { clean.clone() }
+    let kind = if bracketed || key == "tags" { FrontFieldKind.List } else { FrontFieldKind.Text }
+    let plan = match front_field_write(front, key, kind, written, true) {
+        .Planned(plan) => plan,
+        .Unchanged => return .Refused,
+        .Rejected(.InvalidKey) => return .BadName,
+        .Rejected(.InvalidValue) => return .BadValue,
+        .Rejected(_) => return .Refused,
+    }
+    let next = apply_edits(front, plan.edits) ?? return .Refused
+    match data_form_replace(base, 0u64, next, format) {
+        // An empty file has no line break at its end to go by.
+        .Some(done) => .Done(if base.is_empty() && !done.ends_with("\n") { "${done}\n" } else { done }),
+        .None => .Refused,
+    }
+}
+
+/// An empty YAML file as one with values, so that fields from a schema can be filled in.
+/// Its lists can be opened once it has a value.
+pub fn data_form_started(text: str) -> DataForm {
+    let front = df_wrap(text[df_content_start(text)..text.len()], mf_newline_from(text, 0u64))
+    if df_without_empty(text) != text || metadata_form_parse(front).status != .Editable { return DataForm {} }
+    DataForm { shape: .Values, entries: [DataFormEntry { front, title: "", detail: "" }] }
+}
+
+/// An empty YAML file without its `{}` or `[]`.
+priv fn df_without_empty(text: str) -> str {
+    let at = mf_bom_len(text)
+    while at < text.len() {
+        let info = mf_line_info(text, at, text.len())
+        let line = text[at..info.content_end].trim()
+        if line == "{}" || line == "[]" { return "${text[0u64..at]}${text[info.next..text.len()]}" }
+        at = info.next
+    }
+    text.clone()
+}
+
 /// Add an entry at the end of a list, written like the last one. An empty `text` starts a list.
 /// None when the entry has no value. `plain` starts a list of values without names.
 pub fn data_form_append(text: str, front: str, format: DataFormat = .Yaml, plain: bool = false) -> Option<str> {
@@ -174,7 +243,13 @@ pub fn data_form_append(text: str, front: str, format: DataFormat = .Yaml, plain
     if text.is_empty() { return df_body(front, "- ", DfFront { text: "", style: if plain { .Plain } else { .Block } }) }
     let list = match df_split(text) {
         .Some(found) => found,
-        .None => return .None,
+        .None => {
+            if data_form_read(text).shape != .Empty { return .None }
+            let base = df_without_empty(text)
+            let first = data_form_append("", front, .Yaml, plain) ?? return .None
+            let gap = if base.is_empty() || !df_ends_open(base) { "" } else { mf_newline_from(text, 0u64) }
+            return .Some("${base}${gap}${first}")
+        },
     }
     let like = DfFront { text: "", style: .Block }
     for part in list.parts { if df_front(part.body, list.indent) is .Some(old) { like = old } }

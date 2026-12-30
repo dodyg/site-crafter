@@ -1,0 +1,211 @@
+namespace sitecrafter.editor
+
+const SCHEMA_TEST: str = r##"{
+  "type": "array",
+  "items": { "$ref": "#/$defs/person" },
+  "$defs": {
+    "person": {
+      "type": "object",
+      "required": ["name", "role"],
+      "properties": {
+        "name": { "type": "string", "title": "Full name", "description": "As on\nthe card" },
+        "role": { "enum": ["Editor", "Photos"] },
+        "age": { "type": ["integer", "null"] },
+        "since": { "type": "string", "format": "date" },
+        "active": { "type": "boolean" },
+        "skills": { "type": "array", "items": { "enum": ["print", "web"] } },
+        "links": { "title": "Web links", "type": "array", "items": { "allOf": [{ "$ref": "#/$defs/link" }] } },
+        "address": { "type": "object", "properties": { "city": {} } }
+      }
+    },
+    "link": { "properties": { "url": { "type": "string" } }, "required": ["url"] }
+  }
+}"##
+
+priv fn schema_test_fields(schema: str, keys: Vec<str>, text: str) -> FrontFieldSet {
+    let form = data_form_read(text)
+    data_schema_fields(data_form_fields(form, .Some(0u64)), schema, data_schema_at(schema, keys), form.entries[0u64].front)
+}
+
+priv fn schema_test_field(set: FrontFieldSet, key: str) -> FrontField {
+    for field in set.fields { if field.key == key { return field.clone() } }
+    FrontField { key: "", kind: .Source, used: 0u64 }
+}
+
+test "a file names its schema" {
+    assert data_schema_ref("# Menu\n# yaml-language-server: $$schema=../s/nav.json\n- a: 1\n", .Yaml) == "../s/nav.json"
+    assert data_schema_ref("- a: 1\n# yaml-language-server: $$schema=x.json\n", .Yaml).is_empty()
+    assert data_schema_ref("{ \"$$schema\": \"x.json\", \"a\": 1 }", .Json) == "x.json" && data_schema_ref("[1]", .Json).is_empty()
+}
+
+test "a schema is found from the file's folder and stays in the site" {
+    assert data_schema_path("_data/nav.yml", "../_schemas/nav.json") == .Some("_schemas/nav.json")
+    assert data_schema_path("_data/nav.yml", "./nav.json#") == .Some("_data/nav.json")
+    for reference in ["../../nav.json", "https://a.example/x.json", "C:/x.json", "/x.json", "#", ""] {
+        assert data_schema_path("_data/nav.yml", reference) is .None
+    }
+}
+
+test "a schema gives fields their labels, kinds and order" {
+    let set = schema_test_fields(SCHEMA_TEST, [], "- role: Editor\n  extra: x\n  age: \"4\"\n")
+    let keys = [field.key.clone() for field in set.fields]
+    assert std.text.join(keys, " ") == "name role age since active skills links extra"
+    let name = schema_test_field(set, "name")
+    assert name.kind == .Text && name.rule is .Some(rule) && rule.label == "Full name" && rule.required && rule.detail == "As on the card"
+    assert schema_test_field(set, "age").kind == .Number && schema_test_field(set, "since").kind == .Date
+    assert schema_test_field(set, "active").kind == .Toggle && schema_test_field(set, "skills").kind == .List
+    assert schema_test_field(set, "links").rule is .Some(rule) && rule.groups
+    assert schema_test_field(set, "extra").rule is .None
+}
+
+test "a schema describes the lists inside entries" {
+    let place = data_schema_at(SCHEMA_TEST, ["links"])
+    assert place.list && !place.plain
+    let set = schema_test_fields(SCHEMA_TEST, ["links"], "- url: x\n")
+    assert set.fields.len() == 1u64 && set.fields[0u64].rule is .Some(rule) && rule.required
+    assert data_schema_label(SCHEMA_TEST, data_schema_at(SCHEMA_TEST, []), "links") == "Web links"
+    assert data_schema_at(SCHEMA_TEST, ["nothing"]).node.is_empty() && data_schema_at("[", []).node.is_empty()
+}
+
+test "values that the schema refuses" {
+    let set = schema_test_fields(SCHEMA_TEST, [], "- role: Editor\n")
+    assert front_field_problem(schema_test_field(set, "name"), " ") == "Full name is required."
+    assert front_field_problem(schema_test_field(set, "role"), "Boss").contains("Editor, Photos")
+    assert front_field_problem(schema_test_field(set, "skills"), "web, tv").contains("tv")
+    assert front_field_problem(schema_test_field(set, "skills"), "web, print").is_empty()
+    assert !front_field_problem(schema_test_field(set, "age"), "x").is_empty() && !front_field_problem(schema_test_field(set, "age"), "1.5").is_empty()
+    assert front_field_problem(schema_test_field(set, "age"), "").is_empty() && !front_field_problem(schema_test_field(set, "since"), "May").is_empty()
+}
+
+priv fn schema_test_put(schema: str, text: str, key: str, value: str, format: DataFormat = .Yaml) -> str {
+    let form = data_form_read(text, format)
+    let front = form.entries[0u64].front
+    let set = data_schema_fields(data_form_fields(form, .Some(0u64)), schema, data_schema_at(schema, []), front)
+    match front_field_put(front, schema_test_field(set, key), value, true) {
+        .Planned(plan) => data_form_replace(text, 0u64, apply_edits(front, plan.edits) ?? "", format) ?? "none",
+        _ => "refused",
+    }
+}
+
+test "a value is written with the type in the schema" {
+    let schema = r#"{ "properties": { "zip": { "type": "string" }, "n": { "type": "number" }, "size": { "enum": [1, "auto", true] } } }"#
+    assert schema_test_put(schema, "a: 1\n", "zip", "0123") == "a: 1\nzip: \"0123\"\n" || schema_test_put(schema, "a: 1\n", "zip", "0123") == "a: 1\nzip: 0123\n"
+    assert schema_test_put(schema, "zip:\n", "zip", "123") == "zip: \"123\"\n"
+    assert schema_test_put(schema, "zip: 5\n", "zip", "123") == "zip: \"123\"\n"
+    assert schema_test_put(schema, "n: \"5\"\n", "n", "6") == "n: 6\n"
+    assert schema_test_put(schema, "size: auto\n", "size", "1") == "size: 1\n"
+    assert schema_test_put(schema, "size: 1\n", "size", "auto") == "size: auto\n"
+}
+
+test "a value in JSON gets the type in the schema" {
+    let schema = r#"{ "properties": { "zip": { "type": "string" }, "n": { "type": "number" }, "size": { "enum": [1, "2", "M"] } } }"#
+    assert schema_test_put(schema, "{ \"$$schema\": \"x\", \"zip\": 5 }", "zip", "123", .Json) == "{ \"$$schema\": \"x\", \"zip\": \"123\" }"
+    assert schema_test_put(schema, "{ \"n\": \"5\" }", "n", "6", .Json) == "{ \"n\": 6 }"
+    assert schema_test_put(schema, "{ \"size\": \"M\" }", "size", "1", .Json) == "{ \"size\": 1 }"
+    assert schema_test_put(schema, "{ \"size\": 1 }", "size", "2", .Json) == "{ \"size\": \"2\" }"
+}
+
+test "an emptied field leaves nothing that the schema refuses" {
+    let schema = r#"{ "properties": { "a": { "type": "string" }, "n": { "type": "number" }, "size": { "enum": ["S", "M"] } } }"#
+    assert schema_test_put(schema, "a: x\nsize: M\n", "size", "") == "a: x\n"
+    assert schema_test_put(schema, "{ \"a\": \"x\", \"n\": 1 }", "n", "", .Json) == "{ \"a\": \"x\" }"
+    assert schema_test_put(schema, "a: x\nn: 1\n", "a", "") == "a: \"\"\nn: 1\n"
+}
+
+test "loose ends in a schema" {
+    let schema = r##"{ "required": ["id"], "properties": { "tags": { "type": "array" }, "size": { "enum": ["1", 1, "1"] }, "far": { "$ref": "#anchor" } } }"##
+    let set = schema_test_fields(schema, [], "a: 1\n")
+    assert schema_test_field(set, "id").rule is .Some(rule) && rule.required
+    assert schema_test_field(set, "tags").kind == .List && schema_test_field(set, "size").common.len() == 1u64
+    assert schema_test_field(set, "far").rule is .Some(rule) && rule.kind is .None
+    let listed = data_schema_fields(data_form_fields(data_form_read("- a: 1\n- tags:\n    - x: 1\n"), .Some(0u64)), schema, DataSchemaPlace { node: schema.clone() }, "---\na: 1\n---\n")
+    assert schema_test_field(listed, "tags").kind == .Source
+    let need = FrontField { key: "t", kind: .List, used: 0u64, rule: .Some(FrontFieldRule { label: "T", required: true }) }
+    assert front_field_problem(need, " , ") == "T is required."
+}
+
+test "a schema is made from the entries" {
+    let text = "- name: Ana\n  age: 4\n  since: 2026-01-31\n  tags: [a, b]\n  links:\n    - url: x\n      n: 1.5\n- name: Ben\n  age:\n  mix: 1\n  tags: []\n- name: Cas\n  on: true\n  mix: x\n"
+    let made = data_schema_make(text, .Yaml) ?? "none"
+    assert data_schema_valid(made) && ds_text(made, "type") == "array"
+    assert made.contains("\"required\": [\"name\"]")
+    assert made.contains("\"title\": \"Age\",\n        \"type\": [\"number\", \"null\"]")
+    let set = schema_test_fields(made, [], text)
+    let kinds = ["${field.key} ${field.kind}" for field in set.fields]
+    assert std.text.join(kinds, ", ").replace("FrontFieldKind.", "") == "name Text, age Number, since Date, tags List, links Source, mix Text, on Toggle"
+    assert schema_test_field(set, "mix").rule is .Some(mix) && mix.kind is .None
+    let place = data_schema_at(made, ["links"])
+    assert place.list && !place.plain && data_schema_label(made, place, "url") == "Url"
+}
+
+test "a schema is made from other kinds of files" {
+    let group = data_schema_make("{ \"a\": \"x\", \"in\": { \"b\": true }, \"n\": [1, 2] }", .Json) ?? "none"
+    assert data_schema_valid(group) && !group.contains("required") && data_schema_label(group, data_schema_at(group, ["in"]), "b") == "B"
+    let words = data_schema_make("- red\n- blue\n", .Yaml) ?? "none"
+    assert data_schema_valid(words) && data_schema_at(words, []).plain
+    let mixed = data_schema_make("- red\n- a: 1\n", .Yaml) ?? "none"
+    assert data_schema_valid(mixed) && data_schema_at(mixed, []).node.is_empty()
+    for text in ["", "# c\n", "a: [\n", "# yaml-language-server: $$schema=x.json\na: 1\n"] { assert data_schema_make(text, .Yaml) is .None }
+    assert data_schema_make("[{ \"a\": 1 }]", .Json) is .None && data_schema_make("a,b\n1,2\n", .Csv) is .None
+}
+
+priv fn schema_test_made(text: str, format: DataFormat = .Yaml) -> str {
+    (data_schema_make(text, format) ?? "none").replace("\n", "").replace("  ", "")
+}
+
+test "a made schema only says what every value agrees with" {
+    // Lists of words and lists of groups in the same field.
+    assert schema_test_made("- x: [a]\n- x:\n    - u: 1\n").contains("\"x\": {\"title\": \"X\"}")
+    assert schema_test_made("- x:\n    - a\n- x:\n    - u: 1\n").contains("\"x\": {\"title\": \"X\"}")
+    assert schema_test_made("{ \"a\": [{ \"x\": {} }, { \"x\": [{ \"u\": 1 }] }] }", .Json).contains("\"x\": {\"title\": \"X\"}")
+    assert schema_test_made("{ \"a\": [{ \"x\": [] }, { \"x\": { \"u\": 1 } }] }", .Json).contains("\"x\": {\"title\": \"X\"}")
+    // An empty list goes with either kind, and alone it says nothing about what goes in.
+    assert schema_test_made("- x: []\n- x:\n    - u: 1\n").contains("\"u\"")
+    assert schema_test_made("- x: []\n").contains("\"type\": \"array\"}")
+    // Numbers in YAML that the form shows as text.
+    for value in ["0123", "0x1F", "1_000", ".5", "+5"] { assert !schema_test_made("a: ${value}\n").contains("string") }
+    for value in ["\"0123\"", "/a/", "abc", "a1", "2 cups"] { assert schema_test_made("a: ${value}\n").contains("\"type\": \"string\"") }
+    assert !schema_test_made("a: [007]\n").contains("string")
+}
+
+test "a made schema requires no more than it should" {
+    assert !schema_test_made("- t: []\n- t: [a]\n- t: [b]\n").contains("required")
+    let merged = schema_test_made("- <<: *b\n  a: 1\n- <<: *b\n  a: 2\n- <<: *b\n  a: 3\n")
+    assert !merged.contains("<<") && merged.contains("\"required\": [\"a\"]")
+}
+
+test "a file with an empty schema name gets one" {
+    let text = "{ \"$$schema\": \"\", \"b\": 1 }"
+    assert data_schema_link(text, "s.json", .Json) == .Some("{ \"$$schema\": \"s.json\", \"b\": 1 }")
+    assert !schema_test_made(text, .Json).contains("\"title\": \"$$schema\"")
+}
+
+test "a file is linked to its schema" {
+    let yaml = data_schema_link("# c\r\na: 1\r\n", "../_schemas/a.json", .Yaml) ?? "none"
+    assert yaml == "# yaml-language-server: $$schema=../_schemas/a.json\r\n# c\r\na: 1\r\n" && data_schema_ref(yaml, .Yaml) == "../_schemas/a.json"
+    assert data_schema_link("{\n  \"a\": 1\n}\n", "s.json", .Json) == .Some("{\n  \"$$schema\": \"s.json\",\n  \"a\": 1\n}\n")
+    assert data_schema_link("{\"a\":1,\"b\":2}", "s.json", .Json) == .Some("{\"$$schema\":\"s.json\",\"a\":1,\"b\":2}")
+    assert data_schema_name("_data/a b/our team.v2.yml") == "our-team.v2" && data_schema_name(".yml") == ".yml"
+    for file in ["_data/a.yml", "_data/x/a.yml", "a.yml"] { assert data_schema_path(file, data_schema_way(file, "_schemas/a.json")) == .Some("_schemas/a.json") }
+}
+
+test "a schema that goes in circles ends" {
+    let schema = r##"{ "allOf": [{ "$ref": "#" }, { "$ref": "#" }], "properties": { "in": { "$ref": "#" }, "name": { "title": "N" } } }"##
+    assert data_schema_label(schema, data_schema_at(schema, ["in", "in"]), "name") == "N"
+}
+
+test "an empty list file takes its first entry after its comments" {
+    assert data_form_append("# x\n", "---\na: 1\n---\n") == .Some("# x\n- a: 1\n")
+    assert data_form_append("# x", "---\na: 1\n---\n") == .Some("# x\n- a: 1\n")
+    assert data_form_append("a: 1\n", "---\na: 1\n---\n") is .None
+}
+
+test "a long file with a schema is read quickly" {
+    let parts: Vec<str> = []
+    for i in 0..60u64 { parts.push("\"f${i}\": { \"title\": \"F ${i}\", \"type\": \"string\" }") }
+    let schema = "{ \"properties\": { ${std.text.join(parts, ", ")} } }"
+    let start = std.perf.now_ns()
+    assert schema_test_fields(schema, [], "f1: x\n").fields.len() == 60u64
+    let took = (std.perf.now_ns() - start) / 1_000_000u64
+    assert took < 500u64
+}

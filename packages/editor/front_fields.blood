@@ -15,6 +15,29 @@ pub enum FrontFieldKind {
     Source
 }
 
+/// A value that a schema allows, and how it is written.
+@derive(Eq, Show)
+pub struct FrontFieldAllowed {
+    pub text: str
+    pub kind: FrontFieldKind = .Text
+}
+
+/// What the schema of a data file says about a field.
+@derive(Eq, Show)
+pub struct FrontFieldRule {
+    pub label: str = ""
+    pub detail: str = ""
+    pub required: bool = false
+    /// None when the schema leaves the type open.
+    pub kind: Option<FrontFieldKind> = .None
+    /// A number without a fraction.
+    pub whole: bool = false
+    /// Nothing else than these, when there are any. In a list, for each item.
+    pub allowed: Vec<FrontFieldAllowed> = []
+    /// It holds a list of entries with names and values.
+    pub groups: bool = false
+}
+
 /// One field of a collection, apart from the ones every page can have.
 @derive(Eq, Show)
 pub struct FrontField {
@@ -24,6 +47,7 @@ pub struct FrontField {
     pub used: u64
     /// Values that more than one page has, the most used first.
     pub common: Vec<str> = []
+    pub rule: Option<FrontFieldRule> = .None
 }
 
 @derive(Eq, Show)
@@ -111,8 +135,9 @@ pub fn front_field_set(text: str, key: str, kind: FrontFieldKind, value: str) ->
 }
 
 /// The same, but with `keep` a field that is emptied stays, with an empty value. Data files need
-/// that: the field would be gone from the form, and a layout may count on it.
-pub fn front_field_write(text: str, key: str, kind: FrontFieldKind, value: str, keep: bool) -> MetadataFormOutcome {
+/// that: the field would be gone from the form, and a layout may count on it. With `exact` the
+/// value gets the type `kind`, whatever the field had before.
+pub fn front_field_write(text: str, key: str, kind: FrontFieldKind, value: str, keep: bool, exact: bool = false) -> MetadataFormOutcome {
     if !mf_valid_key_input(key) { return .Rejected(.InvalidKey) }
     if !mf_valid_value_input(value) { return .Rejected(.InvalidValue) }
     let form = metadata_form_parse(text)
@@ -140,12 +165,61 @@ pub fn front_field_write(text: str, key: str, kind: FrontFieldKind, value: str, 
     }
     let typed = front_field_plain_kind(clean)
     // With nothing to go by, a kept field gets what YAML makes of the value.
-    let open = keep && shape is .None && kind == .Text
-    let bare = typed != .Text && (open || (shape ?? kind) == typed)
+    let open = keep && !exact && shape is .None && kind == .Text
+    let bare = typed != .Text && (open || (if exact { kind } else { shape ?? kind }) == typed)
     // Without quotes a number or date would not stay text.
     let written = if bare { clean.clone() } else if typed != .Text { mf_quote(clean) } else { mf_format_scalar_for_key(.None, clean) }
     // A field that is null now is not the text `null` yet.
     mf_set_prepared(text, ff_set_op(key, if shape is .None { written.clone() } else { clean.clone() }, written))
+}
+
+/// Write a field the way its schema wants, or like `front_field_write` without one.
+pub fn front_field_put(text: str, field: FrontField, value: str, keep: bool) -> MetadataFormOutcome {
+    let kind = field.kind
+    let exact = false
+    let stays = keep
+    if field.rule is .Some(rule) && rule.kind is .Some(wanted) {
+        // A date can be in quotes or not, so it stays as it was.
+        exact = wanted == kind && kind != .Date
+        // An empty value is not one of the allowed ones, nor a number. The schema keeps the field in the form.
+        if value.trim().is_empty() && kind != .List && (kind != .Text || !rule.allowed.is_empty()) { stays = false }
+        if kind != .List { for allowed in rule.allowed { if allowed.text == value.trim() { kind = allowed.kind } } }
+    }
+    front_field_write(text, field.key, kind, value, stays, exact)
+}
+
+/// Why the schema refuses a value. "" when it doesn't, or when there is no schema.
+pub fn front_field_problem(field: FrontField, value: str) -> str {
+    let rule = match field.rule {
+        .Some(found) => found,
+        .None => return "",
+    }
+    let clean = value.trim()
+    // Commas alone are an empty list.
+    if field.kind == .List && clean.replace(",", "").trim().is_empty() { clean = "" }
+    if clean.is_empty() { return if rule.required && field.kind != .Source { "${rule.label} is required." } else { "" } }
+    if field.kind == .Source || field.kind == .Toggle { return "" }
+    if !rule.allowed.is_empty() {
+        let names = [allowed.text.clone() for allowed in rule.allowed]
+        let items: Vec<str> = [clean.clone()]
+        if field.kind == .List { items = [part.trim().clone() for part in clean.split(",")] }
+        for item in items {
+            if item.is_empty() || names.contains(item) { continue }
+            let more = names.len() > 8u64
+            if more { names.truncate(8u64) }
+            return "${rule.label} can't be ${item}. Use ${if field.kind == .List { "only" } else { "one of" }} ${std.text.join(names, ", ")}${if more { " and others" } else { "" }}."
+        }
+        return ""
+    }
+    match rule.kind {
+        .Some(.Number) => {
+            if !ff_is_number(clean) { return "${rule.label} has to be a number." }
+            if rule.whole && (clean.contains(".") || clean.lower().contains("e")) { return "${rule.label} has to be a whole number." }
+        },
+        .Some(.Date) => if !ff_is_date(clean) { return "${rule.label} has to be a date, such as 2026-01-31." },
+        _ => (),
+    }
+    ""
 }
 
 priv fn ff_set_op(key: str, logical: str, serialized: str) -> MfSetOp {

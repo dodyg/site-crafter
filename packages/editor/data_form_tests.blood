@@ -160,3 +160,33 @@ test "a field with other content has no list to open" {
     for key in ["a", "b", "c", "e"] { assert data_form_inner(form, df_test_step(0u64, key)) is .None }
     assert data_form_inner(form, df_test_step(0u64, "g")) == .Some("")
 }
+
+priv fn df_test_add(text: str, key: str, value: str, format: DataFormat = .Yaml) -> str {
+    match data_form_add(text, key, value, format) {
+        .Done(next) => next,
+        other => "${other}",
+    }
+}
+
+test "a new value is written by its kind" {
+    assert df_test_add("a: 1", "b", "x") == "a: 1\nb: x"
+    assert df_test_add("a: 1\n", "n", "3") == "a: 1\nn: 3\n" && df_test_add("a: 1\n", "on", "true").ends_with(": true\n")
+    assert df_test_add("a: 1\n", "t", "a: b") == "a: 1\nt: \"a: b\"\n"
+    assert df_test_add("a: 1\n", "tags", "red, blue") == "a: 1\ntags: [red, blue]\n"
+    assert df_test_add("a: 1\n", "c", "[red, 3]") == "a: 1\nc: [red, \"3\"]\n"
+    assert df_test_add("{\n  \"a\": 1\n}\n", "n", "3", .Json) == "{\n  \"a\": 1,\n  \"n\": 3\n}\n"
+    assert df_test_add("{ \"a\": 1 }", "tags", "x", .Json) == "{ \"a\": 1, \"tags\": [\"x\"] }"
+}
+
+test "an empty file gets its first value" {
+    assert df_test_add("", "a", "x") == "a: x\n" && df_test_add("# Later\n{}\n", "a", "x") == "# Later\na: x\n"
+    assert df_test_add("---\n", "a", "x") == "---\na: x\n"
+    assert df_test_add("", "a", "x", .Json) == "{ \"a\": \"x\" }\n" && df_test_add("{}", "a", "x", .Json) == "{ \"a\": \"x\" }"
+}
+
+test "a value that can't be added says why" {
+    assert data_form_add("a: 1\n", "a", "2") == .Exists && data_form_add("a: 1\n", "a\tb", "2") == .BadName
+    assert data_form_add("a: 1\n", "b", "x\ny") == .BadValue && data_form_add("- a: 1\n", "b", "2") == .Refused
+    assert df_test_add("a: 1\n", "b: c", "2") == "a: 1\n\"b: c\": 2\n"
+    assert data_form_add("a,b\n1,2\n", "c", "2", .Csv) == .Refused
+}

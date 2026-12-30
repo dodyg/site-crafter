@@ -12,12 +12,67 @@ priv fn data_test_open(text: str, open: ShellDataOpen) -> ShellAuthoringState {
     a
 }
 
-test "only some files in the data folder have a data form" {
+test "a folder gets a new setting, a data file does not" {
+    let text = "layout: post.html\n"
+    let a = ShellAuthoringState {}
+    shell_data_sync(mut a, text, 1u64, .Yaml, true)
+    a.meta_custom_key = " collection "
+    a.meta_custom_value = "post"
+    assert shell_details_changed(a) && shell_data_apply(text, a).text == "layout: post.html\ncollection: post\n"
+    shell_fields_type(mut a.meta_fields, "layout", "")
+    assert shell_data_apply(text, a).text == "collection: post\n"
+    a.meta_custom_value = ""
+    assert shell_data_apply(text, a).error.contains("value")
+    a.meta_custom_key = ""
+    a.meta_custom_value = "post"
+    assert shell_data_apply(text, a).error.contains("name")
+    let taken = ShellAuthoringState {}
+    shell_data_sync(mut taken, text, 1u64, .Yaml, true)
+    taken.meta_custom_key = "layout"
+    taken.meta_custom_value = "x"
+    assert !shell_data_apply(text, taken).ok
+    let empty = ShellAuthoringState {}
+    shell_data_sync(mut empty, "# Later\n", 1u64, .Yaml, true)
+    empty.meta_custom_key = "layout"
+    empty.meta_custom_value = "x"
+    assert shell_data_apply("# Later\n", empty).text == "# Later\nlayout: x\n"
+    let data = data_test_open("title: A\n", .None)
+    data.meta_custom_key = "x"
+    data.meta_custom_value = "y"
+    assert !shell_data_can_add(data.meta_data) && shell_data_apply("title: A\n", data).text == "title: A\n"
+}
+
+test "an emptied folder setting is taken out" {
+    let text = "# Defaults\nlayout: post.html\ncollection: post\n"
+    let a = ShellAuthoringState {}
+    shell_data_sync(mut a, text, 1u64, .Yaml, true)
+    assert a.meta_data.folder && a.meta_fields.fields.len() == 2u64
+    shell_fields_type(mut a.meta_fields, "layout", "")
+    assert shell_data_apply(text, a).text == "# Defaults\ncollection: post\n"
+    shell_fields_type(mut a.meta_fields, "collection", "")
+    assert shell_data_apply(text, a).text == "# Defaults\n"
+    let last = ShellAuthoringState {}
+    shell_data_sync(mut last, "layout: post.html\n", 1u64, .Yaml, true)
+    shell_fields_type(mut last.meta_fields, "layout", "")
+    let empty = shell_data_apply("layout: post.html\n", last)
+    assert empty.ok && empty.text.is_empty()
+    let json = "{\n  \"layout\": \"post.html\",\n  \"featured\": true\n}\n"
+    let b = ShellAuthoringState {}
+    shell_data_sync(mut b, json, 1u64, .Json, true)
+    shell_fields_type(mut b.meta_fields, "layout", "")
+    assert shell_data_apply(json, b).text == "{\n  \"featured\": true\n}\n"
+    assert shell_data_opens_as_form(text, .Yaml, true) && !shell_data_opens_as_form("- a: 1\n", .Yaml, true)
+    assert shell_data_opens_as_form("", .Yaml, true)
+}
+
+test "only some files in the data and content folders have a data form" {
     let roots = sitecrafter.editor.ContentRoots.new()
     assert shell_data_format("_data/a.JSON", roots) == .Some(.Json) && shell_data_format("_data/x/t.csv", roots) == .Some(.Csv)
     assert shell_data_format("_data/t.tsv", roots) == .Some(.Tsv)
+    assert shell_data_file("_content/posts/posts.yml", roots) && shell_data_folder("_content/a.json", roots)
+    assert !shell_data_folder("_data/nav.yml", roots)
     assert shell_data_file("_data/nav.yml", roots) && shell_data_file("_data/i18n/en.YAML", roots)
-    for path in ["_data/team.xml", "_data/a.toml", "_content/a.json", "bouze.yml", "_content/posts/posts.yml", "_content/a.md", ""] {
+    for path in ["_data/team.xml", "_data/a.toml", "_content/a.toml", "_content/a.csv", "bouze.yml", "_content/a.md", ""] {
         assert !shell_data_file(path, roots)
     }
 }
@@ -179,4 +234,74 @@ test "of two entries that are the same, the open one stays open" {
     let inside = data_test_inside("- l:\n    - x: 1\n- l:\n    - x: 1\n", 0u64, "l", .None)
     shell_data_sync(mut inside, "- l:\n    - x: 2\n- l:\n    - x: 1\n", 1u64)
     assert inside.meta_data.path[0u64].step.index == 0u64
+}
+
+const DATA_TEST_SCHEMA: str = r#"{ "type": "array", "items": { "required": ["label", "on"], "properties": {
+    "label": { "type": "string", "title": "Text" }, "size": { "enum": ["S", "M"] }, "on": { "type": "boolean" },
+    "links": { "title": "More", "type": "array", "items": { "properties": { "url": { "type": "string" } } } } } } }"#
+
+priv fn data_test_ruled(text: str, open: ShellDataOpen) -> ShellAuthoringState {
+    let schema = sitecrafter.editor.DataSchema { text: DATA_TEST_SCHEMA.clone(), from: "_schemas/a.json" }
+    let a = ShellAuthoringState {}
+    shell_data_sync(mut a, text, 1u64, .Yaml, false, schema)
+    a.meta_data.open = open
+    if open is .Entry { index } { a.meta_data.front = a.meta_data.form.entries[index].front.clone() }
+    shell_data_sync(mut a, text, 1u64, .Yaml, false, schema)
+    a
+}
+
+test "a new entry needs what its schema requires" {
+    let text = "- label: A\n  on: true\n"
+    let a = data_test_ruled(text, .New)
+    assert a.meta_fields.fields.len() == 4u64
+    assert shell_data_apply(text, a).error == "Text is required."
+    shell_fields_type(mut a.meta_fields, "label", "B")
+    assert shell_data_apply(text, a).text == "${text}- label: B\n  on: false\n"
+    shell_fields_type(mut a.meta_fields, "size", "XL")
+    assert shell_data_apply(text, a).error.contains("S, M")
+}
+
+test "an entry with a schema can get its list and keeps required values" {
+    let a = data_test_ruled("- label: A\n", ShellDataOpen.Entry { index: 0u64 })
+    assert a.meta_fields.nested.len() == 1u64 && a.meta_fields.nested[0u64].ready
+    let choices = shell_fields_choices(a.meta_fields.fields[1u64])
+    assert choices.len() == 1u64 && choices[0u64].len() == 3u64
+    assert shell_fields_caption(a.meta_fields.fields[0u64]) == "Text (required)"
+    shell_fields_type(mut a.meta_fields, "label", "")
+    assert !shell_data_apply("- label: A\n", a).ok
+}
+
+test "a schema can be made for a whole file without one" {
+    let a = ShellAuthoringState {}
+    shell_data_sync(mut a, "- a: 1\n", 1u64)
+    assert shell_data_can_make(a.meta_data)
+    shell_data_sync(mut a, "[{ \"a\": 1 }]", 1u64, .Json)
+    assert !shell_data_can_make(a.meta_data)
+    assert !shell_data_can_make(data_test_ruled("- label: A\n", .None).meta_data)
+    assert shell_data_schema_folder(sitecrafter.editor.ContentRoots {}) == "_schemas"
+    assert shell_data_schema_folder(sitecrafter.editor.ContentRoots { data: "src/_data" }) == "src/_schemas"
+    assert shell_data_schema_folder(sitecrafter.editor.ContentRoots { content: "src", data: "src/_data" }) == "_schemas"
+    assert shell_data_schema_folder(sitecrafter.editor.ContentRoots { data: "./_data/" }) == "_schemas"
+}
+
+test "an empty file starts from its schema" {
+    let a = data_test_ruled("# Menu\n", .New)
+    assert a.meta_data.starts_list && a.meta_data.open is .New
+    shell_fields_type(mut a.meta_fields, "label", "A")
+    assert shell_data_apply("# Menu\n", a).text == "# Menu\n- label: A\n  on: false\n"
+    let b = ShellAuthoringState {}
+    let schema = sitecrafter.editor.DataSchema { text: r#"{ "properties": { "title": { "type": "string" } } }"# }
+    shell_data_sync(mut b, "# Site\n", 1u64, .Yaml, false, schema)
+    shell_fields_type(mut b.meta_fields, "title", "A")
+    assert shell_data_apply("# Site\n", b).text == "# Site\ntitle: A\n"
+    let c = ShellAuthoringState {}
+    shell_data_sync(mut c, "# Site\n", 1u64, .Yaml, true, schema)
+    c.meta_custom_key = "title"
+    c.meta_custom_value = "5"
+    assert shell_data_apply("# Site\n", c).error.contains("field for title")
+    let d = ShellAuthoringState {}
+    let lists = sitecrafter.editor.DataSchema { text: r#"{ "properties": { "links": { "type": "array", "items": { "type": "object" } } } }"# }
+    shell_data_sync(mut d, "# Site\n", 1u64, .Yaml, false, lists)
+    assert d.meta_fields.fields.len() == 1u64 && d.meta_fields.nested.is_empty()
+    assert shell_data_opens_as_form("# yaml-language-server: $$schema=a.json\n", .Yaml)
 }
