@@ -12,20 +12,20 @@ pub struct ShellInspectorState {
     pub inspection: Option<sitecrafter.app.PageInspection> = Option.None
 }
 
-fn shell_inspector_refresh(mut s: ShellState) needs { std.sys.Fs } {
+/// Every text file of the site, as the form and the list of sources under it need them.
+fn shell_inspector_files(s: ShellState) -> Vec<sitecrafter.editor.ContentFileInput> needs { std.sys.Fs } {
+    let found: Vec<sitecrafter.app.ProjectSearchFile> = []
+    shell_search_walk(s.project_root, "", 0u64, mut found)
+    let files: Vec<sitecrafter.editor.ContentFileInput> = []
+    for file in found { files.push(sitecrafter.editor.ContentFileInput { path: file.path.clone(), text: file.text.clone() }) }
+    files
+}
+
+fn shell_inspector_refresh(mut s: ShellState, move files: Vec<sitecrafter.editor.ContentFileInput>) needs { std.sys.Fs } {
     s.inspector.inspection = Option.None
     let rel = shell_auth_host_relative_page(s)
     if rel.is_empty() { return }
     let page_text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
-    let search_files: Vec<sitecrafter.app.ProjectSearchFile> = []
-    shell_search_walk(s.project_root, "", 0u64, mut search_files)
-    let files: Vec<sitecrafter.editor.ContentFileInput> = []
-    for i in 0..search_files.len() {
-        files.push(sitecrafter.editor.ContentFileInput {
-            path: search_files[i].path.clone()
-            text: search_files[i].text.clone()
-        })
-    }
     let config_path = shell_workflow_config_path(s)
     let config_text = if config_path.is_empty() {
         ""
@@ -39,7 +39,7 @@ fn shell_inspector_refresh(mut s: ShellState) needs { std.sys.Fs } {
         page_text
         config_path: display_config
         config_text
-        files
+        files: move files
         roots: sitecrafter.editor.ContentRoots.duplicate(s.content_roots)
     }
     s.inspector.inspection = Option.Some(sitecrafter.app.page_inspector_build(input))

@@ -1,0 +1,156 @@
+namespace sitecrafter.app
+
+priv const PC_YAML: str = "format: 1\nid: kit\nname: Kit\nversion: 1.0.0\nscript: main.lua\ncommands:\n  - id: title-case\n    label: Title case\n    in: [markdown, html]\nchecks:\n  - id: words\n    label: Words\nsuggestions:\n  - id: pages\n    label: Pages\n    after: \"](\"\n    needs: [pages]\n"
+priv const PC_LUA: str = "return { commands = { title_case = function() end }, checks = { words = function() end }, suggestions = { pages = function() end } }"
+
+priv fn pc_check(yaml: str, lua: str) -> Plugin {
+    plugin_check([PluginFile { path: "plugin.yml", data: std.bytes.of_str(yaml) }, PluginFile { path: "main.lua", data: std.bytes.of_str(lua) }])
+}
+
+/// The first problem with the plugin, tried as it is before installing.
+priv fn pc_problem(yaml: str, lua: str) -> str {
+    let plugin = pc_check(yaml, lua)
+    plugin_try_script(mut plugin)
+    if plugin.issues.is_empty() { "" } else { plugin_issue_text(plugin.issues[0u64]) }
+}
+
+test "a plugin with a script is read" {
+    let plugin = pc_check(PC_YAML, PC_LUA)
+    assert plugin.issues == [] && plugin.code == PC_LUA && plugin.files == ["plugin.yml", "main.lua"]
+    assert plugin.commands == [PluginAction { id: "title-case", label: "Title case", languages: ["markdown", "html"] }]
+    assert plugin.checks[0u64].languages == ["markdown"]
+    assert plugin.suggestions[0u64].after == "](" && plugin.suggestions[0u64].pages
+    // A Lua script stays in the app, so it is not one that visitors run.
+    assert plugin.scripts.is_empty()
+    assert plugin_sees(plugin) == ["Its scripts can read the page you are editing.", "Its scripts can read the titles and addresses of all your pages."]
+    assert plugin_sees(pc_check(PC_YAML.replace("    needs: [pages]\n", ""), PC_LUA)).len() == 1u64
+    assert plugin_sees(Plugin {}).is_empty()
+}
+
+test "problems with a script say where" {
+    assert pc_problem(PC_YAML, PC_LUA) == ""
+    assert pc_problem(PC_YAML, "return {").starts_with("main.lua, line 1: The script cannot be read")
+    assert pc_problem(PC_YAML, "local a\n\na.b = 1\nreturn {}") == "main.lua, line 3: attempt to index a nil value"
+    assert pc_problem(PC_YAML, "return {}").contains("no function `title_case` in `commands`")
+    assert pc_problem(PC_YAML, "while true do end").contains("took too long")
+    assert pc_problem(PC_YAML.replace("script: main.lua\n", ""), PC_LUA).contains("need a script")
+    assert pc_problem(PC_YAML.replace("script: main.lua", "script: ../main.lua"), PC_LUA).starts_with("plugin.yml, line 5")
+    assert pc_problem(PC_YAML.replace("script: main.lua", "script: plugin.yml"), PC_LUA).contains("must name a Lua file")
+    assert pc_problem(PC_YAML.replace("needs: [pages]", "needs: [files]"), PC_LUA).contains("can only need `pages`, not `files`")
+    assert pc_problem(PC_YAML.replace("    label: Words\n", "    label: Words\n    after: x\n"), PC_LUA).contains("`after` does not belong in `checks`")
+    assert pc_problem("format: 1\nid: kit\nname: Kit\nversion: 1.0.0\nscript: main.lua\n", PC_LUA).contains("The script is not used")
+}
+
+test "scripts run only after someone agreed to what they see" {
+    let small = pc_check(PC_YAML.replace("    needs: [pages]\n", ""), PC_LUA)
+    let large = pc_check(PC_YAML, PC_LUA)
+    let s = PluginSwitches {}
+    assert plugin_is_allowed(s, Plugin {}) && !plugin_is_allowed(s, small)
+    plugin_allow(mut s, small)
+    assert plugin_is_allowed(s, small) && !plugin_is_allowed(s, large)
+    plugin_allow(mut s, large)
+    assert plugin_is_allowed(s, large) && plugin_is_allowed(s, small) && s.allowed.len() == 1u64
+    assert plugin_changes(small, large) == ["Changes the suggestion Pages.", "New: Its scripts can read the titles and addresses of all your pages."]
+    assert plugin_changes(large, pc_check(PC_YAML, "${PC_LUA} -- same")) == ["Changes its script."]
+    plugin_switch_forget(mut s, "kit")
+    assert s == PluginSwitches {}
+}
+
+test "switches from before scripts are still read" {
+    provide { std.sys.MemFs } {
+        assert write_text_atomic("/plugins.json", "{\"format\":1,\"on\":[\"kit\"],\"site_off\":[]}")
+        let s = plugin_switches_load("/")
+        assert plugin_is_on(s, "kit") && s.allowed.is_empty()
+    }
+}
+
+priv fn pc_word(text: str, after: str) -> str {
+    match plugin_word_at(text, text.len(), after) { .Some(span) => text[span.start..span.end].clone(), .None => "-" }
+}
+
+test "the word being typed starts after its mark" {
+    assert pc_word("see [us](/ab", "](") == "/ab" && pc_word("see [us](", "](") == "" && pc_word("see [us](/a b", "](") == "-"
+    assert pc_word("see [us](/ab)", "](") == "-" && pc_word("mail @é", "@") == "é" && pc_word("no", "](") == "-" && pc_word("", "](") == "-"
+    assert pc_word("a two-wo", "") == "two-wo" && pc_word("a ", "") == ""
+    assert plugin_word_end("[a](/about/) b", 6u64) == 11u64
+}
+
+test "the example plugin works, and Undo returns the same text after a plugin's command" {
+    provide { std.sys.SystemFs } {
+        let code = read_text_file("examples/plugins/better-writing/main.lua") ?? ""
+        let runner = sitecrafter.plugins.ScriptRunner.new(code)
+        let before = "---\r\ntitle: A\r\n---\r\n\r\nthe café and the sea\r\n"
+        let session = TabSession.new()
+        let id = match TabSession.open(mut session, "a.md", before) { .Opened { id } | .Existing { id } => id }
+        let page = sitecrafter.plugins.ScriptPage { path: "a.md", language: "markdown", text: before.clone(), range: sitecrafter.editor.Span.new(22u64, 43u64) }
+        let .Ok(done) = sitecrafter.plugins.ScriptRunner.command(mut runner, "title-case", page) else { assert false; return }
+        assert TabSession.apply_edits(mut session, id, 0u64, done.edits) is .Applied { .. }
+        assert (TabSession.tab_text(session, id) ?? "").contains("The Café and the Sea\r\n")
+        let _ = dispatch_command(mut session, id, sitecrafter.editor.Span.new(0u64, 0u64), .Undo, "")
+        assert TabSession.tab_text(session, id) == .Some(before.clone())
+        page.range = sitecrafter.editor.Span.new(0u64, 0u64)
+        page.text = "über uns, die die Straße Straße 5 5 und école cole\n\nCole"
+        let .Ok(notes) = sitecrafter.plugins.ScriptRunner.check(mut runner, "repeated-words", page) else { assert false; return }
+        assert notes.len() == 2u64 && notes[0u64].fix == .Some("die") && notes[1u64].fix == .Some("Straße")
+        // The largest page the app checks has to fit in the limit, with accented letters too.
+        let lines: Vec<str> = []
+        for _ in 0..1450 { lines.push("Några ord på en rad i en vanlig sida, för att läsa allt åäö.") }
+        page.text = std.text.join(lines, "\n")
+        assert page.text.len() > 95_000u64 && page.text.len() <= sitecrafter.plugins.SCRIPT_CHECK_TEXT_MAX
+        assert sitecrafter.plugins.ScriptRunner.check(mut runner, "repeated-words", page) is .Ok(_)
+        page.text = "über uns, die die Straße"
+        page.range = sitecrafter.editor.Span.new(0u64, 9u64)
+        let .Ok(title) = sitecrafter.plugins.ScriptRunner.command(mut runner, "title-case", page) else { assert false; return }
+        assert title.edits[0u64].text == "über Uns"
+        page.range = sitecrafter.editor.Span.new(0u64, 0u64)
+        page.text = before
+        let .Ok(count) = sitecrafter.plugins.ScriptRunner.command(mut runner, "count-words", page) else { assert false; return }
+        assert count.edits.is_empty() && count.message == "5 words in this page."
+    }
+}
+
+/// A plugin made of parts of the help for authors, tried as it is before installing.
+priv fn pc_help_plugin(yaml: str, lua: str) -> sitecrafter.plugins.ScriptRunner needs { std.test.Asserts } {
+    let plugin = pc_check(yaml, lua)
+    plugin_try_script(mut plugin)
+    if !plugin.issues.is_empty() { std.test.fail_msg(plugin_issue_text(plugin.issues[0u64])) }
+    sitecrafter.plugins.ScriptRunner.new(plugin.code)
+}
+
+test "the examples in the help for authors work" {
+    let body = help_test_topic("plugin-scripts").body
+    let yaml = help_test_samples(body, "yaml")
+    let lua = help_test_samples(body, "lua")
+    assert yaml.len() == 3u64 && lua.len() == 4u64
+    let whole = yaml[0u64]
+    let head = whole[..whole.find("commands:") ?? 0u64]
+
+    let page = sitecrafter.plugins.ScriptPage { text: "one two", range: sitecrafter.editor.Span.new(4u64, 7u64) }
+    let first = pc_help_plugin(whole, lua[0u64])
+    let .Ok(loud) = sitecrafter.plugins.ScriptRunner.command(mut first, "loud", page) else { assert false; return }
+    assert loud.edits[0u64].text == "TWO!"
+
+    page.text = "a  \nb\nc \t\nd"
+    let trim = pc_help_plugin(whole.replace("id: loud", "id: trim-lines"), "return { ${lua[1u64]} }")
+    let .Ok(trimmed) = sitecrafter.plugins.ScriptRunner.command(mut trim, "trim-lines", page) else { assert false; return }
+    assert sitecrafter.editor.apply_edits(page.text, trimmed.edits) == .Some("a\nb\nc\nd") && trimmed.message == "2 lines changed."
+
+    page.text = "We utilize it."
+    let words = pc_help_plugin("${head}${yaml[1u64]}", "return { ${lua[2u64]} }")
+    let .Ok(notes) = sitecrafter.plugins.ScriptRunner.check(mut words, "long-words", page) else { assert false; return }
+    assert notes.len() == 1u64 && notes[0u64].fix == .Some("use") && notes[0u64].span == sitecrafter.editor.Span.new(3u64, 10u64)
+
+    page.text = "see @ab"
+    page.range = plugin_word_at(page.text, 7u64, "@") ?? sitecrafter.editor.Span.new(0u64, 0u64)
+    let site = [sitecrafter.plugins.ScriptSitePage { path: "about.md", title: "About", url: "/about/" }, sitecrafter.plugins.ScriptSitePage { path: "b.md", title: "Blog", url: "/b/" }].to_vec()
+    let mentions = pc_help_plugin("${head}${yaml[2u64]}", "return { ${lua[3u64]} }")
+    let .Ok(items) = sitecrafter.plugins.ScriptRunner.suggest(mut mentions, "mentions", page, true, site) else { assert false; return }
+    assert items.len() == 1u64 && items[0u64].insert == "About" && items[0u64].detail == "/about/"
+
+    // The limits in the help are the real ones.
+    let limits: Vec<(str, sitecrafter.plugins.ScriptKind, str)> = [("Suggestion", .Suggestion, "250,000"), ("Check", .Check, "5,000,000"), ("Command", .Command, "10,000,000")]
+    for (name, kind, steps) in limits {
+        let real = sitecrafter.plugins.script_limits(kind)
+        help_expect("${real.steps}" == steps.replace(",", "") && body.contains("| ${name} | ${steps} | ${real.memory / 1_048_576u64} MB |"), name)
+    }
+}

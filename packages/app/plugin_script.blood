@@ -1,0 +1,152 @@
+namespace sitecrafter.app
+
+// The parts of a plugin that run: what its script offers, as listed in `plugin.yml`.
+// The script itself runs in packages/plugins, where it cannot reach files or the network.
+
+/// A command, check or suggestion.
+@derive(Eq, Show)
+pub struct PluginAction {
+    pub id: str
+    pub label: str
+    /// Where it is offered, by the names in `plugin_languages`.
+    pub languages: Vec<str>
+    /// For a suggestion: what must come before the word being typed. Without it, the list only
+    /// opens when asked for.
+    pub after: str = ""
+    /// For a suggestion: whether it gets the list of the site's pages.
+    pub pages: bool = false
+}
+
+priv const PLUGIN_CODE_MAX: u64 = 200_000u64
+
+pub fn plugin_has_actions(plugin: Plugin) -> bool { !plugin.commands.is_empty() || !plugin.checks.is_empty() || !plugin.suggestions.is_empty() }
+
+pub fn plugin_sees_pages(plugin: Plugin) -> bool {
+    for item in plugin.suggestions { if item.pages { return true } }
+    false
+}
+
+/// What a plugin's scripts get to see, in plain words. Empty when it has none.
+pub fn plugin_sees(plugin: Plugin) -> Vec<str> {
+    if !plugin_has_actions(plugin) { return [] }
+    let out: Vec<str> = ["Its scripts can read the page you are editing."]
+    if plugin_sees_pages(plugin) { out.push("Its scripts can read the titles and addresses of all your pages.") }
+    out
+}
+
+fn pm_scripts(root: PluginNode, files: Vec<PluginFile>, mut plugin: Plugin) {
+    plugin.commands = ps_actions(root, "commands", ["id", "label", "in"], mut plugin)
+    plugin.checks = ps_actions(root, "checks", ["id", "label", "in"], mut plugin)
+    plugin.suggestions = ps_actions(root, "suggestions", ["id", "label", "in", "after", "needs"], mut plugin)
+    let wanted = plugin_has_actions(plugin)
+    if plugin_node_get(root, "script") is .None {
+        if wanted { pm_issue(mut plugin, 0u64, "Commands, checks and suggestions need a script. Add `script: main.lua`.") }
+        return
+    }
+    let line = pm_line(root, "script")
+    let Option.Some(file) = ps_file(root, "script", files, mut plugin) else { return }
+    if !starter_lower_ascii(file.path).ends_with(".lua") {
+        pm_issue(mut plugin, line, "`script` must name a Lua file, such as `main.lua`.")
+        return
+    }
+    if !plugin.files.contains(file.path) { plugin.files.push(file.path.clone()) }
+    let code = match pf_decode(file.data) {
+        .Some(text) => text,
+        .None => {
+            plugin.issues.push(plugin_issue(file.path, 0u64, "The script is not valid UTF-8 text."))
+            return
+        },
+    }
+    if code.len() > PLUGIN_CODE_MAX {
+        plugin.issues.push(plugin_issue(file.path, 0u64, "The script is larger than ${PLUGIN_CODE_MAX / 1_000u64} KB."))
+        return
+    }
+    if sitecrafter.plugins.script_syntax(code) is .Some(problem) {
+        plugin.issues.push(plugin_issue(file.path, problem.line, "The script cannot be read: ${problem.message}"))
+        return
+    }
+    if !wanted && plugin.issues.is_empty() { pm_issue(mut plugin, line, "The script is not used. List what it offers under `commands`, `checks` or `suggestions`.") }
+    plugin.code = code
+    plugin.code_file = file.path.clone()
+}
+
+priv fn ps_actions(root: PluginNode, key: str, known: [str], mut plugin: Plugin) -> Vec<PluginAction> {
+    let out: Vec<PluginAction> = []
+    for entry in pm_entries(root, key, known, mut plugin) {
+        let label = pm_text(entry, "label", 40u64, true, mut plugin)
+        let languages = pm_languages(entry, mut plugin)
+        let after = pm_text(entry, "after", 10u64, false, mut plugin)
+        let pages = false
+        if plugin_node_get(entry, "needs") is .Some(list) {
+            if list.kind != .List { pm_issue(mut plugin, list.line, "Write `needs` as a list: `[pages]`.") }
+            for item in list.items {
+                if item.text == "pages" { pages = true } else { pm_issue(mut plugin, item.line, "A suggestion can only need `pages`, not `${item.text}`.") }
+            }
+        }
+        out.push(PluginAction { id: pm_id(entry), label, languages, after, pages })
+    }
+    out
+}
+
+/// Start the script of a plugin that is about to be installed, and see that everything listed is
+/// in it. An installed plugin that is off never gets this far.
+fn plugin_try_script(mut plugin: Plugin) {
+    if !plugin.issues.is_empty() || plugin.code.is_empty() { return }
+    let wanted: Vec<(sitecrafter.plugins.ScriptKind, str)> = []
+    for item in plugin.commands { wanted.push((.Command, item.id.clone())) }
+    for item in plugin.checks { wanted.push((.Check, item.id.clone())) }
+    for item in plugin.suggestions { wanted.push((.Suggestion, item.id.clone())) }
+    for problem in sitecrafter.plugins.script_missing(plugin.code, wanted) { plugin.issues.push(plugin_issue(plugin.code_file, problem.line, problem.message)) }
+}
+
+/// The word being typed at `caret`, when a suggestion's `after` comes right before it. Without an
+/// `after` it is the letters, digits, hyphens and underscores before the caret.
+pub fn plugin_word_at(text: str, caret: u64, after: str) -> Option<sitecrafter.editor.Span> {
+    if caret > text.len() || !sitecrafter.editor.is_utf8_boundary(text, caret) { return .None }
+    let start = caret
+    if after.is_empty() {
+        while start > 0u64 && ps_name_byte(text.byte(start - 1u64)) { start -= 1u64 }
+        return .Some(sitecrafter.editor.Span.new(start, caret))
+    }
+    while true {
+        if ps_ends_with(text, start, after) { return .Some(sitecrafter.editor.Span.new(start, caret)) }
+        if start == 0u64 || !ps_word_byte(text.byte(start - 1u64)) { return .None }
+        start -= 1u64
+        while start > 0u64 && !sitecrafter.editor.is_utf8_boundary(text, start) { start -= 1u64 }
+    }
+    .None
+}
+
+priv fn ps_ends_with(text: str, end: u64, mark: str) -> bool {
+    if end < mark.len() { return false }
+    for i in 0..mark.len() { if text.byte(end - mark.len() + i) != mark.byte(i) { return false } }
+    true
+}
+
+/// How much of the word is after the caret, so that a choice takes the place of the whole word.
+pub fn plugin_word_end(text: str, caret: u64) -> u64 {
+    let end = caret
+    while end < text.len() && ps_word_byte(text.byte(end)) { end += 1u64 }
+    end
+}
+
+priv fn ps_name_byte(b: u8) -> bool {
+    b >= 128u8 || b == 45u8 || b == 95u8 || (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Anything but spaces, quotation marks and brackets.
+priv fn ps_word_byte(b: u8) -> bool {
+    b > 32u8 && b != 34u8 && b != 39u8 && b != 96u8 && b != 40u8 && b != 41u8 && b != 60u8 && b != 62u8
+        && b != 91u8 && b != 93u8 && b != 123u8 && b != 125u8 && b != 127u8
+}
+
+/// The site's pages, for scripts that may see them. Pages without an address are left out.
+pub fn plugin_site_pages(entries: Vec<sitecrafter.editor.ContentEntry>) -> Vec<sitecrafter.plugins.ScriptSitePage> {
+    let out: Vec<sitecrafter.plugins.ScriptSitePage> = []
+    for entry in entries {
+        if entry.is_dir || entry.kind != .Page { continue }
+        let Option.Some(url) = entry.url else { continue }
+        out.push(sitecrafter.plugins.ScriptSitePage { path: entry.path.clone(), title: entry.title.clone(), url: url.clone(), tags: entry.metadata.tags.clone() })
+    }
+    out
+}

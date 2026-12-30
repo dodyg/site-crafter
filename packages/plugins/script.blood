@@ -1,0 +1,300 @@
+namespace sitecrafter.plugins
+
+// Runs a plugin's script: its commands, checks and suggestions. A script gets some text and
+// returns a proposal. This package declares no capabilities and gives a script no functions of
+// its own, so nothing here can reach files, the network or other programs.
+// What a script returns is checked in script_result.blood. See docs/plugin-design.md.
+
+@derive(Copy, Eq, Show)
+pub enum ScriptKind {
+    Command
+    Check
+    Suggestion
+}
+
+/// How much one call may use. Steps are the interpreter's own count, so a script stops at the
+/// same place on every computer.
+@derive(Copy, Eq, Show)
+pub struct ScriptLimits {
+    pub steps: u64
+    pub memory: u64
+}
+
+pub const SCRIPT_CHECK_TEXT_MAX: u64 = 102_400u64
+/// With more pages than this, suggestions that need the list run only when asked for.
+pub const SCRIPT_SITE_PAGES_AUTO: u64 = 2_000u64
+/// Failures in a row after which a command, check or suggestion is switched off.
+pub const SCRIPT_FAILURES_MAX: u64 = 3u64
+
+pub fn script_limits(kind: ScriptKind) -> ScriptLimits {
+    match kind {
+        .Suggestion => ScriptLimits { steps: 250_000u64, memory: 16_777_216u64 },
+        .Check => ScriptLimits { steps: 5_000_000u64, memory: 16_777_216u64 },
+        .Command => ScriptLimits { steps: 10_000_000u64, memory: 67_108_864u64 },
+    }
+}
+
+/// The names in the script's table, as authors write them.
+pub fn script_group(kind: ScriptKind) -> str {
+    match kind {
+        .Command => "commands",
+        .Check => "checks",
+        .Suggestion => "suggestions",
+    }
+}
+
+/// The function for an id in `plugin.yml`: hyphens are underscores in the script.
+pub fn script_function(id: str) -> str { id.replace("-", "_") }
+
+/// The open file, as a script sees it.
+@derive(Eq, Show)
+pub struct ScriptPage {
+    pub path: str = ""
+    pub language: str = ""
+    pub text: str = ""
+    /// What is selected, or the word being typed.
+    pub range: sitecrafter.editor.Span = sitecrafter.editor.Span.new(0u64, 0u64)
+}
+
+/// A page in the list that a suggestion can ask for.
+@derive(Eq, Show)
+pub struct ScriptSitePage {
+    pub path: str
+    pub title: str
+    pub url: str
+    pub tags: Vec<str> = []
+}
+
+/// Why a call gave no result, in words for the person using the plugin.
+@derive(Eq, Show)
+pub struct ScriptFailure {
+    pub message: str
+    /// Only known in the second run that `script_failed_line` makes.
+    pub line: u64 = 0u64
+}
+
+/// Something wrong with a script before it is used. The line is 0 when it is not known.
+@derive(Eq, Show)
+pub struct ScriptProblem {
+    pub line: u64
+    pub message: str
+}
+
+/// One plugin's interpreter. It starts when first needed, and again after a call that failed.
+pub struct ScriptRunner {
+    source: str
+    vm: Option<lua.Vm> = .None
+    /// The interpreter has the list of pages.
+    has_site: bool = false
+}
+
+pub fn ScriptRunner.new(source: str) -> ScriptRunner { ScriptRunner { source: source.clone() } }
+
+/// Forget the list of pages, after the site changed.
+pub fn ScriptRunner.drop_site(mut r: ScriptRunner) { r.has_site = false }
+
+pub fn ScriptRunner.needs_site(r: ScriptRunner) -> bool { !r.has_site }
+
+/// Whether the text is a script at all. Nothing in it runs.
+pub fn script_syntax(source: str) -> Option<ScriptProblem> {
+    try {
+        let _ = lua.compile(std.bytes.of_str(source), sc_lua(script_limits(.Suggestion)))?
+        .None
+    } catch { lua.Error { message, .. } => .Some(sc_syntax_problem(message)) }
+}
+
+/// The interpreter writes `[string]:3: what is wrong`.
+priv fn sc_syntax_problem(message: str) -> ScriptProblem {
+    if message.starts_with(SC_AT) {
+        let rest = message[SC_AT.len()..]
+        let end = rest.find(": ") ?? 0u64
+        let line = 0u64
+        for i in 0..end { line = line * 10u64 + (rest.byte(i) - 48u8).to_u64() }
+        if end > 0u64 { return ScriptProblem { line, message: script_plain(rest[end + 2u64..]) } }
+    }
+    ScriptProblem { line: 0u64, message: script_plain(message) }
+}
+
+priv const SC_AT: str = "[string]:"
+
+/// Start the script and see that it has each function. What is wrong is returned as messages.
+pub fn script_missing(source: str, wanted: Vec<(ScriptKind, str)>) -> Vec<ScriptProblem> {
+    let out: Vec<ScriptProblem> = []
+    let line = 0u64
+    try {
+        let vm = sc_start(source, mut line)?
+        for (kind, id) in wanted {
+            let args = [lua.Value.from_str(script_group(kind)), lua.Value.from_str(script_function(id))]
+            let found = lua.Vm.call(mut vm, SC_HAS, args)?
+            if lua.Value.as_bool(found) ?? false { continue }
+            out.push(ScriptProblem { line: 0u64, message: "The script has no function `${script_function(id)}` in `${script_group(kind)}`." })
+        }
+    } catch { lua.Error { message, kind } => {
+        // Started again only to find the line, so its answer does not matter.
+        let _ = try {
+            let _ = sc_start(script_traced(source), mut line)?
+            true
+        } catch { lua.Error { .. } => false }
+        out.push(ScriptProblem { line, message: sc_message(kind, message) })
+    } }
+    out
+}
+
+/// Run a command on the selection, `page.range`.
+pub fn ScriptRunner.command(mut r: ScriptRunner, id: str, page: ScriptPage) -> Result<ScriptCommand, ScriptFailure> {
+    let fields = sc_page(page)
+    sc_field(mut fields, "selection", lua.Value.from_str(page.text[page.range.start..page.range.end]))
+    sc_field(mut fields, "first", lua.Value.from_i64((page.range.start + 1u64).to_i64()))
+    sc_field(mut fields, "last", lua.Value.from_i64(page.range.end.to_i64()))
+    let value = match sc_call(mut r, .Command, id, move fields, false) { .Ok(found) => found, .Err(problem) => return .Err(problem) }
+    sc_checked(mut r, script_command_result(value, page.text, page.range))
+}
+
+pub fn ScriptRunner.check(mut r: ScriptRunner, id: str, page: ScriptPage) -> Result<Vec<ScriptNote>, ScriptFailure> {
+    let value = match sc_call(mut r, .Check, id, sc_page(page), false) { .Ok(found) => found, .Err(problem) => return .Err(problem) }
+    sc_checked(mut r, script_check_result(value, page.text))
+}
+
+/// Suggestions for the word being typed, `page.range`. With `with_site` the script gets the list
+/// of pages. `site` is read only when the interpreter does not have the list yet.
+pub fn ScriptRunner.suggest(mut r: ScriptRunner, id: str, page: ScriptPage, with_site: bool, site: Vec<ScriptSitePage>) -> Result<Vec<ScriptItem>, ScriptFailure> {
+    let fields = sc_page(page)
+    sc_field(mut fields, "query", lua.Value.from_str(std.text.ascii_lower_str(page.text[page.range.start..page.range.end].clone())))
+    sc_field(mut fields, "at", lua.Value.from_i64((page.range.end + 1u64).to_i64()))
+    if with_site && !r.has_site {
+        if sc_give_site(mut r, site) is .Some(problem) { return .Err(problem) }
+    }
+    let value = match sc_call(mut r, .Suggestion, id, move fields, with_site) { .Ok(found) => found, .Err(problem) => return .Err(problem) }
+    sc_checked(mut r, script_suggestion_result(value, page.text))
+}
+
+/// Names the app gives its two helpers and the list. A script that uses them harms only itself.
+priv const SC_RUN: str = "__site_crafter_run"
+priv const SC_HAS: str = "__site_crafter_has"
+priv const SC_SITE: str = "__site_crafter_site"
+
+priv fn sc_lua(limits: ScriptLimits) -> lua.Limits { lua.Limits { max_steps: limits.steps, max_mem_bytes: limits.memory } }
+
+/// An interpreter with the script in it. Starting gets the limits of a check.
+/// `line` is where a script that notes its lines failed.
+priv fn sc_start(source: str, mut line: u64) -> lua.Vm fails { lua.Error } {
+    // Alone first, so that a script cannot close the function that is put around it.
+    let _ = lua.compile(std.bytes.of_str(source), sc_lua(script_limits(.Check)))?
+    let vm = lua.Vm.with_limits(sc_lua(script_limits(.Check)))?
+    // The script stays on the first line, so that its line numbers are right.
+    let whole = "local plugin = (function(...) ${source}\n end)()\n"
+    whole.push("if type(plugin) ~= 'table' then error('The script does not return a table.', 0) end\n")
+    whole.push("local function find(kind, id) local group = plugin[kind] if type(group) ~= 'table' then return nil end return group[id] end\n")
+    whole.push("${SC_HAS} = function(kind, id) return type(find(kind, id)) == 'function' end\n")
+    whole.push("${SC_RUN} = function(kind, id, page, site) if site then page.site = ${SC_SITE} end return (find(kind, id)(page)) end\n")
+    let problem: Option<lua.Error> = try {
+        let _ = lua.Vm.eval(mut vm, std.bytes.of_str(whole))?
+        .None
+    } catch { lua.Error { message, kind } => .Some(lua.Error { message, kind }) }
+    if problem is .Some(found) {
+        line = sc_line(mut vm)
+        fail found
+    }
+    vm
+}
+
+/// The line the script was on, when it notes its lines.
+priv fn sc_line(mut vm: lua.Vm) -> u64 {
+    lua.Vm.set_limits(mut vm, sc_lua(script_limits(.Command)))
+    let found = try { lua.Value.as_i64(lua.Vm.get_global(mut vm, SC_LINE)?) ?? 0 } catch { lua.Error { .. } => 0 }
+    if found > 0 { found.to_u64() } else { 0u64 }
+}
+
+priv fn sc_call(mut r: ScriptRunner, kind: ScriptKind, id: str, move fields: Vec<lua.Entry>, with_site: bool) -> Result<lua.Value, ScriptFailure> {
+    let line = 0u64
+    let result: Result<lua.Value, ScriptFailure> = try {
+        let vm = match std.mem.take(mut r.vm) { .Some(running) => running, .None => sc_start(r.source, mut line)? }
+        lua.Vm.set_limits(mut vm, sc_lua(script_limits(kind)))
+        let args = [lua.Value.from_str(script_group(kind)), lua.Value.from_str(script_function(id)), lua.Value.Table(move fields), lua.Value.Bool(with_site)]
+        let answer: Result<lua.Value, ScriptFailure> = try { .Ok(lua.Vm.call(mut vm, SC_RUN, args)?) } catch {
+            lua.Error { message, kind: why } => .Err(ScriptFailure { message: sc_message(why, message) })
+        }
+        if answer is .Err(failure) {
+            sc_stop(mut r)
+            return .Err(ScriptFailure { message: failure.message.clone(), line: sc_line(mut vm) })
+        }
+        // What the call left behind would count against the next one.
+        let _ = lua.Vm.take_output(mut vm)
+        lua.Vm.collect(mut vm)
+        r.vm = .Some(move vm)
+        answer
+    } catch { lua.Error { message, kind: why } => .Err(ScriptFailure { message: sc_message(why, message), line }) }
+    if result is .Err(_) { sc_stop(mut r) }
+    result
+}
+
+priv fn sc_stop(mut r: ScriptRunner) {
+    r.vm = .None
+    r.has_site = false
+}
+
+/// A result that was refused counts as a failure, so the next call starts afresh too.
+priv fn sc_checked<T>(mut r: ScriptRunner, move result: Result<T, str>) -> Result<T, ScriptFailure> {
+    match move result {
+        .Ok(value) => .Ok(value),
+        .Err(message) => {
+            let line = match std.mem.take(mut r.vm) { .Some(vm) => sc_line(mut vm), .None => 0u64 }
+            sc_stop(mut r)
+            .Err(ScriptFailure { message, line })
+        },
+    }
+}
+
+/// Hand over the list of pages once. It is kept until the site changes.
+priv fn sc_give_site(mut r: ScriptRunner, site: Vec<ScriptSitePage>) -> Option<ScriptFailure> {
+    let rows: Vec<lua.Entry> = []
+    for i in 0..site.len() {
+        let page = site[i]
+        let fields: Vec<lua.Entry> = []
+        sc_field(mut fields, "path", lua.Value.from_str(page.path))
+        sc_field(mut fields, "title", lua.Value.from_str(page.title))
+        sc_field(mut fields, "url", lua.Value.from_str(page.url))
+        let tags: Vec<lua.Entry> = []
+        for k in 0..page.tags.len() { tags.push(sc_row(k, lua.Value.from_str(page.tags[k]))) }
+        sc_field(mut fields, "tags", .Table(move tags))
+        rows.push(sc_row(i, .Table(move fields)))
+    }
+    let line = 0u64
+    let problem: Option<ScriptFailure> = try {
+        let vm = match std.mem.take(mut r.vm) { .Some(running) => running, .None => sc_start(r.source, mut line)? }
+        // The app's own work, so it gets the roomiest limits.
+        lua.Vm.set_limits(mut vm, sc_lua(script_limits(.Command)))
+        lua.Vm.set_global(mut vm, SC_SITE, .Table(move rows))?
+        lua.Vm.collect(mut vm)
+        r.vm = .Some(move vm)
+        r.has_site = true
+        .None
+    } catch { lua.Error { message, kind } => .Some(ScriptFailure { message: sc_message(kind, message), line }) }
+    if problem is .Some(_) { sc_stop(mut r) }
+    problem
+}
+
+priv fn sc_page(page: ScriptPage) -> Vec<lua.Entry> {
+    let out: Vec<lua.Entry> = []
+    sc_field(mut out, "path", lua.Value.from_str(page.path))
+    sc_field(mut out, "language", lua.Value.from_str(page.language))
+    sc_field(mut out, "text", lua.Value.from_str(page.text))
+    out
+}
+
+priv fn sc_field(mut fields: Vec<lua.Entry>, name: str, move value: lua.Value) {
+    fields.push(lua.Entry { key: lua.Value.from_str(name), value })
+}
+
+priv fn sc_row(index: u64, move value: lua.Value) -> lua.Entry {
+    lua.Entry { key: lua.Value.from_i64((index + 1u64).to_i64()), value }
+}
+
+priv fn sc_message(kind: lua.ErrorKind, message: str) -> str {
+    if kind is .Limit {
+        let text = std.text.ascii_lower_str(message)
+        if text.contains("depth") || text.contains("stack") || text.contains("recurs") { return "It called itself too many times and was stopped." }
+        return if text.contains("mem") || text.contains("table") { "It used too much memory and was stopped." } else { "It took too long and was stopped." }
+    }
+    script_plain(message)
+}

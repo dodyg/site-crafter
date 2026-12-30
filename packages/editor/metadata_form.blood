@@ -958,6 +958,36 @@ priv fn mf_plain_token_end(text: str, start: u64, line_end: u64) -> u64 {
     end
 }
 
+/// The number that `count` hexadecimal digits stand for.
+priv fn mf_hex(text: str, at: u64, count: u64, limit: u64) -> Option<u32> {
+    if at + count > limit { return .None }
+    let out = 0u32
+    for i in at..at + count {
+        let b = text.byte(i)
+        let digit = if b >= 48u8 && b <= 57u8 { b - 48u8 } else if b >= 97u8 && b <= 102u8 { b - 87u8 } else if b >= 65u8 && b <= 70u8 { b - 55u8 } else { return .None }
+        if out >= 268435456u32 { return .None }
+        out = out * 16u32 + digit.to_u32()
+    }
+    .Some(out)
+}
+
+/// A character as UTF-8. Half of a pair or a number past the last character becomes U+FFFD.
+priv fn mf_push_code(mut out: std.bytes.Bytes, move found: u32) {
+    let code = if (found >= 55296u32 && found < 57344u32) || found > 1114111u32 { 65533u32 } else { found }
+    if code < 128u32 { out.push_byte(code.to_u8()); return }
+    if code < 2048u32 {
+        out.push_byte((192u32 + code / 64u32).to_u8())
+    } else if code < 65536u32 {
+        out.push_byte((224u32 + code / 4096u32).to_u8())
+        out.push_byte((128u32 + code / 64u32 % 64u32).to_u8())
+    } else {
+        out.push_byte((240u32 + code / 262144u32).to_u8())
+        out.push_byte((128u32 + code / 4096u32 % 64u32).to_u8())
+        out.push_byte((128u32 + code / 64u32 % 64u32).to_u8())
+    }
+    out.push_byte((128u32 + code % 64u32).to_u8())
+}
+
 priv fn mf_quoted_token(text: str, start: u64, limit: u64) -> MfQuoted {
     if start >= limit { return MfQuoted { ok: false, closed: false, end: limit, decoded: "" } }
     let quote = text.byte(start)
@@ -975,7 +1005,23 @@ priv fn mf_quoted_token(text: str, start: u64, limit: u64) -> MfQuoted {
                     break
                 }
                 let n = text.byte(i + 1u64)
-                let mapped = if n == 110u8 { 10u8 } else if n == 116u8 { 9u8 } else if n == 114u8 { 13u8 } else if n == 48u8 { 0u8 } else { n }
+                let digits = if n == 120u8 { 2u64 } else if n == 117u8 { 4u64 } else if n == 85u8 { 8u64 } else { 0u64 }
+                if digits > 0u64 && mf_hex(text, i + 2u64, digits, limit) is .Some(found) {
+                    let code = found
+                    i += 2u64 + digits
+                    // Two halves of one character, as JSON writes it.
+                    if code >= 55296u32 && code < 56320u32 && i + 1u64 < limit && text.byte(i) == 92u8 && text.byte(i + 1u64) == 117u8 {
+                        let low = mf_hex(text, i + 2u64, 4u64, limit) ?? 0u32
+                        if low >= 56320u32 && low < 57344u32 {
+                            code = 65536u32 + (code - 55296u32) * 1024u32 + (low - 56320u32)
+                            i += 6u64
+                        }
+                    }
+                    mf_push_code(mut out, code)
+                    continue
+                }
+                let mapped = if n == 110u8 { 10u8 } else if n == 116u8 { 9u8 } else if n == 114u8 { 13u8 } else if n == 48u8 { 0u8 }
+                    else if n == 98u8 { 8u8 } else if n == 102u8 { 12u8 } else if n == 101u8 { 27u8 } else if n == 97u8 { 7u8 } else if n == 118u8 { 11u8 } else { n }
                 out.push_byte(mapped)
                 i += 2u64
                 continue
@@ -1218,11 +1264,24 @@ priv fn mf_looks_numeric(value: str) -> bool {
     digits > 0u64
 }
 
+/// `1e5` and the like, which is a number when it has no quotes.
+priv fn mf_has_exponent(value: str) -> bool {
+    let digits = false
+    let mark = false
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b >= 48u8 && b <= 57u8 { digits = true }
+        else if b == 101u8 || b == 69u8 { if !digits || mark { return false }; mark = true }
+        else if b != 43u8 && b != 45u8 && b != 46u8 { return false }
+    }
+    mark
+}
+
 priv fn mf_plain_safe_string(value: str) -> bool {
     if value.is_empty() { return false }
     if value.trim().len() != value.len() { return false }
     if mf_reserved_literal(value) { return false }
-    if mf_looks_numeric(value) { return false }
+    if mf_looks_numeric(value) || mf_has_exponent(value) { return false }
     if mf_plain_indicator(value.byte(0u64)) { return false }
     let last = value.byte(value.len() - 1u64)
     if last == 58u8 || last == 32u8 || last == 9u8 { return false }

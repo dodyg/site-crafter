@@ -1,0 +1,73 @@
+namespace sitecrafter.plugins
+
+/// The line on which a command with this body fails. The body starts on line 1.
+priv fn sl_test_line(body: str) -> u64 {
+    let source = "return { commands = { go = function(page) ${body}\n end } }"
+    let page = ScriptPage { text: "one two" }
+    let runner = ScriptRunner.new(source)
+    let .Err(failure) = ScriptRunner.command(mut runner, "go", page) else { return 999u64 }
+    // The first run does not know the line.
+    assert failure.line == 0u64
+    script_failed_line(source, .Command, "go", page, false, [], failure.message)
+}
+
+test "a failed script tells the last line it started" {
+    assert sl_test_line("local a = 1\n\nreturn page.nope.x") == 3u64
+    assert sl_test_line("return page.nope.x") == 1u64
+    assert sl_test_line("local a = { 1,\n 2 }\na.b.c = 1\nreturn {}") == 3u64
+    assert sl_test_line("local t = [[\ntext\n]]\n-- note\n--[==[ long ]]\n]==]\nerror('no')") == 7u64
+    // Refused results and endless loops have a line too.
+    assert sl_test_line("local a = 1\nreturn { replce = 'x' }") == 2u64
+    assert sl_test_line("local a = 1\nwhile true do\n  a = a + 1\nend") == 3u64
+    assert sl_test_line("local t = {}\nfor i = 1, 1e9 do\n  t[i] = string.rep('x', 1000) .. i\nend") == 3u64
+}
+
+test "a script that notes its lines still works the same" {
+    // Statements, tables, calls and conditions laid out in every way that could be misread.
+    let source = r##"
+local M = { a = 1; b = 2;
+  c = function(...) local x = ... return x
+  end }
+local function f(a, b)
+  if a
+    and b
+  then return a elseif not a then
+    return b
+  else
+    return 1.5e3 end
+end
+local n = 0
+while n < 3
+do n = n + 1 if n == 2 then break end
+end
+repeat n = n + 1; local z = n
+until z > 5
+for _, v in
+  ipairs({ 1, 2 }) do n = n + v end
+local s = 'a;b' .. "c--" .. [[
+do end ]] .. tostring(f(1, nil))
+return { commands = {
+  go = function(page)
+    return { replace = s .. n .. M.c(M
+      .b) .. #M
+    }
+  end,
+} }"##
+    let traced = script_traced(source)
+    std.test.assert_eq("still a script", "${script_syntax(traced)}", "${script_syntax(source)}")
+    let first = ScriptRunner.new(source)
+    let second = ScriptRunner.new(traced)
+    let page = ScriptPage { text: "x" }
+    let .Ok(a) = ScriptRunner.command(mut first, "go", page) else { assert false; return }
+    let .Ok(b) = ScriptRunner.command(mut second, "go", page) else { assert false; return }
+    assert a == b && !a.edits.is_empty()
+    assert traced.contains("do __site_crafter_line=2 end local M") && traced.split("\n").len() == source.split("\n").len()
+    // Unfinished text must not run past the end.
+    for cut in 0..source.len() { let _ = script_traced(source[..cut]) }
+}
+
+test "problems before a script is used have their line" {
+    let .Some(problem) = script_syntax("return {\n commands = {\n x = function( end } }") else { assert false; return }
+    assert problem == ScriptProblem { line: 3u64, message: "expected identifier" }
+    assert script_missing("local x = nil\n\nx.y = 1\nreturn {}", []) == [ScriptProblem { line: 3u64, message: "attempt to index a nil value" }]
+}

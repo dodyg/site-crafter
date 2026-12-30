@@ -1,0 +1,769 @@
+namespace sitecrafter.editor
+
+// Data files as a form: names with values, or a list of entries. This file has the parts that all
+// formats share and those for YAML; see `data_json.blood` and `data_csv.blood` for the others.
+// Each entry is handled as
+// front matter, so it is read and written by the same code as a page's own. A file is only a form
+// when putting its parts together again gives the same bytes.
+
+@derive(Copy, Eq, Show)
+pub enum DataFormat {
+    Yaml
+    Json
+    Csv
+    /// CSV with tabs between the cells.
+    Tsv
+}
+
+@derive(Copy, Eq, Show)
+pub enum DataFormShape {
+    /// Names with values, held by the only entry.
+    Values
+    List
+    /// No values yet.
+    Empty
+    /// Only to be edited as text.
+    Source
+}
+
+/// One entry of a list, or all of a file with names and values.
+@derive(Eq, Show)
+pub struct DataFormEntry {
+    /// The entry as front matter, or "" when it can only be edited in Source.
+    pub front: str
+    pub title: str
+    pub detail: str
+    /// It spans lines, so a list can be put inside it.
+    pub roomy: bool = false
+    /// A value without a name, in a list of those.
+    pub plain: bool = false
+    /// In JSON: the entry as it is in the file.
+    pub source: str = ""
+    /// In a table: the value in each column.
+    pub cells: Vec<str> = []
+}
+
+/// One step down: a field of an entry that holds a list or group of its own.
+@derive(Eq, Show)
+pub struct DataStep {
+    pub index: u64
+    pub key: str
+}
+
+@derive(Eq, Show)
+pub struct DataForm {
+    pub shape: DataFormShape = .Empty
+    pub entries: Vec<DataFormEntry> = []
+    pub format: DataFormat = .Yaml
+    /// In a table: the names of the columns.
+    pub columns: Vec<str> = []
+}
+
+/// The name that the value of a plain list entry, such as `- red`, has in its front matter.
+pub const DATA_FORM_VALUE: str = "value"
+
+/// One entry's text, from its dash to its last line.
+priv struct DfPart {
+    /// Blank lines before it. They stay in place when entries move.
+    space: str
+    /// Comments before it. They move along.
+    notes: str
+    body: str
+}
+
+priv struct DfList {
+    head: str
+    parts: Vec<DfPart>
+    tail: str
+    indent: u64
+    /// The file ends without a line break.
+    open_end: bool
+}
+
+/// How an entry is written.
+@derive(Copy, Eq, Show)
+priv enum DfStyle {
+    /// `- a: 1` with the other fields on lines below.
+    Block
+    /// `- red`
+    Plain
+    /// `- { a: 1, b: 2 }`
+    Braces
+}
+
+priv struct DfFront {
+    text: str
+    style: DfStyle
+    /// With braces: the text before the first field and after the last one.
+    before: str = ""
+    after: str = ""
+}
+
+/// Read a data file. Anything out of the ordinary makes it Source, or one entry of it.
+pub fn data_form_read(text: str, format: DataFormat = .Yaml) -> DataForm {
+    match format {
+        .Yaml => (),
+        .Json => return js_read(text),
+        .Csv | .Tsv => return cs_read(text, format),
+    }
+    let start = df_content_start(text)
+    if df_is_empty(text, start) { return DataForm {} }
+    if df_split(text) is .Some(list) {
+        if df_join(list) != text { return DataForm { shape: .Source } }
+        let entries: Vec<DataFormEntry> = []
+        for i in 0..list.parts.len() { entries.push(df_entry(list.parts[i].body, list.indent, i)) }
+        return DataForm { shape: .List, entries }
+    }
+    let front = df_wrap(text[start..text.len()], mf_newline_from(text, 0u64))
+    if !df_is_form(front) { return DataForm { shape: .Source } }
+    DataForm { shape: .Values, entries: [DataFormEntry { front, title: "", detail: "", roomy: true }] }
+}
+
+/// The fields to show for an entry, or for a new one, in the order in which the file has them.
+pub fn data_form_fields(form: DataForm, index: Option<u64>) -> FrontFieldSet {
+    if form.format == .Csv || form.format == .Tsv { return cs_fields(form, index) }
+    let tallies: Vec<FfTally> = []
+    let count = 0u64
+    for i in 0..form.entries.len() {
+        if form.entries[i].front.is_empty() { continue }
+        count += 1u64
+        ff_count_form(mut tallies, metadata_form_parse(form.entries[i].front), index == .Some(i), true)
+    }
+    FrontFieldSet { collections: [], pages: count, fields: ff_fields(tallies, count) }
+}
+
+/// Front matter without fields, to fill in for a new entry.
+pub fn data_form_new_front(text: str) -> str { df_wrap("", mf_newline_from(text, 0u64)) }
+
+/// Put an entry's changed front matter back. None when that leaves it without a value.
+pub fn data_form_replace(text: str, index: u64, front: str, format: DataFormat = .Yaml) -> Option<str> {
+    match format {
+        .Yaml => (),
+        .Json => return js_replace(text, index, front),
+        .Csv | .Tsv => return cs_replace(text, index, front, format),
+    }
+    if df_split(text) is .Some(list) {
+        if index >= list.parts.len() { return .None }
+        let old = match df_front(list.parts[index].body, list.indent) {
+            .Some(found) => found,
+            .None => return .None,
+        }
+        let dash = df_dash_len(list.parts[index].body, list.indent)
+        let body = match df_body(front, list.parts[index].body[0u64..dash], old) {
+            .Some(made) => made,
+            .None => return .None,
+        }
+        list.parts[index].body = body
+        return .Some(df_join(list))
+    }
+    let start = df_content_start(text)
+    let content = df_unwrap(front) ?? ""
+    if content.is_empty() { return .None }
+    let out = "${text[0u64..start]}${content}"
+    .Some(if df_ends_open(text) { df_trim_break(out) } else { out })
+}
+
+/// What came of adding a value to a file.
+@derive(Eq, Show)
+pub enum DataFormAdded {
+    Done(str)
+    /// The file has a value with this name.
+    Exists
+    BadName
+    BadValue
+    /// The file is a list, or has a mistake.
+    Refused
+}
+
+/// Add a named value at the end of a file with values, or to an empty one. Numbers, dates and
+/// `true` or `false` are written as such. `tags`, and a value in square brackets, become a list.
+pub fn data_form_add(text: str, key: str, value: str, format: DataFormat = .Yaml) -> DataFormAdded {
+    if format == .Csv || format == .Tsv { return .Refused }
+    let base = text.clone()
+    let form = data_form_read(text, format)
+    let front = if form.shape == .Values {
+        if metadata_form_field(metadata_form_parse(form.entries[0u64].front), key) is .Some(_) { return .Exists }
+        form.entries[0u64].front.clone()
+    } else if form.shape == .Empty {
+        if format == .Json {
+            if !text.contains("{") { base = "{}\n" }
+            data_form_new_front("")
+        } else {
+            base = df_without_empty(text)
+            df_wrap(base[df_content_start(base)..base.len()], mf_newline_from(text, 0u64))
+        }
+    } else { return .Refused }
+    let clean = value.trim()
+    let bracketed = clean.len() > 1u64 && clean.starts_with("[") && clean.ends_with("]")
+    let written = if bracketed { clean[1u64..clean.len() - 1u64].clone() } else { clean.clone() }
+    let kind = if bracketed || key == "tags" { FrontFieldKind.List } else { FrontFieldKind.Text }
+    let plan = match front_field_write(front, key, kind, written, true) {
+        .Planned(plan) => plan,
+        .Unchanged => return .Refused,
+        .Rejected(.InvalidKey) => return .BadName,
+        .Rejected(.InvalidValue) => return .BadValue,
+        .Rejected(_) => return .Refused,
+    }
+    let next = apply_edits(front, plan.edits) ?? return .Refused
+    match data_form_replace(base, 0u64, next, format) {
+        // An empty file has no line break at its end to go by.
+        .Some(done) => .Done(if base.is_empty() && !done.ends_with("\n") { "${done}\n" } else { done }),
+        .None => .Refused,
+    }
+}
+
+/// An empty YAML file as one with values, so that fields from a schema can be filled in.
+/// Its lists can be opened once it has a value.
+pub fn data_form_started(text: str) -> DataForm {
+    let front = df_wrap(text[df_content_start(text)..text.len()], mf_newline_from(text, 0u64))
+    if df_without_empty(text) != text || metadata_form_parse(front).status != .Editable { return DataForm {} }
+    DataForm { shape: .Values, entries: [DataFormEntry { front, title: "", detail: "" }] }
+}
+
+/// An empty YAML file without its `{}` or `[]`.
+priv fn df_without_empty(text: str) -> str {
+    let at = mf_bom_len(text)
+    while at < text.len() {
+        let info = mf_line_info(text, at, text.len())
+        let line = text[at..info.content_end].trim()
+        if line == "{}" || line == "[]" { return "${text[0u64..at]}${text[info.next..text.len()]}" }
+        at = info.next
+    }
+    text.clone()
+}
+
+/// Add an entry at the end of a list, written like the last one. An empty `text` starts a list.
+/// None when the entry has no value. `plain` starts a list of values without names.
+pub fn data_form_append(text: str, front: str, format: DataFormat = .Yaml, plain: bool = false) -> Option<str> {
+    match format {
+        .Yaml => (),
+        .Json => return js_append(text, front, plain),
+        .Csv | .Tsv => return cs_append(text, front, format),
+    }
+    if text.is_empty() { return df_body(front, "- ", DfFront { text: "", style: if plain { .Plain } else { .Block } }) }
+    let list = match df_split(text) {
+        .Some(found) => found,
+        .None => {
+            if data_form_read(text).shape != .Empty { return .None }
+            let base = df_without_empty(text)
+            let first = data_form_append("", front, .Yaml, plain) ?? return .None
+            let gap = if base.is_empty() || !df_ends_open(base) { "" } else { mf_newline_from(text, 0u64) }
+            return .Some("${base}${gap}${first}")
+        },
+    }
+    let like = DfFront { text: "", style: .Block }
+    for part in list.parts { if df_front(part.body, list.indent) is .Some(old) { like = old } }
+    if like.style == .Braces { like.after = "${like.after[0u64..df_brace(like.after) + 1u64]}${mf_newline_from(text, 0u64)}" }
+    let dash = "${df_spaces(list.indent)}- "
+    let body = match df_body(front, dash, like) {
+        .Some(made) => made,
+        .None => return .None,
+    }
+    let last = list.parts.len() - 1u64
+    list.parts.push(DfPart { space: list.parts[last].space.clone(), notes: "", body })
+    .Some(df_join(list))
+}
+
+/// Swap an entry with the one before or after it. None when there is none.
+pub fn data_form_move(text: str, index: u64, up: bool, format: DataFormat = .Yaml) -> Option<str> {
+    match format {
+        .Yaml => (),
+        .Json => return js_move(text, index, up),
+        .Csv | .Tsv => return cs_move(text, index, up, format),
+    }
+    let list = match df_split(text) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    if index >= list.parts.len() || (up && index == 0u64) || (!up && index + 1u64 == list.parts.len()) { return .None }
+    let other = if up { index - 1u64 } else { index + 1u64 }
+    let notes = list.parts[index].notes.clone()
+    let body = list.parts[index].body.clone()
+    list.parts[index].notes = list.parts[other].notes.clone()
+    list.parts[index].body = list.parts[other].body.clone()
+    list.parts[other].notes = notes
+    list.parts[other].body = body
+    .Some(df_join(list))
+}
+
+/// Remove an entry with the comments right before it. A list without entries becomes `[]`.
+pub fn data_form_remove(text: str, index: u64, format: DataFormat = .Yaml) -> Option<str> {
+    match format {
+        .Yaml => (),
+        .Json => return js_drop(text, index),
+        .Csv | .Tsv => return cs_remove(text, index, format),
+    }
+    let list = match df_split(text) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    if index >= list.parts.len() { return .None }
+    let parts: Vec<DfPart> = []
+    for i in 0..list.parts.len() {
+        if i == index { continue }
+        parts.push(DfPart {
+            space: if parts.is_empty() { list.parts[0u64].space.clone() } else { list.parts[i].space.clone() }
+            notes: list.parts[i].notes.clone()
+            body: list.parts[i].body.clone()
+        })
+    }
+    if parts.is_empty() { parts.push(DfPart { space: "", notes: "", body: "[]${mf_newline_from(text, 0u64)}" }) }
+    list.parts = parts
+    .Some(df_join(list))
+}
+
+// ---- Lists inside entries ---------------------------------------------------------------------
+
+/// The list or group that a field of an entry holds, as a data file of its own. "" when the field
+/// is missing or empty, and None when it is something else or can only be edited in Source.
+pub fn data_form_inner(form: DataForm, step: DataStep) -> Option<str> {
+    if step.index >= form.entries.len() || form.entries[step.index].front.is_empty() { return .None }
+    match form.format {
+        .Yaml => (),
+        .Json => return js_inner(form.entries[step.index].source, step.key),
+        .Csv | .Tsv => return .None,
+    }
+    let front = form.entries[step.index].front
+    let field = match metadata_form_field(metadata_form_parse(front), step.key) {
+        .Some(found) => found,
+        .None => return .Some(""),
+    }
+    if df_is_blank(field) { return .Some("") }
+    if field.kind != .Block || !field.raw_value.is_empty() { return .None }
+    let below = field.source[mf_next_line_start(field.source, 0u64)..field.source.len()].clone()
+    let depth = df_depth(below)
+    let out = ""
+    let at = 0u64
+    while at < below.len() {
+        let info = mf_line_info(below, at, below.len())
+        if !info.blank && (info.tab_indent || info.indent < depth) { return .None }
+        out = "${out}${below[(if info.blank { at } else { at + depth })..info.next]}"
+        at = info.next
+    }
+    let shape = data_form_read(out).shape
+    if shape == .Source || shape == .Empty || df_indent(out, depth) != below { return .None }
+    .Some(out)
+}
+
+/// The text of the list or group that `path` leads to, from the whole file inward.
+pub fn data_form_at(text: str, path: Vec<DataStep>, format: DataFormat = .Yaml) -> Option<str> {
+    let level = text.clone()
+    for step in path {
+        level = match data_form_inner(data_form_read(level, format), step) {
+            .Some(inner) => inner,
+            .None => return .None,
+        }
+    }
+    .Some(level)
+}
+
+/// The file with the list or group at `path` replaced by `inner`. None when that would leave an
+/// entry without a value.
+pub fn data_form_put(text: str, path: Vec<DataStep>, inner: str, format: DataFormat = .Yaml) -> Option<str> {
+    let out = inner.clone()
+    let depth = path.len()
+    while depth > 0u64 {
+        depth -= 1u64
+        let outer = match data_form_at(text, path.slice(0u64, depth), format) {
+            .Some(found) => found,
+            .None => return .None,
+        }
+        let step = path[depth]
+        if format == .Json {
+            out = js_put(text, outer, step, out) ?? return .None
+            continue
+        }
+        let form = data_form_read(outer)
+        if step.index >= form.entries.len() || !form.entries[step.index].roomy { return .None }
+        let front = match df_put_inner(form.entries[step.index].front, step.key, out, form.shape == .Values) {
+            .Some(made) => made,
+            .None => return .None,
+        }
+        out = match data_form_replace(outer, step.index, front) {
+            .Some(made) => made,
+            .None => return .None,
+        }
+    }
+    .Some(out)
+}
+
+/// The entries of the other lists or groups that are reached by the same names as `path`. They
+/// tell which fields belong in a short or empty list.
+pub fn data_form_alike(text: str, path: Vec<DataStep>, format: DataFormat = .Yaml) -> DataForm {
+    let out = DataForm { format }
+    if !path.is_empty() { df_alike(text, path, 0u64, true, mut out) }
+    out
+}
+
+priv fn df_alike(text: str, path: Vec<DataStep>, depth: u64, here: bool, mut out: DataForm) {
+    let form = data_form_read(text, out.format)
+    if depth == path.len() {
+        if here || form.shape == .Empty || form.shape == .Source { return }
+        if out.shape == .Empty { out.shape = form.shape }
+        if out.shape == form.shape { for entry in form.entries { out.entries.push(entry.clone()) } }
+        return
+    }
+    for i in 0..form.entries.len() {
+        if data_form_inner(form, DataStep { index: i, key: path[depth].key.clone() }) is .Some(inner) {
+            if !inner.is_empty() { df_alike(inner, path, depth + 1u64, here && path[depth].index == i, mut out) }
+        }
+    }
+}
+
+/// Write a field that holds a list or group. An empty one goes, or becomes `[]` with `keep`.
+priv fn df_put_inner(front: str, key: str, inner: str, keep: bool) -> Option<str> {
+    let empty = data_form_read(inner).shape == .Empty
+    let form = metadata_form_parse(front)
+    let field = match metadata_form_field(form, key) {
+        .Some(found) => found,
+        .None => {
+            if empty { return .Some(front.clone()) }
+            let end = form.content_span.end
+            return .Some("${front[0u64..end]}${mf_format_key(key)}:${form.newline}${df_indent(inner, 2u64)}${front[end..front.len()]}")
+        },
+    }
+    let start = field.entry_span.start
+    let below = mf_next_line_start(front, start)
+    let rest = front[field.entry_span.end..front.len()]
+    if empty {
+        if !keep { return .Some("${front[0u64..start]}${rest}") }
+        if df_is_blank(field) { return .Some(front.clone()) }
+        let colon = field.value_span.start
+        return .Some("${front[0u64..colon]} []${front[colon..below]}${rest}")
+    }
+    if df_is_blank(field) {
+        // `links: [] # none` keeps its comment.
+        let name = front[start..mf_trim_hspace_left(front, start, field.value_span.start)]
+        return .Some("${front[0u64..start]}${name}${front[field.value_span.end..below]}${df_indent(inner, 2u64)}${rest}")
+    }
+    .Some("${front[0u64..below]}${df_indent(inner, df_depth(front[below..field.entry_span.end]))}${rest}")
+}
+
+/// Nothing, null or an empty list.
+priv fn df_is_blank(field: MetadataFormField) -> bool {
+    match ff_shape(field) {
+        .None => true,
+        .Some(_) => field.kind == .Flow && (metadata_form_list_items(field) ?? ["x"]).is_empty(),
+    }
+}
+
+/// Indentation of the first line that is not blank.
+priv fn df_depth(text: str) -> u64 {
+    let info = mf_line_info(text, df_blank_end(text, 0u64, text.len()), text.len())
+    info.indent
+}
+
+priv fn df_indent(text: str, depth: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 64u64)
+    let pad = df_spaces(depth)
+    let at = 0u64
+    while at < text.len() {
+        let info = mf_line_info(text, at, text.len())
+        if !info.blank { out.push_str(pad) }
+        out.push_str(text[at..info.next])
+        at = info.next
+    }
+    out.to_str() ?? ""
+}
+
+// ---- Taking a file apart ----------------------------------------------------------------------
+
+/// After a byte order mark and a first `---` line, if they are there.
+priv fn df_content_start(text: str) -> u64 {
+    let at = mf_bom_len(text)
+    while at < text.len() {
+        let info = mf_line_info(text, at, text.len())
+        if fm_line_matches(text, at, "---") { return info.next }
+        if !info.blank && !mf_line_is_comment_any_indent(text, info) { break }
+        at = info.next
+    }
+    mf_bom_len(text)
+}
+
+priv fn df_is_empty(text: str, start: u64) -> bool {
+    let at = start
+    let seen = ""
+    while at < text.len() {
+        let info = mf_line_info(text, at, text.len())
+        if !info.blank && !mf_line_is_comment_any_indent(text, info) {
+            if !seen.is_empty() { return false }
+            seen = text[at..info.content_end].trim().clone()
+        }
+        at = info.next
+    }
+    seen.is_empty() || seen == "[]" || seen == "{}"
+}
+
+/// The entries of a file that is a list. None when it is not one.
+priv fn df_split(text: str) -> Option<DfList> {
+    let parts: Vec<DfPart> = []
+    let head = ""
+    let indent = 0u64
+    let at = df_content_start(text)
+    // The end of the last entry so far, and where the next one starts once it is known.
+    let done = 0u64
+    let body_at = 0u64
+    let space = ""
+    let notes = ""
+    while at < text.len() {
+        let info = mf_line_info(text, at, text.len())
+        if info.tab_indent && !info.blank { return .None }
+        let first = done == 0u64
+        if info.blank || (mf_line_is_comment_any_indent(text, info) && (first || info.indent <= indent)) {
+            at = info.next
+            continue
+        }
+        if first || info.indent <= indent {
+            if !mf_is_seq_item(text, at + info.indent, info.content_end) || (!first && info.indent < indent) { return .None }
+            if first {
+                head = text[0u64..at].clone()
+                indent = info.indent
+            } else {
+                parts.push(DfPart { space, notes, body: text[body_at..done].clone() })
+                let split = df_blank_end(text, done, at)
+                space = text[done..split].clone()
+                notes = text[split..at].clone()
+            }
+            body_at = at
+        }
+        done = info.next
+        at = info.next
+    }
+    if done == 0u64 { return .None }
+    let open_end = df_ends_open(text)
+    let body = text[body_at..done].clone()
+    // Entries can change places, so each one ends its own line.
+    if df_ends_open(body) { body = "${body}${mf_newline_from(text, 0u64)}" }
+    parts.push(DfPart { space, notes, body })
+    .Some(DfList { head, parts, tail: text[done..text.len()].clone(), indent, open_end })
+}
+
+priv fn df_blank_end(text: str, from: u64, to: u64) -> u64 {
+    let at = from
+    while at < to {
+        let info = mf_line_info(text, at, to)
+        if !info.blank { break }
+        at = info.next
+    }
+    at
+}
+
+priv fn df_join(list: DfList) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str(list.head)
+    for part in list.parts {
+        out.push_str(part.space)
+        out.push_str(part.notes)
+        out.push_str(part.body)
+    }
+    out.push_str(list.tail)
+    let text = out.to_str() ?? ""
+    if list.open_end { df_trim_break(text) } else { text }
+}
+
+priv fn df_ends_open(text: str) -> bool { !text.ends_with("\n") && !text.ends_with("\r") }
+
+priv fn df_trim_break(text: str) -> str { text[0u64..mf_trim_trailing_line_ending(text, text.len())].clone() }
+
+priv fn df_spaces(count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out = "${out} " }
+    out
+}
+
+// ---- One entry as front matter ----------------------------------------------------------------
+
+priv fn df_wrap(content: str, newline: str) -> str {
+    let end = if content.is_empty() || !df_ends_open(content) { "" } else { newline }
+    "---${newline}${content}${end}---${newline}"
+}
+
+priv fn df_unwrap(front: str) -> Option<str> {
+    match detect_front_matter(front) {
+        .Some(fm) => .Some(front[fm.content.start..fm.content.end].clone()),
+        .None => .None,
+    }
+}
+
+/// Length of the spaces, the dash and the spaces after it. 0 when nothing follows on the line.
+priv fn df_dash_len(body: str, indent: u64) -> u64 {
+    let info = mf_line_info(body, 0u64, body.len())
+    let at = mf_skip_hspace(body, indent + 1u64, info.content_end)
+    if at >= info.content_end || body[0u64..at].contains("\t") { 0u64 } else { at }
+}
+
+/// An entry without its dash and indentation, as front matter. None when it has to stay as it is.
+priv fn df_front(body: str, indent: u64) -> Option<DfFront> {
+    let dash = df_dash_len(body, indent)
+    if dash == 0u64 { return .None }
+    let newline = mf_newline_from(body, 0u64)
+    let out = body[dash..mf_next_line_start(body, 0u64)].clone()
+    let at = mf_next_line_start(body, 0u64)
+    let lines = 1u64
+    while at < body.len() {
+        let info = mf_line_info(body, at, body.len())
+        if info.blank {
+            out = "${out}${body[info.content_end..info.next]}"
+        } else {
+            if info.tab_indent || info.indent < dash { return .None }
+            out = "${out}${body[at + dash..info.next]}"
+        }
+        lines += 1u64
+        at = info.next
+    }
+    let made = DfFront { text: df_wrap(out, newline), style: .Block }
+    if lines == 1u64 && body.byte(dash) == 123u8 {
+        made = match df_braces(out, newline) {
+            .Some(found) => found,
+            .None => return .None,
+        }
+    } else if !df_is_form(made.text) {
+        // `- red`: one line with a value. A dash or question mark here would nest another entry.
+        if lines > 1u64 || mf_is_seq_item(body, dash, body.len()) || body.byte(dash) == 63u8 || body.byte(dash) == 35u8 { return .None }
+        made = DfFront { text: df_wrap("${DATA_FORM_VALUE}: ${out}", newline), style: .Plain }
+        if !df_is_form(made.text) { return .None }
+        let field = metadata_form_field(metadata_form_parse(made.text), DATA_FORM_VALUE)
+        if field is .Some(value) {
+            let shape = ff_shape(value)
+            if shape == .Some(.Source) || shape == .Some(.List) { return .None }
+            if value.kind == .Scalar && value.value.contains(": ") && !ff_quoted(value) { return .None }
+        }
+    }
+    if df_body(made.text, body[0u64..dash], made) != .Some(body.clone()) { return .None }
+    .Some(made)
+}
+
+/// `{ a: 1, b: 2 } # note` with each field on its own line.
+priv fn df_braces(line: str, newline: str) -> Option<DfFront> {
+    let end = mf_line_content_end(line, 0u64)
+    let close = df_seek(line, 1u64, end, 125u8)
+    let after = if close < end { line[close + 1u64..end].trim() } else { "?" }
+    if !after.is_empty() && !after.starts_with("#") { return .None }
+    let first = mf_skip_hspace(line, 1u64, close)
+    let last = mf_trim_hspace_left(line, first, close)
+    let out = ""
+    let at = first
+    while at < last {
+        let stop = df_seek(line, at, last, 44u8)
+        let from = mf_skip_hspace(line, at, stop)
+        out = "${out}${line[from..stop]}${newline}"
+        at = stop + 1u64
+    }
+    let front = df_wrap(out, newline)
+    if !df_is_form(front) { return .None }
+    .Some(DfFront { text: front, style: .Braces, before: line[0u64..first].clone(), after: line[last..line.len()].clone() })
+}
+
+/// The next `target` outside quotes and inner brackets, or `end`.
+priv fn df_seek(line: str, start: u64, end: u64, target: u8) -> u64 {
+    let depth = 0u64
+    let quote = 0u8
+    let at = start
+    while at < end {
+        let b = line.byte(at)
+        if quote != 0u8 {
+            if b == 92u8 && quote == 34u8 { at += 1u64 } else if b == quote { quote = 0u8 }
+        } else if b == 34u8 || b == 39u8 {
+            // An apostrophe inside a word is text.
+            let before = line.byte(at - 1u64)
+            if before == 32u8 || before == 44u8 || before == 91u8 || before == 123u8 { quote = b }
+        } else if b == target && depth == 0u64 {
+            return at
+        } else if b == 91u8 || b == 123u8 {
+            depth += 1u64
+        } else if (b == 93u8 || b == 125u8) && depth > 0u64 {
+            depth -= 1u64
+        }
+        at += 1u64
+    }
+    end
+}
+
+/// The text of an entry from its front matter. `dash` is what its first line starts with, and
+/// `like` an entry written the same way.
+priv fn df_body(front: str, dash: str, like: DfFront) -> Option<str> {
+    let form = metadata_form_parse(front)
+    if form.status != .Editable || form.fields.is_empty() { return .None }
+    let content = df_unwrap(front) ?? ""
+    if like.style == .Braces {
+        let fields: Vec<str> = []
+        for field in form.fields {
+            if field.kind == .Block { return .None }
+            fields.push(df_trim_break(field.source))
+        }
+        return .Some("${dash}${like.before}${std.text.join(fields, ", ")}${like.after}")
+    }
+    if like.style == .Plain {
+        let lead = "${DATA_FORM_VALUE}: "
+        if !content.starts_with(lead) { return .None }
+        return .Some("${dash}${content[lead.len()..content.len()]}")
+    }
+    let out = std.bytes.Bytes.with_capacity(content.len() + 32u64)
+    let pad = df_spaces(dash.len())
+    let at = 0u64
+    while at < content.len() {
+        let info = mf_line_info(content, at, content.len())
+        if at == 0u64 { out.push_str(dash) } else if !info.blank { out.push_str(pad) }
+        out.push_str(content[at..info.next])
+        at = info.next
+    }
+    .Some(out.to_str() ?? "")
+}
+
+/// Front matter with fields that all have a space after the colon. `http://x` is no field.
+priv fn df_is_form(front: str) -> bool {
+    let form = metadata_form_parse(front)
+    if form.status != .Editable || form.fields.is_empty() { return false }
+    if form.front_matter_span.end != front.len() { return false }
+    for field in form.fields {
+        let colon = mf_skip_hspace(front, field.key_span.end, front.len())
+        let after = if colon + 1u64 < front.len() { front.byte(colon + 1u64) } else { 0u8 }
+        if after != 32u8 && after != 9u8 && after != 10u8 && after != 13u8 { return false }
+    }
+    true
+}
+
+priv fn df_brace(after: str) -> u64 {
+    let at = 0u64
+    while at + 1u64 < after.len() && after.byte(at) != 125u8 { at += 1u64 }
+    at
+}
+
+priv fn ff_quoted(field: MetadataFormField) -> bool { field.raw_value.starts_with("\"") || field.raw_value.starts_with("'") }
+
+/// An entry with the words that tell it from the others.
+priv fn df_entry(body: str, indent: u64, index: u64) -> DataFormEntry {
+    let (front, style) = match df_front(body, indent) {
+        .Some(found) => (found.text.clone(), found.style),
+        .None => {
+            let line = body[indent + 1u64..mf_line_content_end(body, 0u64)].trim()
+            return DataFormEntry { front: "", title: if line.is_empty() { "Entry ${index + 1u64}" } else { line.clone() }, detail: "" }
+        },
+    }
+    let entry = df_titled(front, index, style == .Block)
+    entry.plain = style == .Plain
+    entry
+}
+
+priv fn df_titled(front: str, index: u64, roomy: bool) -> DataFormEntry {
+    let form = metadata_form_parse(front)
+    let title = ""
+    for key in ["name", "title", "label", DATA_FORM_VALUE] {
+        if title.is_empty() { title = df_words(form, key) }
+    }
+    let detail = ""
+    for field in form.fields {
+        let words = df_words(form, field.key)
+        if words.is_empty() || words == title { continue }
+        if title.is_empty() { title = words } else if detail.is_empty() { detail = words }
+    }
+    DataFormEntry { front: front.clone(), title: if title.is_empty() { "Entry ${index + 1u64}" } else { title }, detail, roomy }
+}
+
+priv fn df_words(form: MetadataForm, key: str) -> str {
+    let field = match metadata_form_field(form, key) {
+        .Some(found) => found,
+        .None => return "",
+    }
+    if ff_shape(field) is .Some(.Source) { "" } else { front_field_value(form, key) }
+}

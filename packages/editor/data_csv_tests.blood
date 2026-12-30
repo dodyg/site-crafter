@@ -1,0 +1,71 @@
+namespace sitecrafter.editor
+
+const CS_TEAM: str = "name,Full Role,,name\n\"Ann \"\"A\"\", x\",a b,041,true\n Ben , c\n\nCy,\"two\nlines\",1,FALSE,extra\n"
+
+priv fn cs_test_set(text: str, index: u64, key: str, value: str, format: DataFormat = .Csv) -> str {
+    let front = data_form_read(text, format).entries[index].front
+    let next = match front_field_write(front, key, .Text, value, false) {
+        .Planned(plan) => apply_edits(front, plan.edits) ?? "bad edit",
+        .Unchanged => front.clone(),
+        .Rejected(_) => return "rejected",
+    }
+    data_form_replace(text, index, next, format) ?? "none"
+}
+
+test "a CSV file is a table of text" {
+    let form = data_form_read(CS_TEAM, .Csv)
+    assert form.shape == .List && form.columns == ["name", "Full Role", "Column 3", "name (4)"]
+    assert form.entries.len() == 4u64
+    assert form.entries[0u64].cells == ["Ann \"A\", x", "a b", "041", "true"]
+    assert form.entries[1u64].cells == [" Ben ", " c", "", ""] && form.entries[2u64].cells == ["", "", "", ""]
+    let fields = data_form_fields(form, .Some(3u64)).fields
+    assert fields[0u64].kind == .Text && fields[1u64].kind == .Source && fields[3u64].kind == .Text
+    assert data_form_fields(data_form_read("a,b\n", .Csv), .None).fields.len() == 2u64
+    assert data_form_read("\n", .Csv).shape == .Empty
+    assert data_form_read("a\n\"b", .Csv).shape == .Source && data_form_read("a\n\"b\"c\n", .Csv).shape == .Source
+}
+
+test "column names of all kinds survive the form" {
+    for name in ["Größe: x", "- a", "#1", "'q'", "yes", "3", "a # b", "{x}", "title", "x\\y"] {
+        let text = "${name},b\n1,2\n"
+        assert data_form_read(text, .Csv).shape == .List
+        assert cs_test_set(text, 0u64, name, "z") == "${name},b\nz,2\n"
+    }
+}
+
+test "only the changed cell is written" {
+    assert cs_test_set(CS_TEAM, 0u64, "Column 3", "42") == CS_TEAM.replace("041", "42")
+    assert cs_test_set(CS_TEAM, 0u64, "Full Role", "a, \"b\"") == CS_TEAM.replace("a b", "\"a, \"\"b\"\"\"")
+    assert cs_test_set(CS_TEAM, 0u64, "name", "Ann") == CS_TEAM.replace("\"Ann \"\"A\"\", x\"", "\"Ann\"")
+    assert cs_test_set(CS_TEAM, 0u64, "Full Role", "") == CS_TEAM.replace("a b", "")
+    assert cs_test_set(CS_TEAM, 1u64, "name (4)", "x") == CS_TEAM.replace(" Ben , c", " Ben , c,,x")
+    assert cs_test_set(CS_TEAM, 3u64, "name", "Di") == CS_TEAM.replace("Cy", "Di")
+    assert cs_test_set("a\tb\r\n1\t2", 0u64, "b", "x,y", .Tsv) == "a\tb\r\n1\tx,y"
+}
+
+test "CSV rows are added, moved and removed" {
+    let front = "---\nb: x\n---\n"
+    assert data_form_append("a,b\n1,2\n", front, .Csv) == .Some("a,b\n1,2\n,x\n")
+    assert data_form_append("a,b\r\n1,\"2\"", front, .Csv) == .Some("a,b\r\n1,\"2\"\r\n,\"x\"")
+    assert data_form_append("a,b", front, .Csv) == .Some("a,b\n,x")
+    assert data_form_append("a,b\n", "---\n---\n", .Csv) is .None
+    let text = "a\n1\n\"2\n2\"\n3"
+    assert data_form_move(text, 1u64, true, .Csv) == .Some("a\n\"2\n2\"\n1\n3")
+    assert data_form_move(text, 1u64, false, .Csv) == .Some("a\n1\n3\n\"2\n2\"")
+    assert data_form_move(text, 0u64, true, .Csv) is .None
+    assert data_form_remove(text, 1u64, .Csv) == .Some("a\n1\n3")
+    assert data_form_remove(text, 2u64, .Csv) == .Some("a\n1\n\"2\n2\"")
+}
+
+test "a long CSV or JSON file is read quickly" {
+    let rows: Vec<str> = ["name,role,age\n"]
+    let items: Vec<str> = []
+    for i in 0..5000u64 {
+        rows.push("Person ${i},Role ${i % 7u64},${i}\n")
+        items.push("{\"name\": \"Person ${i}\", \"role\": \"Role ${i % 7u64}\", \"links\": [{\"a\": ${i}}]}")
+    }
+    let csv = data_form_read(std.text.join(rows, ""), .Csv)
+    assert data_form_fields(csv, .Some(4999u64)).fields[1u64].common.len() == 6u64
+    let json = data_form_read("[${std.text.join(items, ",\n")}]", .Json)
+    assert json.entries.len() == 5000u64 && data_form_fields(json, .None).fields.len() == 3u64
+}

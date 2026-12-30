@@ -1,0 +1,220 @@
+namespace sitecrafter.plugins
+
+priv const ST_SCRIPT: str = r##"
+return {
+  commands = {
+    title_case = function(page)
+      if page.selection == "" then return { message = "Select some text first." } end
+      return { replace = (string.gsub(page.selection, "(%a)([%w']*)", function(a, b) return string.upper(a) .. b end)) }
+    end,
+  },
+  checks = {
+    repeated_words = function(page)
+      local found, at = {}, 1
+      while true do
+        local first, last, a, b = string.find(page.text, "%f[%a](%a+)%s+(%a+)%f[%A]", at)
+        if not first then return found end
+        if string.lower(a) == string.lower(b) then
+          found[#found + 1] = { first = first, last = last, message = "'" .. a .. "' is written twice.", fix = a }
+          at = last + 1
+        else
+          at = first + #a
+        end
+      end
+    end,
+  },
+  suggestions = {
+    pages = function(page)
+      local out = {}
+      for _, other in ipairs(page.site) do
+        if string.find(string.lower(other.title), page.query, 1, true) then
+          out[#out + 1] = { label = other.title, insert = other.url, detail = table.concat(other.tags, " ") }
+        end
+      end
+      return out
+    end,
+  },
+}
+"##
+
+priv fn st_page(text: str, start: u64, end: u64) -> ScriptPage {
+    ScriptPage { path: "_content/a.md", language: "markdown", text: text.clone(), range: sitecrafter.editor.Span.new(start, end) }
+}
+
+/// A script with one command, which returns `result`.
+priv fn st_command(result: str) -> str { "return { commands = { go = function(page) ${result} end } }" }
+
+priv fn st_run(result: str, text: str, start: u64, end: u64) -> Result<ScriptCommand, ScriptFailure> {
+    let runner = ScriptRunner.new(st_command(result))
+    ScriptRunner.command(mut runner, "go", st_page(text, start, end))
+}
+
+/// The text after a command, or why it did not run.
+priv fn st_after(result: str, text: str, start: u64, end: u64) -> str {
+    match st_run(result, text, start, end) {
+        .Ok(done) => sitecrafter.editor.apply_edits(text, done.edits) ?? "refused by the editor",
+        .Err(problem) => "! ${problem.message}",
+    }
+}
+
+test "a command replaces the selection" {
+    let runner = ScriptRunner.new(ST_SCRIPT)
+    match ScriptRunner.command(mut runner, "title-case", st_page("say the quick fox", 4u64, 17u64)) {
+        .Ok(done) => {
+            assert sitecrafter.editor.apply_edits("say the quick fox", done.edits) == .Some("say The Quick Fox")
+            assert done.selection == sitecrafter.editor.Span.new(4u64, 17u64)
+        },
+        .Err(problem) => assert problem.message == "",
+    }
+    match ScriptRunner.command(mut runner, "title-case", st_page("say", 1u64, 1u64)) {
+        .Ok(done) => assert done.edits.is_empty() && done.message == "Select some text first.",
+        .Err(problem) => assert problem.message == "",
+    }
+}
+
+test "a script is told where the selection is" {
+    assert st_after("return { replace = page.first .. '-' .. page.last .. page.path .. page.language }", "abcd", 1u64, 3u64) == "a2-3_content/a.mdmarkdownd"
+    assert st_after("return { replace = page.first .. '-' .. page.last }", "abcd", 4u64, 4u64) == "abcd5-4"
+}
+
+test "edits may come in any order" {
+    assert st_after("return { edits = { { first = 3, last = 3, text = 'X' }, { first = 1, last = 0, text = '>' } } }", "abcd", 0u64, 0u64) == ">abXd"
+    assert st_after("return { edits = {} }", "abcd", 0u64, 0u64) == "abcd"
+    assert st_after("return nil", "abcd", 0u64, 0u64) == "abcd"
+    // The selection stays on the same words.
+    match st_run("return { edits = { { first = 1, last = 0, text = '>>' } } }", "abcd", 1u64, 3u64) {
+        .Ok(done) => assert done.selection == sitecrafter.editor.Span.new(3u64, 5u64),
+        .Err(problem) => assert problem.message == "",
+    }
+}
+
+priv fn st_bad(edits: str, text: str) -> str { st_after("return { edits = { ${edits} } }", text, 0u64, 0u64) }
+
+test "a result that does not fit the text is refused whole" {
+    assert st_bad("{ first = 0, last = 1, text = '' }", "abcd").starts_with("! A position is outside the text")
+    assert st_bad("{ first = 1, last = 5, text = '' }", "abcd").starts_with("! A position is outside the text")
+    assert st_bad("{ first = 3, last = 1, text = '' }", "abcd").starts_with("! A position is outside the text")
+    assert st_bad("{ first = 1.5, last = 2, text = '' }", "abcd") == "! `first` must be a whole number."
+    assert st_bad("{ first = 0/0, last = 1/0, text = '' }", "abcd") == "! `first` must be a whole number."
+    assert st_bad("{ first = 1, last = 1, text = '' }", "éa").starts_with("! A position is in the middle of a character")
+    assert st_bad("{ first = 1, last = 3, text = 'x' }, { first = 3, last = 4, text = 'y' }", "abcd") == "! Two of its edits overlap."
+    assert st_bad("{ first = 2, last = 1, text = 'x' }, { first = 2, last = 1, text = 'y' }", "abcd") == "! Two of its edits are in the same place."
+    assert st_bad("{ first = 1, last = 1 }", "abcd") == "! An edit has no `text`."
+    assert st_bad("{ first = 1, last = 1, text = '\\255' }", "abcd") == "! `text` is not valid UTF-8 text."
+    assert st_bad("{ first = 1, last = 1, text = 'a\\0b' }", "abcd") == "! `text` has a control character in it."
+    assert st_bad("{ first = 1, last = 1, text = {} }", "abcd") == "! `text` must be text, not a table."
+    assert st_bad("{ first = 1, last = 1, txt = 'a' }", "abcd") == "! It returned `txt`, which the app does not know."
+    assert st_after("return 'abc'", "abcd", 0u64, 0u64) == "! A command must return a table, not a string."
+    assert st_after("return { { replace = 'a' } }", "abcd", 0u64, 0u64) == "! It returned a list where one entry belongs."
+    assert st_after("return { replace = 'a', edits = {} }", "abcd", 0u64, 0u64) == "! A command returns `replace` or `edits`, not both."
+    assert st_after("return { edits = { first = 1, last = 1, text = 'a' } }", "abcd", 0u64, 0u64).starts_with("! The edits must be a list")
+    assert st_after("local t = {} t.edits = t return t", "abcd", 0u64, 0u64).starts_with("! ")
+    assert st_after("error({ code = 1 })", "abcd", 0u64, 0u64).starts_with("! ")
+}
+
+test "new text gets the line endings of the file" {
+    assert st_after("return { replace = 'a\\nb\\r\\nc' }", "x\r\ny", 0u64, 1u64) == "a\r\nb\r\nc\r\ny"
+    assert st_after("return { replace = 'a\\nb' }", "x\ny", 0u64, 1u64) == "a\nb\ny"
+}
+
+test "messages are one plain line of up to 200 characters" {
+    assert script_plain(" a\n\n b\tc\u{202e}d ") == "a b c d"
+    let long = "é".repeat(300u64)
+    assert script_plain(long) == "${"é".repeat(200u64)}…"
+}
+
+test "a check finds words written twice" {
+    let runner = ScriptRunner.new(ST_SCRIPT)
+    let text = "It is in the the box. Yes yes."
+    match ScriptRunner.check(mut runner, "repeated-words", st_page(text, 0u64, 0u64)) {
+        .Ok(notes) => {
+            assert notes.len() == 2u64
+            assert text[notes[0u64].span.start..notes[0u64].span.end] == "the the"
+            assert notes[0u64].fix == .Some("the") && notes[0u64].message == "'the' is written twice."
+            assert notes[1u64].fix == .Some("Yes")
+        },
+        .Err(problem) => assert problem.message == "",
+    }
+}
+
+test "a check returns at most 200 notes, in the order of the text" {
+    let runner = ScriptRunner.new("return { checks = { all = function(page) local t = {} for i = 300, 1, -1 do t[#t + 1] = { first = i, last = i, message = 'm' } end return t end, none = function() end, bare = function() return { { first = 1, last = 1 } } end } }")
+    let text = "a".repeat(300u64)
+    match ScriptRunner.check(mut runner, "all", st_page(text, 0u64, 0u64)) {
+        .Ok(notes) => assert notes.len() == 200u64 && notes[0u64].span.start < notes[1u64].span.start && notes[0u64].fix is .None,
+        .Err(problem) => assert problem.message == "",
+    }
+    assert ScriptRunner.check(mut runner, "none", st_page(text, 0u64, 0u64)) == .Ok([])
+    assert ScriptRunner.check(mut runner, "bare", st_page(text, 0u64, 0u64)) == .Err(ScriptFailure { message: "A note has no `message`." })
+}
+
+test "suggestions use the list of pages until it is dropped" {
+    let runner = ScriptRunner.new(ST_SCRIPT)
+    let site: Vec<ScriptSitePage> = [ScriptSitePage { path: "a.md", title: "About us", url: "/about/", tags: ["team", "news"] }, ScriptSitePage { path: "b.md", title: "Prices", url: "/prices/" }]
+    let page = st_page("[x](AB", 4u64, 6u64)
+    let want: Vec<ScriptItem> = [ScriptItem { label: "About us", insert: "/about/", detail: "team news" }]
+    assert ScriptRunner.suggest(mut runner, "pages", page, true, site) == .Ok(want.clone())
+    assert !ScriptRunner.needs_site(runner)
+    assert ScriptRunner.suggest(mut runner, "pages", page, true, []) == .Ok(want)
+    ScriptRunner.drop_site(mut runner)
+    assert ScriptRunner.suggest(mut runner, "pages", page, true, []) == .Ok([])
+    // Without the permission there is no list at all.
+    let plain = ScriptRunner.new("return { suggestions = { s = function(page) return { { label = type(page.site) .. page.query .. page.at } } end } }")
+    assert ScriptRunner.suggest(mut plain, "s", page, false, site) == .Ok([ScriptItem { label: "nilab7", insert: "nilab7" }])
+}
+
+test "a script that never ends, or uses too much, is stopped" {
+    let slow = "! It took too long and was stopped."
+    let greedy = "! It used too much memory and was stopped."
+    assert st_after("while true do end", "a", 0u64, 0u64) == slow
+    assert st_after("while true do pcall(function() while true do end end) end", "a", 0u64, 0u64) == slow
+    assert st_after("local t, s = {}, 'x' while true do s = s .. s t[#t + 1] = s end", "a", 0u64, 0u64) == greedy
+    assert st_after("return { replace = string.rep('x', 1e9) }", "a", 0u64, 0u64) == greedy
+    assert st_after("return string.find(string.rep('a', 30000), string.rep('a*', 20) .. 'b')", "a", 0u64, 0u64) == slow
+    assert st_after("local function f() return 1 + f() end return f()", "a", 0u64, 0u64) == "! It called itself too many times and was stopped."
+    assert st_after("local t = {} for i = 1, 5000 do t[i] = i end table.sort(t, function() return true end)", "a", 0u64, 0u64) == "a"
+        || st_after("local t = {} for i = 1, 5000 do t[i] = i end table.sort(t, function() return true end)", "a", 0u64, 0u64).starts_with("! ")
+    assert st_after("local s = '' for i = 1, 200 do s = s .. string.rep('é', 10) end return { replace = string.rep(s, 2000) }", "a", 0u64, 0u64) == "! It returned too much text."
+    // At the start of the file too.
+    let runner = ScriptRunner.new("while true do end return {}")
+    assert ScriptRunner.check(mut runner, "x", st_page("a", 0u64, 0u64)) == .Err(ScriptFailure { message: "It took too long and was stopped." })
+}
+
+test "a script has nothing that reaches outside" {
+    for name in ["io", "os", "require", "package", "debug", "load", "loadstring", "loadfile", "dofile", "coroutine"] {
+        assert st_after("return { replace = type(${name}) }", "", 0u64, 0u64) == "nil"
+    }
+}
+
+priv fn st_go(mut r: ScriptRunner, text: str) -> str {
+    match ScriptRunner.command(mut r, "go", st_page(text, 0u64, 0u64)) {
+        .Ok(done) => sitecrafter.editor.apply_edits(text, done.edits) ?? "",
+        .Err(problem) => "! ${problem.message}",
+    }
+}
+
+test "after a failure the script starts afresh" {
+    let runner = ScriptRunner.new("local n = 0 return { commands = { go = function(page) n = n + 1 if page.text == 'stop' then error('no') end return { replace = n } end } }")
+    assert st_go(mut runner, "") == "1"
+    assert st_go(mut runner, "") == "2"
+    assert st_go(mut runner, "stop").starts_with("! ")
+    assert st_go(mut runner, "") == "1"
+}
+
+test "what a call leaves behind does not add up" {
+    let runner = ScriptRunner.new("return { checks = { c = function(page) local s = string.upper(page.text) .. page.text return {} end } }")
+    let text = "word ".repeat(20_000u64)
+    for _ in 0..200u64 { assert ScriptRunner.check(mut runner, "c", st_page(text, 0u64, 0u64)) == .Ok([]) }
+}
+
+test "a script is checked before it is installed" {
+    assert script_syntax(ST_SCRIPT) is .None
+    assert script_syntax("return {") is .Some(_)
+    // It cannot close the function that the app puts around it.
+    assert script_syntax("return {} end)() x = (function()") is .Some(_)
+    assert script_missing(ST_SCRIPT, [(.Command, "title-case"), (.Check, "repeated-words"), (.Suggestion, "pages")]) == []
+    assert script_missing(ST_SCRIPT, [(.Command, "other-one")]) == [ScriptProblem { line: 0u64, message: "The script has no function `other_one` in `commands`." }]
+    assert script_missing("return 5", [(.Command, "a")]) == [ScriptProblem { line: 1u64, message: "The script does not return a table." }]
+    assert script_missing("return { commands = 5 }", [(.Command, "a")]) == [ScriptProblem { line: 0u64, message: "The script has no function `a` in `commands`." }]
+    assert script_missing("return {} -- done", []) == []
+}

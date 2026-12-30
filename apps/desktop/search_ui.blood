@@ -22,6 +22,8 @@ pub struct ShellSearchState {
     pub selected: u64 = 0u64
     pub results: Vec<sitecrafter.app.ProjectSearchResult> = []
     pub palette: Vec<sitecrafter.app.ProjectPaletteCommand> = []
+    /// All commands there are for the open file.
+    commands: Vec<sitecrafter.app.ProjectPaletteCommand> = []
     pub help: Vec<sitecrafter.app.HelpHit> = []
     pub notice: str = ""
     help_topics: Vec<sitecrafter.app.HelpTopic> = []
@@ -99,7 +101,7 @@ priv fn shell_palette_item(s: ShellSearchState, index: u64) -> serum.components.
     if index < s.palette.len() {
         let command = s.palette[index]
         return serum.components.PaletteItem {
-            label: command.label.clone(), hint: command.shortcut.clone(), shortcut: !command.shortcut.is_empty(),
+            label: command.label.clone(), hint: if command.source.is_empty() { command.shortcut.clone() } else { command.source.clone() }, shortcut: !command.shortcut.is_empty(),
         }
     }
     let after = s.palette.len() + s.results.len()
@@ -153,7 +155,7 @@ priv fn shell_search_refresh(mut s: ShellState) {
     let trimmed = s.search.query.trim()
     s.search.results = shell_search_query(s.search, trimmed)
     s.search.help = shell_search_help(s.search.help_topics, trimmed)
-    s.search.palette = sitecrafter.app.project_palette_filter(trimmed)
+    s.search.palette = sitecrafter.app.project_palette_filter(s.search.commands, trimmed)
 }
 
 pub fn shell_search_open(mut s: ShellState) needs { std.sys.Fs } {
@@ -165,7 +167,8 @@ pub fn shell_search_open(mut s: ShellState) needs { std.sys.Fs } {
     s.search.results = []
     s.search.help = []
     if s.search.help_topics.is_empty() { s.search.help_topics = shell_help_topics(s.help.extra) }
-    s.search.palette = sitecrafter.app.project_palette_filter("")
+    s.search.commands = shell_script_palette(s)
+    s.search.palette = s.search.commands.clone()
     s.authoring.dialog = ShellAuthoringDialog.None
     s.production.dialog = ShellProductionDialog.None
     s.workspace.projects_open = false
@@ -267,6 +270,7 @@ pub fn shell_search_handle(
             shell_help_handle(mut s, .Topic(id))
         },
         ShellSearchMsg.RunCommand(id) => {
+            if shell_script_command(mut s, id, mut cmds) || shell_plugin_reload_command(mut s, id) { return }
             if id == "open-page" {
                 let rel = match s.content.selected.clone() {
                     Option.Some(found) => found,

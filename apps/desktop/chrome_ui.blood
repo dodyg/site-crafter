@@ -202,13 +202,18 @@ priv fn shell_page_toolbar(s: ShellState, visual_supported: bool, mut v: ui.View
     let bar = v.style(ui.Style { pad: ui.Insets.xy(12.0, 6.0) })
     let roomy = shell_toolbar_roomy(s, mut v)
     v.row("page_toolbar", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center, style: bar }) { mut v =>
-        if visual_supported {
+        if shell_data_available(s) {
+            serum.components.segments(mut v, "shell_mode", ["Form", "Source"], if s.mode == .Form { 0u64 } else { 1u64 }, 140.0,
+                |i| Msg.ShowView(if i == 0u64 { .Form } else { .Source }))
+        } else if visual_supported {
             serum.components.segments(mut v, "shell_mode", ["Visual", "Source", "Split"],
                 if s.mode == .Visual { 0u64 } else if s.split { 2u64 } else { 1u64 }, 210.0,
                 |i| Msg.ShowView(if i == 0u64 { .Visual } else if i == 1u64 { .Source } else { .Split }))
         }
         v.space()
-        if shell_details_available(s) { shell_panel_button(s, "shell_metadata", "Page details", .Sliders, .Details, mut v) }
+        if shell_details_available(s) {
+            shell_panel_button(s, "shell_metadata", "Page details", .Sliders, .Details, mut v)
+        }
         if s.side.has_sections {
             let shown = s.page is .Sections
             serum.components.icon_action(mut v, serum.components.IconAction {
@@ -216,7 +221,8 @@ priv fn shell_page_toolbar(s: ShellState, visual_supported: bool, mut v: ui.View
             }, if shown { Msg.ShowEditor } else { Msg.Template(ShellTemplateMsg.OpenSections) })
         }
         shell_panel_button(s, "editor_references", "References", .References, .References, mut v)
-        shell_panel_button(s, "editor_checks", if s.advisory.count == 0u64 { "Checks" } else { "Checks ${s.advisory.count}" }, .Checks, .Checks, mut v)
+        let checks = s.advisory.count + s.scripts.notes.len()
+        shell_panel_button(s, "editor_checks", if checks == 0u64 { "Checks" } else { "Checks ${checks}" }, .Checks, .Checks, mut v)
         serum.components.icon_action(mut v, serum.components.IconAction {
             key: "shell_history", label: "History", icon: .History, text: roomy, on: s.page is .History
         }, if s.page is .History { Msg.ShowEditor } else { Msg.History(ShellHistoryMsg.Open) })

@@ -1,0 +1,178 @@
+namespace sitecrafter.editor
+
+// CSV and TSV files for the Data form. The first line has the column names, and every line after
+// it is a row, blank ones too, because that is how Bouze reads them. All values are text. Only
+// the cells that changed are written again.
+
+priv struct CsCell {
+    start: u64
+    end: u64
+    text: str
+    quoted: bool
+}
+
+priv struct CsRow {
+    start: u64
+    /// Before and after the line break.
+    end: u64
+    next: u64
+    cells: Vec<CsCell>
+}
+
+priv fn cs_read(text: str, format: DataFormat) -> DataForm {
+    if text.trim().is_empty() { return DataForm { format } }
+    let rows = cs_rows(text, format) ?? return DataForm { format, shape: .Source }
+    let columns = cs_columns(rows[0u64])
+    let entries: Vec<DataFormEntry> = []
+    for i in 1..rows.len() {
+        let cells: Vec<str> = []
+        for c in 0..columns.len() { cells.push(if c < rows[i].cells.len() { rows[i].cells[c].text.clone() } else { "" }) }
+        entries.push(DataFormEntry { front: cs_front(columns, cells), title: "Row ${i}", detail: "", cells })
+    }
+    // The names have to survive the trip through the form.
+    let names = metadata_form_parse(cs_front(columns, columns))
+    if names.status != .Editable || [field.key.clone() for field in names.fields] != columns { return DataForm { format, shape: .Source } }
+    DataForm { format, shape: .List, entries, columns }
+}
+
+/// A row as front matter with all columns.
+priv fn cs_front(columns: Vec<str>, cells: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("---\n")
+    for c in 0..columns.len() {
+        out.push_str(mf_format_key(columns[c]))
+        out.push_str(": ")
+        out.push_str(mf_quote(cells[c]))
+        out.push_str("\n")
+    }
+    out.push_str("---\n")
+    out.to_str() ?? ""
+}
+
+/// Column names that can be told apart: one without a name or with a name used before gets a number.
+priv fn cs_columns(head: CsRow) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in 0..head.cells.len() {
+        let name = head.cells[c].text.replace("\n", " ").replace("\r", " ").replace("\t", " ").trim().clone()
+        if name.is_empty() { name = "Column ${c + 1u64}" }
+        while out.contains(name) { name = "${name} (${c + 1u64})" }
+        out.push(name)
+    }
+    out
+}
+
+priv fn cs_fields(form: DataForm, index: Option<u64>) -> FrontFieldSet {
+    let fields: Vec<FrontField> = []
+    for c in 0..form.columns.len() {
+        let values: Vec<FfValue> = []
+        for entry in form.entries { ff_add_value(mut values, entry.cells[c]) }
+        let own = if index is .Some(i) && i < form.entries.len() { form.entries[i].cells[c].clone() } else { "" }
+        fields.push(FrontField {
+            key: form.columns[c].clone()
+            kind: if mf_valid_value_input(own) { .Text } else { .Source }
+            used: 0u64
+            common: ff_common(values)
+        })
+    }
+    FrontFieldSet { collections: [], pages: form.entries.len(), fields }
+}
+
+priv fn cs_replace(text: str, index: u64, front: str, format: DataFormat) -> Option<str> {
+    let rows = cs_rows(text, format) ?? return .None
+    if index + 1u64 >= rows.len() { return .None }
+    let columns = cs_columns(rows[0u64])
+    let row = rows[index + 1u64]
+    let form = metadata_form_parse(front)
+    let raw = [text[cell.start..cell.end].clone() for cell in row.cells]
+    for c in 0..columns.len() {
+        let next = cs_value(form, columns[c])
+        let old = if c < row.cells.len() { row.cells[c].text.clone() } else { "" }
+        if next == old { continue }
+        for _ in raw.len()..c + 1u64 { raw.push("") }
+        raw[c] = cs_quote(next, format, c < row.cells.len() && row.cells[c].quoted)
+    }
+    .Some("${text[0u64..row.start]}${std.text.join(raw, cs_mark(format))}${text[row.end..text.len()]}")
+}
+
+priv fn cs_append(text: str, front: str, format: DataFormat) -> Option<str> {
+    let rows = cs_rows(text, format) ?? return .None
+    let last = rows[rows.len() - 1u64]
+    let form = metadata_form_parse(front)
+    let raw: Vec<str> = []
+    let empty = true
+    let columns = cs_columns(rows[0u64])
+    for c in 0..columns.len() {
+        let value = cs_value(form, columns[c])
+        if !value.is_empty() { empty = false }
+        raw.push(cs_quote(value, format, rows.len() > 1u64 && c < last.cells.len() && last.cells[c].quoted))
+    }
+    if empty { return .None }
+    let newline = mf_newline_from(text, 0u64)
+    let line = std.text.join(raw, cs_mark(format))
+    .Some(if df_ends_open(text) { "${text}${newline}${line}" } else { "${text}${line}${newline}" })
+}
+
+priv fn cs_move(text: str, index: u64, up: bool, format: DataFormat) -> Option<str> {
+    let rows = cs_rows(text, format) ?? return .None
+    let at = index + 1u64
+    if at >= rows.len() || (up && index == 0u64) || (!up && at + 1u64 == rows.len()) { return .None }
+    let first = rows[if up { at - 1u64 } else { at }]
+    let second = rows[if up { at } else { at + 1u64 }]
+    .Some("${text[0u64..first.start]}${text[second.start..second.end]}${text[first.end..second.start]}${text[first.start..first.end]}${text[second.end..text.len()]}")
+}
+
+priv fn cs_remove(text: str, index: u64, format: DataFormat) -> Option<str> {
+    let rows = cs_rows(text, format) ?? return .None
+    let at = index + 1u64
+    if at >= rows.len() { return .None }
+    // The last row of a file without a last line break takes the break before it along.
+    let start = if at + 1u64 == rows.len() && df_ends_open(text) { rows[at - 1u64].end } else { rows[at].start }
+    .Some("${text[0u64..start]}${text[rows[at].next..text.len()]}")
+}
+
+priv fn cs_value(form: MetadataForm, key: str) -> str {
+    match metadata_form_field(form, key) { .Some(field) => field.value.clone(), .None => "" }
+}
+
+priv fn cs_mark(format: DataFormat) -> str { if format == .Tsv { "\t" } else { "," } }
+
+priv fn cs_quote(value: str, format: DataFormat, always: bool) -> str {
+    let need = value.contains(cs_mark(format)) || value.contains("\"") || value.contains("\n") || value.contains("\r")
+    if need || (always && !value.is_empty()) { "\"${value.replace("\"", "\"\"")}\"" } else { value.clone() }
+}
+
+/// The lines of the file, a cell in quotes counting as part of its line. None when a quote is not
+/// closed or has text after it.
+priv fn cs_rows(text: str, format: DataFormat) -> Option<Vec<CsRow>> {
+    let mark = if format == .Tsv { 9u8 } else { 44u8 }
+    let rows: Vec<CsRow> = []
+    let at = mf_bom_len(text)
+    while at < text.len() {
+        let start = at
+        let cells: Vec<CsCell> = []
+        while true {
+            let from = at
+            let quoted = at < text.len() && text.byte(at) == 34u8
+            if quoted {
+                at += 1u64
+                while at < text.len() && (text.byte(at) != 34u8 || (at + 1u64 < text.len() && text.byte(at + 1u64) == 34u8)) {
+                    at += if text.byte(at) == 34u8 { 2u64 } else { 1u64 }
+                }
+                if at >= text.len() { return .None }
+                at += 1u64
+                if at < text.len() && text.byte(at) != mark && text.byte(at) != 10u8 && text.byte(at) != 13u8 { return .None }
+            } else {
+                while at < text.len() && text.byte(at) != mark && text.byte(at) != 10u8 && text.byte(at) != 13u8 { at += 1u64 }
+            }
+            let value = (if quoted { text[from + 1u64..at - 1u64] } else { text[from..at] }).clone()
+            if quoted { value = value.replace("\"\"", "\"") }
+            cells.push(CsCell { start: from, end: at, text: value, quoted })
+            if at >= text.len() || text.byte(at) != mark { break }
+            at += 1u64
+        }
+        let end = at
+        at = mf_next_line_start(text, at)
+        rows.push(CsRow { start, end, next: at, cells })
+    }
+    if rows.is_empty() { .None } else { .Some(rows) }
+}

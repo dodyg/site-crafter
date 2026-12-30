@@ -1,0 +1,119 @@
+namespace sitecrafter.desktop
+
+priv fn scripts_test_state(names: [str]) -> ShellPluginsState needs { std.sys.Fs } {
+    let s = ShellPluginsState {}
+    for name in names {
+        let plugin = plugins_test_example(name)
+        s.items.push(sitecrafter.app.PluginInstalled { id: plugin.id.clone(), plugin, problem: "" })
+        sitecrafter.app.plugin_switch(mut s.switches, name, true)
+    }
+    s
+}
+
+test "scripts are offered when their plugin is on, agreed to and not off for the site" {
+    provide { std.sys.SystemFs } {
+        let s = scripts_test_state(["better-writing"])
+        assert s.items[0u64].plugin.issues == []
+        let none = ShellScriptsState {}
+        assert shell_script_actions(s, none, "C:/site", "a.md", .Command).is_empty()
+        sitecrafter.app.plugin_allow(mut s.switches, s.items[0u64].plugin)
+        assert shell_script_actions(s, none, "C:/site", "a.md", .Command).len() == 2u64
+        assert shell_script_actions(s, none, "C:/site", "a.css", .Command).is_empty()
+        assert shell_script_actions(s, none, "C:/site", "a.md", .Check)[0u64].key == "checks/better-writing/repeated-words"
+        sitecrafter.app.plugin_switch_site(mut s.switches, "C:/site", "better-writing", false)
+        assert shell_script_actions(s, none, "C:/site", "a.md", .Check).is_empty() && shell_script_actions(s, none, "C:/other", "a.md", .Check).len() == 1u64
+        sitecrafter.app.plugin_switch(mut s.switches, "better-writing", false)
+        assert shell_script_actions(s, none, "C:/other", "a.md", .Check).is_empty()
+    }
+}
+
+test "three failures in a row switch one thing off, until it is turned on again" {
+    provide { std.sys.SystemFs } {
+        let s = scripts_test_state(["better-writing"])
+        sitecrafter.app.plugin_allow(mut s.switches, s.items[0u64].plugin)
+        let scripts = ShellScriptsState {}
+        let action = shell_script_actions(s, scripts, "", "a.md", .Command)[0u64].clone()
+        assert shell_script_failed(mut scripts, action, "one") == 1u64 && shell_script_failed(mut scripts, action, "two") == 2u64
+        shell_script_worked(mut scripts, action.key)
+        assert scripts.troubles.is_empty()
+        for n in 1..4u64 { assert shell_script_failed(mut scripts, action, "no") == n }
+        assert shell_script_off(scripts, action.key)
+        assert shell_script_actions(s, scripts, "", "a.md", .Command).len() == 1u64 && shell_script_actions(s, scripts, "", "a.md", .Check).len() == 1u64
+        shell_scripts_forgive(mut scripts, "better-writing")
+        assert shell_script_actions(s, scripts, "", "a.md", .Command).len() == 2u64
+    }
+}
+
+priv fn scripts_test_count(s: ShellPluginsState, text: str, pages: u64, asked: bool) -> u64 {
+    shell_script_suggesters(s, ShellScriptsState {}, "", "a.md", text, text.len(), pages, asked).len()
+}
+
+test "suggestions wait for their mark, and for a question on a very large site" {
+    provide { std.sys.SystemFs } {
+        let s = scripts_test_state(["better-writing"])
+        sitecrafter.app.plugin_allow(mut s.switches, s.items[0u64].plugin)
+        assert scripts_test_count(s, "see [us](ab", 10u64, false) == 1u64
+        assert scripts_test_count(s, "see us", 10u64, false) == 0u64 && scripts_test_count(s, "see us", 10u64, true) == 0u64
+        assert scripts_test_count(s, "see [us](ab", 3000u64, false) == 0u64 && scripts_test_count(s, "see [us](ab", 3000u64, true) == 1u64
+    }
+}
+
+priv fn scripts_test_note(start: u64, end: u64) -> ShellScriptNote {
+    ShellScriptNote { source: "Kit", label: "Words", line: 1u64, note: sitecrafter.plugins.ScriptNote { span: sitecrafter.editor.Span.new(start, end), message: "m", fix: .Some("x") } }
+}
+
+test "fixing one note moves the others along" {
+    let notes = [scripts_test_note(0u64, 3u64), scripts_test_note(5u64, 12u64), scripts_test_note(10u64, 14u64), scripts_test_note(20u64, 22u64)].to_vec()
+    let left = shell_script_notes_after(notes, 1u64, [sitecrafter.editor.Edit.replace(sitecrafter.editor.Span.new(5u64, 12u64), "abc")])
+    assert left == [scripts_test_note(0u64, 3u64), scripts_test_note(16u64, 18u64)]
+}
+
+priv fn scripts_test_plan(start: u64, label: str) -> Option<sitecrafter.app.EditorCompletionPlan> {
+    .Some(sitecrafter.app.EditorCompletionPlan { kind: .Plugin, start, end: 9u64, query: "", items: [sitecrafter.app.EditorCompletionItem { label: label.clone(), kind: .Plugin }] })
+}
+
+test "lists about the same word are joined" {
+    let .Some(same) = shell_script_join(scripts_test_plan(4u64, "a"), scripts_test_plan(4u64, "b")) else { assert false; return }
+    assert same.items.len() == 2u64 && same.items[0u64].label == "a"
+    let .Some(other) = shell_script_join(scripts_test_plan(4u64, "a"), scripts_test_plan(5u64, "b")) else { assert false; return }
+    assert other.items.len() == 1u64
+    assert shell_script_join(.None, scripts_test_plan(4u64, "a")) is .Some(_) && shell_script_join(scripts_test_plan(4u64, "a"), .None) is .Some(_)
+}
+
+test "what a site can switch off is named" {
+    provide { std.sys.SystemFs } {
+        assert shell_plugin_offers(plugins_test_example("better-writing")) == "scripts"
+        assert shell_plugin_offers(plugins_test_example("notice-box")) == "snippets and recipes"
+        assert shell_plugin_offers(plugins_test_example("fjord")).is_empty()
+    }
+}
+
+test "a copied error has what the author needs" {
+    provide { std.sys.SystemFs } {
+        let s = scripts_test_state(["better-writing"])
+        let plugin = s.items[0u64].plugin
+        sitecrafter.app.plugin_allow(mut s.switches, plugin)
+        let scripts = ShellScriptsState {}
+        let action = shell_script_actions(s, scripts, "", "a.md", .Check)[0u64].clone()
+        let _ = shell_script_failed(mut scripts, action, "attempt to call a nil value", "markdown", 12u64)
+        std.test.assert_eq("text", shell_script_trouble_text(plugin, scripts.troubles[0u64]),
+            "Better writing 1.0.0, in Site Crafter ${sitecrafter.app.SITE_CRAFTER_VERSION}\nCheck `repeated-words`, used on markdown\nProblem: attempt to call a nil value\nLast line that ran: main.lua, line 12")
+        let _ = shell_script_failed(mut scripts, action, "other")
+        assert !shell_script_trouble_text(plugin, scripts.troubles[0u64]).contains("Last line")
+        let broken = sitecrafter.app.Plugin { issues: [sitecrafter.app.PluginIssue { file: "plugin.yml", line: 2u64, message: "no" }] }
+        assert shell_plugin_issues_text(broken) == "A plugin, in Site Crafter ${sitecrafter.app.SITE_CRAFTER_VERSION}\nplugin.yml, line 2: no"
+    }
+}
+
+test "only a plugin from a folder can be reloaded" {
+    provide { serum.Appearance.Standard, std.sys.SystemFs } {
+        let s = scripts_test_state(["better-writing", "notice-box"])
+        assert shell_plugin_reload_commands(s).is_empty()
+        sitecrafter.app.plugin_set_source(mut s.switches, "better-writing", "C:/work/better-writing")
+        let commands = shell_plugin_reload_commands(s)
+        assert commands.len() == 1u64 && commands[0u64].label == "Reload Better writing"
+        let shown = PagesTestState { page: .Plugins, plugins: s }
+        assert pages_test_rect(shown, ["page", "plugins_scroll", "plugins_body", "plugin_better-writing", "head", "reload"]) is .Some(_)
+        assert pages_test_rect(shown, ["page", "plugins_scroll", "plugins_body", "plugin_notice-box", "head", "reload"]) is .None
+    }
+}

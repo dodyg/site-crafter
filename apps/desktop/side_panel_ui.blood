@@ -46,7 +46,9 @@ const SHELL_PANEL_BESIDE: f32 = 820.0
 const SHELL_PANEL_SETTLE_MS: u64 = 600u64
 
 fn shell_panel_shown(s: ShellState) -> bool {
-    !(s.side.open is .None) && s.page is .Editor && shell_has_tabs(s)
+    if s.side.open is .None || !(s.page is .Editor) || !shell_has_tabs(s) { return false }
+    // A data file has no page details. Its form is in the main area.
+    !(s.side.open is .Details && shell_data_available(s))
 }
 
 fn shell_panel_beside(s: ShellState, mut v: ui.View<Msg>) -> bool {
@@ -91,7 +93,7 @@ fn shell_side_refresh(mut s: ShellState) needs { std.sys.Fs } {
     s.advisory.source_path = shell_project_relative(s.project_root, s.path)
     s.advisory.warnings = move warnings
     match s.side.open {
-        .Details => shell_details_refresh(mut s),
+        .Details => if !shell_data_available(s) { shell_details_refresh(mut s) },
         .References => shell_references_build(mut s, move files),
         .Checks | .None => (),
     }
@@ -130,7 +132,7 @@ fn shell_panel_draw(s: ShellState, mut v: ui.View<Msg>) needs { serum.Appearance
             match s.side.open {
                 .Details => shell_details_draw(mut v, s.authoring, s.inspector, shell_details_available(s)),
                 .References => shell_references_draw(mut v, s.references, s.side.held != 0u64),
-                .Checks => shell_advisory_draw(mut v, s.advisory, s.missing_page,
+                .Checks => shell_advisory_draw(mut v, s.advisory, s.scripts, s.missing_page,
                     if s.side.held == 0u64 { shell_auth_host_relative_page(s) } else { "" }, s.side.held != 0u64),
                 .None => (),
             }

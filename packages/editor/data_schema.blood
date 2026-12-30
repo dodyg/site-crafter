@@ -1,0 +1,514 @@
+namespace sitecrafter.editor
+
+// The parts of JSON Schema that the form of a data file uses: titles, descriptions, types,
+// required names and allowed values. `$ref` works inside the schema file. A file names its schema
+// the way other editors expect: a comment in YAML, or `$schema` in JSON. A first schema can be
+// made from what a file has in it.
+
+/// A schema for one data file. Without `text` there is none, and `note` says why.
+@derive(Eq, Show)
+pub struct DataSchema {
+    pub text: str = ""
+    /// The schema file, from the site's folder.
+    pub from: str = ""
+    pub note: str = ""
+}
+
+/// What a schema says about the values, or the entries of a list, at one place in the file.
+@derive(Eq, Show)
+pub struct DataSchemaPlace {
+    pub list: bool = false
+    /// The schema of the values or of one entry, or "" when it says nothing.
+    pub node: str = ""
+    /// The entries are values without names.
+    pub plain: bool = false
+}
+
+priv const DS_DEPTH: u64 = 16u64
+priv const DS_PARTS: u64 = 64u64
+
+/// The schema that a file asks for, as it is written there. "" when it names none.
+pub fn data_schema_ref(text: str, format: DataFormat) -> str {
+    match format {
+        .Yaml => (),
+        .Json => {
+            let root = js_root(text) ?? return ""
+            return ds_text(text[root.start..root.end], "$$schema")
+        },
+        .Csv | .Tsv => return "",
+    }
+    let at = mf_bom_len(text)
+    while at < text.len() {
+        let info = mf_line_info(text, at, text.len())
+        let line = text[at..info.content_end].trim()
+        if !line.is_empty() && !line.starts_with("#") && line != "---" { return "" }
+        if line.contains("yaml-language-server:") {
+            for word in line.split(" ") {
+                if word.starts_with("$$schema=") { return word[8u64..word.len()].trim().clone() }
+            }
+        }
+        at = info.next
+    }
+    ""
+}
+
+/// Where the schema is, from the site's folder. None when it is on the web or outside the site.
+pub fn data_schema_path(file: str, reference: str) -> Option<str> {
+    let clean = reference.replace("\\", "/")
+    let end = clean.len()
+    for i in 0..clean.len() { if clean.byte(i) == 35u8 { end = i; break } }
+    clean = clean[0u64..end].clone()
+    if clean.is_empty() || clean.contains(":") || clean.starts_with("/") { return .None }
+    let parts = [part.clone() for part in file.replace("\\", "/").split("/")]
+    parts.truncate(parts.len() - 1u64)
+    for part in clean.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if parts.is_empty() { return .None }
+            parts.truncate(parts.len() - 1u64)
+            continue
+        }
+        parts.push(part.clone())
+    }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, "/")) }
+}
+
+pub fn data_schema_valid(text: str) -> bool {
+    let root = js_root(text) ?? return false
+    text.byte(root.start) == 123u8
+}
+
+/// What the schema says about the place that `keys` leads to from the top of the file.
+pub fn data_schema_at(schema: str, keys: Vec<str>) -> DataSchemaPlace {
+    let root = ds_root(schema)
+    if root.is_empty() { return DataSchemaPlace {} }
+    let place = ds_place(root, root)
+    for key in keys {
+        let next = ""
+        for part in ds_parts(root, place.node) {
+            if ds_member(part, "properties") is .Some(all) && ds_member(all, key) is .Some(found) { next = found; break }
+        }
+        if next.is_empty() { return DataSchemaPlace {} }
+        place = ds_place(root, next)
+    }
+    place
+}
+
+/// Add what the schema says to the fields of an entry, and the ones that the entry doesn't have
+/// yet, in the order of the schema. `front` is the entry.
+pub fn data_schema_fields(set: FrontFieldSet, schema: str, place: DataSchemaPlace, front: str) -> FrontFieldSet {
+    let old: Vec<FrontField> = [field.clone() for field in set.fields if field.key != "$$schema"]
+    let out = FrontFieldSet { collections: set.collections.clone(), pages: set.pages }
+    let root = ds_root(schema)
+    let form = metadata_form_parse(front)
+    for (key, rule) in ds_rules(root, place) {
+        if key == "$$schema" || !mf_valid_key_input(key) { continue }
+        let common = [value.text.clone() for value in rule.allowed]
+        let known: Option<FrontField> = .None
+        for field in old { if field.key == key { known = .Some(field.clone()) } }
+        let own: Option<FrontFieldKind> = match metadata_form_field(form, key) {
+            .Some(field) => ff_shape(field),
+            .None => .None,
+        }
+        let wanted = rule.kind
+        if known is .Some(field) {
+            // A list that the schema says no more about can hold what the other entries have in it.
+            if own is .None { if !(wanted == .Some(.List) && field.kind == .Source && rule.allowed.is_empty()) { field.kind = wanted ?? field.kind } }
+            else if own is .Some(now) && wanted is .Some(kind) && now != .Source && kind != .Source && (now == .List) == (kind == .List) { field.kind = kind }
+            if !common.is_empty() { field.common = common }
+            field.rule = .Some(rule.clone())
+            out.fields.push(field)
+            continue
+        }
+        // A group that isn't there can only be started in Source.
+        if wanted == .Some(.Source) && !rule.groups { continue }
+        out.fields.push(FrontField { key: key.clone(), kind: wanted ?? .Text, used: 0u64, common, rule: .Some(rule.clone()) })
+    }
+    for field in old {
+        let taken = for done in out.fields { if done.key == field.key { break true } } else { false }
+        if !taken { out.fields.push(field.clone()) }
+    }
+    out
+}
+
+/// The name that the schema gives to the field `key` at a place.
+pub fn data_schema_label(schema: str, place: DataSchemaPlace, key: str) -> str {
+    for (name, rule) in ds_rules(ds_root(schema), place) { if name == key { return rule.label.clone() } }
+    front_field_label(key)
+}
+
+priv fn ds_rules(root: str, place: DataSchemaPlace) -> Vec<(str, FrontFieldRule)> {
+    let out: Vec<(str, FrontFieldRule)> = []
+    if root.is_empty() || place.node.is_empty() { return out }
+    if place.plain {
+        let rule = ds_rule(root, place.node, DATA_FORM_VALUE)
+        rule.required = true
+        out.push((DATA_FORM_VALUE.clone(), rule))
+        return out
+    }
+    let parts = ds_parts(root, place.node)
+    let required: Vec<str> = []
+    for part in parts {
+        if ds_member(part, "required") is .Some(names) { for raw in ds_list(names) { required.push(js_text(raw)) } }
+    }
+    for part in parts {
+        let all = ds_member(part, "properties") ?? continue
+        if !all.starts_with("{") { continue }
+        for item in js_items(all, JsSpan { start: 0u64, end: all.len() }) {
+            let seen = for (name, _) in out { if name == item.key { break true } } else { false }
+            if seen { continue }
+            let rule = ds_rule(root, all[item.value..item.end], item.key)
+            rule.required = required.contains(item.key)
+            out.push((item.key.clone(), rule))
+        }
+    }
+    // Required ones that the schema says nothing else about.
+    for name in required {
+        let seen = for (key, _) in out { if key == name { break true } } else { false }
+        if !seen { out.push((name.clone(), FrontFieldRule { label: front_field_label(name), required: true })) }
+    }
+    out
+}
+
+priv fn ds_rule(root: str, node: str, key: str) -> FrontFieldRule {
+    let parts = ds_parts(root, node)
+    let label = ds_first(parts, "title")
+    let rule = FrontFieldRule {
+        label: if label.is_empty() { front_field_label(key) } else { label }
+        detail: ds_first(parts, "description")
+        allowed: ds_allowed(parts)
+    }
+    match ds_type(parts) {
+        "string" => rule.kind = .Some(if ds_first(parts, "format") == "date" { .Date } else { .Text }),
+        "number" => rule.kind = .Some(.Number),
+        "integer" => { rule.kind = .Some(.Number); rule.whole = true },
+        "boolean" => { rule.kind = .Some(.Toggle); rule.allowed = [] },
+        "object" => { rule.kind = .Some(.Source); rule.allowed = [] },
+        "array" => {
+            let items = ds_parts(root, ds_find(parts, "items"))
+            let kind = ds_type(items)
+            rule.groups = kind == "object"
+            rule.kind = .Some(if kind == "string" || kind.is_empty() { .List } else { .Source })
+            rule.allowed = if kind == "string" { ds_allowed(items) } else { [] }
+        },
+        _ => {
+            if rule.allowed.is_empty() { return rule }
+            let kind = rule.allowed[0u64].kind
+            for value in rule.allowed { if value.kind != kind { kind = .Text } }
+            rule.kind = .Some(kind)
+        },
+    }
+    rule
+}
+
+/// The type of a value, apart from null. "" when the schema leaves it open.
+priv fn ds_type(parts: Vec<str>) -> str {
+    let raw = ds_find(parts, "type")
+    if raw.starts_with("\"") { return js_text(raw) }
+    if raw.starts_with("[") {
+        let names = [js_text(name) for name in ds_list(raw) if name != "\"null\""]
+        return if names.len() == 1u64 { names[0u64].clone() } else { "" }
+    }
+    if !ds_find(parts, "properties").is_empty() { return "object" }
+    if !ds_find(parts, "items").is_empty() { return "array" }
+    let allowed = ds_allowed(parts)
+    if allowed.is_empty() { return "" }
+    for value in allowed { if value.kind != .Text { return "" } }
+    "string"
+}
+
+priv fn ds_allowed(parts: Vec<str>) -> Vec<FrontFieldAllowed> {
+    let raw = ds_find(parts, "enum")
+    let values = ds_list(raw)
+    if raw.is_empty() { values.push(ds_find(parts, "const")) }
+    let out: Vec<FrontFieldAllowed> = []
+    for value in values {
+        if value.is_empty() || value == "null" || value == "\"\"" { continue }
+        let first = value.byte(0u64)
+        if first == 123u8 || first == 91u8 { continue }
+        let text = if first == 34u8 { js_text(value) } else { value.clone() }
+        let twice = for old in out { if old.text == text { break true } } else { false }
+        if twice { continue }
+        if first == 34u8 { out.push(FrontFieldAllowed { text, kind: .Text }) }
+        else { out.push(FrontFieldAllowed { text, kind: if value == "true" || value == "false" { .Toggle } else { .Number } }) }
+    }
+    out
+}
+
+priv fn ds_place(root: str, node: str) -> DataSchemaPlace {
+    let parts = ds_parts(root, node)
+    if ds_type(parts) != "array" { return DataSchemaPlace { node: node.clone() } }
+    let items = ds_find(parts, "items")
+    if !items.starts_with("{") { return DataSchemaPlace { list: true } }
+    let kind = ds_type(ds_parts(root, items))
+    DataSchemaPlace { list: true, node: items, plain: !kind.is_empty() && kind != "object" && kind != "array" }
+}
+
+/// A schema and the ones it is made of, the nearest first.
+priv fn ds_parts(root: str, node: str) -> Vec<str> {
+    let out: Vec<str> = []
+    ds_collect(root, node, 0u64, mut out)
+    out
+}
+
+priv fn ds_collect(root: str, node: str, depth: u64, mut out: Vec<str>) {
+    if depth > DS_DEPTH || out.len() >= DS_PARTS || !node.starts_with("{") { return }
+    out.push(node.clone())
+    let reference = ds_text(node, "$$ref")
+    if reference == "#" || reference.starts_with("#/") { ds_collect(root, ds_pointer(root, reference), depth + 1u64, mut out) }
+    if ds_member(node, "allOf") is .Some(all) { for part in ds_list(all) { ds_collect(root, part, depth + 1u64, mut out) } }
+    for name in ["anyOf", "oneOf"] {
+        // One of these or null is that one. With more to choose from the form can't tell.
+        let some: Vec<str> = []
+        if ds_member(node, name) is .Some(all) { for part in ds_list(all) { if ds_text(part, "type") != "null" { some.push(part.clone()) } } }
+        if some.len() == 1u64 { ds_collect(root, some[0u64], depth + 1u64, mut out) }
+    }
+}
+
+/// `#/$defs/link` as the schema it points to.
+priv fn ds_pointer(root: str, reference: str) -> str {
+    let node = root.clone()
+    let first = true
+    for part in reference.split("/") {
+        if first { first = false; continue }
+        node = ds_member(node, part.replace("~1", "/").replace("~0", "~")) ?? return ""
+    }
+    node
+}
+
+priv fn ds_root(schema: str) -> str {
+    let root = js_root(schema) ?? return ""
+    if schema.byte(root.start) == 123u8 { schema[root.start..root.end].clone() } else { "" }
+}
+
+priv fn ds_member(object: str, key: str) -> Option<str> {
+    if !object.starts_with("{") { return .None }
+    for item in js_items(object, JsSpan { start: 0u64, end: object.len() }) {
+        if item.key == key { return .Some(object[item.value..item.end].clone()) }
+    }
+    .None
+}
+
+priv fn ds_list(raw: str) -> Vec<str> {
+    if !raw.starts_with("[") { return [] }
+    [raw[item.value..item.end].clone() for item in js_items(raw, JsSpan { start: 0u64, end: raw.len() })]
+}
+
+priv fn ds_text(object: str, key: str) -> str {
+    let raw = ds_member(object, key) ?? return ""
+    if raw.starts_with("\"") { js_text(raw) } else { "" }
+}
+
+priv fn ds_find(parts: Vec<str>, key: str) -> str {
+    for part in parts { if ds_member(part, key) is .Some(found) { return found } }
+    ""
+}
+
+priv fn ds_first(parts: Vec<str>, key: str) -> str {
+    let raw = ds_find(parts, key)
+    if raw.starts_with("\"") { js_text(raw).replace("\r", "").replace("\n", " ").trim().clone() } else { "" }
+}
+
+// ---- Making a schema ---------------------------------------------------------------------------
+
+/// With fewer entries than this, a field that all of them have may still be one that can be left out.
+priv const DS_ENOUGH: u64 = 3u64
+
+/// A schema that the file follows as it is now, to change by hand: names, types and lists, and as
+/// required what every entry has. None when the file has nothing to go by, or can't name a schema.
+pub fn data_schema_make(text: str, format: DataFormat) -> Option<str> {
+    if !data_schema_ref(text, format).is_empty() || format == .Csv || format == .Tsv { return .None }
+    let form = data_form_read(text, format)
+    let list = form.shape == .List
+    if (!list && form.shape != .Values) || (list && format == .Json) { return .None }
+    let made: Vec<str> = ["\"$$schema\": \"http://json-schema.org/draft-07/schema#\""]
+    for part in ds_make_form([form], 1u64) { made.push(part.clone()) }
+    .Some("${ds_block(made, 0u64)}\n")
+}
+
+/// The file with the place of its schema on top. None when it can't have that.
+pub fn data_schema_link(text: str, reference: str, format: DataFormat) -> Option<str> {
+    match format {
+        .Yaml => {
+            let at = mf_bom_len(text)
+            .Some("${text[0u64..at]}# yaml-language-server: $$schema=${reference}${mf_newline_from(text, 0u64)}${text[at..text.len()]}")
+        },
+        .Json => {
+            let root = js_root(text) ?? return .None
+            if text.byte(root.start) != 123u8 { return .None }
+            let items = js_items(text, root)
+            if items.is_empty() { return .None }
+            // One that names nothing yet.
+            for item in items { if item.key == "$$schema" { return .Some(js_splice(text, item.value, item.end, js_quote(reference))) } }
+            let name = js_string_end(text, items[0u64].start) ?? return .None
+            let colon = text[name..items[0u64].value]
+            .Some(js_splice(text, items[0u64].start, items[0u64].start, "\"$$schema\"${colon}${js_quote(reference)}${js_layout(text, root, items).between}"))
+        },
+        .Csv | .Tsv => .None,
+    }
+}
+
+/// The name of a schema file for `file`, with only characters that need no care in a path.
+pub fn data_schema_name(file: str) -> str {
+    let clean = file.replace("\\", "/")
+    let start = 0u64
+    let end = clean.len()
+    for i in 0..clean.len() { if clean.byte(i) == 47u8 { start = i + 1u64 } }
+    for i in start..clean.len() { if clean.byte(i) == 46u8 && i > start { end = i } }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        let b = clean.byte(i)
+        let plain = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8 || b == 46u8 || b >= 128u8
+        out.push_byte(if plain { b } else { 45u8 })
+    }
+    out.to_str() ?? "data"
+}
+
+/// The way from `file` to `target`, both from the site's folder.
+pub fn data_schema_way(file: str, target: str) -> str {
+    let from = [part.clone() for part in file.replace("\\", "/").split("/")]
+    let to = [part.clone() for part in target.split("/")]
+    let same = 0u64
+    while same + 1u64 < from.len() && same + 1u64 < to.len() && from[same] == to[same] { same += 1u64 }
+    let out: Vec<str> = []
+    for _ in same..from.len() - 1u64 { out.push("..") }
+    for i in same..to.len() { out.push(to[i].clone()) }
+    std.text.join(out, "/")
+}
+
+priv fn ds_block(parts: Vec<str>, depth: u64) -> str {
+    if parts.is_empty() { return "{}" }
+    let pad = df_spaces(depth * 2u64)
+    "{\n${pad}  ${std.text.join(parts, ",\n${pad}  ")}\n${pad}}"
+}
+
+/// The members of a schema for files, lists or groups that all belong to the same place. None at
+/// all when they differ. `depth` is how deep those members are.
+priv fn ds_make_form(forms: Vec<DataForm>, depth: u64) -> Vec<str> {
+    let all = DataForm {}
+    for form in forms {
+        if form.shape == .Empty { continue }
+        if form.shape == .Source || (all.shape != .Empty && all.shape != form.shape) { return [] }
+        all.shape = form.shape
+        all.format = form.format
+        for entry in form.entries { all.entries.push(entry.clone()) }
+    }
+    if all.shape == .Empty { return [] }
+    if all.shape == .Values { return ds_make_group(all, depth) }
+    let plain = 0u64
+    for entry in all.entries {
+        if entry.front.is_empty() { return ["\"type\": \"array\""] }
+        if entry.plain { plain += 1u64 }
+    }
+    let items = if plain == 0u64 { ds_make_group(all, depth + 1u64) }
+        else if plain == all.entries.len() { ds_make_field(all, ds_parsed(all), DATA_FORM_VALUE, depth + 1u64) }
+        else { [] }
+    if items.is_empty() { return ["\"type\": \"array\""] }
+    ["\"type\": \"array\"", "\"items\": ${ds_block(items, depth)}"]
+}
+
+priv fn ds_parsed(form: DataForm) -> Vec<MetadataForm> { [metadata_form_parse(entry.front) for entry in form.entries] }
+
+priv fn ds_make_group(form: DataForm, depth: u64) -> Vec<str> {
+    let parsed = ds_parsed(form)
+    let keys: Vec<str> = []
+    let full: Vec<u64> = []
+    for entry in parsed {
+        for field in entry.fields {
+            // Not a field: YAML puts the ones of another entry here.
+            if field.key == "<<" || field.key == "$$schema" { continue }
+            let at = keys.len()
+            for i in 0..keys.len() { if keys[i] == field.key { at = i; break } }
+            if at == keys.len() {
+                keys.push(field.key.clone())
+                full.push(0u64)
+            }
+            let blank = if ff_shape(field) == .Some(.List) { (metadata_form_list_items(field) ?? []).is_empty() } else { field.kind == .Scalar && field.value.is_empty() }
+            if !(ff_shape(field) is .None) && !blank { full[at] += 1u64 }
+        }
+    }
+    let required: Vec<str> = []
+    let fields: Vec<str> = []
+    for i in 0..keys.len() {
+        if full[i] == parsed.len() && parsed.len() >= DS_ENOUGH { required.push(js_quote(keys[i])) }
+        let made: Vec<str> = ["\"title\": ${js_quote(front_field_label(keys[i]))}"]
+        for part in ds_make_field(form, parsed, keys[i], depth + 2u64) { made.push(part.clone()) }
+        fields.push("${js_quote(keys[i])}: ${ds_block(made, depth + 1u64)}")
+    }
+    let out: Vec<str> = []
+    out.push("\"type\": \"object\"")
+    if !required.is_empty() { out.push("\"required\": [${std.text.join(required, ", ")}]") }
+    out.push("\"properties\": ${ds_block(fields, depth)}")
+    out
+}
+
+/// The type of a field, from the values it has now. Nothing when they differ, or can't be told.
+priv fn ds_make_field(form: DataForm, parsed: Vec<MetadataForm>, key: str, depth: u64) -> Vec<str> {
+    let kind: Option<FrontFieldKind> = .None
+    let empty = false
+    let words = true
+    let filled = false
+    let bare = false
+    let inner: Vec<DataForm> = []
+    for i in 0..parsed.len() {
+        let field = metadata_form_field(parsed[i], key) ?? continue
+        let shape = match ff_shape(field) {
+            .Some(found) => found,
+            .None => {
+                empty = true
+                continue
+            },
+        }
+        let items = if shape == .List { metadata_form_list_items(field) ?? [] } else { [] }
+        for item in items { if front_field_plain_kind(item) != .Text || ds_like_number(item) || item == "~" || mf_ascii_lower(item) == "null" { words = false } }
+        if !items.is_empty() { filled = true }
+        // A list without entries goes with any other list, but not with a group.
+        if shape == .List && items.is_empty() { bare = true }
+        if shape == .Source {
+            let held = data_form_inner(form, DataStep { index: i, key: key.clone() }) ?? return []
+            // In JSON, `{}` is a group without values.
+            inner.push(if held.is_empty() { DataForm { shape: .Values, entries: [DataFormEntry { front: data_form_new_front(""), title: "", detail: "" }] } } else { data_form_read(held, form.format) })
+        }
+        // YAML can read this as a number.
+        if shape == .Text && !ff_quoted(field) && ds_like_number(field.value) { return [] }
+        // A date with a time is not what the form asks for, so its type stays open.
+        if shape == .Date && field.value.len() != 10u64 { return [] }
+        if kind is .Some(before) && before != shape {
+            let lists = (before == .List || before == .Source) && (shape == .List || shape == .Source)
+            if !lists { return [] }
+            shape = .Source
+        }
+        kind = .Some(shape)
+    }
+    let type_of = match kind ?? return [] {
+        .Text | .Date => "string",
+        // Whole ones so far say little about the next.
+        .Number => "number",
+        .Toggle => "boolean",
+        .List => "array",
+        .Source => {
+            // The empty ones may be null, which a list or group is not.
+            if empty || filled { return [] }
+            if bare { for held in inner { if held.shape != .List { return [] } } }
+            return ds_make_form(inner, depth)
+        },
+    }
+    let out: Vec<str> = []
+    out.push(if empty { "\"type\": [\"${type_of}\", \"null\"]" } else { "\"type\": \"${type_of}\"" })
+    if kind == .Some(.Date) { out.push("\"format\": \"date\"") }
+    if kind == .Some(.List) && words && filled { out.push("\"items\": { \"type\": \"string\" }") }
+    out
+}
+
+/// Text that some readers of YAML take for a number, such as `0123`, `0x1F` or `1_000`.
+priv fn ds_like_number(value: str) -> bool {
+    let digit = false
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let number = b >= 48u8 && b <= 57u8
+        if number { digit = true }
+        let letter = digit && ((b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8) || b == 120u8 || b == 111u8 || b == 95u8 || b == 58u8)
+        if !number && !letter && b != 43u8 && b != 45u8 && b != 46u8 { return false }
+    }
+    digit
+}

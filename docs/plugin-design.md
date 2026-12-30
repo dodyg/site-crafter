@@ -2,7 +2,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Milestones 1 and 2 (themes, snippets, starters, recipes and help) are built. Scripts are still a plan. |
+| Status | All four milestones are built: themes, snippets, starters, recipes, help, scripts, and the tools for authors. |
 | Date | 2026-12-29 |
 | Scope | Packs (files and settings), and Lua scripts for commands, checks and suggestions |
 
@@ -215,13 +215,13 @@ Positions count bytes from 1 and include both ends, the way Lua's `string.find` 
 | Check | A list of `first`, `last`, `message`, and optionally `fix` |
 | Suggestion | A list of `label`, and optionally `insert` and `detail` |
 
-The app rejects a result with positions outside the text, positions that split a character, edits that overlap, or text that isn't valid UTF-8. A rejected result changes nothing. Messages are shown as plain text and cut at 200 characters. A check may return up to 200 notes, and a suggestion up to 50 items.
+A name the app doesn't know, such as `txt` for `text`, is an error, so typing mistakes don't go unnoticed. New text gets the line endings of the file. The app also rejects a result with positions outside the text, positions that split a character, edits that overlap, or text that isn't valid UTF-8. A rejected result changes nothing. Messages are shown as plain text and cut at 200 characters. A check may return up to 200 notes, and a suggestion up to 50 items.
 
 ### Where results go
 
-- **Commands** appear in the command palette with the plugin's name beside them. The result becomes one `EditPlan`, applied through the same revision check as the app's own commands, so one Undo takes it back. If the file changed in the meantime, nothing is applied.
+- **Commands** appear in the command palette with the plugin's name beside them. The result becomes one `EditPlan`, applied through the same revision check as the app's own commands, so one Undo takes it back. If the file changed in the meantime, nothing is applied. They work in Source, where there is a selection of the text itself.
 - **Checks** run after a pause in typing and add notes to the Checks list in the side panel, marked with the plugin's name. They never block saving or building. `fix` is offered as a button.
-- **Suggestions** go into the existing suggestion list, after the app's own. `after` in `plugin.yml` says which characters must come before the word being typed, so the app doesn't run the script on every key.
+- **Suggestions** go into the existing suggestion list, after the app's own. `after` in `plugin.yml` says which characters must come before the word being typed, so the app doesn't run the script on every key. A suggestion without `after` runs only on Ctrl+Space.
 
 ### Limits
 
@@ -229,13 +229,21 @@ Each plugin has its own interpreter, so plugins can't see each other. Limits cou
 
 | Work | Steps | Longest pause seen | Memory |
 | --- | --- | --- | --- |
-| One suggestion | 250,000 | 3 ms with 2,000 pages | 16 MB |
-| One check | 2,500,000 | 16 ms on a 100 KB page | 16 MB |
-| One command | 10,000,000 | 40 ms, when stopped at the limit | 64 MB |
+| One suggestion | 250,000 | 5 ms with 1,900 pages | 16 MB |
+| One check | 5,000,000 | 21 ms on a 100 KB page | 16 MB |
+| One command | 10,000,000 | 43 ms, when stopped at the limit | 64 MB |
 
-Reaching a limit stops that call, reports it once, and starts the plugin with a fresh interpreter next time. After three failures in a row in the same session, that one command, check or suggestion is switched off until the person turns it back on. Checks are skipped on files over 100 KB.
+The pauses were measured in the app, with the plugin in `examples/plugins/better-writing` and one made to misbehave.
 
-`page.site` is built once and reused until the site's files change. Handing over and searching 1,000 pages took between 1.2 and 2.2 ms in the trial. Above 2,000 pages, suggestions that need the list run only on Ctrl+Space.
+A script with a result that is refused, or with an error, is treated the same as one that reaches a limit. Reaching a limit stops that call, reports it once, and starts the plugin with a fresh interpreter next time. After three failures in a row in the same session, that one command, check or suggestion is switched off until the person turns it back on. Checks are skipped on files over 100 KB.
+
+`page.site` is built once and reused until the site's pages change. Pages without an address are left out. Handing over and searching 1,000 pages took between 1.2 and 2.2 ms in the trial. Above 2,000 pages, suggestions that need the list run only on Ctrl+Space.
+
+### The line of an error
+
+`pkg/lua` gives a line for text that isn't valid Lua, but not for an error while a script runs. When a call fails, the app makes the same call once more with a copy of the script that sets a variable at the start of each line with a statement. If the copy fails with the same message, that variable is the last line that ran. The plugin's own script is never changed, and a failure takes about twice as long.
+
+The line can be in a function that had just finished when the mistake happened further up, so the app calls it the last line that ran and not the line of the mistake.
 
 ### Trial results
 
@@ -253,7 +261,9 @@ Measured on this Windows ARM64 computer with the interpreter from Blood 0.0.26, 
 | Endless loop, including one that catches errors | Stopped, 4 ms per million steps |
 | Using too much memory, endless recursion, a slow search pattern | Stopped within 7 ms |
 
-These were standalone programs, so the pauses still have to be measured in the real editor. Checks matter most: several of them on a long page would add up to a pause people notice. Milestone 3 has to run them one at a time between frames, or move them off the main thread.
+These were standalone programs. In the app, the longest pauses are a little higher, as the table of limits shows. Several checks on a long page would add up to a pause people notice, so the app runs them one at a time, 50 ms apart, and shows the notes when all are done.
+
+In the app, handing over 1,900 pages and searching them took 4.7 ms the first time and 3.1 to 3.5 ms for each letter after that. An endless check was stopped after 20 ms. Commands that loop forever, use too much memory, call themselves without end or use a slow search pattern were stopped within 43 ms, and the app kept working.
 
 ## 5. Installing and managing
 
@@ -266,16 +276,22 @@ Installing goes like this:
 3. A review screen shows the name, author, version and contents, then what the plugin can see, in plain words. For example: "Its scripts can read the page you are editing" and "Its scripts can read the titles and addresses of all your pages". It also says that the author's name isn't verified.
 4. After Install, the files are written to a temporary folder and then moved into place, so a failure can't leave half a plugin.
 
-An update is the same steps with a newer version. The review lists what changed, and points out anything new the scripts can see. The old version is kept until the new one is in place.
+An update is the same steps with a newer version. The review lists what changed, and points out anything new the scripts can see. A script is also started once, inside its limits, to see that it has every function that `plugin.yml` lists. The old version is kept until the new one is in place.
 
 **Where things are kept**
 
 ```text
 <app data>/plugins/better-writing/     the plugin's files
-<app data>/plugins.json                which are on, and what was allowed
+<app data>/plugins.json                which are on, what was allowed, and the folders to reload from
 ```
 
-Both are on this computer only. A site can also switch off a plugin's snippets and recipes for itself, which `plugins.json` records by the site's folder. Themes, starters and help belong to the whole app, so a site can't switch them off. A site folder never lists or contains plugins.
+Scripts run only while they ask for no more than was allowed. If someone adds `needs: [pages]` to an installed plugin by hand, its scripts stop until the person agrees on the Plugins page.
+
+Both are on this computer only. A site can also switch off a plugin's snippets, recipes and scripts for itself, which `plugins.json` records by the site's folder. Themes, starters and help belong to the whole app, so a site can't switch them off. A site folder never lists or contains plugins.
+
+**Reloading** is for authors. When a plugin is installed from a folder, `plugins.json` keeps the folder's path, and the plugin gets a Reload button and a command in Search. Reload does the same checks as installing. It puts the new files in place at once, unless there are mistakes, the scripts ask to read more than was agreed, or a file that puts JavaScript in a site is new. Then the review screen opens and the installed version stays in use. The app never reads the folder by itself.
+
+**Copy error** puts a plugin's mistakes, or what its script did wrong, on the clipboard. The text has the plugin's name and version, the app's version, which command, check or suggestion failed, the kind of file, and the script's line. The app adds nothing from the site: no text, no file names. A script's own error message can hold text from the page, so the help says to look before sending it.
 
 **Removing** a plugin deletes its folder after asking. Files it added to sites stay. If its theme was in use, the app goes back to Crafter.
 
@@ -303,7 +319,10 @@ Both are on this computer only. A site can also switch off a plugin's snippets a
 | Reading the YAML that plugins use | `packages/app/plugin_yaml.blood` |
 | Reading folders and ZIP files, with the limits | `packages/app/plugin_files.blood` |
 | Install, update and remove | `packages/app/plugin_install.blood` |
-| Running scripts, limits, checking results | `packages/plugins` (new, `caps: []`, depends on `pkg/lua` and `sitecrafter.editor`) |
+| What a plugin's script offers and may read | `packages/app/plugin_script.blood` |
+| Running scripts, limits, checking results | `packages/plugins` (`caps: []`, depends on `pkg/lua` and `sitecrafter.editor`) |
+| Finding the line where a script failed | `packages/plugins/script_lines.blood` |
+| Commands, notes and suggestions in the app | `apps/desktop/plugin_scripts_ui.blood` |
 | Plugins page and review screen | `apps/desktop/plugins_ui.blood` |
 
 Keeping the interpreter in a package with no capabilities means the compiler refuses any code there that tries to touch files, the network or processes.
@@ -312,8 +331,8 @@ These need to change so they accept more than the built-in entries:
 
 - `serum.Preset` is a fixed list of eight. Appearance has to accept a set of colors that isn't in that list.
 - `starter_catalog`, `project_palette_catalog`, `feature_recipes` and `help_topics` return built-in lists. Each needs a version that adds plugin entries.
-- `AdvisoryWarning` holds a line number. Plugin notes also need a range and an optional fix.
-- `EditorCompletionKind` needs a kind for plugin entries.
+- `AdvisoryWarning` holds a line number. Plugin notes also need a range and an optional fix, so they have a list of their own under the app's in the Checks panel.
+- `EditorCompletionKind` has a kind for plugin entries.
 
 ## 8. Milestones
 
@@ -321,8 +340,8 @@ Each one can be shipped by itself.
 
 1. **Themes and snippets.** Built. `plugin.yml`, installing from a folder or ZIP, the Plugins page, on, off and remove. One built-in theme is also written as a plugin, to prove the format (`examples/plugins/fjord`). A plugin with parts from a later milestone is refused with a message that says which.
 2. **Starters, recipes and help.** Built. Starters are on the start screen and in Switch site, recipes on the Build workflow page, and help in a group of its own. The landing starter is also written as a plugin (`examples/plugins/landing-site`), and `examples/plugins/notice-box` has a recipe, a snippet and help.
-3. **Scripts.** `packages/plugins`, commands first, then checks, then suggestions. Settle the limits by measuring in the real app.
-4. **For authors.** Help and examples for scripts (the other parts have both), a Reload button for a plugin folder, and a "copy error" button.
+3. **Scripts.** Built. Commands are in Search, notes in the Checks panel and suggestions in the list beside the caret. The three functions in section 4 are the plugin `examples/plugins/better-writing`, with a command that counts words. The trial's limit of 2,500,000 steps for a check was too low for a pattern that also knows accented letters, so it is now 5,000,000. The other limits held.
+4. **For authors.** Built. Help has a topic on writing scripts, and a test runs each of its examples. A plugin installed from a folder has Reload, and errors can be copied.
 
 ## 9. Testing
 

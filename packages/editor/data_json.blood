@@ -1,0 +1,470 @@
+namespace sitecrafter.editor
+
+// JSON files for the Data form. An object is shown as front matter, like a YAML entry. What comes
+// back is compared with what was shown, and only the values that differ are written, so spacing,
+// number formats and escapes in the rest of the file stay as they are.
+
+/// Stands for a value that has a form of its own, or that only Source can edit.
+priv const JS_NESTED: str = "{ nested: true }"
+priv const JS_DEPTH: u64 = 64u64
+
+@derive(Copy)
+priv struct JsSpan {
+    start: u64
+    end: u64
+}
+
+/// An item of a list, or a member of an object.
+priv struct JsItem {
+    /// From the item, or the member's name, to the end of the value.
+    start: u64
+    value: u64
+    end: u64
+    key: str
+}
+
+/// What stands between the brackets and the items of a list or object.
+priv struct JsLayout {
+    open: str
+    between: str
+    close: str
+}
+
+// ---- Reading ----------------------------------------------------------------------------------
+
+priv fn js_read(text: str) -> DataForm {
+    if text.trim().is_empty() { return DataForm { format: .Json } }
+    let root = js_root(text) ?? return DataForm { format: .Json, shape: .Source }
+    let first = text.byte(root.start)
+    if first != 91u8 && first != 123u8 { return DataForm { format: .Json, shape: .Source } }
+    let items = js_items(text, root)
+    if items.is_empty() { return DataForm { format: .Json } }
+    if first == 123u8 {
+        let front = js_front(text, root) ?? return DataForm { format: .Json, shape: .Source }
+        let source = text[root.start..root.end].clone()
+        return DataForm { format: .Json, shape: .Values, entries: [DataFormEntry { front, title: "", detail: "", roomy: true, source }] }
+    }
+    let entries: Vec<DataFormEntry> = []
+    for i in 0..items.len() {
+        let at = JsSpan { start: items[i].value, end: items[i].end }
+        let source = text[at.start..at.end].clone()
+        let object = text.byte(at.start) == 123u8
+        let made = if object { js_front(text, at) } else { js_plain_front(source) }
+        match made {
+            .Some(front) => {
+                let entry = df_titled(front, i, object)
+                entry.source = source
+                entry.plain = !object
+                entries.push(move entry)
+            },
+            .None => entries.push(DataFormEntry { front: "", title: js_one_line(source), detail: "", source }),
+        }
+    }
+    DataForm { format: .Json, shape: .List, entries }
+}
+
+/// The value that is the whole file. None when the file has a mistake.
+priv fn js_root(text: str) -> Option<JsSpan> {
+    let start = js_space(text, mf_bom_len(text))
+    let end = js_end(text, start, 0u64) ?? return .None
+    if js_space(text, end) != text.len() { return .None }
+    .Some(JsSpan { start, end })
+}
+
+/// The items of a list or the members of an object that `js_end` has accepted.
+priv fn js_items(text: str, at: JsSpan) -> Vec<JsItem> {
+    let out: Vec<JsItem> = []
+    let object = text.byte(at.start) == 123u8
+    let next = js_space(text, at.start + 1u64)
+    while next + 1u64 < at.end {
+        let start = next
+        let value = start
+        let key = ""
+        if object {
+            let stop = js_string_end(text, start) ?? return out
+            key = js_text(text[start..stop])
+            value = js_space(text, js_space(text, stop) + 1u64)
+        }
+        let end = js_end(text, value, 0u64) ?? return out
+        out.push(JsItem { start, value, end, key })
+        next = js_space(text, js_space(text, end) + 1u64)
+    }
+    out
+}
+
+/// An object as front matter. None when the form can't show it, such as with a name used twice.
+priv fn js_front(text: str, at: JsSpan) -> Option<str> {
+    let items = js_items(text, at)
+    let lines: Vec<str> = []
+    for item in items {
+        if !mf_valid_key_input(item.key) { return .None }
+        let raw = text[item.value..item.end].clone()
+        lines.push("${mf_format_key(item.key)}: ${js_shown(raw)}\n")
+    }
+    let front = df_wrap(std.text.join(lines, ""), "\n")
+    if items.is_empty() { return .Some(front) }
+    let form = metadata_form_parse(front)
+    if form.status != .Editable || form.fields.len() != items.len() { return .None }
+    for i in 0..items.len() {
+        if form.fields[i].key != items[i].key { return .None }
+        for j in 0..i { if items[j].key == items[i].key { return .None } }
+        let raw = text[items[i].value..items[i].end]
+        if raw.byte(0u64) == 34u8 && form.fields[i].value != js_text(raw) { return .None }
+    }
+    .Some(front)
+}
+
+priv fn js_plain_front(raw: str) -> Option<str> {
+    let shown = js_shown(raw)
+    if shown == JS_NESTED || shown.starts_with("[") || shown == "{}" { return .None }
+    let front = df_wrap("${DATA_FORM_VALUE}: ${shown}\n", "\n")
+    if metadata_form_parse(front).status == .Editable { .Some(front) } else { .None }
+}
+
+/// A value as front matter has it, on one line.
+priv fn js_shown(raw: str) -> str {
+    let first = raw.byte(0u64)
+    if first == 34u8 { return mf_quote(js_text(raw)) }
+    if first != 91u8 && first != 123u8 { return raw.clone() }
+    let items = js_items(raw, JsSpan { start: 0u64, end: raw.len() })
+    if items.is_empty() { return if first == 91u8 { "[]" } else { "{}" } }
+    if first == 123u8 { return JS_NESTED.clone() }
+    let out: Vec<str> = []
+    for item in items {
+        if raw.byte(item.value) != 34u8 { return JS_NESTED.clone() }
+        out.push(mf_quote(js_text(raw[item.value..item.end])))
+    }
+    "[${std.text.join(out, ", ")}]"
+}
+
+priv fn js_one_line(raw: str) -> str { std.text.join([part.clone() for part in raw.replace("\n", " ").replace("\r", " ").split(" ") if !part.is_empty()], " ") }
+
+/// The list or object that a member of `source` holds. "" when it is missing or empty.
+priv fn js_inner(source: str, key: str) -> Option<str> {
+    if source.is_empty() || source.byte(0u64) != 123u8 { return .None }
+    for item in js_items(source, JsSpan { start: 0u64, end: source.len() }) {
+        if item.key != key { continue }
+        let raw = source[item.value..item.end]
+        if js_is_blank(raw) { return .Some("") }
+        let first = raw.byte(0u64)
+        if (first != 91u8 && first != 123u8) || js_read(raw).shape == .Source { return .None }
+        return .Some(raw.clone())
+    }
+    .Some("")
+}
+
+priv fn js_is_blank(raw: str) -> bool {
+    if raw == "null" { return true }
+    let first = raw.byte(0u64)
+    (first == 91u8 || first == 123u8) && js_space(raw, 1u64) + 1u64 == raw.len()
+}
+
+// ---- Writing ----------------------------------------------------------------------------------
+
+priv fn js_replace(text: str, index: u64, front: str) -> Option<str> {
+    let root = js_root(text) ?? return .None
+    let list = text.byte(root.start) == 91u8
+    let at = root
+    if list {
+        let items = js_items(text, root)
+        if index >= items.len() { return .None }
+        at = JsSpan { start: items[index].value, end: items[index].end }
+    }
+    let form = metadata_form_parse(front)
+    if text.byte(at.start) != 123u8 {
+        let old = text[at.start..at.end]
+        let field = metadata_form_field(form, DATA_FORM_VALUE) ?? return .None
+        if js_plain_front(old) == .Some(front.clone()) { return .Some(text.clone()) }
+        return .Some(js_splice(text, at.start, at.end, js_raw(field, old)))
+    }
+    if form.fields.is_empty() && list { return .None }
+    let shown = metadata_form_parse(js_front(text, at) ?? return .None)
+    let object = text[at.start..at.end].clone()
+    for field in form.fields {
+        let before = metadata_form_field(shown, field.key)
+        if before is .Some(old) && old.source == field.source { continue }
+        object = js_set(object, field.key, |old| js_raw(field, old))
+    }
+    for field in shown.fields {
+        if metadata_form_field(form, field.key) is .None { object = js_remove(object, js_member(object, field.key)) }
+    }
+    .Some(js_splice(text, at.start, at.end, object))
+}
+
+/// Add an item to a list, laid out like the last one. An empty `text` starts a list, indented
+/// with tabs that `js_put` turns into the file's own indentation.
+priv fn js_append(text: str, front: str, plain: bool) -> Option<str> {
+    let form = metadata_form_parse(front)
+    if form.fields.is_empty() { return .None }
+    if text.is_empty() {
+        if plain { return .Some("[\n\t${js_raw(metadata_form_field(form, DATA_FORM_VALUE) ?? return .None, "")}\n]") }
+        return .Some("[\n\t${js_object(form, JsLayout { open: "\n\t\t", between: ",\n\t\t", close: "\n\t" }, ": ")}\n]")
+    }
+    let root = js_root(text) ?? return .None
+    if text.byte(root.start) != 91u8 { return .None }
+    let items = js_items(text, root)
+    let layout = JsLayout { open: " ", between: ", ", close: " " }
+    let colon = ": "
+    let object = items.is_empty()
+    for item in items {
+        object = text.byte(item.value) == 123u8
+        let at = JsSpan { start: item.value, end: item.end }
+        let members = if object { js_items(text, at) } else { [] }
+        if members.is_empty() { continue }
+        layout = js_layout(text, at, members)
+        let name = js_string_end(text, members[0u64].start) ?? members[0u64].start
+        colon = text[name..members[0u64].value].clone()
+    }
+    let made = if object { js_object(form, layout, colon) } else { js_raw(metadata_form_field(form, DATA_FORM_VALUE) ?? return .None, "") }
+    .Some(js_add(text, root, items, made))
+}
+
+priv fn js_move(text: str, index: u64, up: bool) -> Option<str> {
+    let items = js_items(text, js_root(text) ?? return .None)
+    if index >= items.len() || (up && index == 0u64) || (!up && index + 1u64 == items.len()) { return .None }
+    let first = items[if up { index - 1u64 } else { index }]
+    let second = items[if up { index } else { index + 1u64 }]
+    .Some("${text[0u64..first.start]}${text[second.start..second.end]}${text[first.end..second.start]}${text[first.start..first.end]}${text[second.end..text.len()]}")
+}
+
+priv fn js_drop(text: str, index: u64) -> Option<str> {
+    let root = js_root(text) ?? return .None
+    if index >= js_items(text, root).len() { return .None }
+    let list = text[root.start..root.end].clone()
+    .Some(js_splice(text, root.start, root.end, js_remove(list, index)))
+}
+
+/// Write a member that holds a list or object. An empty one goes, or becomes `[]` with `keep`.
+/// None when that leaves an entry without members.
+priv fn js_put(text: str, outer: str, step: DataStep, inner: str) -> Option<str> {
+    let root = js_root(outer) ?? return .None
+    let list = outer.byte(root.start) == 91u8
+    let at = root
+    if list {
+        let items = js_items(outer, root)
+        if step.index >= items.len() { return .None }
+        at = JsSpan { start: items[step.index].value, end: items[step.index].end }
+    }
+    if outer.byte(at.start) != 123u8 { return .None }
+    let object = outer[at.start..at.end].clone()
+    let members = js_items(object, JsSpan { start: 0u64, end: object.len() })
+    let place = js_member(object, step.key)
+    let missing = place == members.len()
+    if inner.is_empty() || js_is_blank(inner.trim()) {
+        if missing { return .Some(outer.clone()) }
+        if list && members.len() == 1u64 { return .None }
+        let rest = if list { js_remove(object, place) } else { js_set(object, step.key, |_| "[]") }
+        return .Some(js_splice(outer, at.start, at.end, rest))
+    }
+    let made = inner.clone()
+    if missing || js_is_blank(object[members[place].value..members[place].end]) {
+        // A new list has only its own tabs so far.
+        let near = at.start + if members.is_empty() { 0u64 } else if missing { members[members.len() - 1u64].start } else { members[place].start }
+        made = js_indent(inner, js_line_indent(outer, near), js_unit(text), mf_newline_from(text, 0u64))
+    }
+    .Some(js_splice(outer, at.start, at.end, js_set(object, step.key, |_| made.clone())))
+}
+
+priv fn js_splice(text: str, start: u64, end: u64, next: str) -> str { "${text[0u64..start]}${next}${text[end..text.len()]}" }
+
+/// Where a member is, or the number of members when it is missing.
+priv fn js_member(object: str, key: str) -> u64 {
+    let items = js_items(object, JsSpan { start: 0u64, end: object.len() })
+    for i in 0..items.len() { if items[i].key == key { return i } }
+    items.len()
+}
+
+/// Write a member's value, made from the old one, or add it at the end.
+priv fn js_set(object: str, key: str, make: |str| -> str) -> str {
+    let whole = JsSpan { start: 0u64, end: object.len() }
+    let items = js_items(object, whole)
+    let place = js_member(object, key)
+    if place < items.len() {
+        let old = object[items[place].value..items[place].end].clone()
+        return js_splice(object, items[place].value, items[place].end, make(old))
+    }
+    let colon = ": "
+    if !items.is_empty() {
+        let name = js_string_end(object, items[0u64].start) ?? items[0u64].start
+        colon = object[name..items[0u64].value].clone()
+    }
+    js_add(object, whole, items, "${js_quote(key)}${colon}${make("")}")
+}
+
+priv fn js_add(text: str, at: JsSpan, items: Vec<JsItem>, item: str) -> str {
+    if items.is_empty() { return js_splice(text, at.start + 1u64, at.end - 1u64, " ${item} ") }
+    let last = items[items.len() - 1u64].end
+    js_splice(text, last, last, "${js_layout(text, at, items).between}${item}")
+}
+
+/// Take out one item with its comma.
+priv fn js_remove(text: str, index: u64) -> str {
+    let items = js_items(text, JsSpan { start: 0u64, end: text.len() })
+    if index >= items.len() { return text.clone() }
+    if items.len() == 1u64 { return "${text[0u64..1u64]}${text[text.len() - 1u64..text.len()]}" }
+    if index + 1u64 < items.len() { return js_splice(text, items[index].start, items[index + 1u64].start, "") }
+    js_splice(text, items[index - 1u64].end, items[index].end, "")
+}
+
+priv fn js_layout(text: str, at: JsSpan, items: Vec<JsItem>) -> JsLayout {
+    let open = text[at.start + 1u64..items[0u64].start].clone()
+    let last = items.len() - 1u64
+    let between = if last > 0u64 { text[items[last - 1u64].end..items[last].start].clone() }
+        else if open.contains("\n") { ",${open}" } else { ", " }
+    JsLayout { open, between, close: text[items[last].end..at.end - 1u64].clone() }
+}
+
+priv fn js_object(form: MetadataForm, layout: JsLayout, colon: str) -> str {
+    let parts = ["${js_quote(field.key)}${colon}${js_raw(field, "")}" for field in form.fields]
+    "{${layout.open}${std.text.join(parts, layout.between)}${layout.close}}"
+}
+
+/// A front matter value as JSON. In quotes it is text there too. `old` is the value it replaces.
+priv fn js_raw(field: MetadataFormField, old: str) -> str {
+    if ff_shape(field) is .None { return "null" }
+    if field.kind != .Scalar {
+        let items = [js_quote(item) for item in metadata_form_list_items(field) ?? []]
+        if items.is_empty() { return "[]" }
+        if old.starts_with("[") && !js_is_blank(old) {
+            let at = JsSpan { start: 0u64, end: old.len() }
+            let layout = js_layout(old, at, js_items(old, at))
+            return "[${layout.open}${std.text.join(items, layout.between)}${layout.close}]"
+        }
+        return "[${std.text.join(items, ", ")}]"
+    }
+    let value = field.value
+    let lower = mf_ascii_lower(value)
+    let bare = !ff_quoted(field)
+    if bare && (lower == "true" || lower == "false") { return lower }
+    if bare && js_number_end(value, 0u64) == .Some(value.len()) { return value.clone() }
+    js_quote(value)
+}
+
+/// Lines after the first get `base`, and each tab they start with becomes `unit`.
+priv fn js_indent(text: str, base: str, unit: str, newline: str) -> str {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if out.is_empty() { out.push(line.clone()); continue }
+        let tabs = 0u64
+        while tabs < line.len() && line.byte(tabs) == 9u8 { tabs += 1u64 }
+        let pad = ""
+        for _ in 0..tabs { pad = "${pad}${unit}" }
+        out.push("${base}${pad}${line[tabs..line.len()]}")
+    }
+    std.text.join(out, newline)
+}
+
+priv fn js_line_indent(text: str, at: u64) -> str {
+    let start = at
+    while start > 0u64 && text.byte(start - 1u64) != 10u8 { start -= 1u64 }
+    text[start..mf_skip_hspace(text, start, text.len())].clone()
+}
+
+/// One level of the file's indentation.
+priv fn js_unit(text: str) -> str {
+    let at = 0u64
+    while at < text.len() {
+        let next = mf_next_line_start(text, at)
+        let end = mf_skip_hspace(text, at, next)
+        if end > at { return text[at..end].clone() }
+        at = next
+    }
+    "  "
+}
+
+// ---- Scanning ---------------------------------------------------------------------------------
+
+priv fn js_space(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() {
+        let b = text.byte(i)
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 { break }
+        i += 1u64
+    }
+    i
+}
+
+/// The end of the value at `at`. None when it is not JSON.
+priv fn js_end(text: str, at: u64, depth: u64) -> Option<u64> {
+    if at >= text.len() || depth > JS_DEPTH { return .None }
+    let first = text.byte(at)
+    if first == 34u8 { return js_string_end(text, at) }
+    if first != 91u8 && first != 123u8 {
+        for word in ["true", "false", "null"] {
+            let i = 0u64
+            while i < word.len() && at + i < text.len() && text.byte(at + i) == word.byte(i) { i += 1u64 }
+            if i == word.len() { return .Some(at + i) }
+        }
+        return js_number_end(text, at)
+    }
+    let close = first + 2u8
+    let next = js_space(text, at + 1u64)
+    if next < text.len() && text.byte(next) == close { return .Some(next + 1u64) }
+    while next < text.len() {
+        if first == 123u8 {
+            if text.byte(next) != 34u8 { return .None }
+            let colon = js_space(text, js_string_end(text, next) ?? return .None)
+            if colon >= text.len() || text.byte(colon) != 58u8 { return .None }
+            next = js_space(text, colon + 1u64)
+        }
+        next = js_space(text, js_end(text, next, depth + 1u64) ?? return .None)
+        if next >= text.len() { return .None }
+        if text.byte(next) == close { return .Some(next + 1u64) }
+        if text.byte(next) != 44u8 { return .None }
+        next = js_space(text, next + 1u64)
+    }
+    .None
+}
+
+priv fn js_string_end(text: str, at: u64) -> Option<u64> {
+    let i = at + 1u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 34u8 { return .Some(i + 1u64) }
+        if b < 32u8 { return .None }
+        if b == 92u8 {
+            i += 1u64
+            if i >= text.len() { return .None }
+            let e = text.byte(i)
+            if e == 117u8 {
+                if mf_hex(text, i + 1u64, 4u64, text.len()) is .None { return .None }
+                i += 4u64
+            } else if e != 34u8 && e != 92u8 && e != 47u8 && e != 98u8 && e != 102u8 && e != 110u8 && e != 114u8 && e != 116u8 { return .None }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn js_number_end(text: str, at: u64) -> Option<u64> {
+    let i = at
+    if i < text.len() && text.byte(i) == 45u8 { i += 1u64 }
+    let whole = js_digits(text, i)
+    if whole == i || (text.byte(i) == 48u8 && whole > i + 1u64) { return .None }
+    i = whole
+    if i < text.len() && text.byte(i) == 46u8 {
+        let part = js_digits(text, i + 1u64)
+        if part == i + 1u64 { return .None }
+        i = part
+    }
+    if i < text.len() && (text.byte(i) == 101u8 || text.byte(i) == 69u8) {
+        let from = i + 1u64
+        if from < text.len() && (text.byte(from) == 43u8 || text.byte(from) == 45u8) { from += 1u64 }
+        let part = js_digits(text, from)
+        if part == from { return .None }
+        i = part
+    }
+    .Some(i)
+}
+
+priv fn js_digits(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && text.byte(i) >= 48u8 && text.byte(i) <= 57u8 { i += 1u64 }
+    i
+}
+
+/// The text that a string in quotes stands for. All of JSON's escapes are YAML's too.
+priv fn js_text(raw: str) -> str { mf_quoted_token(raw, 0u64, raw.len()).decoded.clone() }
+
+/// Text as a JSON string. Values typed in the form have no control characters except tabs.
+priv fn js_quote(value: str) -> str { mf_quote(value) }

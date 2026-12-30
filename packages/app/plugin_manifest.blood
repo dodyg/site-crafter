@@ -1,7 +1,7 @@
 namespace sitecrafter.app
 
 // What a plugin says about itself in `plugin.yml`, and the themes and snippets it adds.
-// Starters, recipes and help topics are in plugin_site.blood.
+// Starters, recipes and help topics are in plugin_site.blood, scripts in plugin_script.blood.
 // See docs/plugin-design.md.
 
 /// This version of Site Crafter, as in apps/desktop/package.blood. Plugins name the one they need.
@@ -48,6 +48,12 @@ pub struct Plugin {
     pub help: Vec<PluginHelp> = []
     /// Those of its files that put JavaScript in a site.
     pub scripts: Vec<str> = []
+    /// Its own Lua script, which runs in the app and never in a site. Empty when it has none.
+    pub code: str = ""
+    pub code_file: str = ""
+    pub commands: Vec<PluginAction> = []
+    pub checks: Vec<PluginAction> = []
+    pub suggestions: Vec<PluginAction> = []
     /// Files that are part of it. Others in the folder or ZIP file are left out.
     pub files: Vec<str> = []
     pub issues: Vec<PluginIssue> = []
@@ -86,13 +92,6 @@ pub fn plugin_language_for_path(path: str) -> str {
     }
 }
 
-/// Parts of the design that a later version will read.
-priv fn plugin_later_keys() -> Vec<(str, str)> {
-    [
-        ("script", "Scripts"), ("commands", "Commands"), ("checks", "Checks"), ("suggestions", "Suggestions"),
-    ]
-}
-
 /// Read and check a plugin's files.
 pub fn plugin_check(files: Vec<PluginFile>) -> Plugin {
     let plugin = Plugin {}
@@ -123,17 +122,12 @@ pub fn plugin_check(files: Vec<PluginFile>) -> Plugin {
     plugin.author = pm_text(root, "author", 80u64, false, mut plugin)
     plugin.description = pm_text(root, "description", 300u64, false, mut plugin)
     pm_app(root, mut plugin)
-    let later = plugin_later_keys()
     for item in root.items {
         if item.key == "format" || item.key == "id" || item.key == "name" || item.key == "version" || item.key == "author"
             || item.key == "description" || item.key == "app" || item.key == "themes" || item.key == "snippets"
-            || item.key == "starters" || item.key == "recipes" || item.key == "help" { continue }
-        let known = for (key, label) in later { if key == item.key { break label.clone() } } else { "" }
-        pm_issue(mut plugin, item.line, if known.is_empty() {
-            "`${item.key}` is not something a plugin can have. Check the spelling."
-        } else {
-            "${known} need a newer Site Crafter than ${SITE_CRAFTER_VERSION}."
-        })
+            || item.key == "starters" || item.key == "recipes" || item.key == "help"
+            || item.key == "script" || item.key == "commands" || item.key == "checks" || item.key == "suggestions" { continue }
+        pm_issue(mut plugin, item.line, "`${item.key}` is not something a plugin can have. Check the spelling.")
     }
     plugin.files.push(PLUGIN_MANIFEST.clone())
     pm_themes(root, files, mut plugin)
@@ -141,8 +135,9 @@ pub fn plugin_check(files: Vec<PluginFile>) -> Plugin {
     pm_starters(root, files, mut plugin)
     pm_recipes(root, files, mut plugin)
     pm_help(root, files, mut plugin)
+    pm_scripts(root, files, mut plugin)
     if plugin.issues.is_empty() && plugin.themes.is_empty() && plugin.snippets.is_empty() && plugin.starters.is_empty()
-        && plugin.recipes.is_empty() && plugin.help.is_empty() {
+        && plugin.recipes.is_empty() && plugin.help.is_empty() && !plugin_has_actions(plugin) {
         pm_issue(mut plugin, 0u64, "This plugin does not add anything.")
     }
     for file in files {
@@ -395,9 +390,24 @@ priv fn pm_weak_colors(colors: Vec<str>, side: Vec<u32>) -> str {
     names
 }
 
+/// The kinds of file an entry is for. Markdown, when it does not say.
+priv fn pm_languages(entry: PluginNode, mut plugin: Plugin) -> Vec<str> {
+    let languages = plugin_languages()
+    let wanted: Vec<str> = []
+    let Option.Some(list) = plugin_node_get(entry, "in") else { return ["markdown"] }
+    if list.kind != .List || list.items.is_empty() { pm_issue(mut plugin, list.line, "Write `in` as a list, such as `[markdown, html]`.") }
+    for item in list.items {
+        if languages.contains(item.text) {
+            wanted.push(item.text.clone())
+        } else {
+            pm_issue(mut plugin, item.line, "`${item.text}` is not a kind of file that a plugin can be for.")
+        }
+    }
+    wanted
+}
+
 priv fn pm_snippets(root: PluginNode, mut plugin: Plugin) {
     let icons = plugin_icons()
-    let languages = plugin_languages()
     for entry in pm_entries(root, "snippets", ["id", "label", "detail", "icon", "in", "text"], mut plugin) {
         let label = pm_text(entry, "label", 40u64, true, mut plugin)
         let detail = pm_text(entry, "detail", 100u64, false, mut plugin)
@@ -407,19 +417,7 @@ priv fn pm_snippets(root: PluginNode, mut plugin: Plugin) {
         } else if !icons.contains(icon) {
             pm_issue(mut plugin, pm_line(entry, "icon"), "There is no icon named `${icon}`.")
         }
-        let wanted: Vec<str> = []
-        if plugin_node_get(entry, "in") is .Some(list) {
-            if list.kind != .List || list.items.is_empty() { pm_issue(mut plugin, list.line, "Write `in` as a list, such as `[markdown, html]`.") }
-            for item in list.items {
-                if languages.contains(item.text) {
-                    wanted.push(item.text.clone())
-                } else {
-                    pm_issue(mut plugin, item.line, "`${item.text}` is not a kind of file that snippets can be for.")
-                }
-            }
-        } else {
-            wanted.push("markdown")
-        }
+        let wanted = pm_languages(entry, mut plugin)
         let text = match plugin_node_get(entry, "text") { .Some(node) => if node.kind == .Text { node.text } else { "" }, .None => "" }
         if text.is_empty() {
             pm_issue(mut plugin, pm_line(entry, "text"), "`text` is missing. Write `text: |` with the snippet on the lines under it.")

@@ -11,6 +11,8 @@ pub struct ShellKeptDetails {
     pub draft: ShellMetadataDraft
     pub custom_key: str
     pub custom_value: str
+    pub fields: ShellCollectionFields
+    pub data: ShellDataForm
 }
 
 /// Pages, and Markdown files elsewhere in the site, have details.
@@ -20,6 +22,7 @@ fn shell_details_available(s: ShellState) -> bool {
 
 fn shell_details_changed(a: ShellAuthoringState) -> bool {
     a.meta_draft != a.meta_initial || !a.meta_custom_key.is_empty() || !a.meta_custom_value.is_empty()
+        || shell_fields_changed(a.meta_fields)
 }
 
 /// True while details typed for this tab have not been applied to its text.
@@ -35,6 +38,7 @@ fn shell_details_discard(mut a: ShellAuthoringState) {
     a.meta_draft = shell_authoring_copy_draft(a.meta_initial)
     a.meta_custom_key = ""
     a.meta_custom_value = ""
+    shell_fields_discard(mut a.meta_fields)
     a.meta_error = ""
 }
 
@@ -58,8 +62,8 @@ priv fn shell_details_take(mut a: ShellAuthoringState, tab_id: u64) -> Option<Sh
     found
 }
 
-/// Read the form from `text`. Fields that were typed and not applied keep what was typed.
-fn shell_details_sync(mut a: ShellAuthoringState, text: str, tab_id: u64) {
+/// Put away what was typed for another tab and bring back what was typed for this one.
+fn shell_details_switch(mut a: ShellAuthoringState, tab_id: u64) {
     if a.meta_tab_id != tab_id {
         if a.meta_tab_id != 0u64 && shell_details_changed(a) {
             a.meta_kept.push(ShellKeptDetails {
@@ -68,9 +72,13 @@ fn shell_details_sync(mut a: ShellAuthoringState, text: str, tab_id: u64) {
                 draft: shell_authoring_copy_draft(a.meta_draft)
                 custom_key: a.meta_custom_key.clone()
                 custom_value: a.meta_custom_value.clone()
+                fields: a.meta_fields.clone()
+                data: a.meta_data.clone()
             })
         }
         a.meta_initial = ShellMetadataDraft {}
+        a.meta_fields = ShellCollectionFields {}
+        a.meta_data = ShellDataForm {}
         shell_details_discard(mut a)
         a.meta_tab_id = tab_id
         if shell_details_take(mut a, tab_id) is .Some(kept) {
@@ -78,12 +86,21 @@ fn shell_details_sync(mut a: ShellAuthoringState, text: str, tab_id: u64) {
             a.meta_draft = shell_authoring_copy_draft(kept.draft)
             a.meta_custom_key = kept.custom_key.clone()
             a.meta_custom_value = kept.custom_value.clone()
+            a.meta_fields = kept.fields.clone()
+            a.meta_data = kept.data.clone()
         }
     }
+}
+
+/// Read the form from `text`. Fields that were typed and not applied keep what was typed.
+fn shell_details_sync(mut a: ShellAuthoringState, text: str, tab_id: u64) {
+    shell_details_switch(mut a, tab_id)
+    a.meta_data = ShellDataForm {}
     let (file, status) = shell_authoring_draft_from_form(text)
     a.meta_status = status
     a.meta_draft = shell_details_merge(file, a.meta_initial, a.meta_draft)
     a.meta_initial = file
+    shell_fields_read(mut a.meta_fields, text)
 }
 
 priv fn shell_details_pick(file: str, before: str, typed: str) -> str {
@@ -113,34 +130,54 @@ priv fn shell_details_merge(file: ShellMetadataDraft, before: ShellMetadataDraft
 }
 
 fn shell_details_refresh(mut s: ShellState) needs { std.sys.Fs } {
+    if shell_data_available(s) {
+        shell_data_sync(mut s.authoring, sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? "", s.active_id, shell_data_format_open(s), shell_data_folder_open(s), shell_data_schema(s))
+        s.authoring.meta_data.revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+        s.inspector.inspection = Option.None
+        return
+    }
     let text = if shell_details_available(s) { sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? "" } else { "" }
     shell_details_sync(mut s.authoring, text, s.active_id)
-    shell_inspector_refresh(mut s)
+    let page = shell_auth_host_relative_page(s)
+    let files = if page.is_empty() { [] } else { shell_inspector_files(s) }
+    shell_fields_take(mut s.authoring.meta_fields,
+        sitecrafter.editor.front_fields_for_page(page, text, files, s.content_roots), text)
+    shell_inspector_refresh(mut s, move files)
 }
 
 /// Write the typed fields into the open file's text. False when they could not be written.
 fn shell_details_apply(mut s: ShellState) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if !shell_details_pending(s.authoring, s.active_id) { return true }
     let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
-    shell_details_sync(mut s.authoring, text, s.active_id)
-    let result = shell_authoring_apply_metadata(text, s.authoring)
+    let data = shell_data_available(s)
+    let format = shell_data_format_open(s)
+    if data { shell_data_sync(mut s.authoring, text, s.active_id, format, shell_data_folder_open(s), shell_data_schema(s)) } else { shell_details_sync(mut s.authoring, text, s.active_id) }
+    // The entry that was typed in is gone, and the message says so.
+    if data && !shell_details_changed(s.authoring) { return s.authoring.meta_error.is_empty() }
+    let result = if data { shell_data_apply(text, s.authoring) } else { shell_authoring_apply_metadata(text, s.authoring) }
     if !result.ok {
         s.authoring.meta_error = result.error.clone()
         return false
     }
-    if result.text != text {
-        let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
-        let edit = sitecrafter.editor.Edit.replace(sitecrafter.editor.Span.new(0u64, text.len()), result.text)
-        if !(sitecrafter.app.TabSession.apply_edits(mut s.session, s.active_id, revision, [edit]) is .Applied { .. }) {
-            s.authoring.meta_error = "The page changed at the same moment. Apply again."
-            return false
-        }
-        let _ = shell_reload_editor(mut s, s.editor_generation + 1u64)
-        shell_refresh_content_tree(mut s)
-    }
+    if result.text != text && !shell_details_write(mut s, text, result.text) { return false }
+    let open = s.authoring.meta_data.open
+    if data { shell_data_reopen(mut s.authoring, result.text, open) }
     shell_details_discard(mut s.authoring)
     shell_details_refresh(mut s)
-    s.editor_note = "Page details applied. Save to keep them."
+    s.editor_note = if data { "Changes applied. Save to keep them." } else { "Page details applied. Save to keep them." }
+    true
+}
+
+/// Replace the open file's text in the editor. False when it changed in the meantime.
+fn shell_details_write(mut s: ShellState, text: str, next: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+    let edit = sitecrafter.editor.Edit.replace(sitecrafter.editor.Span.new(0u64, text.len()), next)
+    if !(sitecrafter.app.TabSession.apply_edits(mut s.session, s.active_id, revision, [edit]) is .Applied { .. }) {
+        s.authoring.meta_error = "The file changed at the same moment. Try again."
+        return false
+    }
+    let _ = shell_reload_editor(mut s, s.editor_generation + 1u64)
+    shell_refresh_content_tree(mut s)
     true
 }
 
@@ -164,7 +201,7 @@ fn shell_details_draw(mut v: ui.View<Msg>, a: ShellAuthoringState, inspector: Sh
     }
     shell_panel_scroll(mut v, "details_body", 12.0) { mut v =>
         if shell_authoring_metadata_editable(a.meta_status) {
-            shell_details_fields(mut v, a)
+            shell_details_fields(mut v, a, inspector.inspection)
         } else {
             blood_ui.components.alert.alert(mut v, "metadata_read_only", "Edit these details in Source",
                 shell_authoring_metadata_status_message(a.meta_status), .Info, shell_ui_theme())
@@ -174,6 +211,11 @@ fn shell_details_draw(mut v: ui.View<Msg>, a: ShellAuthoringState, inspector: Sh
             v.col("inspector", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v => shell_inspector_draw(mut v, info) }
         }
     }
+    shell_details_bar(mut v, a)
+}
+
+/// Discard and Apply, while something is typed.
+fn shell_details_bar(mut v: ui.View<Msg>, a: ShellAuthoringState) needs { serum.Appearance } {
     if !shell_details_changed(a) && a.meta_error.is_empty() { return }
     let bar = v.style(ui.Style { pad: ui.Insets.xy(16.0, 10.0) })
     shell_rule("details_bar_rule", mut v)
@@ -187,7 +229,9 @@ fn shell_details_draw(mut v: ui.View<Msg>, a: ShellAuthoringState, inspector: Sh
     }
 }
 
-priv fn shell_details_fields(mut v: ui.View<Msg>, a: ShellAuthoringState) needs { serum.Appearance } {
+priv fn shell_details_fields(
+    mut v: ui.View<Msg>, a: ShellAuthoringState, inspection: Option<sitecrafter.app.PageInspection>,
+) needs { serum.Appearance } {
     let d = a.meta_draft
     if a.meta_status is sitecrafter.editor.MetadataFormStatus.NoFrontMatter {
         serum.components.hint(mut v, "details_new", "This page has no front matter yet. Applying a field adds it.")
@@ -207,6 +251,7 @@ priv fn shell_details_fields(mut v: ui.View<Msg>, a: ShellAuthoringState) needs 
         shell_details_flag(mut v, "meta_sitemap", "Sitemap", d.sitemap, .Sitemap)
         shell_details_flag(mut v, "meta_noindex", "Noindex", d.noindex, .Noindex)
     }
+    shell_fields_draw(mut v, a.meta_fields, inspection)
     v.row("meta_custom", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
         shell_details_field(mut v, "meta_custom_key", "Another field", a.meta_custom_key, .CustomKey)
         shell_details_field(mut v, "meta_custom_value", "Value", a.meta_custom_value, .CustomValue)
