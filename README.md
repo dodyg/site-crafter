@@ -45,7 +45,7 @@ The **Plugins** page installs things that other people made: themes, snippets, s
 
 You'll need:
 
-- [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
+- [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29)
 - Clang 16 or newer
 - the Windows 10 or 11 SDK
 - Bouze, either on your `PATH` or as `bouze.exe` next to the app
