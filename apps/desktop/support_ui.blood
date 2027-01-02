@@ -1,0 +1,141 @@
+namespace sitecrafter.desktop
+
+// NFR-08: the diagnostics file for a bug report. The dialog shows exactly what is saved.
+
+@derive(Copy)
+pub enum ShellSupportMsg {
+    Open
+    Close
+    Names
+    Copy
+    Save
+}
+
+pub struct ShellSupportState {
+    pub open: bool = false
+    pub names: bool = false
+    pub text: str = ""
+    pub system: str = ""
+    pub note: str = ""
+    pub error: str = ""
+}
+
+/// "Microsoft Windows [Version 10.0.26300]", as Windows says it.
+priv fn shell_support_system() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("cmd.exe")
+    cmd.args = ["/d", "/c", "ver"]
+    let output: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.Nonzero { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+    if output is .Some(found) { found.stdout.trim().clone() } else { "Windows" }
+}
+
+priv fn shell_support_state_label(status: sitecrafter.app.BouzeRuntimeStatus) -> str {
+    match status {
+        .Ready => "ready",
+        .Missing => "missing",
+        .UnrecognizedVersion => "version not recognized",
+        .Incompatible => "too old",
+    }
+}
+
+priv fn shell_support_write(mut s: ShellState) needs { std.sys.Env, std.sys.Clock } {
+    let pages = 0u64
+    for i in 0..s.content.entries.len() {
+        if !s.content.entries[i].is_dir && s.content.entries[i].kind is .Page { pages += 1u64 }
+    }
+    let builds: Vec<sitecrafter.app.SupportBuild> = []
+    for build in s.diagnostics.recent {
+        builds.push(sitecrafter.app.SupportBuild { kind: build.kind.clone(), exit_code: build.exit_code, log: build.log.clone() })
+    }
+    s.support.text = sitecrafter.app.support_report(sitecrafter.app.SupportReportInput {
+        made: shell_current_date()
+        app_version: sitecrafter.app.SITE_CRAFTER_VERSION
+        system: s.support.system.clone()
+        processor: std.sys.Env.var_non_empty("PROCESSOR_ARCHITECTURE") ?? "unknown"
+        bouze_version: if s.bouze_runtime.version is .Some(version) { sitecrafter.app.bouze_version_text(version) } else { "unknown" }
+        bouze_state: shell_support_state_label(s.bouze_runtime.status)
+        bouze_source: if s.bouze_runtime.source is .Bundled { "came with the app" } else { "chosen on this computer" }
+        settings_file: match s.config_kind {
+            .BouzeYml => "bouze.yml",
+            .DouzeYml => "douze.yml",
+            .InferredDefault => "none, standard steps",
+            .ExplicitWorkflow => "chosen by hand",
+        }
+        pages
+        builds
+        project_root: s.project_root.clone()
+        home: std.sys.Env.var_non_empty("USERPROFILE") ?? ""
+        include_names: s.support.names
+    })
+}
+
+pub fn shell_support_handle(mut s: ShellState, message: ShellSupportMsg) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    match message {
+        .Open => {
+            s.support = ShellSupportState { open: true, system: shell_support_system() }
+            s.search.open = false
+            shell_support_write(mut s)
+        },
+        .Close => s.support = ShellSupportState {},
+        .Names => {
+            s.support.names = !s.support.names
+            s.support.note = ""
+            shell_support_write(mut s)
+        },
+        .Copy => if s.host_handle != 0u64 && ui.engine.host_clipboard_write(s.host_handle, s.support.text) {
+            s.support.note = "Copied."
+            s.support.error = ""
+        } else {
+            s.support.error = "The clipboard is not available."
+        },
+        .Save => {
+            let .Some(folder) = shell_workspace_pick_folder("Choose where to save the diagnostics file") else { return }
+            let path = shell_support_path(folder)
+            if path.is_empty() || !sitecrafter.app.write_text_atomic(path, s.support.text) {
+                s.support.error = "The file could not be saved there. Choose another folder."
+                return
+            }
+            s.support.error = ""
+            s.support.note = "Saved as ${path}"
+        },
+    }
+}
+
+/// A name that is not taken yet.
+fn shell_support_path(folder: str) -> str needs { std.sys.Fs } {
+    let root = sitecrafter.app.project_normalize_path(folder)
+    for i in 1..100u64 {
+        let path = shell_project_disk_path(root, if i == 1u64 { "site-crafter-diagnostics.txt" } else { "site-crafter-diagnostics-${i}.txt" })
+        let taken = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true }
+        if !taken { return path }
+    }
+    ""
+}
+
+pub fn shell_support_draw(mut v: ui.View<Msg>, s: ShellSupportState) needs { serum.Appearance } {
+    if !s.open { return }
+    let theme = shell_ui_theme()
+    blood_ui.components.dialog.dialog(mut v, "shell_support_dialog", shell_workspace_dialog_props(.Lg), theme, Msg.Support(.Close), |mut v| {
+        blood_ui.components.dialog.dialog_header(mut v, "header", "Diagnostics file",
+            "For a bug report. Nothing is sent: you save or copy the text below.", theme)
+        let p = serum.palette()
+        let frame = v.style(ui.Style { bg: .Some(p.raised), border_w: 1.0, border: .Some(p.border), radius: 6.0, pad: ui.Insets.all(10.0) })
+        v.scroll("support_text", ui.Box { w: .Fill, h: .Fixed { pt: 260.0 }, style: frame }) { mut v =>
+            shell_page_text(mut v, "text", s.text)
+        }
+        blood_ui.components.checkbox.checkbox_row(mut v, "support_names", "Include file names and build messages",
+            "They can contain text from your pages. Read the file before you share it.",
+            blood_ui.components.checkbox.from_bool(s.names), false, theme, Msg.Support(.Names))
+        shell_page_error(mut v, "support_error", "Not done", s.error)
+        if !s.note.is_empty() { serum.components.hint(mut v, "support_note", s.note) }
+        v.row("support_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            serum.components.action(mut v, "support_close", "Close", .Ghost, Msg.Support(.Close))
+            serum.components.action(mut v, "support_copy", "Copy", .Secondary, Msg.Support(.Copy))
+            serum.components.action(mut v, "support_save", "Save…", .Primary, Msg.Support(.Save))
+        }
+    })
+}

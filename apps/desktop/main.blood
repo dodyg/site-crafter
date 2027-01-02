@@ -102,6 +102,8 @@ enum Msg {
     Appearance(ShellAppearanceMsg)
     Plugins(ShellPluginsMsg)
     Help(ShellHelpMsg)
+    Support(ShellSupportMsg)
+    Git(ShellGitMsg)
 }
 
 @derive(Copy, Eq, Show)
@@ -193,6 +195,8 @@ struct ShellState {
     workspace_session_payload: str = ""
     last_host_poll_ms: u64 = 0u64
     host_handle: u64 = 0u64
+    support: ShellSupportState = ShellSupportState {}
+    git: ShellGitState = ShellGitState {}
     appearance: ShellAppearanceState
     plugins: ShellPluginsState = ShellPluginsState {}
     scripts: ShellScriptsState = ShellScriptsState {}
@@ -369,6 +373,7 @@ priv fn shell_draw(_wid: Win, s: ShellState, mut v: ui.View<Msg>) needs { serum.
         shell_runtime_update_draw(mut v, s.runtime_update)
         shell_github_pages_draw(mut v, s.github_pages)
         shell_search_draw(mut v, s.search)
+        shell_support_draw(mut v, s.support)
         shell_quit_draw(mut v, s.quit)
         shell_plugins_remove_draw(mut v, s.plugins)
         shell_ui_draw_toast(mut v, s.ui, Msg.DismissToast, Msg.UndoDelete)
@@ -868,7 +873,11 @@ priv fn shell_auth_host_submit_relocate(mut s: ShellState, is_rename: bool) need
         sitecrafter.app.page_ops_plan_move(s.content_roots, files, rel, s.authoring.move_folder)
     }
     match outcome {
-        .Planned(plan) => shell_authoring_prepare_relocate_confirm(mut s.authoring, plan),
+        .Planned(plan) => {
+            shell_authoring_prepare_relocate_confirm(mut s.authoring, plan)
+            s.authoring.relocate_redirect = shell_redirect_offer(s, plan)
+            s.authoring.relocate_add_redirect = s.authoring.relocate_redirect is .Ready(_)
+        },
         .Rejected(err) => s.authoring.error = shell_authoring_page_error_label(err),
     }
 }
@@ -890,6 +899,28 @@ priv fn shell_auth_host_close_after_removal(mut s: ShellState, mut cmds: ui.Cmds
             s.editor_note = "Page removed; no file open."
         },
     }
+}
+
+/// A redirect from the page's old address, when the site is set up for it.
+priv fn shell_redirect_offer(s: ShellState, plan: sitecrafter.app.PageOpsRelocatePlan) -> sitecrafter.app.PageRedirectOffer needs { std.sys.Fs } {
+    let config_path = if s.workflow_display.is_empty() { sitecrafter.app.project_workflow_path(s.project_root, "", .BouzeYml) } else { s.workflow_display.clone() }
+    let config = sitecrafter.app.read_text_file(config_path) ?? ""
+    let list: Option<str> = .None
+    if sitecrafter.app.page_redirect_data_path(config) is .Some(path) {
+        let disk = shell_project_disk_path(s.project_root, path)
+        list = sitecrafter.app.read_text_file(disk)
+        // A list that is there but can't be read must not be replaced.
+        if list is .None && shell_auth_host_disk_exists(disk) { return .ByHand { path } }
+    }
+    sitecrafter.app.page_redirect_offer(config, list, plan.old_url, plan.new_url)
+}
+
+priv fn shell_path_unsaved(s: ShellState, rel: str) -> bool {
+    for id in sitecrafter.app.TabSession.tab_ids(s.session) {
+        if !(sitecrafter.app.TabSession.tab_is_dirty(s.session, id) ?? false) { continue }
+        if shell_template_same_path(rel, shell_project_relative(s.project_root, sitecrafter.app.TabSession.tab_path(s.session, id) ?? "")) { return true }
+    }
+    false
 }
 
 priv fn shell_auth_host_confirm_relocate(mut s: ShellState, update_links: bool, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
@@ -917,6 +948,12 @@ priv fn shell_auth_host_confirm_relocate(mut s: ShellState, update_links: bool, 
             return
         },
     }
+    // Read the list again: it may have changed while the dialog was open.
+    let redirect = if s.authoring.relocate_add_redirect { shell_redirect_offer(s, plan) } else { sitecrafter.app.PageRedirectOffer.NotNeeded }
+    if redirect is .Ready(change) && shell_path_unsaved(s, change.path) {
+        s.authoring.error = "${change.path} has unsaved edits. Save it first, or move the page without a redirect."
+        return
+    }
     let src_disk = shell_project_disk_path(s.project_root, action.source_path)
     let dst_disk = shell_project_disk_path(s.project_root, action.destination_path)
     if !shell_auth_host_move_disk(src_disk, dst_disk) {
@@ -936,6 +973,13 @@ priv fn shell_auth_host_confirm_relocate(mut s: ShellState, update_links: bool, 
     shell_refresh_content_tree(mut s)
     shell_open_content_entry(mut s, dest, .Page, false, mut cmds)
     let detail = if update_links { "${dest} · ${updated} file(s) updated" } else { dest }
+    if redirect is .Ready(change) {
+        if !sitecrafter.app.write_text_atomic(shell_project_disk_path(s.project_root, change.path), change.text) {
+            shell_ui_show_toast(mut s.ui, .Danger, "Page ${kind_label}, without the redirect", "${change.path} could not be written.")
+            return
+        }
+        detail = "${detail} · ${change.from} now leads here"
+    }
     shell_ui_show_toast(mut s.ui, .Success, "Page ${kind_label}", detail)
 }
 
@@ -1066,6 +1110,7 @@ priv fn shell_authoring_host_handle(
         ShellAuthoringMsg.PageCreateSubmit => shell_auth_host_submit_create(mut s, mut cmds),
         ShellAuthoringMsg.PageRenameSubmit => shell_auth_host_submit_relocate(mut s, true),
         ShellAuthoringMsg.PageMoveSubmit => shell_auth_host_submit_relocate(mut s, false),
+        ShellAuthoringMsg.RelocateRedirect => s.authoring.relocate_add_redirect = !s.authoring.relocate_add_redirect,
         ShellAuthoringMsg.RelocateConfirm { update_links } => shell_auth_host_confirm_relocate(mut s, update_links, mut cmds),
         ShellAuthoringMsg.DeleteConfirm => shell_auth_host_confirm_delete(mut s, mut cmds),
     }
@@ -2306,7 +2351,7 @@ priv fn shell_default_initial_file(
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { ui.WindowHost, sitecrafter.drop.DropHost, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemProcess } {
         let data_dir = shell_workspace_data_dir()
         let requested_project_root = match std.sys.Env.var_non_empty("SITECRAFTER_PROJECT") {
             Option.Some(root) => root,
@@ -2563,13 +2608,16 @@ pub fn main() -> u8 {
                         match shell_build_poll(mut build_slot) {
                             .Completed { job, exit_code, stdout, stderr } => {
                                 let command = sitecrafter.app.preview_command_line(s.bouze_runtime.program, project_root, job.staging_root, preview_options)
-                                let output = sitecrafter.app.parse_build_output(command, exit_code, stdout, stderr, project_root)
+                                // Messages name pages by address, so the list of pages has to be current.
+                                shell_refresh_content_tree(mut s)
+                                let output = sitecrafter.app.build_output_with_pages(
+                                    sitecrafter.app.parse_build_output(command, exit_code, stdout, stderr, project_root), s.content.entries, s.project_root)
                                 let ok = !output.failed
                                 shell_record_build_output(mut s.diagnostics, output, s.project_root)
+                                shell_remember_build(mut s.diagnostics, "Preview build", output)
                                 let _ = sitecrafter.app.PreviewRuntime.complete_build(mut runtime, job, ok)
                                 s.side.stale = true
                                 shell_try_start_build(mut build_slot, mut runtime, now_ms, s.bouze_runtime.program, project_root, preview_options, s.bouze_runtime.status is .Ready)
-                                shell_refresh_content_tree(mut s)
                             },
                             .Idle => shell_try_start_build(mut build_slot, mut runtime, now_ms, s.bouze_runtime.program, project_root, preview_options, s.bouze_runtime.status is .Ready),
                             .Running => {
@@ -2580,6 +2628,9 @@ pub fn main() -> u8 {
                         shell_scripts_tick(mut s)
                         shell_side_tick(mut s, now_ms)
                         if s.page is .Media { shell_library_load_next(mut s.library, s.project_root) }
+                        if sitecrafter.drop.drop_attach() {
+                            shell_drop_files(mut s, sitecrafter.drop.drop_take(), mut cmds)
+                        }
                     }
                     .Quit => shell_quit(mut s, "", mut cmds),
                     .Quitting(message) => shell_quit_handle(mut s, message, mut cmds),
@@ -2755,6 +2806,8 @@ pub fn main() -> u8 {
                     .Appearance(message) => shell_appearance_handle(mut s, move message),
                     .Plugins(message) => shell_plugins_handle(mut s, move message, mut cmds),
                     .Help(message) => shell_help_handle(mut s, move message),
+                    .Support(message) => shell_support_handle(mut s, message),
+                    .Git(message) => shell_git_handle(mut s, move message),
                 }
                 if completion is .Narrow { shell_completion_retype(mut s) }
                 if typed { shell_completion_typed(mut s) }

@@ -1,0 +1,89 @@
+namespace sitecrafter.app
+
+priv fn pages_test_run(files: [(str, str)], stderr: str) -> Vec<Diagnostic> needs { std.sys.Fs } {
+    let inputs: Vec<sitecrafter.editor.ContentFileInput> = []
+    for file in files {
+        let path = "C:/site/${file.0}"
+        let folder = path[0u64..(path.rfind("/") ?? 0u64)].clone()
+        assert try { std.sys.Fs.make_dir_all(folder)?; true } catch { std.sys.IoError { .. } => false }
+        assert write_text_atomic(path, file.1)
+        inputs.push(sitecrafter.editor.ContentFileInput { path, text: file.1.clone() })
+    }
+    let tree = sitecrafter.editor.content_tree_build("C:/site", inputs, "2027-01-02")
+    diagnostics_with_pages(parse_build_output("bouze", 1i64, "", stderr, "C:/site"), tree.entries, "C:/site")
+}
+
+priv fn pages_test_row(found: Vec<Diagnostic>, index: u64) -> str {
+    if index >= found.len() { "" } else { "${diagnostic_location(found[index])} ${found[index].message}" }
+}
+
+test "a template error opens the page's own file at its own line" {
+    provide { std.sys.MemFs } {
+        let found = pages_test_run([("_content/d/A b é.md", "---\ntitle: a\n---\nhi\n\né {% if a %}\n")],
+            "error: liquid: /d/A b é/index.md: line 3, col 3: unclosed {% if %}")
+        assert pages_test_row(found, 0u64) == "_content/d/A b é.md:6:3 unclosed {% if %}"
+        let custom = pages_test_run([("_content/bad.md", "---\r\npermalink: /x/y.html\r\n---\r\n{{ a | }}\r\n")],
+            "error: liquid: /x/y.md: line 1, col 1: expected filter name after '|'")
+        assert pages_test_row(custom, 0u64) == "_content/bad.md:4:1 expected filter name after '|'"
+    }
+}
+
+test "a mistake inside an include opens the page without a wrong line" {
+    provide { std.sys.MemFs } {
+        let found = pages_test_run([("_content/bad.md", "---\ntitle: a\n---\n\n{% include \"broken.html\" %}\n")],
+            "error: liquid: /bad/index.md: line 1, col 1: unclosed {% if %}")
+        assert pages_test_row(found, 0u64) == "_content/bad.md unclosed {% if %} (here, or in a file this page includes)"
+    }
+}
+
+test "missing includes and layouts point at the line that asks for them" {
+    provide { std.sys.MemFs } {
+        let files = [("_content/bad.md", "---\ntitle: a\nlayout: nope.html\n---\nx\n{% include 'gone.html' %}\n")]
+        let found = pages_test_run(files, "error: liquid: /bad/index.md: include 'gone.html' not found in '/_includes/'\nerror: layout 'nope.html' not found in '/_includes/' (used by '/bad/index.html')")
+        assert pages_test_row(found, 0u64) == "_content/bad.md:6:12 include 'gone.html' not found in '/_includes/'"
+        assert pages_test_row(found, 1u64) == "_content/bad.md:3:1 layout 'nope.html' not found in '/_includes/'"
+    }
+}
+
+test "each broken link has its own row, and one from a template opens the page" {
+    provide { std.sys.MemFs } {
+        let files = [("_content/bad.md", "---\ntitle: a\n---\n[a](/nope/) [b](/nada/)\n"), ("_content/index.md", "hi\n")]
+        let found = pages_test_run(files, "error: check-links: 3 broken link(s):\n/bad/index.html: broken link '/nope/' (resolved to '/nope/')\n/bad/index.html: broken link '/nada/' (resolved to '/nada/')\n/index.html: broken link '/menu/' (resolved to '/menu/')")
+        assert found.len() == 3u64
+        assert pages_test_row(found, 0u64) == "_content/bad.md:4:4 broken link '/nope/'"
+        assert pages_test_row(found, 1u64) == "_content/bad.md:4:16 broken link '/nada/'"
+        assert pages_test_row(found, 2u64) == "_content/index.md broken link '/menu/'"
+    }
+}
+
+test "code blocks are found only when it is certain which one is meant" {
+    provide { std.sys.MemFs } {
+        let bad = "error: check-code: /bad/index.html: invalid json fence"
+        assert pages_test_row(pages_test_run([("_content/bad.md", "---\na: b\n---\n```json\n{a\n```\n")], bad), 0u64) == "_content/bad.md:4:1 invalid json fence"
+        assert pages_test_row(pages_test_run([("_content/bad.md", "```json\n{}\n```\n```json\n{a\n```\n")], bad), 0u64) == "_content/bad.md invalid json fence"
+        let open = "error: check-markdown: /bad/index.md: unclosed code fence starting at line 2"
+        assert pages_test_row(pages_test_run([("_content/bad.md", "---\na: b\n---\nx\n```js\ny\n")], open), 0u64) == "_content/bad.md:5:1 a code block is never closed"
+        assert pages_test_row(pages_test_run([("_content/bad.md", "{% if a %}\n```js\ny\n{% endif %}\n")], open), 0u64) == "_content/bad.md a code block is never closed"
+    }
+}
+
+test "an address without one certain file is named but not linked" {
+    provide { std.sys.MemFs } {
+        let twice = [("_content/a.md", "---\npermalink: /same/\n---\n"), ("_content/b.md", "---\npermalink: /same/\n---\n")]
+        let found = pages_test_run(twice, "error: liquid: /same/index.md: line 1, col 1: unclosed {% if %}")
+        assert pages_test_row(found, 0u64) == " /same/index.md: unclosed {% if %}"
+        assert !diagnostic_nav_entry(found[0u64], "C:/site").can_open
+        let second = pages_test_run([("_content/blog/index.md", "---\na: b\n---\n{% if x %}\n")], "error: liquid: /blog/page/2/index.md: line 1, col 1: unclosed {% if %}")
+        assert pages_test_row(second, 0u64) == "_content/blog/index.md:4:1 unclosed {% if %}"
+    }
+}
+
+test "messages that already name their file stay as they are" {
+    provide { std.sys.MemFs } {
+        let found = pages_test_run([("_content/bad.md", "---\ntitle: [a\n---\n")],
+            "error: frontmatter: /_content/bad.md: yaml(2,1): unterminated flow collection\nerror: unknown built-in step 'nope'")
+        assert found.len() == 2u64
+        assert pages_test_row(found, 0u64) == "_content/bad.md:2:1 unterminated flow collection"
+        assert pages_test_row(found, 1u64) == " unknown built-in step 'nope'"
+    }
+}

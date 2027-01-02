@@ -1,0 +1,158 @@
+namespace sitecrafter.app
+
+// DEV-02: reading what Git reports about the site, and the arguments for the few things the
+// app does with it. Nothing here commits, pushes or throws away work by itself.
+
+@derive(Copy, Eq, Show)
+pub enum GitChangeKind {
+    Added
+    Changed
+    Deleted
+    Renamed
+    Untracked
+    Conflict
+}
+
+@derive(Eq, Show)
+pub struct GitChange {
+    /// From the top of the repository, which can be above the site.
+    pub path: str
+    pub old_path: str = ""
+    pub kind: GitChangeKind
+}
+
+/// A file with both staged and later changes is in both lists.
+@derive(Eq, Show)
+pub struct GitChanges {
+    pub branch: str = ""
+    pub upstream: str = ""
+    pub ahead: u64 = 0u64
+    pub behind: u64 = 0u64
+    pub staged: Vec<GitChange> = []
+    pub changed: Vec<GitChange> = []
+    /// Files of the app and built pages that are not listed.
+    pub hidden: u64 = 0u64
+}
+
+/// Every command starts with these: no background locks, no helper
+/// programs named by the repository, paths as they are.
+priv fn git_args(rest: [str]) -> Vec<str> {
+    let out: Vec<str> = ["--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.quotepath=off", "-c", "color.ui=false"]
+    for part in rest { out.push(part.clone()) }
+    out
+}
+
+pub fn git_status_args() -> Vec<str> { git_args(["status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"]) }
+/// The site's folder below the top of the repository, with a slash at the end, or nothing.
+pub fn git_prefix_args() -> Vec<str> { git_args(["rev-parse", "--show-prefix"]) }
+pub fn git_top_args() -> Vec<str> { git_args(["rev-parse", "--show-toplevel"]) }
+pub fn git_stage_args(path: str) -> Vec<str> { git_args(["add", "--", path.clone()]) }
+/// A repository without commits has no HEAD to go back to.
+pub fn git_unstage_args(path: str, has_commits: bool) -> Vec<str> {
+    if has_commits { git_args(["restore", "--staged", "--", path.clone()]) } else { git_args(["rm", "--cached", "--quiet", "--", path.clone()]) }
+}
+pub fn git_diff_args(path: str, staged: bool) -> Vec<str> {
+    if staged { git_args(["diff", "--no-ext-diff", "--no-textconv", "--cached", "--", path.clone()]) }
+    else { git_args(["diff", "--no-ext-diff", "--no-textconv", "--", path.clone()]) }
+}
+pub fn git_commit_args(message: str) -> Vec<str> { git_args(["commit", "-m", message.clone()]) }
+
+priv fn git_kind(code: u8) -> GitChangeKind {
+    if code == 65u8 || code == 67u8 { return .Added }
+    if code == 68u8 { return .Deleted }
+    if code == 82u8 { return .Renamed }
+    .Changed
+}
+
+/// The text after `count` fields, each ended by one space.
+priv fn git_after_fields(record: str, count: u64) -> str {
+    let at = 0u64
+    let left = count
+    while at < record.len() && left > 0u64 {
+        if record.byte(at) == 32u8 { left -= 1u64 }
+        at += 1u64
+    }
+    record[at..record.len()].clone()
+}
+
+/// Whether a new file is one the app or a build made. Files Git already follows always show.
+priv fn git_generated(path: str, hidden_folders: [str]) -> bool {
+    // What the app keeps with a site, such as its template's forms, belongs in the repository.
+    if path.contains(".bouze/site-crafter/") { return false }
+    for folder in hidden_folders {
+        if !folder.is_empty() && path.starts_with("${folder}/") { return true }
+    }
+    false
+}
+
+priv fn git_count(text: str) -> u64 {
+    let value = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 48u8 && b <= 57u8 && value < 100000000u64 { value = value * 10u64 + (b - 48u8).to_u64() }
+    }
+    value
+}
+
+/// Read `git status --porcelain=v2 --branch -z`.
+pub fn git_changes_parse(output: str, hidden_folders: [str]) -> GitChanges {
+    let out = GitChanges {}
+    let records = output.split("\0")
+    let i = 0u64
+    while i < records.len() {
+        let record = records[i].clone()
+        i += 1u64
+        if record.starts_with("# branch.head ") {
+            out.branch = record[14u64..record.len()].clone()
+        } else if record.starts_with("# branch.upstream ") {
+            out.upstream = record[18u64..record.len()].clone()
+        } else if record.starts_with("# branch.ab ") {
+            let parts = record.split(" ")
+            if parts.len() >= 4u64 {
+                out.ahead = git_count(parts[2u64])
+                out.behind = git_count(parts[3u64])
+            }
+        } else if record.starts_with("? ") {
+            let path = record[2u64..record.len()].clone()
+            if git_generated(path, hidden_folders) { out.hidden += 1u64 } else {
+                out.changed.push(GitChange { path, kind: .Untracked })
+            }
+        } else if record.starts_with("u ") {
+            out.changed.push(GitChange { path: git_after_fields(record, 10u64), kind: .Conflict })
+        } else if (record.starts_with("1 ") || record.starts_with("2 ")) && record.len() > 4u64 {
+            let renamed = record.starts_with("2 ")
+            let path = git_after_fields(record, if renamed { 9u64 } else { 8u64 })
+            let old_path = ""
+            if renamed && i < records.len() {
+                old_path = records[i].clone()
+                i += 1u64
+            }
+            let index_code = record.byte(2u64)
+            let work_code = record.byte(3u64)
+            if index_code != 46u8 { out.staged.push(GitChange { path: path.clone(), old_path: old_path.clone(), kind: git_kind(index_code) }) }
+            if work_code != 46u8 { out.changed.push(GitChange { path, old_path, kind: git_kind(work_code) }) }
+        }
+    }
+    out
+}
+
+pub fn git_change_label(kind: GitChangeKind) -> str {
+    match kind {
+        .Added => "New",
+        .Changed => "Changed",
+        .Deleted => "Deleted",
+        .Renamed => "Renamed",
+        .Untracked => "New, not in Git yet",
+        .Conflict => "Conflict",
+    }
+}
+
+/// Why a commit can't be made yet, or "".
+pub fn git_commit_problem(changes: GitChanges, message: str) -> str {
+    for change in changes.changed {
+        if change.kind is .Conflict { return "Some files have conflicts. Settle them first, then stage them." }
+    }
+    if changes.staged.is_empty() { return "Stage at least one file first." }
+    if message.trim().is_empty() { return "Write a message that says what changed." }
+    ""
+}

@@ -7,7 +7,7 @@
 | Date | 2026-12-28 |
 | Product | Site Crafter desktop application |
 | Build engine | Bouze static site generator |
-| Bouze baseline | v0.2.0; docs and source reviewed at `main` commit `5394884` (2026-12-28) |
+| Bouze baseline | v0.2.0; docs and source reviewed at `main` commit `5394884` (2026-12-28). The v0.2.0 tag prints `bouze 0.1.0` as its version |
 
 This document defines the product, user experience requirements, release scope, and Bouze integration contract for Site Crafter. It deliberately does not select the desktop UI framework, implementation language, or packaging technology.
 

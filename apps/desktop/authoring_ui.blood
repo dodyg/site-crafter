@@ -87,6 +87,7 @@ pub enum ShellAuthoringMsg {
     PageRenameSubmit
     PageMoveSubmit
     RelocateConfirm { update_links: bool }
+    RelocateRedirect
     DeleteConfirm
 }
 
@@ -126,6 +127,8 @@ pub struct ShellAuthoringState {
     pub move_folder: str = ""
 
     pub relocate_plan: Option<sitecrafter.app.PageOpsRelocatePlan> = .None
+    pub relocate_redirect: sitecrafter.app.PageRedirectOffer = .NotNeeded
+    pub relocate_add_redirect: bool = false
     pub delete_plan: Option<sitecrafter.app.PageOpsDeletePlan> = .None
 }
 
@@ -672,6 +675,24 @@ priv fn shell_authoring_reference_summary(
     "References: ${report.known.len()} simple, ${report.dynamic.len()} dynamic, ${report.unsupported.len()} unsupported; ${patches} file(s) can be updated."
 }
 
+/// What the redirect line in the dialog says below its box.
+fn shell_redirect_detail(plan: sitecrafter.app.PageRedirectPlan) -> str {
+    let text = "Adds ${plan.from} to ${plan.path}."
+    if plan.retargeted > 0u64 { text = "${text} Older redirects to it will go straight to ${plan.to}." }
+    if plan.removed { text = "${text} The redirect away from ${plan.to} is taken out, as the page is there again." }
+    text
+}
+
+priv fn shell_authoring_draw_redirect(mut v: ui.View<Msg>, s: ShellAuthoringState, theme: blood_ui.styles.theme.Theme) needs { serum.Appearance } {
+    match s.relocate_redirect {
+        .Ready(plan) => blood_ui.components.checkbox.checkbox_row(mut v, "relocate_redirect", "Send visitors from the old address to the new one",
+            shell_redirect_detail(plan), blood_ui.components.checkbox.from_bool(s.relocate_add_redirect), false, theme, Msg.Authoring(.RelocateRedirect)),
+        .NotSetUp => serum.components.hint(mut v, "relocate_redirect_setup", "The old address will stop working. To redirect it, use the Add redirects recipe in Build workflow first."),
+        .ByHand { path } => serum.components.hint(mut v, "relocate_redirect_hand", "The old address will stop working. Add a redirect in ${path} yourself: the app can't change that file safely."),
+        .NotNeeded => (),
+    }
+}
+
 priv fn shell_authoring_draw_relocate_confirm(
     mut v: ui.View<Msg>,
     s: ShellAuthoringState,
@@ -702,6 +723,7 @@ priv fn shell_authoring_draw_relocate_confirm(
                     theme,
                 )
             }
+            shell_authoring_draw_redirect(mut v, s, theme)
             v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
                 shell_authoring_cancel_button(mut v, "Cancel", theme)
                 blood_ui.components.button.button(

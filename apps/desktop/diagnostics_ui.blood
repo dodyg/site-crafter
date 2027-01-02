@@ -16,6 +16,16 @@ struct ShellDiagnostics {
     log_pages: Vec<str> = []
     show_log: bool = false
     first: u64 = 0u64
+    /// The last builds, newest first, for the diagnostics file.
+    recent: Vec<sitecrafter.app.SupportBuild> = []
+}
+
+priv fn shell_remember_build(mut panel: ShellDiagnostics, kind: str, output: sitecrafter.app.BuildOutput) {
+    let old = move panel.recent
+    panel.recent = [sitecrafter.app.SupportBuild { kind: kind.clone(), exit_code: output.exit_code, log: output.raw_log.clone() }]
+    for build in move old {
+        if panel.recent.len() < sitecrafter.app.SUPPORT_BUILDS { panel.recent.push(move build) }
+    }
 }
 
 // Bound each page by both line count and UTF-8 bytes, keeping every byte.
@@ -93,6 +103,7 @@ priv fn shell_diagnostics_draw(mut v: ui.View<Msg>, panel: ShellDiagnostics, car
             v.text("summary", panel.summary, serum.body(mut v))
             v.space()
             serum.components.action(mut v, "help", "Help", .Ghost, Msg.Help(.Topic("build-fails")))
+            serum.components.action(mut v, "report", "Diagnostics file…", .Ghost, Msg.Support(.Open))
             if panel.entries.len() > 0u64 {
                 serum.components.action(mut v, "log", if panel.show_log { "Diagnostics" } else { "Build log" }, .Secondary, Msg.Diagnostics(.ToggleLog))
             }

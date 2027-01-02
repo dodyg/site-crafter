@@ -16,6 +16,10 @@ You can edit a Markdown page as formatted blocks (Visual), as plain text (Source
 
 The sidebar also has your media library, the build steps, the site settings and the app's own themes and fonts. The buttons above the page show its details, what it links to, any problems, and earlier saves you can go back to.
 
+You can drop images and other files from File Explorer onto the window. They are copied into the site and added to the open page. When you rename or move a page, the app can update the links to it and redirect its old address.
+
+If the site is in a Git repository, **Changes** shows what you changed since the last commit and lets you commit the files you choose. It never commits or pushes by itself.
+
 **Open preview** shows the site in your browser. When you're happy with it, **Publish** builds the final version for you to export. Putting it on a web host is up to you.
 
 If you quit with unsaved work, the app asks first. If it crashes, it offers to bring your text back.
@@ -83,7 +87,7 @@ blood pkg fetch
 
 Run `blood test` as you go, and `blood check` and `blood lint` before you commit.
 
-The app itself is in `apps/desktop`. Behind it, `packages/editor` handles text and languages, `packages/editor.ui` draws the editor, and `packages/app` looks after projects, builds, previews and exports. The buttons, dialogs and other controls are in `packages/serum_ui` and `packages/blood_ui`.
+The app itself is in `apps/desktop`. Behind it, `packages/editor` handles text and languages, `packages/editor.ui` draws the editor, and `packages/app` looks after projects, builds, previews and exports. `packages/file_drop` is the small piece of C that lets Windows drop files on the window. The buttons, dialogs and other controls are in `packages/serum_ui` and `packages/blood_ui`.
 
 [The requirements](docs/requirements.md) say what we're aiming for, and [the editor plan](docs/editor-control-plan.md) keeps track of how far along it is.
 

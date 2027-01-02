@@ -458,3 +458,48 @@ test "media flow links files inside the body of an html page" {
         == "<html><body><p>Hi</p>\n\n<a href=\"assets/guide.pdf\">guide.pdf</a>\n</body></html>"
     assert media_flow_reference_plan("bouze.yml", "a", sitecrafter.editor.Span.new(1u64, 1u64), .Image, "", "a.png") is .None
 }
+
+test "several files go into the page as one edit with a paragraph each" {
+    let page_text = "Hi\r\n"
+    let files = [
+        MediaFlowReference { kind: .Image, label: "", reference_path: "assets/a.png" },
+        MediaFlowReference { kind: .Document, label: "", reference_path: "assets/b.pdf" },
+    ]
+    let plan = media_flow_references_plan("_content/a.md", page_text, sitecrafter.editor.Span.new(0u64, 0u64), files) ?? media_flow_test_bad_edit()
+    assert plan.edits.len() == 1u64
+    assert media_flow_test_apply(plan, page_text) == "Hi\r\n\r\n![](assets/a.png)\r\n\r\n[b.pdf](assets/b.pdf)\r\n"
+    assert media_flow_references_plan("_content/a.md", page_text, sitecrafter.editor.Span.new(0u64, 0u64), []) is .None
+}
+
+test "added files are copied, reused when already in the site, and never replace another" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/site/_content/assets")?
+        std.sys.Fs.make_dir_all("/photos")?
+        std.sys.Fs.write_atomic("/site/_content/assets/cat.png", "old")?
+        std.sys.Fs.write_atomic("/photos/cat.png", "new")?
+        std.sys.Fs.write_atomic("/photos/run.exe", "x")?
+        let added = media_flow_add_files("/site", "_content/blog/post.md", "_content", "_content/assets",
+            ["/photos/cat.png", "/site/_content/assets/cat.png", "/photos/run.exe", "/photos/gone.png"])
+        assert added.paths.len() == 2u64
+        assert added.problems.len() == 2u64
+        assert added.paths[0u64] != "_content/assets/cat.png"
+        assert added.paths[1u64] == "_content/assets/cat.png"
+        assert added.references[1u64].reference_path == "../assets/cat.png"
+        assert std.sys.Fs.read_text("/site/_content/assets/cat.png")? == "old"
+        assert std.sys.Fs.read_text("/site/${added.paths[0u64]}")? == "new"
+        assert std.sys.Fs.read_text("/photos/cat.png")? == "new"
+    }
+}
+
+test "added documents keep the name people know as their link text" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/site/_content/assets")?
+        std.sys.Fs.make_dir_all("C:/in")?
+        assert write_text_atomic("C:/in/Price list (new).pdf", "x")
+        let added = media_flow_add_files("C:/site", "_content/page.md", "_content", "_content/assets", ["C:\\in\\Price list (new).pdf"])
+        assert added.paths == ["_content/assets/Price-list-new.pdf"]
+        assert read_text_file("C:/in/Price list (new).pdf") == .Some("x")
+        let .Some(plan) = media_flow_references_plan("_content/page.md", "", sitecrafter.editor.Span.new(0u64, 0u64), added.references) else { assert false; return }
+        assert plan.edits[0u64].text.contains("[Price list (new).pdf](assets/Price-list-new.pdf)")
+    }
+}

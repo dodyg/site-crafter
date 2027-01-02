@@ -1,6 +1,7 @@
 namespace sitecrafter.desktop
 
 priv struct PagesTestState {
+    git: ShellGitState = ShellGitState {}
     workflow: ShellWorkflowState = ShellWorkflowState {}
     settings: ShellSiteSettingsState = ShellSiteSettingsState {}
     project: ShellProjectState = ShellProjectState {}
@@ -22,6 +23,7 @@ priv fn pages_test_draw(s: PagesTestState, mut v: ui.View<Msg>) needs { serum.Ap
         .Appearance => shell_appearance_draw(mut v, s.appearance, v.width()),
         .Plugins => shell_plugins_draw(mut v, s.plugins, ShellScriptsState {}, "C:/work/site"),
         .Help => shell_help_draw(mut v, s.help, "Close", v.width(), |move message| Msg.Help(move message)),
+        .Changes => shell_git_draw(mut v, s.git),
         .Editor | .Sections => shell_sidebar_nav(s.page, mut v),
     }
 }
@@ -166,4 +168,25 @@ test "history names each save by when it happened" {
     s.history.diff = shell_history_diff("a\nb", "a\nb")
     assert pages_test_rect(s, head) is .None
     }
+}
+
+test "a commit can be made without scrolling however long the file list is" {
+    provide { serum.Appearance.Standard } {
+    let changes = sitecrafter.app.GitChanges { branch: "main", staged: [sitecrafter.app.GitChange { path: "a.md", kind: .Changed }] }
+    for i in 0..60u64 { changes.changed.push(sitecrafter.app.GitChange { path: "page-${i}.md", kind: .Untracked }) }
+    let s = PagesTestState { page: .Changes, git: ShellGitState { changes, message: "Say hello" } }
+    let .Some(commit) = pages_test_rect(s, ["page", "page_split", "page_detail", "git_detail", "git_commit_row", "git_commit"])
+        else { assert false; return }
+    assert commit.y + commit.h <= 560.0
+    assert commit.x + commit.w <= 700.0
+    }
+}
+
+test "a patch keeps its headers apart from added and removed lines" {
+    let diff = shell_git_diff("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -16,2 +17,2 @@ text\n same\n--- old\n+++ new\n")
+    assert diff.rows.len() == 4u64
+    assert diff.rows[0u64].kind is .Header && diff.rows[0u64].text == "Line 17"
+    assert diff.rows[1u64].old_number == "16" && diff.rows[1u64].new_number == "17"
+    assert diff.rows[2u64].kind is .Removed && diff.rows[3u64].kind is .Added
+    assert shell_git_branch_label(sitecrafter.app.GitChanges { branch: "main", ahead: 2u64 }) == "Branch main, 2 commits not pushed"
 }

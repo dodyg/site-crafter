@@ -45,3 +45,23 @@ test "display runs handle nesting and escapes without showing syntax" {
     assert runs[2u64].kind == .Link && runs[2u64].text == "c"
     assert runs[4u64].kind == .InlineCode && runs[4u64].text == "x\\*"
 }
+
+priv fn prose_test_text(source: str) -> str {
+    let out = ""
+    for run in inline_display_runs(source) { out.push(run.text) }
+    out
+}
+
+test "an image without alt text shows its file name, and alt text wins" {
+    assert prose_test_text("![A cat](assets/one.png)") == "A cat"
+    assert prose_test_text("a ![](assets/one.png) b") == "a Image: one.png (no alt text) b"
+    assert prose_test_text("![ ](/img/My%20cat%20%C3%A9.png \"Title\")") == "Image: My cat é.png (no alt text)"
+    assert prose_test_text("![](<assets/My cat.png>)") == "Image: My cat.png (no alt text)"
+    assert prose_test_text("![](https://example.com/a/b.jpg?w=1#x)") == "Image: b.jpg (no alt text)"
+    assert prose_test_text("[![](logo.svg)](/home/)") == "Image: logo.svg (no alt text)"
+    assert prose_test_text("![](100%.png)") == "Image: 100%.png (no alt text)"
+    assert prose_test_text("![](a%FF.png)") == "Image: a%FF.png (no alt text)"
+    assert prose_test_text("![](data:image/png;base64,AAAA)") == "Image (no alt text)"
+    assert prose_test_text("![]()") == "Image (no alt text)"
+    assert prose_test_text("![]({{ page.image }})") == "Image: {{ page.image }} (no alt text)"
+}

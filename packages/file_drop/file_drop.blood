@@ -1,0 +1,33 @@
+namespace sitecrafter.drop
+
+/// The window's side of a drop. Call it from the thread that runs the window.
+pub extern service DropHost {
+    fn attach() -> u64 = "sitecrafter_drop_attach"
+    /// Returns how many bytes wait. They are handed over only when `out` has room for all.
+    fn take(mut out: [u8]) -> u64 = "sitecrafter_drop_take"
+}
+
+/// Let the app's window accept files. False while there is no window yet, or outside Windows.
+pub fn drop_attach() -> bool needs { DropHost } {
+    DropHost.attach() == 1u64
+}
+
+/// The full paths of files dropped since the last call.
+pub fn drop_take() -> Vec<str> needs { DropHost } {
+    let none: Vec<u8> = []
+    let waiting = DropHost.take(mut none)
+    if waiting == 0u64 { return [] }
+    let bytes: Vec<u8> = Vec.filled(waiting, 0u8)
+    if DropHost.take(mut bytes) != waiting { return [] }
+    // The list is made from Windows' own names, so text that can't be read means no files.
+    try { drop_paths(std.text.from_utf8(bytes)?) } catch { std.Malformed { .. } => [] }
+}
+
+/// One path on each line.
+pub fn drop_paths(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if !line.is_empty() { out.push(line.clone()) }
+    }
+    out
+}

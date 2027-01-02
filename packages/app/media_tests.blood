@@ -178,7 +178,25 @@ test "media chooses collision safe destinations without overwriting existing pat
     assert media_choose_destination("_content/assets", "photo.", invalid_empty) is .None
 }
 
-test "media import plans preserve source names and compute unicode space references" {
+test "copied files get plain names and good names stay" {
+    for name in ["photo.png", "Photo-1.PNG", "my.photo_2~x.jpg"] { assert media_web_file_name(name) == name }
+    assert media_web_file_name("My cat.png") == "My-cat.png"
+    assert media_web_file_name("My  cat - 2 (1).png") == "My-cat-2-1.png"
+    assert media_web_file_name("Anna's Café & Bar.JPG") == "Annas-Cafe-Bar.JPG"
+    assert media_web_file_name("Müller Straße.pdf") == "Mueller-Strasse.pdf"
+    assert media_web_file_name("Cafe\u{301}.png") == "Cafe.png"
+    assert media_web_file_name("100% 日本.png") == "100.png"
+    assert media_web_file_name("日本.png") == "file.png"
+    for name in ["a+b,c@d!e=f[g]#h;i$$j.png", "é (ü) ñ.png", "- x -.png"] {
+        let made = media_web_file_name(name)
+        assert media_escape_markdown_reference(made) == made
+    }
+    let none: Vec<str> = ["_content/assets/my-cat.png"]
+    let plan = media_test_planned(media_plan_import("C:/My cat.png", "_content/assets", "_content/a.md", none))
+    assert plan.file_name == "My-cat-1.png"
+}
+
+test "media import plans give the copy a name that works in a link and keep the source" {
     let empty: Vec<str> = []
     let plan = media_test_planned(media_plan_import(
         "C:\\Users\\Ana\\Pictures\\café photo.png",
@@ -187,23 +205,23 @@ test "media import plans preserve source names and compute unicode space referen
         empty,
     ))
     assert plan.source_path == "C:\\Users\\Ana\\Pictures\\café photo.png"
-    assert plan.destination_path == "_content/assets/café photo.png"
-    assert plan.file_name == "café photo.png"
-    assert !plan.renamed
-    assert plan.reference_path == "../assets/café photo.png"
+    assert plan.destination_path == "_content/assets/cafe-photo.png"
+    assert plan.file_name == "cafe-photo.png"
+    assert plan.renamed
+    assert plan.reference_path == "../assets/cafe-photo.png"
     assert plan.kind == .Image
 
-    let existing: Vec<str> = ["_content/assets/café photo.png"]
+    let existing: Vec<str> = ["_content/assets/cafe-photo.png"]
     let renamed_plan = media_test_planned(media_plan_import(
         "/home/ana/café photo.png",
         "_content/assets",
         "_content/blog/post.md",
         existing,
     ))
-    assert renamed_plan.destination_path == "_content/assets/café photo-1.png"
-    assert renamed_plan.file_name == "café photo-1.png"
+    assert renamed_plan.destination_path == "_content/assets/cafe-photo-1.png"
+    assert renamed_plan.file_name == "cafe-photo-1.png"
     assert renamed_plan.renamed
-    assert renamed_plan.reference_path == "../assets/café photo-1.png"
+    assert renamed_plan.reference_path == "../assets/cafe-photo-1.png"
     assert renamed_plan.kind == .Image
 
     let partial_plan = media_test_planned(media_plan_import(
