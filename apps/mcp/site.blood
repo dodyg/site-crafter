@@ -1,0 +1,218 @@
+namespace sitecrafter.mcp
+
+// The one site this server works on, and which of its files an agent may use.
+
+/// What the person who starts the server decides.
+@derive(Eq, Show)
+pub struct ServerConfig {
+    pub root: str
+    /// The folder with the starters, or nothing when it was not found.
+    pub templates: str = ""
+    pub bouze: str = "bouze"
+    /// Folders outside the site that media may be copied from.
+    pub media_folders: Vec<str> = []
+    /// Allow `bouze.yml` to have steps that start programs or reach outside the site.
+    pub allow_programs: bool = false
+}
+
+/// Where a build for the agent goes. It is separate from the app's preview and from `_site`.
+const BUILD_FOLDER: str = ".bouze/mcp-build"
+
+const NO_SITE: str = "There is no site in this folder yet. Call create_site to start one."
+
+struct Site {
+    root: str
+    /// The workflow file, from the site's folder. It may not exist.
+    config_path: str
+    config_exists: bool
+    config_text: str
+    folders: sitecrafter.app.BouzeSitePaths
+    roots: sitecrafter.editor.ContentRoots
+    files: Vec<sitecrafter.editor.ContentFileInput>
+    today: str
+}
+
+priv fn today() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })[0u64..10u64].clone()
+}
+
+/// Read the site as it is on disk now. Every call does this, as others may change it too.
+fn site_open(c: ServerConfig) -> Result<Site, str> needs { std.sys.Fs, std.sys.Clock } {
+    if sitecrafter.app.site_existing_folder(c.root) is .None { return .Err(NO_SITE) }
+    let project = sitecrafter.app.project_detect(c.root, "")
+    let config_path = if project.config_kind is .DouzeYml { "douze.yml" } else { "bouze.yml" }
+    let config = site_find(c, config_path)?
+    for folder in [project.site.content.clone(), project.site.data.clone(), project.site.includes.clone()] {
+        if site_find(c, folder) is .Err(problem) { return .Err("A folder in `${config_path}` can't be used. ${problem}") }
+    }
+    let content = site_find(c, project.site.content)?
+    if !config.exists && !(content.exists && content.is_folder) {
+        return .Err(NO_SITE)
+    }
+    let config_text = ""
+    if config.exists {
+        config_text = match sitecrafter.app.read_text_file(config.disk) {
+            .Some(text) => text,
+            .None => return .Err("`${config_path}` could not be read as text."),
+        }
+    }
+    let roots = sitecrafter.editor.ContentRoots {
+        content: project.site.content.clone()
+        data: project.site.data.clone()
+        includes: project.site.includes.clone()
+    }
+    let rules = sitecrafter.app.preview_watch_rules(sitecrafter.app.PreviewWatchPaths {
+        project_root: c.root.clone()
+        source_root: "."
+        staging_root: "${c.root}/.bouze"
+        output_root: sitecrafter.app.ProjectDetection.output_root(project)
+        workflow_path: "${c.root}/${config_path}"
+    })
+    let files: Vec<sitecrafter.editor.ContentFileInput> = []
+    sitecrafter.app.site_collect_content_files(c.root, "", roots, rules, mut files)
+    .Ok(Site { root: c.root.clone(), config_path, config_exists: config.exists, config_text, folders: project.site, roots, files, today: today() })
+}
+
+priv fn site_find(c: ServerConfig, path: str) -> Result<sitecrafter.app.SitePath, str> needs { std.sys.Fs } {
+    sitecrafter.app.site_path_find(c.root, path)
+}
+
+fn site_entries(s: Site) -> Vec<sitecrafter.editor.ContentEntry> {
+    sitecrafter.editor.content_tree_build_with_roots(s.root, s.files, s.today, s.roots).entries
+}
+
+fn site_entry(s: Site, path: str) -> Option<sitecrafter.editor.ContentEntry> {
+    for entry in site_entries(s) { if entry.path == path && !entry.is_dir { return .Some(entry.clone()) } }
+    .None
+}
+
+fn site_is_page(s: Site, path: str) -> bool {
+    sitecrafter.editor.content_classify_path_with_roots(path, s.roots) == .Page
+}
+
+/// Folders of other tools hold settings and history that are not part of the site.
+priv fn hidden_problem(path: str) -> Option<str> {
+    let parts = path.split("/")
+    for part in parts { if std.text.eq_ignore_ascii_case(part, ".git") { return .Some("Git's own files can't be used.") } }
+    if parts[0u64].starts_with(".") && path != ".gitignore" && path != ".nojekyll" {
+        return .Some("`${parts[0u64]}` belongs to another tool and can't be used.")
+    }
+    .None
+}
+
+/// A file that the agent wants to read.
+fn readable_file(c: ServerConfig, raw: str) -> Result<sitecrafter.app.SitePath, str> needs { std.sys.Fs } {
+    let found = site_find(c, raw)?
+    let built = found.path.starts_with("${BUILD_FOLDER}/")
+    if !built { if hidden_problem(found.path) is .Some(problem) { return .Err(problem) } }
+    if !found.exists { return .Err("There is no file `${found.path}`. Call list_files to see what there is.") }
+    if found.is_folder { return .Err("`${if found.path.is_empty() { "." } else { found.path }}` is a folder. Give the path of a file.") }
+    .Ok(found)
+}
+
+/// A path that the agent wants to write to. The file may not exist yet.
+fn writable_file(c: ServerConfig, s: Site, raw: str) -> Result<sitecrafter.app.SitePath, str> needs { std.sys.Fs } {
+    let found = site_find(c, raw)?
+    if hidden_problem(found.path) is .Some(problem) { return .Err(problem) }
+    if found.is_folder { return .Err("`${if found.path.is_empty() { "." } else { found.path }}` is a folder. Give the path of a file.") }
+    let output = s.folders.output
+    if !output.is_empty() && output != "." && std.text.ascii_lower_str("${found.path}/").starts_with(std.text.ascii_lower_str("${output}/")) {
+        return .Err("`${output}` holds the built site, and the next build replaces it. Change the files in `${s.folders.content}` instead.")
+    }
+    .Ok(found)
+}
+
+/// A file with its text and the mark that says which version of it this is.
+struct FileNow {
+    at: sitecrafter.app.SitePath
+    text: str
+    revision: str
+}
+
+fn file_now(at: sitecrafter.app.SitePath) -> Result<FileNow, str> needs { std.sys.Fs } {
+    let .Some(text) = sitecrafter.app.read_text_file(at.disk) else { return .Err("`${at.path}` is not a text file, or it could not be read.") }
+    let revision = sitecrafter.app.site_text_revision(text)
+    .Ok(FileNow { at: at.clone(), text, revision })
+}
+
+/// The file to change, if it is still the version the agent read.
+fn file_to_change(c: ServerConfig, s: Site, raw: str, revision: str) -> Result<FileNow, str> needs { std.sys.Fs } {
+    let at = writable_file(c, s, raw)?
+    if !at.exists { return .Err("There is no file `${at.path}`.") }
+    let now = file_now(at)?
+    if now.revision != revision {
+        return .Err("`${at.path}` is not the version you read: its revision is now ${now.revision}. Nothing was written. Read the file again and make your change to the new text.")
+    }
+    .Ok(now)
+}
+
+/// Why this text can't be saved at this path, for files that decide what a build runs.
+fn workflow_problem(c: ServerConfig, s: Site, path: str, text: str) -> Option<str> {
+    if c.allow_programs { return .None }
+    let name = std.text.ascii_lower_str(path)
+    let yaml = name.ends_with(".yml") || name.ends_with(".yaml")
+    if !yaml { return .None }
+    let main = name == "bouze.yml" || name == "douze.yml"
+    // Another file can be the workflow too, when a person picked it in the app.
+    let in_site = name.starts_with(std.text.ascii_lower_str("${s.folders.content}/")) || name.starts_with(std.text.ascii_lower_str("${s.folders.data}/"))
+    if !main && in_site { return .None }
+    let risks = sitecrafter.app.site_workflow_risks(path, text)
+    if risks.is_empty() { return .None }
+    .Some("`${path}` was not saved. ${std.text.join(risks, " ")} This server only takes build steps that stay inside the site and start no programs. The person who runs it can allow others with --allow-programs.")
+}
+
+/// Write a file the agent changed. The file is looked at once more right before.
+fn save_change(c: ServerConfig, s: Site, now: FileNow, text: str) -> Result<str, str> needs { std.sys.Fs } {
+    if workflow_problem(c, s, now.at.path, text) is .Some(problem) { return .Err(problem) }
+    if text == now.text { return .Ok(now.revision.clone()) }
+    if sitecrafter.app.read_text_file(now.at.disk) != .Some(now.text.clone()) { return .Err("`${now.at.path}` changed just now. Nothing was written. Read it again.") }
+    if !sitecrafter.app.write_text_atomic(now.at.disk, text) { return .Err("`${now.at.path}` could not be written.") }
+    .Ok(sitecrafter.app.site_text_revision(text))
+}
+
+/// The same line endings as the file has.
+fn with_newlines_of(original: str, text: str) -> str {
+    if !original.contains("\r\n") { return text.clone() }
+    text.replace("\r\n", "\n").replace("\n", "\r\n")
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Problem {
+    pub path: str
+    pub line: u64
+    pub message: str
+    @std.Json(omit_empty: true)
+    pub detail: str = ""
+}
+
+/// Likely mistakes in one file. With `links`, also links and includes that lead nowhere.
+fn file_problems(s: Site, path: str, text: str, links: bool) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    for warning in sitecrafter.app.advisory_build(sitecrafter.app.AdvisoryInput {
+        project_root: s.root.clone()
+        source_path: path.clone()
+        source_text: text.clone()
+        config_path: s.config_path.clone()
+        config_text: if path == s.config_path { text.clone() } else { "" }
+        files: s.files.clone()
+        roots: sitecrafter.editor.ContentRoots.duplicate(s.roots)
+    }) {
+        out.push(Problem { path: if warning.path.is_empty() { path.clone() } else { warning.path.clone() }, line: warning.line, message: warning.message.clone(), detail: warning.detail.clone() })
+    }
+    if !links { return out }
+    let found = sitecrafter.app.reference_nav_build(sitecrafter.app.ReferenceNavInput {
+        source_path: path.clone()
+        source_text: text.clone()
+        files: s.files.clone()
+        roots: sitecrafter.editor.ContentRoots.duplicate(s.roots)
+    })
+    let made = sitecrafter.app.site_made_by_steps(s.config_path, s.config_text)
+    for link in found.references {
+        // A missing layout or include is in the list above already.
+        if !(link.status is .Missing) || link.kind is .Layout | .Include { continue }
+        let by_step = for one in made { if link.raw.starts_with("/") && "${link.raw}/".starts_with("/${one}/") { break true } } else { false }
+        if by_step { continue }
+        out.push(Problem { path: path.clone(), line: link.line, message: "`${link.raw}` leads to nothing in this site, unless a build step makes it.", detail: link.note.clone() })
+    }
+    out
+}

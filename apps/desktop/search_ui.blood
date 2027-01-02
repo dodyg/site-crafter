@@ -32,54 +32,9 @@ pub struct ShellSearchState {
     index: sitecrafter.app.ProjectSearchIndex = sitecrafter.app.ProjectSearchIndex.new()
 }
 
-priv fn shell_search_walk(
-    project_root: str,
-    rel_dir: str,
-    depth: u64,
-    mut files: Vec<sitecrafter.app.ProjectSearchFile>,
-) needs { std.sys.Fs } {
-    if depth > 12u64 { return }
-    let disk = if rel_dir.is_empty() { project_root.clone() } else { shell_project_disk_path(project_root, rel_dir) }
-    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
-        Option.Some(std.sys.Fs.list(disk)?)
-    } catch {
-        std.sys.IoError { .. } => Option.None,
-    }
-    let entries = match entries_opt {
-        Option.Some(found) => found,
-        Option.None => return,
-    }
-    for i in 0..entries.len() {
-        let entry = entries[i]
-        let name = entry.name.clone()
-        let rel = if rel_dir.is_empty() { name.clone() } else { "${rel_dir}/${name}" }
-        if sitecrafter.app.project_search_should_skip(rel) { continue }
-        if entry.kind is .Dir {
-            shell_search_walk(project_root, rel, depth + 1u64, mut files)
-            continue
-        }
-        if !(entry.kind is .File) { continue }
-        let disk_path = shell_project_disk_path(project_root, rel)
-        let stat_opt: Option<std.sys.Stat> = try {
-            Option.Some(std.sys.Fs.lstat(disk_path)?)
-        } catch {
-            std.sys.IoError { .. } => Option.None,
-        }
-        match stat_opt {
-            Option.Some(stat) => if stat.len > 2u64 * 1024u64 * 1024u64 { continue },
-            Option.None => continue,
-        }
-        let text_opt = sitecrafter.app.read_text_file(disk_path)
-        match text_opt {
-            Option.Some(text) => files.push(sitecrafter.app.ProjectSearchFile { path: rel, text: text.clone(), title: "" }),
-            Option.None => (),
-        }
-    }
-}
-
 pub fn shell_search_reload_index(mut s: ShellSearchState, project_root: str) needs { std.sys.Fs } {
     let files: Vec<sitecrafter.app.ProjectSearchFile> = []
-    shell_search_walk(project_root, "", 0u64, mut files)
+    sitecrafter.app.site_collect_text_files(project_root, "", 0u64, mut files)
     s.index = sitecrafter.app.project_search_index_build(files)
     s.indexed = true
     s.indexed_root = project_root.clone()

@@ -1,0 +1,282 @@
+namespace sitecrafter.mcp
+
+// Tools that only look.
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+struct NoArgs {}
+
+@derive(Eq, Show, std.Json)
+struct StarterInfo { id: str, label: str, description: str }
+
+@derive(Eq, Show, std.Json)
+struct FileInfo {
+    path: str
+    kind: str
+    bytes: u64
+    @std.Json(omit_empty: true)
+    title: Option<str> = .None
+    @std.Json(omit_empty: true)
+    url: Option<str> = .None
+    @std.Json(omit_empty: true)
+    status: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+struct BouzeInfo { ready: bool, message: str }
+
+@derive(Eq, Show, std.Json)
+struct FolderInfo { content: str, data: str, includes: str, output: str }
+
+@derive(Eq, Show, std.Json)
+struct SettingInfo { name: str, default: str, description: str, set: bool }
+
+@derive(Eq, Show, std.Json)
+struct SiteInfo {
+    root: str
+    has_site: bool
+    @std.Json(omit_empty: true)
+    starters: Vec<StarterInfo> = []
+    @std.Json(omit_empty: true)
+    note: str = ""
+    bouze: BouzeInfo
+    @std.Json(omit_empty: true)
+    config_file: Option<str> = .None
+    @std.Json(omit_empty: true)
+    folders: Option<FolderInfo> = .None
+    @std.Json(omit_empty: true)
+    url: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pages: Vec<FileInfo> = []
+    @std.Json(omit_empty: true)
+    more_pages: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    collections: Vec<str> = []
+    @std.Json(omit_empty: true)
+    layouts_and_includes: Vec<str> = []
+    @std.Json(omit_empty: true)
+    data_files: Vec<str> = []
+    @std.Json(omit_empty: true)
+    build_steps: Vec<str> = []
+    @std.Json(omit_empty: true)
+    settings: Vec<SettingInfo> = []
+    @std.Json(omit_empty: true)
+    settings_problems: Vec<Problem> = []
+}
+
+const PAGES_SHOWN: u64 = 200u64
+
+fn starters_info() -> Vec<StarterInfo> {
+    let out: Vec<StarterInfo> = []
+    for one in sitecrafter.app.starter_catalog() { out.push(StarterInfo { id: one.id.clone(), label: one.label.clone(), description: one.description.clone() }) }
+    out
+}
+
+fn bouze_now(c: ServerConfig) -> sitecrafter.app.BouzeRuntime needs { std.sys.Process } {
+    sitecrafter.app.bouze_runtime_select(c.bouze, "", sitecrafter.app.bouze_version_probe(c.bouze))
+}
+
+fn kind_name(kind: sitecrafter.editor.ContentPathKind) -> str {
+    match kind {
+        .Page => "page",
+        .Section => "folder",
+        .Asset => "asset",
+        .FolderData => "folder data",
+        .SiteData => "site data",
+        .IncludeLayout => "layout or include",
+        .ConfigWorkflow => "settings",
+        .Other => "other",
+    }
+}
+
+priv fn file_info(s: Site, entry: sitecrafter.editor.ContentEntry) -> FileInfo needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.lstat(sitecrafter.app.site_disk_path(s.root, entry.path))?.len } catch { std.sys.IoError { .. } => 0u64 }
+    let page = entry.kind is .Page
+    FileInfo {
+        path: entry.path.clone()
+        kind: kind_name(entry.kind)
+        bytes
+        title: if page { .Some(entry.title.clone()) } else { .None }
+        url: entry.url.clone()
+        status: match entry.status {
+            .Some(.Draft) => .Some("draft"),
+            .Some(.Future) => .Some("dated in the future"),
+            .Some(.DraftFuture) => .Some("draft, dated in the future"),
+            _ => .None,
+        }
+    }
+}
+
+fn tool_describe_site(c: ServerConfig, args: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let _: NoArgs = read_args(args)?
+    let runtime = bouze_now(c)
+    let bouze = BouzeInfo { ready: runtime.status is .Ready, message: runtime.message.clone() }
+    let s = match site_open(c) {
+        .Ok(found) => found,
+        .Err(problem) => return .Ok(std.json.encode(SiteInfo { root: c.root.clone(), has_site: false, starters: starters_info(), note: problem, bouze })),
+    }
+    let doc = sitecrafter.app.site_config_parse(s.config_text, s.root)
+    let info = SiteInfo {
+        root: c.root.clone()
+        has_site: true
+        bouze
+        config_file: if s.config_exists { .Some(s.config_path.clone()) } else { .None }
+        folders: .Some(FolderInfo { content: s.folders.content.clone(), data: s.folders.data.clone(), includes: s.folders.includes.clone(), output: s.folders.output.clone() })
+        url: if doc.site.url.is_empty() { .None } else { .Some(doc.site.url.clone()) }
+    }
+    if !s.config_exists { info.note = "This site has no bouze.yml. Bouze uses its standard folders and steps." }
+    let tree = sitecrafter.editor.content_tree_build_with_roots(s.root, s.files, s.today, s.roots)
+    for entry in tree.entries {
+        if entry.is_dir { continue }
+        match entry.kind {
+            .Page => if info.pages.len() < PAGES_SHOWN { info.pages.push(file_info(s, entry)) } else { info.more_pages = .Some((info.more_pages ?? 0u64) + 1u64) },
+            .IncludeLayout => info.layouts_and_includes.push(entry.path.clone()),
+            .SiteData | .FolderData => info.data_files.push(entry.path.clone()),
+            _ => (),
+        }
+    }
+    info.collections = sitecrafter.editor.content_tree_collection_names(tree)
+    let source = sitecrafter.app.workflow_model_parse_source_steps(s.config_text)
+    // Without a `steps` list, Bouze uses its own.
+    let model = if source.explicit { source } else { sitecrafter.app.workflow_model_inferred_default(s.folders, doc.site.url, doc.site.sitemap) }
+    for step in model.steps { info.build_steps.push("${step.name}: ${step.uses}${if step.enabled { "" } else { " (off)" }}") }
+    for key in sitecrafter.app.site_config_key_catalog() {
+        if !(key.status is .Working) || key.kind is .Mapping { continue }
+        let name = "${key.section}.${key.path}"
+        let set = for one in doc.present_keys { if one == name { break true } } else { false }
+        info.settings.push(SettingInfo { name, default: key.default_text.clone(), description: key.note.clone(), set })
+    }
+    for issue in doc.issues { info.settings_problems.push(Problem { path: s.config_path.clone(), line: issue.line, message: issue.message.clone(), detail: issue.guidance.clone() }) }
+    .Ok(std.json.encode(info))
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ListArgs { folder: str = "" }
+
+@derive(Eq, Show, std.Json)
+struct ListResult { files: Vec<FileInfo>, more: u64 }
+
+fn tool_list_files(c: ServerConfig, args: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let wanted: ListArgs = read_args(args)?
+    let s = site_open(c)?
+    let folder = sitecrafter.app.site_path_find(c.root, wanted.folder)?
+    if !folder.exists || !folder.is_folder { return .Err("There is no folder `${folder.path}`.") }
+    let prefix = if folder.path.is_empty() { "" } else { "${folder.path}/" }
+    let out = ListResult { files: [], more: 0u64 }
+    for entry in site_entries(s) {
+        if entry.is_dir || !entry.path.starts_with(prefix) { continue }
+        if out.files.len() < 1000u64 { out.files.push(file_info(s, entry)) } else { out.more += 1u64 }
+    }
+    .Ok(std.json.encode(out))
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ReadArgs { path: str, first_line: u64 = 1u64, line_count: u64 = 2000u64 }
+
+@derive(Eq, Show, std.Json)
+struct FieldInfo { name: str, value: str }
+
+@derive(Eq, Show, std.Json)
+struct ReadResult {
+    path: str
+    revision: str
+    text: str
+    first_line: u64
+    total_lines: u64
+    /// Whether lines before or after these are left out.
+    complete: bool
+    @std.Json(omit_empty: true)
+    url: Option<str> = .None
+    @std.Json(omit_empty: true)
+    fields: Vec<FieldInfo> = []
+    @std.Json(omit_empty: true)
+    problems: Vec<Problem> = []
+}
+
+fn tool_read_file(c: ServerConfig, args: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let wanted: ReadArgs = read_args(args)?
+    let s = site_open(c)?
+    let now = file_now(readable_file(c, wanted.path)?)?
+    // Split only at line feeds, so that the text stays exactly as it is in the file.
+    let lines = now.text.split("\n")
+    let total = if now.text.ends_with("\n") { lines.len() - 1u64 } else { lines.len() }
+    let first = std.num.max(wanted.first_line, 1u64)
+    let from = std.num.min(first - 1u64, lines.len())
+    let count = std.num.clamp(wanted.line_count, 1u64, 5000u64)
+    let to = std.num.min(from + count, lines.len())
+    let complete = from == 0u64 && to >= total
+    let text = if complete { now.text.clone() } else { std.text.join(lines.slice(from, to), "\n") }
+    let out = ReadResult { path: now.at.path.clone(), revision: now.revision.clone(), text, first_line: first, total_lines: total, complete }
+    if now.at.path.starts_with("${BUILD_FOLDER}/") { return .Ok(std.json.encode(out)) }
+    if site_is_page(s, now.at.path) {
+        if site_entry(s, now.at.path) is .Some(entry) { out.url = entry.url.clone() }
+        for field in sitecrafter.editor.metadata_form_parse(now.text).fields { out.fields.push(FieldInfo { name: field.key.clone(), value: field.value.clone() }) }
+    }
+    out.problems = file_problems(s, now.at.path, now.text, true)
+    .Ok(std.json.encode(out))
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct SearchArgs { query: str, limit: u64 = 50u64 }
+
+@derive(Eq, Show, std.Json)
+struct SearchHit { path: str, line: u64, column: u64, text: str }
+
+@derive(Eq, Show, std.Json)
+struct SearchResult { hits: Vec<SearchHit>, more: u64 }
+
+/// The site's text files that the agent may read.
+fn readable_texts(c: ServerConfig) -> Vec<sitecrafter.app.ProjectSearchFile> needs { std.sys.Fs } {
+    let found: Vec<sitecrafter.app.ProjectSearchFile> = []
+    sitecrafter.app.site_collect_text_files(c.root, "", 0u64, mut found)
+    let out: Vec<sitecrafter.app.ProjectSearchFile> = []
+    for file in found { if hidden_problem(file.path) is .None { out.push(file.clone()) } }
+    out
+}
+
+fn tool_search_site(c: ServerConfig, args: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let wanted: SearchArgs = read_args(args)?
+    if wanted.query.trim().is_empty() { return .Err("Give some text to look for.") }
+    let _ = site_open(c)?
+    let results = sitecrafter.app.project_search(readable_texts(c), wanted.query)
+    let limit = std.num.clamp(wanted.limit, 1u64, 200u64)
+    let out = SearchResult { hits: [], more: results.len().saturating_sub(limit) }
+    for i in 0..std.num.min(results.len(), limit) {
+        let one = results[i]
+        out.hits.push(SearchHit { path: one.path.clone(), line: one.line, column: one.column, text: one.snippet.clone() })
+    }
+    .Ok(std.json.encode(out))
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct CheckArgs { path: Option<str> = .None }
+
+@derive(Eq, Show, std.Json)
+struct CheckResult { checked: u64, not_checked: u64, problems: Vec<Problem> }
+
+fn tool_check_site(c: ServerConfig, args: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let wanted: CheckArgs = read_args(args)?
+    let s = site_open(c)?
+    let out = CheckResult { checked: 0u64, not_checked: 0u64, problems: [] }
+    if wanted.path is .Some(path) {
+        let now = file_now(readable_file(c, path)?)?
+        out.checked = 1u64
+        out.problems = file_problems(s, now.at.path, now.text, true)
+        return .Ok(std.json.encode(out))
+    }
+    if s.config_exists { out.problems = file_problems(s, s.config_path, s.config_text, false) }
+    for file in readable_texts(c) {
+        if file.path == s.config_path { continue }
+        if out.checked >= 500u64 {
+            out.not_checked += 1u64
+            continue
+        }
+        out.checked += 1u64
+        for problem in file_problems(s, file.path, file.text, true) { out.problems.push(problem.clone()) }
+    }
+    .Ok(std.json.encode(out))
+}

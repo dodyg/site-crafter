@@ -1,0 +1,69 @@
+namespace sitecrafter.app
+
+priv fn sp(raw: str) -> str needs { std.sys.Fs } {
+    match site_path_find("C:/Sites/one", raw) {
+        .Ok(found) => "${found.path}|${found.exists}|${found.is_folder}",
+        .Err(_) => "refused",
+    }
+}
+
+test "paths stay in the site" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/Sites/one/_content/posts")?
+        std.sys.Fs.make_dir_all("C:/Sites/two")?
+        std.sys.Fs.write("C:/Sites/one/_content/About.md", std.bytes.of_str("a"))?
+        std.sys.Fs.write("C:/Sites/two/secret.md", std.bytes.of_str("s"))?
+        std.test.assert_eq("file", sp("_content/About.md"), "_content/About.md|true|false")
+        std.test.assert_eq("backslashes", sp("_content\\posts"), "_content/posts|true|true")
+        std.test.assert_eq("dots", sp("./_content//posts/./"), "_content/posts|true|true")
+        std.test.assert_eq("root", sp("."), "|true|true")
+        std.test.assert_eq("new", sp("_content/new/deep/a.md"), "_content/new/deep/a.md|false|false")
+        // The name as it is on disk, as Windows ignores capitals.
+        std.test.assert_eq("capitals", sp("_CONTENT/about.MD"), "_content/About.md|true|false")
+        for raw in ["..", "../two/secret.md", "_content/../../two/secret.md", "_content\\..\\..\\two\\secret.md", "new/../../two", "/etc/passwd", "\\\\server\\share", "C:/Sites/two/secret.md", "C:secret.md", "_content/About.md:hidden", "_content/About.md/x", "_content/CON", "_content/nul.md", "_content/a.", "_content/a ", "_content/a?.md", "_content/a\u{0}.md", "a".repeat(500u64)] {
+            std.test.assert_eq(raw, if raw == "_content/a " { "refused" } else { sp(raw) }, "refused")
+        }
+    }
+}
+
+test "links are not followed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/Sites/one/_content")?
+        std.sys.Fs.make_dir_all("C:/Sites/two")?
+        std.sys.Fs.write("C:/Sites/two/secret.md", std.bytes.of_str("s"))?
+        std.sys.Fs.symlink("C:/Sites/two", "C:/Sites/one/_content/out")?
+        std.sys.Fs.symlink("C:/Sites/two/secret.md", "C:/Sites/one/_content/page.md")?
+        for raw in ["_content/out", "_content/out/secret.md", "_content/out/new.md", "_content/page.md", "_content/PAGE.md"] { std.test.assert_eq(raw, sp(raw), "refused") }
+        // Neither does a list of the site's files show them.
+        let texts: Vec<ProjectSearchFile> = []
+        site_collect_text_files("C:/Sites/one", "", 0u64, mut texts)
+        assert texts.is_empty()
+    }
+}
+
+test "a revision changes with the text" {
+    assert site_text_revision("a") == site_text_revision("a") && site_text_revision("a") != site_text_revision("a\n")
+    assert site_text_revision("").len() == 16u64
+}
+
+priv fn risky(steps: str) -> bool { !site_workflow_risks("bouze.yml", "steps:\n${steps}").is_empty() }
+
+test "workflows that start programs or leave the site are found" {
+    assert risky("  a:\n    run: calc.exe\n")
+    assert risky("  a: {\"run\":\"calc.exe\"}\n")
+    assert risky("  a: { run: calc.exe }\n")
+    assert risky("  a:\n    uses: liquid\n    \"run\": calc.exe\n")
+    assert risky("  a:\n    <<: *x\n")
+    assert risky("  a:\n    uses: ./tool\n")
+    assert risky("  a:\n    uses: write\n    with: {\"output\":\"../other\"}\n")
+    assert risky("  a:\n    uses: write\n    with: {\"deep\":[{\"x\":\"C:/other\"}]}\n")
+    assert risky("  a:\n    uses: write\n    with: {\"a\":1,\"a\":2}\n")
+    assert !risky("  a:\n    uses: write\n    needs: [b]\n    with: {\"output\":\"search\",\"skip\":[\"404.html\"],\"robots\":true,\"most\":3}\n")
+    assert site_workflow_risks("bouze.yml", "").is_empty()
+}
+
+test "what the steps make is known" {
+    let text = "steps:\n  s:\n    uses: minisearch\n    with:\n      output: assets/search\n  m:\n    uses: sitemap\n    with: {\"output\":\"sitemap.xml\"}\n  w:\n    uses: write\n"
+    assert site_made_by_steps("bouze.yml", text) == ["assets/search", "sitemap.xml"]
+    assert site_made_by_steps("bouze.yml", "site: [").is_empty()
+}

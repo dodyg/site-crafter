@@ -1,0 +1,305 @@
+namespace sitecrafter.mcp
+
+// Tools that change the site's files.
+
+@derive(Eq, Show, std.Json)
+struct Written {
+    path: str
+    /// Give this to the next change of the file.
+    revision: str
+    @std.Json(omit_empty: true)
+    url: Option<str> = .None
+    @std.Json(omit_empty: true)
+    problems: Vec<Problem> = []
+}
+
+/// What to tell about a file after it was written. Reads the site again, with the new file in it.
+fn written(c: ServerConfig, path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let s = site_open(c)?
+    let now = file_now(readable_file(c, path)?)?
+    let url: Option<str> = match site_entry(s, path) {
+        .Some(entry) => entry.url.clone(),
+        .None => .None,
+    }
+    .Ok(std.json.encode(Written { path: path.clone(), revision: now.revision, url, problems: file_problems(s, path, now.text, true) }))
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct CreatePageArgs {
+    title: str
+    folder: str = ""
+    file_name: str = ""
+    layout: Option<str> = .None
+    collection: Option<str> = .None
+    tags: Vec<str> = []
+    date: Option<str> = .None
+    draft: bool = false
+    body: str = ""
+}
+
+fn tool_create_page(c: ServerConfig, args: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let wanted: CreatePageArgs = read_args(args)?
+    let s = site_open(c)?
+    let paths: Vec<str> = []
+    for file in s.files { paths.push(file.path.clone()) }
+    let plan = match sitecrafter.app.page_ops_plan_create(s.roots, s.today, paths, sitecrafter.app.PageOpsCreateSpec {
+        title: wanted.title.clone()
+        slug: wanted.file_name.clone()
+        folder: wanted.folder.clone()
+        layout: wanted.layout.clone()
+        collection: wanted.collection.clone()
+        tags: wanted.tags.clone()
+        draft: wanted.draft
+        date: wanted.date.clone()
+        body: wanted.body.clone()
+    }) {
+        .Planned(found) => found,
+        .Collision { requested_path, suggestion } => return .Err("There is already a page at `${requested_path}`. Nothing was written. `${suggestion.file_name}` is a free file name."),
+        .Rejected(problem) => return .Err(sitecrafter.app.page_ops_create_error_text(problem)),
+    }
+    create_file(c, s, plan.source_path, plan.text)
+}
+
+/// Write a file that does not exist yet.
+priv fn create_file(c: ServerConfig, s: Site, path: str, text: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let at = writable_file(c, s, path)?
+    if at.path.is_empty() { return .Err("Give the path of a file.") }
+    if at.exists { return .Err("`${at.path}` already exists. To replace it, read it first and give its revision.") }
+    if workflow_problem(c, s, at.path, text) is .Some(problem) { return .Err(problem) }
+    if !sitecrafter.app.write_new_text_file(at.disk, text) { return .Err("`${at.path}` could not be written.") }
+    written(c, at.path)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct WriteArgs { path: str, text: str, revision: Option<str> = .None }
+
+fn tool_write_file(c: ServerConfig, args: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let wanted: WriteArgs = read_args(args)?
+    let s = site_open(c)?
+    let revision = match wanted.revision {
+        .Some(given) => given.clone(),
+        .None => return create_file(c, s, wanted.path, wanted.text),
+    }
+    let now = file_to_change(c, s, wanted.path, revision)?
+    let _ = save_change(c, s, now, with_newlines_of(now.text, wanted.text))?
+    written(c, now.at.path)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct TextEdit { old_text: str, new_text: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct EditArgs { path: str, revision: str, edits: Vec<TextEdit> }
+
+fn tool_edit_file(c: ServerConfig, args: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let wanted: EditArgs = read_args(args)?
+    if wanted.edits.is_empty() { return .Err("Give at least one edit.") }
+    let s = site_open(c)?
+    let now = file_to_change(c, s, wanted.path, wanted.revision)?
+    let text = now.text.clone()
+    for i in 0..wanted.edits.len() {
+        let old = with_newlines_of(now.text, wanted.edits[i].old_text)
+        if old.is_empty() { return .Err("Edit ${i + 1u64} has an empty old_text. Nothing was written.") }
+        let at = try { text.find(old)? } catch {
+            std.NotFound => return .Err("The old_text of edit ${i + 1u64} is not in `${now.at.path}`. It must match exactly. Nothing was written."),
+        }
+        let again = try {
+            let _ = text.find_from(old, at + 1u64)?
+            true
+        } catch { std.NotFound => false }
+        if again { return .Err("The old_text of edit ${i + 1u64} is in `${now.at.path}` more than once. Give more of the text around it. Nothing was written.") }
+        text = "${text[0u64..at]}${with_newlines_of(now.text, wanted.edits[i].new_text)}${text[at + old.len()..]}"
+    }
+    let _ = save_change(c, s, now, text)?
+    written(c, now.at.path)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct FieldsArgs { path: str, revision: str, fields: std.json.Value }
+
+fn tool_set_page_fields(c: ServerConfig, args: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let wanted: FieldsArgs = read_args(args)?
+    let s = site_open(c)?
+    let now = file_to_change(c, s, wanted.path, wanted.revision)?
+    if !site_is_page(s, now.at.path) { return .Err("`${now.at.path}` is not a page, so it has no front matter. Use edit_file.") }
+    let text = now.text.clone()
+    match wanted.fields {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let outcome = match values[i] {
+                    .Null => sitecrafter.editor.metadata_form_remove_field(text, keys[i]),
+                    .Bool { value } => sitecrafter.editor.front_field_write(text, keys[i], .Toggle, if value { "true" } else { "false" }, true, true),
+                    .Number { value } => sitecrafter.editor.front_field_write(text, keys[i], .Number, value.text, true, true),
+                    // A date keeps its type in `date` only. Elsewhere text stays text.
+                    .Str { value } => sitecrafter.editor.front_field_write(text, keys[i], if keys[i] == "date" { .Date } else { .Text }, value, true, true),
+                    .List { items } => {
+                        let list: Vec<str> = []
+                        for k in 0..items.len() {
+                            match items[k] {
+                                .Str { value } => list.push(value.clone()),
+                                .Number { value } => list.push(value.text.clone()),
+                                _ => return .Err("`${keys[i]}` holds more than simple values. Use edit_file for it. Nothing was written."),
+                            }
+                        }
+                        sitecrafter.editor.metadata_form_set_list_field(text, keys[i], list)
+                    },
+                    .Object { .. } => return .Err("`${keys[i]}` holds more than simple values. Use edit_file for it. Nothing was written."),
+                }
+                match outcome {
+                    .Unchanged => (),
+                    .Planned(plan) => {
+                        text = match sitecrafter.editor.apply_edits(text, plan.edits) {
+                            .Some(updated) => updated,
+                            .None => return .Err("`${keys[i]}` could not be changed safely. Use edit_file for it. Nothing was written."),
+                        }
+                    },
+                    .Rejected(problem) => return .Err("`${keys[i]}`: ${sitecrafter.app.metadata_error_text(problem)} Nothing was written."),
+                }
+            }
+        },
+        _ => return .Err("`fields` must be an object with a value for each field."),
+    }
+    let _ = save_change(c, s, now, text)?
+    written(c, now.at.path)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct MoveArgs { path: str, new_path: str, update_links: bool = true, add_redirect: bool = true, preview: bool = false }
+
+@derive(Eq, Show, std.Json)
+struct MoveResult {
+    moved: bool
+    path: str
+    @std.Json(omit_empty: true)
+    old_url: Option<str> = .None
+    @std.Json(omit_empty: true)
+    new_url: Option<str> = .None
+    /// Files whose links were changed, or would be.
+    links_updated_in: Vec<str> = []
+    /// Links that could not be updated.
+    @std.Json(omit_empty: true)
+    links_to_check: Vec<Problem> = []
+    /// Other files that have the old address in them, such as a menu in a data file.
+    @std.Json(omit_empty: true)
+    old_address_also_in: Vec<str> = []
+    redirect: str = ""
+    /// Likely mistakes in the page at its new place. Its own relative links stay as they were.
+    @std.Json(omit_empty: true)
+    problems: Vec<Problem> = []
+}
+
+fn tool_move_page(c: ServerConfig, args: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let wanted: MoveArgs = read_args(args)?
+    let s = site_open(c)?
+    let from = writable_file(c, s, wanted.path)?
+    if !from.exists { return .Err("There is no file `${from.path}`.") }
+    let to = writable_file(c, s, wanted.new_path)?
+    if to.exists && to.path != from.path { return .Err("There is already a file at `${to.path}`. Nothing was moved.") }
+    // A change of only capitals finds the old file, so the wanted name is taken from the request.
+    let destination = if to.exists { sitecrafter.app.project_normalize_path(wanted.new_path.trim()) } else { to.path.clone() }
+    let plan = match sitecrafter.app.page_ops_plan_relocate(s.roots, s.files, from.path, destination) {
+        .Planned(found) => found,
+        .Rejected(problem) => return .Err("${sitecrafter.app.page_ops_page_error_text(problem)} Nothing was moved."),
+    }
+    let out = MoveResult { moved: false, path: plan.destination_path.clone(), old_url: plan.old_url.clone(), new_url: plan.new_url.clone() }
+    let redirect = sitecrafter.app.PageRedirectOffer.NotNeeded
+    if wanted.add_redirect {
+        if sitecrafter.app.page_redirect_data_path(s.config_text) is .Some(list) { let _ = writable_file(c, s, list)? }
+        redirect = sitecrafter.app.site_redirect_offer(c.root, sitecrafter.app.site_disk_path(c.root, s.config_path), plan.old_url, plan.new_url)
+    }
+    for one in plan.references.dynamic { out.links_to_check.push(Problem { path: one.path.clone(), line: 0u64, message: "`${one.raw_target}` is put together during the build." }) }
+    for one in plan.references.unsupported { out.links_to_check.push(Problem { path: one.path.clone(), line: 0u64, message: "`${one.raw_target}` may lead to this page." }) }
+    if wanted.preview {
+        if wanted.update_links { for patch in plan.link_updates { out.links_updated_in.push(patch.path.clone()) } }
+        out.redirect = redirect_text(redirect, wanted.add_redirect, false)
+        return .Ok(std.json.encode(out))
+    }
+    if !sitecrafter.app.move_file(from.disk, sitecrafter.app.site_disk_path(c.root, plan.destination_path)) { return .Err("`${from.path}` could not be moved.") }
+    out.moved = true
+    if wanted.update_links {
+        out.links_updated_in = sitecrafter.app.site_apply_link_patches(c.root, plan.link_updates)
+        for patch in plan.link_updates {
+            if !out.links_updated_in.contains(patch.path) { out.links_to_check.push(Problem { path: patch.path.clone(), line: 0u64, message: "The links in this file could not be updated." }) }
+        }
+    }
+    let added = true
+    if redirect is .Ready(change) {
+        // Only the site's own list is written: its path was checked above.
+        added = sitecrafter.app.write_text_atomic(sitecrafter.app.site_disk_path(c.root, change.path), change.text)
+    }
+    out.redirect = if added { redirect_text(redirect, wanted.add_redirect, true) } else { "The redirect could not be written." }
+    let after = site_open(c)?
+    out.problems = file_problems(after, out.path, disk_text(c, out.path), true)
+    if plan.old_url is .Some(old) {
+        if old.len() > 1u64 && plan.old_url != plan.new_url {
+            for file in readable_texts(c) {
+                let is_list = if redirect is .Ready(change) { change.path == file.path } else { false }
+                if !is_list && names_address(file.text, old) { out.old_address_also_in.push(file.path.clone()) }
+            }
+        }
+    }
+    .Ok(std.json.encode(out))
+}
+
+priv fn disk_text(c: ServerConfig, path: str) -> str needs { std.sys.Fs } { sitecrafter.app.read_text_file(sitecrafter.app.site_disk_path(c.root, path)) ?? "" }
+
+priv fn redirect_text(offer: sitecrafter.app.PageRedirectOffer, asked: bool, done: bool) -> str {
+    if !asked { return "Not asked for." }
+    match offer {
+        .NotSetUp => "None: the site has no working `redirects` step. The recipe `redirects` adds one.",
+        .NotNeeded => "Not needed: the address stays the same, or is only known after a build.",
+        .ByHand { path } => "Not added: `${path}` is written in a way that can't be changed safely. Add it there yourself.",
+        .Ready(plan) => if done { "${plan.from} now leads to ${plan.to}." } else { "${plan.from} will lead to ${plan.to}." },
+    }
+}
+
+/// Whether the text has this address as a whole, so that `/blog/` is not found in `/blog/post/`.
+fn names_address(text: str, url: str) -> bool {
+    let bare = if url.ends_with("/") { url[0u64..url.len() - 1u64].clone() } else { url.clone() }
+    let from = 0u64
+    while true {
+        let at = try { text.find_from(bare, from)? } catch { std.NotFound => return false }
+        let end = at + bare.len()
+        if end < text.len() && text.byte(end) == 47u8 { end += 1u64 }
+        let open = at == 0u64 || !address_byte(text.byte(at - 1u64))
+        if open && (end >= text.len() || !address_byte(text.byte(end))) { return true }
+        from = at + 1u64
+    }
+    false
+}
+
+priv fn address_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8 || b == 47u8 || b == 95u8 || b >= 128u8
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct DeleteArgs { path: str, revision: str }
+
+@derive(Eq, Show, std.Json)
+struct DeleteResult { deleted: str, kept_in: str, still_linked_from: Vec<str> }
+
+fn tool_delete_page(c: ServerConfig, args: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let wanted: DeleteArgs = read_args(args)?
+    let s = site_open(c)?
+    let now = file_to_change(c, s, wanted.path, wanted.revision)?
+    let plan = match sitecrafter.app.page_ops_plan_delete(s.roots, s.files, now.at.path, false, ".bouze/trash") {
+        .Planned(found) => found,
+        .Rejected(problem) => return .Err("${sitecrafter.app.page_ops_page_error_text(problem)} Nothing was deleted."),
+    }
+    let kept_in = sitecrafter.app.site_trash_path(c.root, "${plan.fallback_folder}/${plan.source_path}")
+    let trash = sitecrafter.app.site_path_find(c.root, kept_in)?
+    if !sitecrafter.app.move_file(now.at.disk, trash.disk) { return .Err("`${now.at.path}` could not be moved to the trash folder. Nothing was deleted.") }
+    let linked: Vec<str> = []
+    for one in plan.references.known { if one.path != now.at.path && !linked.contains(one.path) { linked.push(one.path.clone()) } }
+    if plan.url is .Some(url) {
+        if url.len() > 1u64 { for file in readable_texts(c) { if !linked.contains(file.path) && names_address(file.text, url) { linked.push(file.path.clone()) } } }
+    }
+    .Ok(std.json.encode(DeleteResult { deleted: now.at.path.clone(), kept_in: trash.path.clone(), still_linked_from: linked }))
+}

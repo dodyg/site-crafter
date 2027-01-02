@@ -1,0 +1,65 @@
+namespace sitecrafter.mcp
+
+// The program's options, and the protocol as a client sees it.
+
+priv fn options(args: [str]) -> str {
+    let list: Vec<str> = []
+    for one in args { list.push(one.clone()) }
+    match read_options(list, "C:\\work") {
+        .Serve { config } => "${config.root}|${config.templates}|${config.bouze}|${config.media_folders}|${config.allow_programs}",
+        .Say { text, failed } => "${failed}: ${text.lines()[0u64]}",
+    }
+}
+
+test "options are read, and mistakes are named" {
+    std.test.assert_eq("full", options(["--root", "C:\\Sites\\My Site"]), "C:/Sites/My Site|||[]|false")
+    std.test.assert_eq("all", options(["--root", "site", "--templates", "t", "--bouze", "bouze", "--media-from", "D:/a", "--media-from", "b", "--allow-programs"]), "C:/work/site|C:/work/t|bouze|[D:/a, C:/work/b]|true")
+    std.test.assert_eq("none", options([]), "true: Give the site's folder with `--root`.")
+    std.test.assert_eq("unknown", options(["--rot", "x"]), "true: There is no option `--rot`.")
+    std.test.assert_eq("value", options(["--root"]), "true: `--root` needs a value.")
+    std.test.assert_eq("next option", options(["--root", "--templates", "x"]), "true: `--root` needs a value.")
+    std.test.assert_eq("twice", options(["--root", "a", "--root", "b"]), "true: Give `--root` once. Start another server for another site.")
+    std.test.assert_eq("version", options(["--version"]), "false: sitecrafter-mcp ${VERSION}")
+}
+
+/// What the server prints for these lines, one message in each line.
+priv fn talk(input: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { mcp.Error, mcp.stdio.Error, std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(input)
+        serve(ServerConfig { root: "C:/none" })?
+        std.sys.Stdio.Capture.stdout_text()?.lines()
+    }
+}
+
+priv const HELLO: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+
+test "a client can start, list the tools and call one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let out = talk("${HELLO}{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n{\"jsonrpc\":\"2.0\",\"id\":\"four\",\"method\":\"tools/call\",\"params\":{\"name\":\"describe_site\",\"arguments\":{}}}\n")?
+        std.test.assert_eq("${out}", out.len(), 4u64)
+        for line in out { let _ = std.json.decode<std.json.Value>(line)? }
+        assert out[0u64].contains("\"protocolVersion\":\"2025-06-18\"") && out[0u64].contains("describe_site")
+        assert out[1u64].contains("\"result\":{}")
+        for one in tool_list() { assert out[2u64].contains("\"name\":\"${one.name}\"") }
+        assert out[2u64].contains("\"readOnlyHint\":true") && out[2u64].contains("\"destructiveHint\":true")
+        assert out[3u64].contains("\"id\":\"four\"") && out[3u64].contains("\"structuredContent\":{\"root\":\"C:/none\",\"has_site\":false") && !out[3u64].contains("\"isError\":true")
+    }
+}
+
+test "the newest version of the protocol works without a start message" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+        let out = talk("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{${meta}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{${meta},\"name\":\"describe_site\",\"arguments\":{}}}\n")?
+        std.test.assert_eq("${out}", out.len() == 2u64 && !out[0u64].contains("\"error\"") && out[1u64].contains("\"has_site\":false"), true)
+    }
+}
+
+test "wrong messages get an error, and the server goes on" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let out = talk("${HELLO}not json\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"no/such\"}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"publish\",\"arguments\":{}}}\n{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"read_file\",\"arguments\":{\"path\":\"../x\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"read_file\",\"arguments\":{\"path\":7}}}\n{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\"}\n")?
+        std.test.assert_eq("${out}", out.len(), 7u64)
+        assert out[1u64].contains("-32700") && out[2u64].contains("-32601") && out[3u64].contains("-32602")
+        assert out[4u64].contains("\"isError\":true") && out[5u64].contains("\"isError\":true") && out[5u64].contains("path")
+        assert out[6u64].contains("\"id\":6") && out[6u64].contains("\"result\":{}")
+    }
+}

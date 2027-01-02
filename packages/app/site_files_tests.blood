@@ -1,0 +1,44 @@
+namespace sitecrafter.app
+
+test "a new file never replaces another" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/site")?
+        assert write_new_text_file("C:/site/a/b/c.md", "one")
+        assert !write_new_text_file("C:/site/a/b/c.md", "two")
+        assert read_text_file("C:/site/a/b/c.md") == .Some("one")
+        assert site_file_exists("C:/site/a/b/c.md") && !site_file_exists("C:/site/a/b/d.md")
+    }
+}
+
+test "a file moves to a new folder, but not onto another file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/site")?
+        assert write_new_text_file("C:/site/a.md", "a") && write_new_text_file("C:/site/b.md", "b")
+        assert !move_file("C:/site/a.md", "C:/site/b.md")
+        assert read_text_file("C:/site/b.md") == .Some("b")
+        assert move_file("C:/site/a.md", "C:/site/new/folder/a.md")
+        assert read_text_file("C:/site/new/folder/a.md") == .Some("a") && !site_file_exists("C:/site/a.md")
+        assert !move_file("C:/site/none.md", "C:/site/c.md")
+    }
+}
+
+test "the trash keeps every deleted file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/site")?
+        let first = site_trash_path("C:/site", ".bouze/trash/a.md")
+        assert write_new_text_file("C:/site/${first}", "1")
+        assert site_trash_path("C:/site", ".bouze/trash/a.md") != first
+    }
+}
+
+test "a recipe whose file is taken changes nothing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:\\site")?
+        assert write_new_text_file("C:\\site\\bouze.yml", "before") && write_new_text_file("C:\\site\\taken.yml", "mine")
+        let files: Vec<FeatureRecipeFile> = [FeatureRecipeFile { path: "new.yml", content: "n" }, FeatureRecipeFile { path: "taken.yml", content: "t" }]
+        assert !site_apply_recipe("C:\\site", "C:\\site\\bouze.yml", "before", "after", files).is_empty()
+        assert read_text_file("C:\\site\\bouze.yml") == .Some("before") && read_text_file("C:\\site\\taken.yml") == .Some("mine") && !site_file_exists("C:\\site\\new.yml")
+        assert site_apply_recipe("C:\\site", "C:\\site\\bouze.yml", "before", "after", [FeatureRecipeFile { path: "sub/new.yml", content: "n" }]).is_empty()
+        assert read_text_file("C:\\site\\bouze.yml") == .Some("after") && read_text_file("C:\\site\\sub\\new.yml") == .Some("n")
+    }
+}

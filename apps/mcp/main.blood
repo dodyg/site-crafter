@@ -1,0 +1,141 @@
+namespace sitecrafter.mcp
+
+// The program: reads its options, then answers MCP messages on standard input until it closes.
+// Only protocol messages go to standard output. Everything for people goes to standard error.
+
+const VERSION: str = "0.1.0"
+
+const USAGE: str = "sitecrafter-mcp lets an AI agent build one Bouze site, over MCP on standard input and output.
+
+  --root FOLDER        The site's folder. The agent can't leave it. Required.
+  --templates FOLDER   The folder with the starters, to start a new site.
+  --bouze FILE         The Bouze program.
+  --media-from FOLDER  A folder that media may be copied from. Can be given more than once.
+  --allow-programs     Allow build steps that start programs or reach outside the site.
+  --help, --version
+"
+
+@derive(Eq, Show)
+enum Start {
+    Serve { config: ServerConfig }
+    /// Print this and end. `failed` is for wrong options.
+    Say { text: str, failed: bool }
+}
+
+/// Read the options. `folder` is where the program was started, for paths that are not full.
+fn read_options(args: Vec<str>, folder: str) -> Start {
+    let c = ServerConfig { root: "", bouze: "" }
+    let at = 0u64
+    while at < args.len() {
+        let name = args[at].clone()
+        at += 1u64
+        match name {
+            "--help" | "-h" => return .Say { text: USAGE, failed: false },
+            "--version" => return .Say { text: "sitecrafter-mcp ${VERSION}\n", failed: false },
+            "--allow-programs" => {
+                c.allow_programs = true
+                continue
+            },
+            "--root" | "--templates" | "--bouze" | "--media-from" => (),
+            _ => return .Say { text: "There is no option `${name}`.\n\n${USAGE}", failed: true },
+        }
+        if at >= args.len() || args[at].trim().is_empty() || args[at].starts_with("--") { return .Say { text: "`${name}` needs a value.\n\n${USAGE}", failed: true } }
+        let value = args[at].clone()
+        at += 1u64
+        match name {
+            "--root" => {
+                if !c.root.is_empty() { return .Say { text: "Give `--root` once. Start another server for another site.\n", failed: true } }
+                c.root = full_path(value, folder)
+            },
+            "--templates" => c.templates = full_path(value, folder),
+            // A bare name is looked up on PATH.
+            "--bouze" => c.bouze = if value.contains("/") || value.contains("\\") { full_path(value, folder) } else { value },
+            _ => c.media_folders.push(full_path(value, folder)),
+        }
+    }
+    if c.root.is_empty() { return .Say { text: "Give the site's folder with `--root`.\n\n${USAGE}", failed: true } }
+    .Serve { config: c }
+}
+
+priv fn full_path(path: str, folder: str) -> str {
+    let clean = sitecrafter.app.project_normalize_path(path.trim())
+    if clean.starts_with("/") || (clean.len() > 2u64 && clean.byte(1u64) == 58u8 && clean.byte(2u64) == 47u8) { return clean }
+    sitecrafter.app.project_normalize_path("${folder}/${clean}")
+}
+
+/// The tools as MCP describes them.
+fn catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = []
+    for one in tool_list() {
+        tools.push(mcp.Tool.new(one.name.clone(), one.description.clone(), mcp.Schema.parse(one.input)?)
+            .with_title(one.title.clone())
+            .with_annotations(mcp.Tool.Annotations {
+                read_only_hint: .Some(one.read_only)
+                destructive_hint: .Some(one.destructive)
+                open_world_hint: .Some(false)
+            }))
+    }
+    mcp.Catalog.new(tools: move tools)?
+}
+
+/// Answer messages until standard input closes.
+fn serve(c: ServerConfig) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { mcp.Error, mcp.stdio.Error } {
+    let session = mcp.Session.new(mcp.Session.Config { instructions: .Some(INSTRUCTIONS.clone()), ..mcp.Session.Config.new("sitecrafter", VERSION.clone()) }, catalog()?)?
+    let runner = mcp.stdio.Runner.new()
+    while runner.next(mut session)? is .Some(event) {
+        match move event {
+            .CallTool(call) => {
+                let result = match tool_run(c, call.name, call.arguments_raw) {
+                    .Some(.Ok(text)) => answer_with(text),
+                    .Some(.Err(problem)) => mcp.Tool.Result.error(problem),
+                    .None => mcp.Tool.Result.error("There is no tool `${call.name}`."),
+                }
+                let _ = session.reply_tool(call.id, move result)
+            },
+            _ => (),
+        }
+    }
+}
+
+/// The answer as data, and as text for clients that only read text.
+priv fn answer_with(text: str) -> mcp.Tool.Result {
+    try { mcp.Tool.Result.structured<std.json.Value>(std.json.decode<std.json.Value>(text)?)? } catch {
+        std.json.Bad { .. } | mcp.Error { .. } => mcp.Tool.Result { content: [.Text(text.clone())], structured: .None, status: .Ok },
+    }
+}
+
+priv fn tell(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text.trim_end()) }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = []
+        let i = 0u64
+        while std.sys.Env.arg(i) is .Some(arg) {
+            args.push(arg)
+            i += 1u64
+        }
+        let folder = try { std.sys.Fs.resolve(".")? } catch {
+            std.sys.IoError { .. } => {
+                tell("sitecrafter-mcp could not read the folder it was started in.")
+                return 1u8
+            },
+        }
+        let c = match read_options(args, folder) {
+            .Say { text, failed } => {
+                tell(text)
+                return if failed { 2u8 } else { 0u8 }
+            },
+            .Serve { config } => config,
+        }
+        let program = sitecrafter.app.own_program_path() ?? ""
+        c.templates = sitecrafter.app.starter_templates_folder(c.templates, program) ?? ""
+        if c.bouze.is_empty() { c.bouze = sitecrafter.app.bouze_beside(program) }
+        try {
+            serve(c)?
+            0u8
+        } catch {
+            mcp.Error { message, .. } => { tell("sitecrafter-mcp stopped: ${message}\n"); 1u8 },
+            mcp.stdio.Error { message, .. } => { tell("sitecrafter-mcp stopped: ${message}\n"); 1u8 },
+        }
+    }
+}

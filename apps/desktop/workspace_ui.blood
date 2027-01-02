@@ -502,17 +502,7 @@ priv fn shell_workspace_draw_projects(mut v: ui.View<Msg>, s: ShellWorkspaceStat
 }
 
 priv fn shell_workspace_valid_dir(path: str) -> Option<str> needs { std.sys.Fs } {
-    let normalized = sitecrafter.app.preferences_normalize_path(path)
-    if normalized.is_empty() { return .None }
-    let stat_opt: Option<std.sys.Stat> = try {
-        Option.Some(std.sys.Fs.stat(normalized)?)
-    } catch {
-        std.sys.IoError { .. } => Option.None,
-    }
-    match stat_opt {
-        Option.Some(stat) => if stat.kind is .Dir { Option.Some(shell_workspace_absolute(normalized)) } else { Option.None },
-        Option.None => Option.None,
-    }
+    sitecrafter.app.site_existing_folder(path)
 }
 
 /// Name relative folders in full, so titles and recent projects never read ".".
@@ -612,40 +602,7 @@ priv fn shell_workspace_dirname(path: str) -> str {
 
 /// Locate the bundled starter templates directory from the environment or beside the executable.
 pub fn shell_workspace_templates_root() -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
-    if std.sys.Env.var_non_empty("SITECRAFTER_TEMPLATES") is .Some(raw) {
-        if shell_workspace_valid_dir(raw) is .Some(found) { return Option.Some(found) }
-    }
-    let candidates: Vec<str> = ["templates"]
-    let self_opt: Option<str> = try {
-        Option.Some(std.sys.Process.self_path()?)
-    } catch {
-        std.sys.IoError { .. } => Option.None,
-    }
-    match self_opt {
-        Option.Some(self_path) => {
-            let dir = shell_workspace_dirname(self_path)
-            if !dir.is_empty() {
-                candidates.push("${dir}/templates")
-                let parent = shell_workspace_dirname(dir)
-                if !parent.is_empty() {
-                    candidates.push("${parent}/templates")
-                    let grand = shell_workspace_dirname(parent)
-                    if !grand.is_empty() {
-                        candidates.push("${grand}/templates")
-                    }
-                }
-            }
-        },
-        Option.None => (),
-    }
-    for i in 0..candidates.len() {
-        if shell_workspace_valid_dir(candidates[i].clone()) is .Some(found) {
-            if shell_workspace_valid_dir("${found}/landing") is .Some(_) {
-                return Option.Some(found)
-            }
-        }
-    }
-    Option.None
+    sitecrafter.app.starter_templates_folder(std.sys.Env.var_non_empty("SITECRAFTER_TEMPLATES") ?? "", sitecrafter.app.own_program_path() ?? "")
 }
 
 /// Create a starter project at the dialog destination and open it in a new window.

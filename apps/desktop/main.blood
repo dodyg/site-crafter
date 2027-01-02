@@ -459,43 +459,6 @@ priv fn shell_project_disk_path(project_root: str, relative_path: str) -> str {
     if project_root.ends_with("/") { "${project_root}${relative_path}" } else { "${project_root}/${relative_path}" }
 }
 
-priv fn shell_collect_content_files(
-    disk_dir: str,
-    rel_dir: str,
-    roots: sitecrafter.editor.ContentRoots,
-    rules: sitecrafter.app.PreviewWatchRules,
-    mut files: Vec<sitecrafter.editor.ContentFileInput>,
-) needs { std.sys.Fs } {
-    let list_opt: Option<Vec<std.sys.DirEntry>> = try {
-        Option.Some(std.sys.Fs.list(disk_dir)?)
-    } catch {
-        std.sys.IoError { .. } => Option.None,
-    }
-    let entries = match list_opt {
-        Option.Some(entries) => entries,
-        Option.None => return,
-    }
-    for i in 0..entries.len() {
-        let entry = entries[i]
-        let name = entry.name.clone()
-        // Tool folders at the project root (.git, .bouze) are not site content.
-        // Deeper dotfiles such as _content/.nojekyll are.
-        if rel_dir.is_empty() && name.starts_with(".") { continue }
-        let disk_child = if disk_dir.is_empty() || disk_dir == "." { name.clone() } else { "${disk_dir}/${name}" }
-        let rel_child = if rel_dir.is_empty() { name.clone() } else { "${rel_dir}/${name}" }
-        if !sitecrafter.app.preview_should_watch(rules, disk_child) { continue }
-        match entry.kind {
-            .Dir => shell_collect_content_files(disk_child, rel_child, roots, rules, mut files),
-            .File => {
-                let kind = sitecrafter.editor.content_classify_path_with_roots(rel_child, roots)
-                let text = if kind == .Page { sitecrafter.app.read_text_file(disk_child) ?? "" } else { "" }
-                files.push(sitecrafter.editor.ContentFileInput.new(rel_child, text))
-            },
-            .Symlink | .Other => (),
-        }
-    }
-}
-
 priv fn shell_load_content_entries(
     project_root: str,
     roots: sitecrafter.editor.ContentRoots,
@@ -503,7 +466,7 @@ priv fn shell_load_content_entries(
     current_date: str,
 ) -> Vec<sitecrafter.editor.ContentEntry> needs { std.sys.Fs } {
     let files = Vec<sitecrafter.editor.ContentFileInput>.new()
-    shell_collect_content_files(project_root, "", roots, rules, mut files)
+    sitecrafter.app.site_collect_content_files(project_root, "", roots, rules, mut files)
     let tree = sitecrafter.editor.content_tree_build_with_roots(project_root, files, current_date, roots)
     tree.entries
 }
@@ -621,15 +584,6 @@ priv fn shell_content_browser_message(
     }
 }
 
-priv fn shell_auth_host_parent(path: str) -> str {
-    let i = path.len()
-    while i > 0u64 {
-        i -= 1u64
-        if path.byte(i) == 47u8 || path.byte(i) == 92u8 { return path[0u64..i].clone() }
-    }
-    ""
-}
-
 priv fn shell_auth_host_optional(value: str) -> Option<str> {
     let trimmed = value.trim()
     if trimmed.is_empty() { return Option.None }
@@ -653,67 +607,14 @@ priv fn shell_auth_host_relative_page(s: ShellState) -> str {
 
 priv fn shell_auth_host_collect(s: ShellState) -> (Vec<sitecrafter.editor.ContentFileInput>, Vec<str>) needs { std.sys.Fs } {
     let files = Vec<sitecrafter.editor.ContentFileInput>.new()
-    shell_collect_content_files(s.project_root, "", s.content_roots, s.content_rules, mut files)
+    sitecrafter.app.site_collect_content_files(s.project_root, "", s.content_roots, s.content_rules, mut files)
     let paths = Vec<str>.new()
     for i in 0..files.len() { paths.push(files[i].path.clone()) }
     (files, paths)
 }
 
 fn shell_auth_host_write_new(s: ShellState, rel_path: str, text: str) -> bool needs { std.sys.Fs } {
-    let disk = shell_project_disk_path(s.project_root, rel_path)
-    let exists_opt: Option<bool> = try {
-        Option.Some(std.sys.Fs.exists(disk)?)
-    } catch {
-        std.sys.IoError { .. } => Option.None,
-    }
-    match exists_opt {
-        Option.Some(flag) => if flag { return false },
-        Option.None => return false,
-    }
-    let parent = shell_auth_host_parent(disk)
-    if !parent.is_empty() {
-        let made: bool = try {
-            std.sys.Fs.make_dir_all(parent)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        if !made { return false }
-    }
-    sitecrafter.app.write_text_atomic(disk, text)
-}
-
-priv fn shell_auth_host_move_disk(from: str, to: str) -> bool needs { std.sys.Fs } {
-    let parent = shell_auth_host_parent(to)
-    if !parent.is_empty() {
-        let made: bool = try {
-            std.sys.Fs.make_dir_all(parent)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        if !made { return false }
-    }
-    let renamed: bool = try {
-        std.sys.Fs.rename(from, to)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if renamed { return true }
-    let copied: bool = try {
-        let _ = std.sys.Fs.copy_file(from, to)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !copied { return false }
-    try {
-        std.sys.Fs.remove(from)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
+    sitecrafter.app.write_new_text_file(shell_project_disk_path(s.project_root, rel_path), text)
 }
 
 priv fn shell_auth_host_remove_disk(path: str) -> bool needs { std.sys.Fs } {
@@ -723,70 +624,6 @@ priv fn shell_auth_host_remove_disk(path: str) -> bool needs { std.sys.Fs } {
     } catch {
         std.sys.IoError { .. } => false,
     }
-}
-
-priv fn shell_auth_host_disk_exists(path: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.exists(path)?
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
-priv fn shell_auth_host_trash_rel(base: str, counter: u64) -> str {
-    if counter == 0u64 { return base.clone() }
-    let slash = base.len()
-    let i = base.len()
-    while i > 0u64 {
-        i -= 1u64
-        if base.byte(i) == 47u8 {
-            slash = i
-            break
-        }
-    }
-    let name = if slash < base.len() { base[slash + 1u64..base.len()].clone() } else { base.clone() }
-    let dot = name.len()
-    let j = name.len()
-    while j > 0u64 {
-        j -= 1u64
-        if name.byte(j) == 46u8 {
-            dot = j
-            break
-        }
-    }
-    let stem = if dot < name.len() { name[0u64..dot].clone() } else { name.clone() }
-    let ext = if dot < name.len() { name[dot..name.len()].clone() } else { "" }
-    let renamed = "${stem}-${counter}${ext}"
-    if slash < base.len() { "${base[0u64..slash]}/${renamed}" } else { renamed }
-}
-
-priv fn shell_auth_host_unique_trash_rel(s: ShellState, base: str) -> str needs { std.sys.Fs } {
-    let counter = 0u64
-    while true {
-        let candidate = shell_auth_host_trash_rel(base, counter)
-        let disk = shell_project_disk_path(s.project_root, candidate)
-        if !shell_auth_host_disk_exists(disk) { return candidate }
-        counter += 1u64
-    }
-    base.clone()
-}
-
-priv fn shell_auth_host_apply_patches(s: ShellState, patches: Vec<sitecrafter.app.PageOpsFilePatch>) -> u64 needs { std.sys.Fs } {
-    let applied = 0u64
-    for i in 0..patches.len() {
-        let patch = patches[i].clone()
-        let disk = shell_project_disk_path(s.project_root, patch.path)
-        let text_opt = sitecrafter.app.read_text_file(disk)
-        if text_opt is Option.Some(original) {
-            match sitecrafter.app.page_ops_apply_patch(original, patch) {
-                Option.Some(updated) => {
-                    if sitecrafter.app.write_text_atomic(disk, updated) { applied += 1u64 }
-                },
-                Option.None => (),
-            }
-        }
-    }
-    applied
 }
 
 priv fn shell_auth_host_submit_create(mut s: ShellState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
@@ -821,7 +658,7 @@ priv fn shell_auth_host_submit_create(mut s: ShellState, mut cmds: ui.Cmds<Msg>)
             s.authoring.create_slug = suggestion.file_name.clone()
             s.authoring.error = "A page already exists at ${requested_path}. The slug was changed to ${suggestion.file_name}; submit again to create it."
         },
-        .Rejected(err) => s.authoring.error = shell_authoring_create_error_label(err),
+        .Rejected(err) => s.authoring.error = sitecrafter.app.page_ops_create_error_text(err),
     }
 }
 
@@ -851,7 +688,7 @@ priv fn shell_auth_host_duplicate(mut s: ShellState, mut cmds: ui.Cmds<Msg>) nee
                 s.authoring.error = "Could not write ${plan.destination_path}."
             }
         },
-        .Rejected(err) => s.authoring.error = shell_authoring_page_error_label(err),
+        .Rejected(err) => s.authoring.error = sitecrafter.app.page_ops_page_error_text(err),
     }
 }
 
@@ -878,7 +715,7 @@ priv fn shell_auth_host_submit_relocate(mut s: ShellState, is_rename: bool) need
             s.authoring.relocate_redirect = shell_redirect_offer(s, plan)
             s.authoring.relocate_add_redirect = s.authoring.relocate_redirect is .Ready(_)
         },
-        .Rejected(err) => s.authoring.error = shell_authoring_page_error_label(err),
+        .Rejected(err) => s.authoring.error = sitecrafter.app.page_ops_page_error_text(err),
     }
 }
 
@@ -904,15 +741,7 @@ priv fn shell_auth_host_close_after_removal(mut s: ShellState, mut cmds: ui.Cmds
 /// A redirect from the page's old address, when the site is set up for it.
 priv fn shell_redirect_offer(s: ShellState, plan: sitecrafter.app.PageOpsRelocatePlan) -> sitecrafter.app.PageRedirectOffer needs { std.sys.Fs } {
     let config_path = if s.workflow_display.is_empty() { sitecrafter.app.project_workflow_path(s.project_root, "", .BouzeYml) } else { s.workflow_display.clone() }
-    let config = sitecrafter.app.read_text_file(config_path) ?? ""
-    let list: Option<str> = .None
-    if sitecrafter.app.page_redirect_data_path(config) is .Some(path) {
-        let disk = shell_project_disk_path(s.project_root, path)
-        list = sitecrafter.app.read_text_file(disk)
-        // A list that is there but can't be read must not be replaced.
-        if list is .None && shell_auth_host_disk_exists(disk) { return .ByHand { path } }
-    }
-    sitecrafter.app.page_redirect_offer(config, list, plan.old_url, plan.new_url)
+    sitecrafter.app.site_redirect_offer(s.project_root, config_path, plan.old_url, plan.new_url)
 }
 
 priv fn shell_path_unsaved(s: ShellState, rel: str) -> bool {
@@ -956,12 +785,12 @@ priv fn shell_auth_host_confirm_relocate(mut s: ShellState, update_links: bool, 
     }
     let src_disk = shell_project_disk_path(s.project_root, action.source_path)
     let dst_disk = shell_project_disk_path(s.project_root, action.destination_path)
-    if !shell_auth_host_move_disk(src_disk, dst_disk) {
+    if !sitecrafter.app.move_file(src_disk, dst_disk) {
         s.authoring.error = "Could not move ${action.source_path} to ${action.destination_path}."
         return
     }
     let updated = if update_links {
-        shell_auth_host_apply_patches(s, action.link_patches)
+        sitecrafter.app.site_apply_link_patches(s.project_root, action.link_patches).len()
     } else {
         0u64
     }
@@ -998,7 +827,7 @@ priv fn shell_auth_host_prepare_delete(mut s: ShellState) needs { std.sys.Fs } {
     let outcome = sitecrafter.app.page_ops_plan_delete(s.content_roots, files, rel, false, ".bouze/trash")
     match outcome {
         .Planned(plan) => shell_authoring_prepare_delete_confirm(mut s.authoring, plan),
-        .Rejected(err) => s.authoring.error = shell_authoring_page_error_label(err),
+        .Rejected(err) => s.authoring.error = sitecrafter.app.page_ops_page_error_text(err),
     }
 }
 
@@ -1026,9 +855,9 @@ priv fn shell_auth_host_confirm_delete(mut s: ShellState, mut cmds: ui.Cmds<Msg>
     match action.strategy {
         sitecrafter.app.PageOpsDeleteStrategy.FallbackTrashFolder => {
             let base = "${action.fallback_folder}/${action.source_path}"
-            let target_rel = shell_auth_host_unique_trash_rel(s, base)
+            let target_rel = sitecrafter.app.site_trash_path(s.project_root, base)
             let target_disk = shell_project_disk_path(s.project_root, target_rel)
-            if !shell_auth_host_move_disk(src_disk, target_disk) {
+            if !sitecrafter.app.move_file(src_disk, target_disk) {
                 s.authoring.error = "Could not move ${action.source_path} to ${target_rel}."
                 return
             }
@@ -1688,6 +1517,11 @@ priv fn shell_save_active(mut s: ShellState) needs { std.sys.Fs, std.sys.Clock }
             s.editor_note = "The tab changed during save; try again."
             shell_ui_show_toast(mut s.ui, .Danger, "Save failed", "The tab changed during save; try again.")
         },
+        .ChangedOnDisk => {
+            // The next check finds the change and asks which version to keep.
+            s.last_host_poll_ms = 0u64
+            s.editor_note = "Not saved: another program changed this file."
+        },
         .IoFailed => {
             s.editor_note = "Could not save the source file."
             shell_ui_show_toast(mut s.ui, .Danger, "Save failed", "Could not write the source file.")
@@ -1880,29 +1714,6 @@ priv fn shell_try_start_build(
             }
         },
         Option.None => (),
-    }
-}
-
-priv fn shell_bouze_version_probe(program: str) -> Option<str> needs { std.sys.Process } {
-    let trimmed = program.trim()
-    if trimmed.is_empty() { return Option.None }
-    let command = std.sys.command(trimmed)
-    command.args = ["--version"]
-    let output_opt: Option<std.sys.Output> = try {
-        Option.Some(std.sys.Process.run(command)?)
-    } catch {
-        std.sys.Nonzero { output } => Option.Some(output),
-        std.sys.IoError { .. } => Option.None,
-    }
-    match output_opt {
-        Option.Some(output) => {
-            if !output.stdout.is_empty() {
-                .Some(output.stdout.clone())
-            } else {
-                .Some(output.stderr.clone())
-            }
-        },
-        Option.None => .None,
     }
 }
 
@@ -2416,7 +2227,7 @@ pub fn main() -> u8 {
         let stored_local = sitecrafter.app.local_runtime_settings_load(data_dir).local_bouze_path
         let local_override = if !env_local.trim().is_empty() { env_local.trim().clone() } else { stored_local.trim().clone() }
         let probe_program = sitecrafter.app.bouze_runtime_effective_program(bundled_program, local_override)
-        let probe_output = shell_bouze_version_probe(probe_program)
+        let probe_output = sitecrafter.app.bouze_version_probe(probe_program)
         let bouze_runtime = sitecrafter.app.bouze_runtime_select(bundled_program, local_override, probe_output)
         let content_roots = sitecrafter.editor.ContentRoots {
             content: project.site.content.clone(),

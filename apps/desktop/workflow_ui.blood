@@ -600,29 +600,9 @@ pub fn shell_workflow_handle(
                 s.workflow.error = "The workflow file changed since you reviewed this. Review the change again."
                 return
             }
-            for i in 0..s.workflow.pending_files.len() {
-                let file = s.workflow.pending_files[i]
-                let disk = shell_project_disk_path(s.project_root, file.path)
-                if shell_workflow_on_disk(disk) {
-                    s.workflow.error = "Recipe file '${file.path}' already exists; recipe was not applied to preserve it."
-                    return
-                }
-            }
-            // The new files go first. If anything fails they are taken away, so the site is as it was.
-            let failed = ""
-            let written = 0u64
-            for file in s.workflow.pending_files {
-                if !shell_workspace_write_text(shell_project_disk_path(s.project_root, file.path), file.content) {
-                    failed = file.path.clone()
-                    break
-                }
-                written += 1u64
-            }
-            if failed.is_empty() && s.workflow.pending_config_text != s.workflow.config_text
-                && !shell_workspace_write_text(s.workflow.config_path, s.workflow.pending_config_text) { failed = s.workflow.config_path.clone() }
-            if !failed.is_empty() {
-                for i in 0..written { shell_workflow_remove_file(shell_project_disk_path(s.project_root, s.workflow.pending_files[i].path)) }
-                s.workflow.error = "Could not write ${failed}, so nothing was changed."
+            let problem = sitecrafter.app.site_apply_recipe(s.project_root, s.workflow.config_path, s.workflow.config_text, s.workflow.pending_config_text, s.workflow.pending_files)
+            if !problem.is_empty() {
+                s.workflow.error = problem
                 return
             }
             let previous_text = s.workflow.config_text.clone()

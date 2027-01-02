@@ -178,6 +178,36 @@ priv fn py_below(mut r: PluginLines, spaces: u64, line: u64, depth: u64) -> Plug
     PluginNode { line }
 }
 
+priv fn py_json(text: str, line: u64) -> Option<PluginNode> {
+    let value = try { std.json.decode<std.json.Value>(text)? } catch { std.json.Bad { .. } => return .None }
+    py_json_node("", value, line, 0u64)
+}
+
+priv fn py_json_node(key: str, json: std.json.Value, line: u64, depth: u64) -> Option<PluginNode> {
+    if depth > PLUGIN_YAML_DEPTH { return .None }
+    let out = PluginNode { key: key.clone(), line, kind: .Text }
+    match json {
+        .Null => out.kind = .Empty,
+        .Bool { value } => out.text = if value { "true" } else { "false" },
+        .Number { value } => out.text = value.text.clone(),
+        .Str { value } => out.text = value.clone(),
+        .List { items } => {
+            out.kind = .List
+            for i in 0..items.len() {
+                if py_json_node("", items[i], line, depth + 1u64) is .Some(item) { out.items.push(item) } else { return .None }
+            }
+        },
+        .Object { keys, values } => {
+            out.kind = .Map
+            for i in 0..keys.len() {
+                if plugin_node_get(out, keys[i]) is .Some(_) { return .None }
+                if py_json_node(keys[i], values[i], line, depth + 1u64) is .Some(item) { out.items.push(item) } else { return .None }
+            }
+        },
+    }
+    .Some(out)
+}
+
 /// A value on the line itself. Moves on to the next line.
 priv fn py_value(mut r: PluginLines, value: str, spaces: u64, line: u64) -> PluginNode {
     if value == "|" || value == "|-" || value == "|+" { return py_text_block(mut r, spaces, line) }
@@ -185,7 +215,14 @@ priv fn py_value(mut r: PluginLines, value: str, spaces: u64, line: u64) -> Plug
     // > & * ! { % @ `
     if first == 62u8 || first == 124u8 || first == 38u8 || first == 42u8 || first == 33u8 || first == 123u8 || first == 37u8
         || first == 64u8 || first == 96u8 {
-        py_problem(mut r, "Put this value in quotes. Plugin files do not use this kind of YAML.")
+        if first == 123u8 {
+            // `{"name": value}` is written by the app itself, and reads the same in every YAML reader.
+            if py_json(value, line) is .Some(node) {
+                r.at += 1u64
+                return node
+            }
+        }
+        py_problem(mut r, "This kind of YAML can't be used here. Put the value in quotes.")
         return PluginNode { line }
     }
     if first == 91u8 {
