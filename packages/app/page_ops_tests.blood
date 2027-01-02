@@ -368,7 +368,8 @@ test "page ops rename updates simple relative and root relative links byte for b
     assert plan.references.unsupported.len() == 0u64
     assert plan.link_updates.len() == 3u64
 
-    let about_patch = page_ops_test_patch_for(plan.link_updates, "_content/about.md")
+    // The page is patched after the move, so by its new path.
+    let about_patch = page_ops_test_patch_for(plan.link_updates, "_content/team.md")
     assert page_ops_apply_patch(about_text, about_patch) == .Some("---\ntitle: About\n---\nSelf [team](team.md#team) and [home](/).\n")
 
     let post_patch = page_ops_test_patch_for(plan.link_updates, "_content/blog/post.md")
@@ -547,6 +548,64 @@ test "page ops link edits preserve bytes crlf titles angle brackets and unicode 
     let without_crlf = updated.replace("\r\n", "")
     assert !without_crlf.contains("\n")
     assert !without_crlf.contains("\r")
+}
+
+/// The text of a page after a move, with its own links updated.
+priv fn page_ops_test_moved(path: str, dest: str, text: str) -> str {
+    let files: Vec<sitecrafter.editor.ContentFileInput> = [
+        page_ops_test_file(path, text),
+        page_ops_test_file("_content/index.md", "# Home\n"),
+        page_ops_test_file("_content/about.md", "# About\n"),
+        page_ops_test_file("_content/assets/a.png", ""),
+        page_ops_test_file("_content/company/jobs.md", "# Jobs\n"),
+        page_ops_test_file("_content/company/b.png", ""),
+        page_ops_test_file("_content/my files/c.pdf", ""),
+    ]
+    let plan = page_ops_test_relocate_plan(page_ops_plan_relocate(sitecrafter.editor.ContentRoots.new(), files, path, dest))
+    for patch in plan.link_updates { if patch.path == dest { return page_ops_apply_patch(text, patch) ?? "<refused>" } }
+    text.clone()
+}
+
+test "a moved page keeps its own Markdown links and images" {
+    let top = "---\ntitle: Team\n---\n[About](about.md#us \"Us\") ![x](assets/a.png) [Jobs](<company/jobs.md>) [me](team.md#a) [new](later.md)\n\n[r]: about.md?x=1\n"
+    let down = "---\ntitle: Team\n---\n[About](../about.md#us \"Us\") ![x](../assets/a.png) [Jobs](<jobs.md>) [me](team.md#a) [new](../later.md)\n\n[r]: ../about.md?x=1\n"
+    assert page_ops_test_moved("_content/team.md", "_content/company/team.md", top) == down
+    assert page_ops_test_moved("_content/company/team.md", "_content/team.md", down) == top
+    assert page_ops_test_moved("_content/team.md", "_content/a/b/people.md", "[a](about.md) [me](team.md)") == "[a](../../about.md) [me](people.md)"
+    assert page_ops_test_moved("_content/company/team.md", "_content/other/team.md", "[a](../about.md) ![b](b.png)") == "[a](../about.md) ![b](../company/b.png)"
+    // A new name in the same folder changes only links to the page itself.
+    assert page_ops_test_moved("_content/team.md", "_content/people.md", "[a](./about.md) [me](./team.md) [x](/about/)") == "[a](./about.md) [me](people.md) [x](/about/)"
+}
+
+test "a moved page keeps its own HTML links and images" {
+    let top = "<a href=\"about.md\">a</a> <img src='assets/a.png'>\n"
+    let down = "<a href=\"../about.md\">a</a> <img src='../assets/a.png'>\n"
+    assert page_ops_test_moved("_content/team.md", "_content/company/team.md", top) == down
+    assert page_ops_test_moved("_content/company/team.md", "_content/team.md", down) == top
+    assert page_ops_test_moved("_content/team.html", "_content/company/team.html", top) == down
+    // The browser follows the links of an HTML page from its address, /company/team/.
+    assert page_ops_test_moved("_content/company/team.html", "_content/team.html", "<img src=\"../b.png\"><a href=\"../../about/#x\">a</a>") == "<img src=\"../company/b.png\"><a href=\"../about/#x\">a</a>"
+}
+
+test "a moved page keeps links that are addresses from its own address" {
+    let top = "[a](../about/) [home](../) [jobs](../company/jobs/) [me](../team/)"
+    assert page_ops_test_moved("_content/team.md", "_content/company/team.md", top) == "[a](../../about/) [home](../../) [jobs](../jobs/) [me](../team/)"
+    assert page_ops_test_moved("_content/team.md", "_content/people.md", "[me](../team/#a) [a](../about/)") == "[me](./#a) [a](../about/)"
+    // The address of an index page is its folder, so a new name alone changes where links lead.
+    assert page_ops_test_moved("_content/company/index.md", "_content/company/all.md", "[j](jobs/) [a](../about.md)") == "[j](../jobs/) [a](../about.md)"
+}
+
+test "a move leaves other links and code in the page as they are" {
+    let kept = "[a](/about/) [b](https://example.com/a.md) [c](//example.com/a.md) [d](#top) [e](mailto:a@b.c) [f]({{ page.link }}about.md) [g]({% link about.md %})\n\n```\n[h](about.md)\n```\n\n`[i](about.md)`\n\n    [j](about.md)\n\n- item\n\n    ```\n    ![k](assets/a.png)\n    ```\n\n> ~~~\n> [l](about.md)\n> ~~~\n\n<!-- [m](about.md) -->\n"
+    assert page_ops_test_moved("_content/team.md", "_content/company/team.md", kept) == kept
+    assert page_ops_test_moved("_content/team.md", "_content/company/team.md", "${kept}\n- item\n\n    [n](about.md)\n") == "${kept}\n- item\n\n    [n](../about.md)\n"
+}
+
+test "a moved page keeps its line endings and the way its links are written" {
+    let page = "---\r\ntitle: Café\r\n---\r\n\r\nCafé [a](about.md)\r\n![b](assets/a.png)\r\n\r\n> ```\r\n> [c](about.md)\r\n> ```\r\n\r\n[d](my%20files/c.pdf) <a href=\"my files/c.pdf\">e</a>\r\n"
+    assert page_ops_test_moved("_content/team.md", "_content/company/team.md", page) == "---\r\ntitle: Café\r\n---\r\n\r\nCafé [a](../about.md)\r\n![b](../assets/a.png)\r\n\r\n> ```\r\n> [c](about.md)\r\n> ```\r\n\r\n[d](../my%20files/c.pdf) <a href=\"../my files/c.pdf\">e</a>\r\n"
+    // A space from a folder's name would end a Markdown link.
+    assert page_ops_test_moved("_content/my files/team.md", "_content/team.md", "[c](c.pdf)") == "[c](my%20files/c.pdf)"
 }
 
 test "page ops delete requires confirmation and describes trash and fallback strategies" {

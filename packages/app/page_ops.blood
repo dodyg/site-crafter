@@ -539,8 +539,8 @@ pub fn page_ops_plan_move(
 
 /// Plan renaming or moving one page to an explicit project-relative destination path.
 /// Validates both paths, detects case-insensitive collisions, computes URL hints, and scans
-/// project references. Simple relative links and determinable root-relative URLs get
-/// byte-preserving patch plans; dynamic/unresolvable references are reported, not guessed.
+/// project references. Simple relative links and determinable root-relative URLs, and the
+/// moved page's own relative links, get byte-preserving patch plans; dynamic/unresolvable references are reported, not guessed.
 pub fn page_ops_plan_relocate(
     roots: sitecrafter.editor.ContentRoots,
     files: Vec<sitecrafter.editor.ContentFileInput>,
@@ -683,7 +683,7 @@ pub fn page_ops_confirm_delete(plan: PageOpsDeletePlan, confirmed: bool) -> Opti
 }
 
 /// Scan one Markdown or HTML source file for internal references.
-/// Fenced code, inline code, front matter, HTML comments, script/style bodies, and Liquid
+/// Code blocks, inline code, front matter, HTML comments, script/style bodies, and Liquid
 /// raw/comment blocks are skipped. External URLs, pure fragments, and query-only targets
 /// are omitted. Dynamic Liquid destinations and unresolvable targets are reported.
 pub fn page_ops_scan_file_references(path: str, text: str) -> Vec<PageOpsReference> {
@@ -693,8 +693,23 @@ pub fn page_ops_scan_file_references(path: str, text: str) -> Vec<PageOpsReferen
     let norm = norm_opt ?? ""
     if page_ops_is_markdown_file(norm) {
         page_ops_scan_markdown(norm, text, mut out)
+        if !out.is_empty() { return page_ops_outside_code_blocks(text, out) }
     } else if page_ops_is_html_file(norm) {
         page_ops_scan_html(norm, text, 0u64, mut out)
+    }
+    out
+}
+
+/// The scan itself only skips plain fences. Code that is indented, or a fence in a list or quote,
+/// is found by the Markdown parser.
+priv fn page_ops_outside_code_blocks(text: str, references: Vec<PageOpsReference>) -> Vec<PageOpsReference> {
+    let blocks = sitecrafter.editor.parse_markdown(text).blocks
+    let out: Vec<PageOpsReference> = []
+    for r in references {
+        let in_code = for block in blocks {
+            if block.kind is .Code { .. } && block.span.contains(r.path_start) { break true }
+        } else { false }
+        if !in_code { out.push(r.clone()) }
     }
     out
 }
@@ -733,6 +748,8 @@ pub fn page_ops_find_references(
 
 /// Plan internal reference updates for moving `source_path` to `destination_path`.
 /// Returns URL hints, the split reference report, and byte-preserving file patch plans.
+/// The moved page has a patch too, for the links in it that start from its folder. That patch
+/// has the page's new path, so patches are applied after the move.
 /// Dynamic Liquid/template destinations are reported when their raw text mentions the
 /// target path, file name, stem, or URL hints; templates that compute a URL with no
 /// literal hint cannot be attributed to the page without evaluating Liquid.
@@ -768,6 +785,7 @@ pub fn page_ops_plan_link_updates(
         unsupported.push(report.unsupported[i].clone())
     }
     let updates: Vec<PageOpsFilePatch> = []
+    let own_edits = page_ops_own_link_edits(roots, files, source, dest, target_text, old_url, new_url)
     let current_path = ""
     let current_edits: Vec<PageOpsTextEdit> = []
     for i in 0..report.known.len() {
@@ -784,6 +802,10 @@ pub fn page_ops_plan_link_updates(
         let replacement = replacement_opt ?? ""
         known_keep.push(r.clone())
         if replacement == r.path_part { continue }
+        if page_ops_equals_ci(r.path, source) {
+            own_edits.push(PageOpsTextEdit { start: r.path_start, end: r.path_end, replacement })
+            continue
+        }
         if current_path != r.path {
             if current_edits.len() > 0u64 {
                 updates.push(PageOpsFilePatch { path: current_path.clone(), edits: current_edits.clone() })
@@ -799,6 +821,12 @@ pub fn page_ops_plan_link_updates(
     }
     if current_edits.len() > 0u64 {
         updates.push(PageOpsFilePatch { path: current_path.clone(), edits: current_edits })
+    }
+    if !own_edits.is_empty() {
+        own_edits.sort_by(|a: PageOpsTextEdit, b: PageOpsTextEdit| -> std.Ordering {
+            if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal }
+        })
+        updates.push(PageOpsFilePatch { path: dest.clone(), edits: own_edits })
     }
     PageOpsLinkUpdatePlan {
         old_url,
@@ -2377,6 +2405,91 @@ priv fn page_ops_reference_replacement(
         return .Some(encoded)
     }
     .None
+}
+
+// ---------------------------------------------------------------------------
+// The moved page's own links
+// ---------------------------------------------------------------------------
+
+/// Edits for the relative links in the moved page that lead to other files. Links to the page
+/// itself come from the reference report. Bouze looks up a link in a Markdown page from the
+/// page's folder, and leaves it alone when no file is there. The browser then follows it from
+/// the page's address, as it does for every link in an HTML page.
+priv fn page_ops_own_link_edits(
+    roots: sitecrafter.editor.ContentRoots,
+    files: Vec<sitecrafter.editor.ContentFileInput>,
+    source: str,
+    dest: str,
+    text: str,
+    old_url: Option<str>,
+    new_url: Option<str>,
+) -> Vec<PageOpsTextEdit> {
+    let out: Vec<PageOpsTextEdit> = []
+    let links: Vec<PageOpsReference> = []
+    for r in page_ops_scan_file_references(source, text) {
+        if r.state == .RootRelative || r.state == .Dynamic { continue }
+        if r.resolved_path is .Some(target) && page_ops_equals_ci(target, source) { continue }
+        links.push(r.clone())
+    }
+    if links.is_empty() { return out }
+    let tree = sitecrafter.editor.content_tree_build_with_roots("", files, "9999-12-31", roots)
+    let from_address = page_ops_is_html_file(source)
+    for r in links {
+        let by_file = r.resolved_path is .Some(target) && rn_find_file(files, target) is .Some(_)
+        let by_address: Option<str> = .None
+        if (from_address || !by_file) && old_url is .Some(old) && new_url is .Some(new) {
+            if page_ops_address_target(old, r.path_part) is .Some(target) {
+                if rn_resolve_root_target(files, tree, roots, target) is .Some(_) {
+                    // A link to the page's own address follows the page.
+                    let goal = if page_ops_url_key(target) == page_ops_url_key(old) { new.clone() } else { target.clone() }
+                    let unchanged = page_ops_address_target(new, r.path_part) == .Some(goal.clone())
+                    by_address = if unchanged { .Some(r.path_part.clone()) } else { page_ops_relative_path("site${new}", "site${goal}", r) }
+                }
+            }
+        }
+        let replacement: Option<str> = .None
+        if by_address is .Some(_) {
+            replacement = by_address.clone()
+        } else if r.resolved_path is .Some(target) && !page_ops_equals_ci(page_ops_parent(source), page_ops_parent(dest)) {
+            // Nothing may be there yet, such as a file that a build step makes. Escapes that are
+            // not decoded here would be damaged, so those stay.
+            if by_file || !(r.path_part.contains("\\") || r.path_part.contains("&")) {
+                replacement = page_ops_relative_path(dest, target, r)
+            }
+        }
+        if replacement is .Some(value) && value != r.path_part {
+            out.push(PageOpsTextEdit { start: r.path_start, end: r.path_end, replacement: value.clone() })
+        }
+    }
+    out
+}
+
+/// Where a relative link leads in the browser, from the page's address.
+priv fn page_ops_address_target(page_url: str, link: str) -> Option<str> {
+    let end = page_url.len()
+    while end > 0u64 && page_url.byte(end - 1u64) != 47u8 { end -= 1u64 }
+    if end == 0u64 { return .None }
+    let decoded = page_ops_decode_percent(link) ?? ""
+    if decoded.is_empty() { return .None }
+    // The folder itself, without a slash at the end, is the same place.
+    let folder = decoded == "." || decoded == ".." || decoded.ends_with("/.") || decoded.ends_with("/..")
+    page_ops_normalize_url_path("${page_url[0u64..end]}${decoded}${if folder { "/" } else { "" }}")
+}
+
+/// A link from one path to another, written the way the old link was.
+priv fn page_ops_relative_path(from: str, target: str, r: PageOpsReference) -> Option<str> {
+    // Nothing between them means the folder itself.
+    let relative = media_relative_reference(from, target) ?? "."
+    if (r.path_part.ends_with("/") || relative == ".") && !relative.ends_with("/") { relative = "${relative}/" }
+    let escape = r.percent_encoded
+    // A folder's name that is now in the link can have characters that the old link did not.
+    for i in 0..relative.len() {
+        if escape { break }
+        let b = relative.byte(i)
+        let special = b == 32u8 || (b >= 34u8 && b <= 41u8 && b != 36u8) || b == 60u8 || b == 62u8 || b == 63u8
+        escape = special && page_ops_find_byte_between(r.path_part, 0u64, r.path_part.len(), b) is .None
+    }
+    .Some(if escape { media_escape_markdown_reference(relative) } else { relative })
 }
 
 // ---------------------------------------------------------------------------

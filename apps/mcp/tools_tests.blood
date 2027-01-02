@@ -250,14 +250,15 @@ test "moving a page updates links, adds a redirect and names what is left" {
         let _: Written = says(c, "write_file", "{\"path\":\"_data/extra.yml\",\"text\":\"link: /team/\\nother: /team/old/\\n\"}")?
         let _: RecipeResult = says(c, "add_recipe", "{\"recipe\":\"redirects\"}")?
         let plan: MoveResult = says(c, "move_page", "{\"path\":\"_content/team.md\",\"new_path\":\"_content/about-us/people.md\",\"preview\":true}")?
-        assert !plan.moved && plan.links_updated_in == ["_content/jobs.md"] && disk(c, "_content/team.md") != "<none>"
+        assert !plan.moved && plan.links_updated_in == ["_content/jobs.md", "_content/about-us/people.md"] && disk(c, "_content/team.md") != "<none>"
         let done: MoveResult = says(c, "move_page", "{\"path\":\"_content/team.md\",\"new_path\":\"_content/about-us/people.md\"}")?
         assert done.moved && done.old_url == .Some("/team/") && done.new_url == .Some("/about-us/people/")
         assert disk(c, "_content/team.md") == "<none>" && disk(c, "_content/about-us/people.md").contains("Team.")
         assert disk(c, "_content/jobs.md").contains("people")
         same("${done.old_address_also_in}", "[_data/extra.yml]")
-        // The moved page's own link no longer fits its folder.
-        assert done.problems.len() == 1u64 && done.problems[0u64].message.contains("about.md")
+        // The moved page's own link fits its new folder.
+        assert done.links_updated_in == plan.links_updated_in && done.problems.is_empty()
+        assert disk(c, "_content/about-us/people.md").contains("[About](../about.md)")
         assert done.redirect.contains("/team/") && disk(c, "_data/redirects.yml").contains("/team/")
         let _ = refuses(c, "move_page", "{\"path\":\"_content/jobs.md\",\"new_path\":\"_content/about-us/people.md\"}")?
         let _ = refuses(c, "move_page", "{\"path\":\"_content/none.md\",\"new_path\":\"_content/x.md\"}")?

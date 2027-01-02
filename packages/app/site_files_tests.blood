@@ -22,6 +22,28 @@ test "a file moves to a new folder, but not onto another file" {
     }
 }
 
+test "link updates reach the moved page at its new place" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/site")?
+        let team = "[About](about.md)\r\n![x](assets/a.png) [me](team.md)\r\n"
+        let about = "[Team](team.md)\r\n"
+        assert write_new_text_file("C:/site/_content/team.md", team) && write_new_text_file("C:/site/_content/about.md", about)
+        let files: Vec<sitecrafter.editor.ContentFileInput> = [
+            sitecrafter.editor.ContentFileInput.new("_content/team.md", team),
+            sitecrafter.editor.ContentFileInput.new("_content/about.md", about),
+            sitecrafter.editor.ContentFileInput.new("_content/assets/a.png", ""),
+        ]
+        let .Planned(plan) = page_ops_plan_relocate(sitecrafter.editor.ContentRoots.new(), files, "_content/team.md", "_content/company/team.md") else {
+            assert false
+            return
+        }
+        assert move_file("C:/site/_content/team.md", "C:/site/_content/company/team.md")
+        assert site_apply_link_patches("C:/site", plan.link_updates) == ["_content/about.md", "_content/company/team.md"]
+        assert read_text_file("C:/site/_content/company/team.md") == .Some("[About](../about.md)\r\n![x](../assets/a.png) [me](team.md)\r\n")
+        assert read_text_file("C:/site/_content/about.md") == .Some("[Team](company/team.md)\r\n")
+    }
+}
+
 test "the trash keeps every deleted file" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("C:/site")?
