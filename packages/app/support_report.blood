@@ -1,0 +1,200 @@
+namespace sitecrafter.app
+
+// NFR-08: a text file about the app and its last builds, for a bug report. Names and text from
+// the site are left out unless the person asks for them. Build output can hold anything from a
+// page, so a word is kept only when it is on a list of words that Bouze itself uses.
+
+/// What one build printed.
+pub struct SupportBuild {
+    pub kind: str
+    pub exit_code: i64
+    pub log: str
+}
+
+pub struct SupportReportInput {
+    pub made: str = ""
+    pub app_version: str = ""
+    pub system: str = ""
+    pub processor: str = ""
+    pub bouze_version: str = ""
+    pub bouze_state: str = ""
+    pub bouze_source: str = ""
+    pub settings_file: str = ""
+    pub pages: u64 = 0u64
+    /// Newest first.
+    pub builds: Vec<SupportBuild> = []
+    /// Folders that say who the person is. They are left out even when names are included.
+    pub project_root: str = ""
+    pub home: str = ""
+    pub include_names: bool = false
+}
+
+pub const SUPPORT_BUILDS: u64 = 5u64
+const SUPPORT_LOG_LINES: u64 = 200u64
+const SUPPORT_LOG_BYTES: u64 = 65536u64
+const SUPPORT_HIDDEN: str = "[hidden]"
+
+const SUPPORT_WORDS: str = " a absolute access after all already also an and anchor anchors any are argument array as at attribute base base-path be before block boolean both broken build built but by cannot changed check check-code check-links check-markdown checked chart circular code collect collection collections column command config configuration contain contains content could create created css csv cycle data date dates defined denied dependency depends did diagram directory disabled disk document does drafts draft duplicate duration each empty enabled end error errors excerpt exist exists exit expected expects failed failure false feed fence file files filter filters finished flow folder folders for found fragment from front frontmatter future git graphviz group has have heading headings highlight html id if in include included includes index input inputs inside integer internal into invalid io is it item items javascript js json key keys language layout layouts length level like line lines link links liquid list literal loop manifest map mapping mappings markdown match matches math matter max mermaid message min minisearch missing ms must name named names needs nested no none not null number object of on one only open opened operation option options or order other out output outside page pages paginate pagination parallelism parse parsed parser path paths pattern patterns permalink permission plain position process processed property protected quote quoted read redirect redirects reference referenced references relative removed render rendered repeated required requires robots root run s scalar schema scope search sequence sequences site sitemap skipped source start started statement step steps still stop stopped string stylesheet succeeded such syntax system tab table tabs tag tags taxonomy template templates text that the theme themes then there this title to token tokens toml top top-level total true type unclosed undefined unexpected unexplained unknown unreadable unsupported until unterminated unused up url urls use used uses using utf-8 valid value values variable version warn warning warnings was were when where which while will with without workflow write written wrong xml yaml yml you zero "
+const SUPPORT_ENDINGS: str = " md markdown html htm liquid yml yaml json toml xml csv tsv css js txt svg png jpg jpeg gif webp avif ico pdf woff woff2 mp4 mp3 "
+
+fn support_word_known(word: str) -> bool {
+    !word.is_empty() && !word.contains(" ") && SUPPORT_WORDS.contains(" ${media_lower_ascii(word)} ")
+}
+
+priv fn support_quote(b: u8) -> bool { b == 34u8 || b == 39u8 || b == 96u8 }
+
+priv fn support_opens(b: u8) -> bool { b == 40u8 || b == 91u8 || b == 123u8 || b == 60u8 }
+
+priv fn support_closes(b: u8) -> bool {
+    b == 41u8 || b == 93u8 || b == 125u8 || b == 62u8 || b == 46u8 || b == 44u8 || b == 58u8 || b == 59u8 || b == 33u8 || b == 63u8
+}
+
+priv fn support_number(word: str) -> bool {
+    let digits = false
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if b >= 48u8 && b <= 57u8 { digits = true } else if !(b == 46u8 || b == 58u8 || b == 44u8 || b == 37u8 || b == 45u8 || b == 43u8) { return false }
+    }
+    digits
+}
+
+/// Marks such as "-", "->" and the tick that starts a step's line.
+priv fn support_mark(word: str) -> bool {
+    if word == "✓" || word == "✗" || word == "…" || word == "→" || word == "·" { return true }
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        let letter = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b >= 128u8
+        if letter { return false }
+    }
+    true
+}
+
+/// `_content/about.md:3:1` becomes `[file.md]:3:1`.
+priv fn support_file(word: str) -> Option<str> {
+    let end = word.len()
+    while end > 0u64 {
+        let b = word.byte(end - 1u64)
+        if (b >= 48u8 && b <= 57u8) || b == 58u8 { end -= 1u64 } else { break }
+    }
+    // The digits only belong to a place in the file when a colon starts them.
+    if end < word.len() && word.byte(end) != 58u8 { end = word.len() }
+    let path = word[0u64..end]
+    let dot = path.len()
+    while dot > 0u64 && path.byte(dot - 1u64) != 46u8 { dot -= 1u64 }
+    let ending = if dot > 0u64 { media_lower_ascii(path[dot..path.len()]) } else { "" }
+    let known = !ending.is_empty() && SUPPORT_ENDINGS.contains(" ${ending} ")
+    if known { return .Some("[file.${ending}]${word[end..word.len()]}") }
+    if path.contains("/") || path.contains("\\") { return .Some("[path]${word[end..word.len()]}") }
+    .None
+}
+
+/// "yaml(2:1", the way Bouze names a place in a file, once its closing mark is taken off.
+priv fn support_place(word: str) -> bool {
+    let open = try { word.find("(")? } catch { std.NotFound => return false }
+    support_word_known(word[0u64..open]) && support_number(word[(open + 1u64)..word.len()])
+}
+
+priv fn support_word(word: str) -> str {
+    let start = 0u64
+    let end = word.len()
+    while start < end && support_opens(word.byte(start)) { start += 1u64 }
+    while end > start && support_closes(word.byte(end - 1u64)) { end -= 1u64 }
+    let core = word[start..end].clone()
+    if core.is_empty() { return word.clone() }
+    let shown = if support_word_known(core) || support_number(core) || support_mark(core) || support_place(core) { core }
+        else if core.contains("://") || core.contains("@") { SUPPORT_HIDDEN }
+        else { support_file(core) ?? SUPPORT_HIDDEN }
+    "${word[0u64..start]}${shown}${word[end..word.len()]}"
+}
+
+/// One line of build output with everything that could come from the site left out.
+pub fn support_redact_line(line: str) -> str {
+    let words: Vec<str> = []
+    let i = 0u64
+    while i < line.len() {
+        if line.byte(i) == 32u8 || line.byte(i) == 9u8 { i += 1u64; continue }
+        let start = i
+        // Quoted text is one piece, spaces included. An open quote hides the rest of the line.
+        let quote_at = i
+        while quote_at < line.len() && support_opens(line.byte(quote_at)) { quote_at += 1u64 }
+        if quote_at < line.len() && support_quote(line.byte(quote_at)) {
+            let close = quote_at + 1u64
+            while close < line.len() && line.byte(close) != line.byte(quote_at) { close += 1u64 }
+            let inner = line[(quote_at + 1u64)..close].clone()
+            let mark = line[quote_at..(quote_at + 1u64)]
+            words.push(if support_word_known(inner) { "${mark}${inner}${mark}" } else { SUPPORT_HIDDEN.clone() })
+            i = if close < line.len() { close + 1u64 } else { close }
+            continue
+        }
+        while i < line.len() && line.byte(i) != 32u8 && line.byte(i) != 9u8 { i += 1u64 }
+        words.push(support_word(line[start..i].clone()))
+    }
+    let kept: Vec<str> = []
+    for j in 0..words.len() {
+        if words[j] == SUPPORT_HIDDEN && !kept.is_empty() && kept[kept.len() - 1u64] == SUPPORT_HIDDEN { continue }
+        kept.push(words[j].clone())
+    }
+    std.text.join(kept, " ")
+}
+
+/// Replace a folder, written with either slash and in any case.
+priv fn support_hide_folder(text: str, folder: str, label: str) -> str {
+    let root = project_normalize_path(folder)
+    if root.len() < 4u64 { return text.clone() }
+    let wanted = media_lower_ascii(root)
+    let plain = media_lower_ascii(text.replace("\\", "/"))
+    let out = ""
+    let at = 0u64
+    let i = 0u64
+    while i + wanted.len() <= plain.len() {
+        if sitecrafter.editor.is_utf8_boundary(plain, i) && sitecrafter.editor.is_utf8_boundary(plain, i + wanted.len())
+            && plain[i..(i + wanted.len())] == wanted {
+            out = "${out}${text[at..i]}${label}"
+            i += wanted.len()
+            at = i
+        } else {
+            i += 1u64
+        }
+    }
+    "${out}${text[at..text.len()]}"
+}
+
+priv fn support_log(input: SupportReportInput, log: str) -> str {
+    let from = if log.len() > SUPPORT_LOG_BYTES { log.len() - SUPPORT_LOG_BYTES } else { 0u64 }
+    while from < log.len() && !sitecrafter.editor.is_utf8_boundary(log, from) { from += 1u64 }
+    let lines = log[from..log.len()].lines()
+    let first = if lines.len() > SUPPORT_LOG_LINES { lines.len() - SUPPORT_LOG_LINES } else { 0u64 }
+    let out: Vec<str> = []
+    if first > 0u64 || from > 0u64 { out.push("(earlier lines left out)") }
+    for i in first..lines.len() {
+        out.push(if input.include_names {
+            support_hide_folder(support_hide_folder(lines[i], input.project_root, "[site]"), input.home, "[home]")
+        } else {
+            support_redact_line(lines[i])
+        })
+    }
+    std.text.join(out, "\n")
+}
+
+/// The whole file. What it returns is also what the person sees before saving it.
+pub fn support_report(input: SupportReportInput) -> str {
+    let out: Vec<str> = [
+        "Site Crafter diagnostics",
+        "Made: ${input.made}",
+        "Site Crafter: ${input.app_version}",
+        "System: ${input.system}",
+        "Processor: ${input.processor}",
+        "Bouze: ${input.bouze_version} (${input.bouze_state}, ${input.bouze_source})",
+        "Settings file: ${input.settings_file}",
+        "Pages: ${input.pages}",
+        if input.include_names { "File names and build messages are included." } else { "File names and text from the site are left out." },
+    ]
+    if input.builds.is_empty() { out.push("\nNo builds since the app started.") }
+    for i in 0..std.num.min(input.builds.len(), SUPPORT_BUILDS) {
+        let build = input.builds[i]
+        let result = if build.exit_code == 0i64 { "succeeded" } else { "failed" }
+        out.push("\n--- ${build.kind}, ${result}, exit code ${build.exit_code}")
+        out.push(support_log(input, build.log))
+    }
+    "${std.text.join(out, "\n")}\n"
+}

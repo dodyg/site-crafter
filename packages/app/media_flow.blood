@@ -111,6 +111,13 @@ pub fn media_flow_size_label(bytes: u64) -> str {
     media_flow_scaled_size(bytes, 1073741824u64, "GB")
 }
 
+/// One file in the site, with the address the page uses for it.
+pub struct MediaFlowReference {
+    pub kind: MediaKind
+    pub label: str
+    pub reference_path: str
+}
+
 /// Build an EditPlan that puts a media file into the page: an image, or a link for other kinds.
 /// A selection before the page's own text (inside front matter, or never placed) adds the
 /// reference as its own paragraph at the end instead.
@@ -122,21 +129,44 @@ pub fn media_flow_reference_plan(
     label: str,
     reference_path: str,
 ) -> Option<sitecrafter.editor.EditPlan> {
-    let page_kind = media_flow_page_kind(page_relative)
-    if page_kind is .Unsupported || reference_path.trim().is_empty() { return Option.None }
-    if !media_flow_selection_valid(page_text, selection) { return Option.None }
-    let name = if label.trim().is_empty() && !(kind is .Image) { media_flow_file_name(reference_path) } else { label.clone() }
-    let markup = match page_kind {
-        .Markdown => if kind is .Image {
+    media_flow_references_plan(page_relative, page_text, selection,
+        [MediaFlowReference { kind, label: label.clone(), reference_path: reference_path.clone() }])
+}
+
+priv fn media_flow_markup(page_kind: MediaFlowPageKind, file: MediaFlowReference) -> str {
+    let reference_path = file.reference_path
+    let name = if file.label.trim().is_empty() && !(file.kind is .Image) { media_flow_file_name(reference_path) } else { file.label.clone() }
+    match page_kind {
+        .Markdown => if file.kind is .Image {
             media_markdown_image(name, reference_path)
         } else {
             "[${media_escape_markdown_alt(name)}](${media_escape_markdown_reference(reference_path)})"
         },
-        _ => if kind is .Image {
+        _ => if file.kind is .Image {
             media_html_image(name, reference_path)
         } else {
             "<a href=\"${media_escape_html_attribute(media_escape_markdown_reference(reference_path))}\">${media_escape_html_attribute(name)}</a>"
         },
+    }
+}
+
+/// The same for several files as one edit, so that one Undo takes all of them back. Each file
+/// gets a paragraph of its own.
+pub fn media_flow_references_plan(
+    page_relative: str,
+    page_text: str,
+    selection: sitecrafter.editor.Span,
+    files: [MediaFlowReference],
+) -> Option<sitecrafter.editor.EditPlan> {
+    let page_kind = media_flow_page_kind(page_relative)
+    if page_kind is .Unsupported || files.is_empty() { return Option.None }
+    if !media_flow_selection_valid(page_text, selection) { return Option.None }
+    let newline = if page_text.contains("\r\n") { "\r\n" } else { "\n" }
+    let markup = ""
+    for i in 0..files.len() {
+        if files[i].reference_path.trim().is_empty() { return Option.None }
+        if i > 0u64 { markup = "${markup}${newline}${newline}" }
+        markup = "${markup}${media_flow_markup(page_kind, files[i])}"
     }
     let body_start = if page_kind is .Markdown { sitecrafter.editor.markdown_body_start(page_text) } else { 0u64 }
     let placed = selection.end > 0u64 && selection.start >= body_start
@@ -147,7 +177,6 @@ pub fn media_flow_reference_plan(
             selection: sitecrafter.editor.Span.new(caret, caret),
         })
     }
-    let newline = if page_text.contains("\r\n") { "\r\n" } else { "\n" }
     let at = if page_kind is .Html { media_flow_html_body_end(page_text) } else { page_text.len() }
     let before = page_text[0u64..at]
     let lead = if before.is_empty() || before.ends_with("\n${newline}") { "" }
@@ -160,18 +189,79 @@ pub fn media_flow_reference_plan(
     })
 }
 
+/// Files that are in the site now, and what went wrong with the others.
+pub struct MediaFlowAdded {
+    pub paths: Vec<str> = []
+    pub references: Vec<MediaFlowReference> = []
+    pub problems: Vec<str> = []
+}
+
+/// Copy files into the asset folder. A file that is already in the site's content is used where
+/// it is. One bad file does not stop the rest.
+pub fn media_flow_add_files(
+    project_root: str,
+    page_path: str,
+    content_folder: str,
+    asset_folder: str,
+    sources: [str],
+) -> MediaFlowAdded needs { std.sys.Fs } {
+    let added = MediaFlowAdded {}
+    for i in 0..sources.len() {
+        let inside = media_flow_path_inside(project_root, content_folder, sources[i])
+        if inside is .Some(path) {
+            let kind = media_classify_path(path)
+            let reference = media_relative_reference(page_path, path)
+            if kind is .Some(known) && reference is .Some(address) {
+                added.paths.push(path.clone())
+                added.references.push(MediaFlowReference { kind: known, label: "", reference_path: address })
+                continue
+            }
+        }
+        let outcome = media_flow_import(MediaFlowRequest {
+            project_root: project_root.clone()
+            page_path: page_path.clone()
+            page_text: ""
+            selection: sitecrafter.editor.Span.new(0u64, 0u64)
+            source_path: sources[i].clone()
+            asset_folder: asset_folder.clone()
+            alt: ""
+        })
+        if outcome.ok {
+            added.paths.push(outcome.destination_path.clone())
+            // A link reads best with the name the person knows. An image waits for real alt text.
+            let label = if outcome.kind is .Image { "" } else { media_flow_file_name(sources[i]) }
+            added.references.push(MediaFlowReference { kind: outcome.kind, label, reference_path: outcome.reference_path.clone() })
+        } else {
+            added.problems.push(if outcome.diagnostics.is_empty() {
+                "Could not import '${media_flow_file_name(sources[i])}'."
+            } else {
+                outcome.diagnostics[0u64].message.clone()
+            })
+        }
+    }
+    added
+}
+
+/// The path from the site's folder, for a file below its content folder. Windows ignores case.
+priv fn media_flow_path_inside(project_root: str, content_folder: str, source: str) -> Option<str> {
+    let root = project_normalize_path(project_root)
+    let content = project_normalize_path(content_folder)
+    if root.is_empty() || root == "." || content.is_empty() || content == "." { return .None }
+    let prefix = media_lower_ascii("${root}/${content}/")
+    let path = project_normalize_path(source)
+    if path.contains("..") || !media_lower_ascii(path).starts_with(prefix) { return .None }
+    .Some(path[(root.len() + 1u64)..path.len()].clone())
+}
+
 /// Whether media can be inserted into a page with this path.
 pub fn media_flow_page_supported(page_relative: str) -> bool {
     !(media_flow_page_kind(page_relative) is .Unsupported)
 }
 
 priv fn media_flow_file_name(path: str) -> str {
-    let i = path.len()
-    while i > 0u64 {
-        if path.byte(i - 1u64) == 47u8 { break }
-        i -= 1u64
-    }
-    path[i..path.len()].clone()
+    let start = path.len()
+    while start > 0u64 && path.byte(start - 1u64) != 47u8 && path.byte(start - 1u64) != 92u8 { start -= 1u64 }
+    path[start..].clone()
 }
 
 /// Offset of the last closing body tag, or the end of the text without one.

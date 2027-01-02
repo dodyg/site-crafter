@@ -1,0 +1,262 @@
+namespace sitecrafter.app
+
+// BLD-05: the file behind a build message. After Bouze has read a page it names it by its
+// address (`/about/index.md`), not by its file, and counts lines without the front matter.
+
+/// One message about a page that Bouze names by address.
+struct DiagnosticPageReport {
+    severity: DiagnosticSeverity
+    address: str
+    /// In the page's text, without its front matter. 0 when not given.
+    line: u64 = 0u64
+    column: u64 = 0u64
+    message: str
+    /// Text to look for in the page when there is no line.
+    find: DiagnosticFind = .Nothing
+}
+
+@derive(Eq)
+enum DiagnosticFind {
+    Nothing
+    /// The start of a Liquid tag or output, at the line that was given.
+    Liquid
+    /// A name between quotes, as in `{% include "card.html" %}`.
+    Quoted { name: str }
+    /// The address in a link.
+    Link { target: str }
+    /// The `layout:` line of the front matter.
+    Layout
+    /// A code block. Its language, or "" for the one at the line that was given.
+    Fence { language: str }
+}
+
+/// The same build output with its messages linked to files.
+pub fn build_output_with_pages(output: BuildOutput, entries: [sitecrafter.editor.ContentEntry], project_root: str) -> BuildOutput needs { std.sys.Fs } {
+    let diagnostics = diagnostics_with_pages(output, entries, project_root)
+    let parse_fallback = output.failed && diagnostics.is_empty()
+    BuildOutput {
+        command: output.command.clone()
+        exit_code: output.exit_code
+        stdout: output.stdout.clone()
+        stderr: output.stderr.clone()
+        diagnostics
+        raw_log: output.raw_log.clone()
+        failed: output.failed
+        parse_fallback
+    }
+}
+
+/// The messages of a build, each with the file and place it is about where that is certain.
+pub fn diagnostics_with_pages(output: BuildOutput, entries: [sitecrafter.editor.ContentEntry], project_root: str) -> Vec<Diagnostic> needs { std.sys.Fs } {
+    let out: Vec<Diagnostic> = []
+    for text in [output.stderr.clone(), output.stdout.clone()] {
+        let lines = text.lines()
+        let i = 0u64
+        while i < lines.len() {
+            let line = lines[i].clone()
+            i += 1u64
+            if line.contains("check-links:") && line.contains("broken link(s)") {
+                let severity = if diag_find_marker(line) is .Some(found) { found.2 } else { DiagnosticSeverity.Error }
+                let listed = false
+                while i < lines.len() {
+                    let .Some(report) = diagnostic_broken_link(lines[i], severity) else { break }
+                    diagnostic_add(mut out, diagnostic_place(report, entries, project_root))
+                    listed = true
+                    i += 1u64
+                }
+                // Each link has its own row, so the count is only needed without them.
+                if listed { continue }
+            }
+            if diagnostic_page_report(line) is .Some(report) {
+                diagnostic_add(mut out, diagnostic_place(report, entries, project_root))
+            } else {
+                diag_parse_line(line, project_root, mut out)
+            }
+        }
+    }
+    out
+}
+
+priv fn diagnostic_add(mut out: Vec<Diagnostic>, move found: Diagnostic) {
+    for known in out { if known == found { return } }
+    out.push(move found)
+}
+
+/// "/about/index.html: broken link '/nope/' (resolved to '/nope/')"
+fn diagnostic_broken_link(line: str, severity: DiagnosticSeverity) -> Option<DiagnosticPageReport> {
+    if !line.starts_with("/") { return .None }
+    let at = try { line.find(": broken link '")? } catch { std.NotFound => return .None }
+    let start = at + 15u64
+    let rest = line[start..line.len()].clone()
+    let end = try { rest.find("' (resolved to ")? } catch { std.NotFound => return .None }
+    let target = rest[0u64..end].clone()
+    .Some(DiagnosticPageReport { severity, address: line[0u64..at].clone(), message: "broken link '${target}'", find: .Link { target } })
+}
+
+/// "error: liquid: /about/index.md: line 3, col 1: unclosed {% if %}" and its relatives.
+fn diagnostic_page_report(line: str) -> Option<DiagnosticPageReport> {
+    let .Some(marker) = diag_find_marker(line) else { return .None }
+    let severity = marker.2
+    let text = line[marker.1..line.len()].trim().clone()
+    let used = " (used by '"
+    if text.starts_with("layout '") && text.contains(used) && text.ends_with("')") {
+        let at = try { text.find(used)? } catch { std.NotFound => return .None }
+        return .Some(DiagnosticPageReport {
+            severity, address: text[(at + used.len())..(text.len() - 2u64)].clone(), message: text[0u64..at].clone(), find: .Layout
+        })
+    }
+    let colon = try { text.find(": /")? } catch { std.NotFound => return .None }
+    let stage = text[0u64..colon].clone()
+    // The front matter step reads the file itself, so it names the file.
+    if stage != "liquid" && stage != "markdown" && stage != "check-markdown" && stage != "check-code" && stage != "highlight" && stage != "headings" { return .None }
+    let rest = text[(colon + 2u64)..text.len()].clone()
+    let end = try { rest.find(": ")? } catch { std.NotFound => return .None }
+    let address = rest[0u64..end].clone()
+    let said = rest[(end + 2u64)..rest.len()].trim().clone()
+    let report = DiagnosticPageReport { severity, address, message: said.clone() }
+    if said.starts_with("line ") {
+        let parts = said.split(":")
+        let place = parts[0u64].clone()
+        let numbers = place.replace("line ", "").replace("col ", "").split(", ")
+        if numbers.len() == 2u64 && parts.len() > 1u64 {
+            report.line = diagnostic_number(numbers[0u64])
+            report.column = diagnostic_number(numbers[1u64])
+            report.message = said[(place.len() + 1u64)..said.len()].trim().clone()
+            report.find = .Liquid
+        }
+    } else if said.starts_with("include '") {
+        let name = said[9u64..said.len()].clone()
+        let close = try { name.find("'")? } catch { std.NotFound => 0u64 }
+        if close > 0u64 { report.find = .Quoted { name: name[0u64..close].clone() } }
+    } else if said.starts_with("unclosed code fence starting at line ") {
+        // The number counts lines after the templates have run, so it is not repeated.
+        report.line = diagnostic_number(said[37u64..said.len()])
+        report.message = "a code block is never closed"
+        report.find = .Fence { language: "" }
+    } else if said.starts_with("invalid ") && said.contains(" fence") {
+        let language = said[8u64..said.len()].clone()
+        let close = try { language.find(" ")? } catch { std.NotFound => 0u64 }
+        report.find = .Fence { language: language[0u64..close].clone() }
+    }
+    .Some(report)
+}
+
+priv fn diagnostic_number(text: str) -> u64 {
+    let value = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 || value > 100000000u64 { break }
+        value = value * 10u64 + (b - 48u8).to_u64()
+    }
+    value
+}
+
+/// An address without the ending that changes from step to step: "/a/index.md" and "/a/" are
+/// both "/a/index", and "/a.html" is "/a".
+priv fn diagnostic_address_key(address: str) -> str {
+    let text = if address.ends_with("/") { "${address}index" } else { address.clone() }
+    for ending in [".markdown", ".html", ".htm", ".md"] {
+        if text.ends_with(ending) { return text[0u64..(text.len() - ending.len())].clone() }
+    }
+    text
+}
+
+/// The one file that makes this address. None when no file, or more than one, could be it.
+fn diagnostic_page_path(address: str, entries: [sitecrafter.editor.ContentEntry]) -> Option<str> {
+    let plain = if address.starts_with("/") { address[1u64..address.len()].clone() } else { address.clone() }
+    let key = diagnostic_address_key(address)
+    // "/blog/page/2/" is made by the page at "/blog/".
+    let first = key.clone()
+    let at = try { key.find("/page/")? } catch { std.NotFound => key.len() }
+    if at < key.len() && key.ends_with("/index") && diagnostic_number(key[(at + 6u64)..key.len()]) > 0u64 {
+        first = "${key[0u64..at]}/index"
+    }
+    for wanted in [key.clone(), first] {
+        let found: Option<str> = .None
+        for entry in entries {
+            if entry.is_dir { continue }
+            if entry.path == plain { return .Some(plain) }
+            if diagnostic_address_key(entry.url ?? "") != wanted { continue }
+            if found is .Some(_) { return .None }
+            found = .Some(entry.path.clone())
+        }
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+priv fn diagnostic_place(report: DiagnosticPageReport, entries: [sitecrafter.editor.ContentEntry], project_root: str) -> Diagnostic needs { std.sys.Fs } {
+    let .Some(path) = diagnostic_page_path(report.address, entries) else {
+        return Diagnostic { severity: report.severity, path: "", line: 0u64, column: 0u64, message: "${report.address}: ${report.message}" }
+    }
+    let text = read_text_file(diagnostic_nav_disk_path(project_root, path)) ?? ""
+    let (line, column) = diagnostic_find(text, report)
+    let message = if line == 0u64 && report.find is .Liquid { "${report.message} (here, or in a file this page includes)" } else { report.message.clone() }
+    Diagnostic { severity: report.severity, path, line, column, message }
+}
+
+/// Line and column in the file, or 0 and 0 when the text there is not what the message is about.
+fn diagnostic_find(text: str, report: DiagnosticPageReport) -> (u64, u64) {
+    let body = sitecrafter.editor.markdown_body_start(text)
+    let before = text[0u64..body].clone().split("\n").len() - 1u64
+    let lines = text.replace("\r\n", "\n").split("\n")
+    let given = before + report.line
+    match report.find {
+        .Nothing => (0u64, 0u64),
+        .Liquid => {
+            if report.line == 0u64 || given > lines.len() { return (0u64, 0u64) }
+            let line = lines[given - 1u64].clone()
+            // Columns count characters. A tag always starts with a brace.
+            let at = 0u64
+            let left = report.column.saturating_sub(1u64)
+            while at < line.len() && left > 0u64 {
+                at += 1u64
+                while at < line.len() && !sitecrafter.editor.is_utf8_boundary(line, at) { at += 1u64 }
+                left -= 1u64
+            }
+            if at + 1u64 < line.len() && line.byte(at) == 123u8 && (line.byte(at + 1u64) == 37u8 || line.byte(at + 1u64) == 123u8) { (given, report.column) } else { (0u64, 0u64) }
+        },
+        .Quoted { name } => diagnostic_find_text(lines, before, ["\"${name}\"", "'${name}'"]),
+        .Link { target } => diagnostic_find_text(lines, before, ["(${target})", "(${target} ", "(<${target}>", "\"${target}\"", "'${target}'", "]: ${target}"]),
+        .Layout => {
+            for i in 0..std.num.min(before, lines.len()) {
+                if lines[i].starts_with("layout:") || lines[i].starts_with("layout =") { return (i + 1u64, 1u64) }
+            }
+            (0u64, 0u64)
+        },
+        .Fence { language } => {
+            if language.is_empty() {
+                // Liquid can add or take away lines, and then the number means nothing here.
+                let templated = text[body..text.len()].contains("{%")
+                if templated || report.line == 0u64 || given > lines.len() || !diagnostic_fence(lines[given - 1u64]) { return (0u64, 0u64) }
+                return (given, 1u64)
+            }
+            let found = 0u64
+            for i in before..lines.len() {
+                if !diagnostic_fence(lines[i]) { continue }
+                let rest = lines[i].trim().replace("`", "").replace("~", "").trim().clone()
+                if rest != language && !rest.starts_with("${language} ") { continue }
+                if found > 0u64 { return (0u64, 0u64) }
+                found = i + 1u64
+            }
+            (found, if found > 0u64 { 1u64 } else { 0u64 })
+        },
+    }
+}
+
+priv fn diagnostic_fence(line: str) -> bool {
+    let text = line.trim()
+    text.starts_with("```") || text.starts_with("~~~")
+}
+
+priv fn diagnostic_find_text(lines: [str], from: u64, wanted: [str]) -> (u64, u64) {
+    for i in from..lines.len() {
+        for text in wanted {
+            let at = try { lines[i].find(text)? } catch { std.NotFound => continue }
+            let column = 1u64
+            for j in 0..at { if sitecrafter.editor.is_utf8_boundary(lines[i], j) { column += 1u64 } }
+            return (i + 1u64, column)
+        }
+    }
+    (0u64, 0u64)
+}

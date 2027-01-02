@@ -1,0 +1,42 @@
+namespace sitecrafter.app
+
+const REDIRECT_CONFIG: str = "steps:\n  layout:\n    uses: layout\n  moved:\n    needs: layout\n    uses: redirects\n    with:\n      data: _data/redirects.yml\n  write:\n    needs: [layout, moved]\n    uses: write\n"
+
+priv fn redirect_test_ready(list: Option<str>, from: str, to: str) -> PageRedirectPlan {
+    match page_redirect_offer(REDIRECT_CONFIG, list, .Some(from.clone()), .Some(to.clone())) {
+        .Ready(plan) => plan,
+        _ => PageRedirectPlan { path: "", text: "", from: "", to: "", retargeted: 99u64, removed: false },
+    }
+}
+
+test "the redirects list is found in block and inline form, and only for a step that is on" {
+    assert page_redirect_data_path(REDIRECT_CONFIG) == .Some("_data/redirects.yml")
+    let inline = "steps:\n  redirects:\n    uses: redirects\n    with: {\"data\":\"_data/moved.yml\",\"manifest\":\"redirects.json\"}\n"
+    assert page_redirect_data_path(inline) == .Some("_data/moved.yml")
+    assert page_redirect_data_path("site:\n  url: x\n") is .None
+    assert page_redirect_data_path(REDIRECT_CONFIG.replace("    uses: redirects", "    enabled: false\n    uses: redirects")) is .None
+    assert page_redirect_offer("steps:\n  write:\n    uses: write\n", .None, .Some("/a/"), .Some("/b/")) is .NotSetUp
+}
+
+test "a redirect replaces the empty list and keeps its comments" {
+    let plan = redirect_test_ready(.Some("# Rules\n# - from: /x/\n[]\n"), "/old/", "/blog/new/")
+    assert plan.text == "# Rules\n# - from: /x/\n- from: /old/\n  to: /blog/new/\n"
+    assert redirect_test_ready(.None, "/a/", "/b/").text == "- from: /a/\n  to: /b/\n"
+    assert redirect_test_ready(.Some("- from: /x/\r\n  to: /y/\r\n"), "/a/", "/b/").text == "- from: /x/\r\n  to: /y/\r\n- from: /a/\r\n  to: /b/\r\n"
+}
+
+test "moving twice goes straight to the last address and moving back leaves no circle" {
+    let twice = redirect_test_ready(.Some("- from: /a/\n  to: /b/\n  status: 302\n"), "/b/", "/c/")
+    assert twice.text == "- from: /a/\n  to: /c/\n  status: 302\n- from: /b/\n  to: /c/\n"
+    assert twice.retargeted == 1u64
+    let back = redirect_test_ready(.Some("- from: /a/\n  to: /b/\n\n- from: /x/\n  to: /y/\n"), "/b/", "/a/")
+    assert back.text == "- from: /x/\n  to: /y/\n- from: /b/\n  to: /a/\n"
+    assert back.removed
+}
+
+test "a list in another form is left for the person" {
+    assert page_redirect_offer(REDIRECT_CONFIG, .Some("- {from: /a/, to: /b/}\n"), .Some("/c/"), .Some("/d/")) is .ByHand { .. }
+    assert page_redirect_offer(REDIRECT_CONFIG, .Some("rules:\n  - from: /a/\n"), .Some("/c/"), .Some("/d/")) is .ByHand { .. }
+    assert page_redirect_offer(REDIRECT_CONFIG, .None, .Some("/c/"), .Some("/c/")) is .NotNeeded
+    assert page_redirect_offer(REDIRECT_CONFIG, .None, .None, .Some("/c/")) is .NotNeeded
+}

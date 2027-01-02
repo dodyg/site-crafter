@@ -43,6 +43,19 @@ pub fn bouze_version_text(version: BouzeVersion) -> str {
     "${version.major}.${version.minor}.${version.patch}"
 }
 
+/// The release Site Crafter is written for, and the one it suggests for other computers.
+pub fn bouze_baseline_version() -> BouzeVersion {
+    BouzeVersion { major: 0u64, minor: 2u64, patch: 0u64 }
+}
+
+/// Release to install on a build server. Bouze 0.2.0 was published with `bouze 0.1.0` as its
+/// version text, so a version below the baseline says nothing certain about the release.
+pub fn bouze_release_to_pin(reported: Option<BouzeVersion>) -> str {
+    let baseline = bouze_baseline_version()
+    let .Some(version) = reported else { return bouze_version_text(baseline) }
+    if bouze_version_compatible(version, baseline) { bouze_version_text(version) } else { bouze_version_text(baseline) }
+}
+
 /// Parse a version from `bouze --version` output, e.g. `bouze 0.1.0`.
 pub fn bouze_parse_version_output(output: str) -> Option<BouzeVersion> {
     for line in output.lines() {
@@ -119,12 +132,13 @@ pub fn bouze_runtime_from_output(program: str, source: BouzeRuntimeSource, probe
             message: "Bouze ${version_text} at '${program}' is older than the required ${minimum_text}. Choose a Bouze ${minimum_text} or newer executable.",
         }
     }
+    let unsure = if version == minimum { " Bouze 0.2.0 gives this number too." } else { "" }
     BouzeRuntime {
         program: program.clone(),
         source,
         version: .Some(version),
         status: .Ready,
-        message: "Using Bouze ${version_text} at '${program}'.",
+        message: "Using Bouze ${version_text} at '${program}'.${unsure}",
     }
 }
 

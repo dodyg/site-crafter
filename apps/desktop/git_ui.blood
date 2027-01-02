@@ -1,0 +1,315 @@
+namespace sitecrafter.desktop
+
+// DEV-02: what changed since the last commit. Files are staged one by one and committed with
+// the person's own message. Nothing here pushes, discards or commits by itself.
+
+pub enum ShellGitMsg {
+    Open
+    Refresh
+    Select { path: str, staged: bool }
+    Stage(str)
+    Unstage(str)
+    Message(str)
+    Commit
+}
+
+pub struct ShellGitState {
+    /// Why there is nothing to show, or "" in a repository.
+    pub missing: str = ""
+    pub top: str = ""
+    pub prefix: str = ""
+    pub changes: sitecrafter.app.GitChanges = sitecrafter.app.GitChanges {}
+    pub has_commits: bool = true
+    pub path: str = ""
+    pub staged: bool = false
+    pub diff: serum.components.CodeDiff = serum.components.CodeDiff {}
+    pub diff_note: str = ""
+    pub message: str = ""
+    pub notice: str = ""
+    pub error: str = ""
+    pub unsaved: u64 = 0u64
+}
+
+const GIT_DIFF_LINES: u64 = 1500u64
+
+/// Output as it is, without trimming: file names may start or end with a space.
+priv fn shell_git_run(folder: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args = args.clone()
+    cmd.cwd = folder.clone()
+    try {
+        let output = std.sys.Process.run(cmd)?
+        .Ok(output.stdout.clone())
+    } catch {
+        std.sys.Nonzero { output } => {
+            let detail = if output.stderr.trim().is_empty() { output.stdout.trim().clone() } else { output.stderr.trim().clone() }
+            .Err(if detail.is_empty() { "Git stopped with an error." } else { detail })
+        },
+        std.sys.IoError { .. } => .Err("Git could not be started. Install Git for Windows to see changes here."),
+    }
+}
+
+/// The patch for one file, without Git's own lines at the top.
+fn shell_git_diff(patch: str) -> serum.components.CodeDiff {
+    let diff = serum.components.CodeDiff {}
+    let in_hunk = false
+    for line in patch.lines() {
+        if diff.rows.len() == GIT_DIFF_LINES { break }
+        if line.starts_with("@@ ") {
+            in_hunk = true
+            // "@@ -16,3 +16,4 @@ text"
+            let parts = line.split(" ")
+            let old_line = if parts.len() > 1u64 { shell_git_line(parts[1u64]) } else { 1u64 }
+            let new_line = if parts.len() > 2u64 { shell_git_line(parts[2u64]) } else { 1u64 }
+            diff.start_at(old_line, new_line)
+            diff.push(.Header, "Line ${new_line}")
+            continue
+        }
+        if !in_hunk { continue }
+        let kind: serum.components.CodeDiffKind = if line.starts_with("\\") { .Header }
+            else if line.starts_with("+") { .Added }
+            else if line.starts_with("-") { .Removed }
+            else { .Context }
+        diff.push(kind, line.clone())
+    }
+    diff
+}
+
+/// The line number in "-16,3" or "+16".
+priv fn shell_git_line(range: str) -> u64 {
+    let value = 0u64
+    for i in 1..range.len() {
+        let b = range.byte(i)
+        if b < 48u8 || b > 57u8 || value > 100000000u64 { break }
+        value = value * 10u64 + (b - 48u8).to_u64()
+    }
+    std.num.max(value, 1u64)
+}
+
+/// A file Git does not follow yet has no patch, so all of it is shown as new.
+fn shell_git_new_file(text: str) -> serum.components.CodeDiff {
+    let diff = serum.components.CodeDiff {}
+    let count = 0u64
+    for line in text.lines() {
+        if count == GIT_DIFF_LINES { break }
+        count += 1u64
+        diff.push(.Added, "+${line}")
+    }
+    diff
+}
+
+priv fn shell_git_load_diff(mut s: ShellState) needs { std.sys.Fs, std.sys.Process } {
+    s.git.diff = serum.components.CodeDiff {}
+    s.git.diff_note = ""
+    if s.git.path.is_empty() { return }
+    let list = if s.git.staged { s.git.changes.staged } else { s.git.changes.changed }
+    let kind: Option<sitecrafter.app.GitChangeKind> = .None
+    for change in list { if change.path == s.git.path { kind = .Some(change.kind) } }
+    let .Some(found) = kind else {
+        s.git.path = ""
+        return
+    }
+    if found is .Untracked {
+        if sitecrafter.app.media_classify_path(s.git.path) is .Some(media) && !(media is .Static) {
+            s.git.diff_note = "A new file without text to show."
+            return
+        }
+        let disk = shell_project_disk_path(s.git.top, s.git.path)
+        let size = try { std.sys.Fs.stat(disk)?.len } catch { std.sys.IoError { .. } => 0u64 }
+        if size > 1048576u64 { s.git.diff_note = "This file is too large to show."; return }
+        if sitecrafter.app.read_text_file(disk) is .Some(text) { s.git.diff = shell_git_new_file(text) }
+            else { s.git.diff_note = "A new file without text to show." }
+    } else {
+        match shell_git_run(s.git.top, sitecrafter.app.git_diff_args(s.git.path, s.git.staged)) {
+            .Ok(patch) => {
+                s.git.diff = shell_git_diff(patch)
+                if patch.contains("\nBinary files ") { s.git.diff_note = "Not a text file, so there are no lines to compare." }
+                    else if s.git.diff.rows.is_empty() { s.git.diff_note = "No lines changed. Only the name, the file's rights or an empty file." }
+            },
+            .Err(problem) => s.git.diff_note = problem,
+        }
+    }
+    if s.git.diff.rows.len() >= GIT_DIFF_LINES { s.git.diff_note = "Only the first ${GIT_DIFF_LINES} lines are shown." }
+}
+
+priv fn shell_git_reload(mut s: ShellState) needs { std.sys.Fs, std.sys.Process } {
+    s.git.unsaved = shell_unsaved(s).len()
+    s.git.missing = ""
+    let top = match shell_git_run(s.project_root, sitecrafter.app.git_top_args()) {
+        .Ok(text) => text.trim().clone(),
+        .Err(problem) => {
+            s.git.missing = if problem.contains("not a git repository") { "This site is not in a Git repository." } else { problem }
+            return
+        },
+    }
+    s.git.top = top
+    s.git.prefix = match shell_git_run(s.project_root, sitecrafter.app.git_prefix_args()) {
+        .Ok(text) => text.trim().clone(),
+        .Err(_) => "",
+    }
+    let output = shell_project_relative(s.project_root, s.export_flow.host_config.output_root)
+    let hidden: Vec<str> = ["${s.git.prefix}.bouze"]
+    if !output.is_empty() { hidden.push("${s.git.prefix}${output}") }
+    match shell_git_run(s.git.top, sitecrafter.app.git_status_args()) {
+        .Ok(text) => {
+            s.git.changes = sitecrafter.app.git_changes_parse(text, hidden)
+            s.git.has_commits = !text.contains("# branch.oid (initial)")
+        },
+        .Err(problem) => {
+            s.git.missing = problem
+            return
+        },
+    }
+    shell_git_load_diff(mut s)
+}
+
+pub fn shell_git_handle(mut s: ShellState, move message: ShellGitMsg) needs { std.sys.Fs, std.sys.Process } {
+    match move message {
+        .Open => {
+            shell_show_page(mut s, .Changes)
+            s.search.open = false
+            s.git.notice = ""
+            s.git.error = ""
+            shell_git_reload(mut s)
+        },
+        .Refresh => {
+            s.git.notice = ""
+            s.git.error = ""
+            shell_git_reload(mut s)
+        },
+        .Select { path, staged } => {
+            s.git.path = path
+            s.git.staged = staged
+            shell_git_load_diff(mut s)
+        },
+        .Stage(path) => shell_git_move(mut s, path, true),
+        .Unstage(path) => shell_git_move(mut s, path, false),
+        .Message(value) => {
+            s.git.message = value
+            s.git.error = ""
+        },
+        .Commit => {
+            // Another program may have staged or changed files since the list was read.
+            let seen: Vec<str> = []
+            for change in s.git.changes.staged { seen.push(change.path.clone()) }
+            shell_git_reload(mut s)
+            let now: Vec<str> = []
+            for change in s.git.changes.staged { now.push(change.path.clone()) }
+            if seen != now {
+                s.git.error = "The staged files changed since this list was made. Look at it again, then commit."
+                return
+            }
+            let problem = sitecrafter.app.git_commit_problem(s.git.changes, s.git.message)
+            if !problem.is_empty() {
+                s.git.error = problem
+                return
+            }
+            match shell_git_run(s.git.top, sitecrafter.app.git_commit_args(s.git.message.trim())) {
+                .Ok(_) => {
+                    s.git.message = ""
+                    s.git.error = ""
+                    s.git.notice = "Committed on this computer. Nothing was pushed."
+                },
+                .Err(detail) => s.git.error = detail,
+            }
+            shell_git_reload(mut s)
+        },
+    }
+}
+
+priv fn shell_git_move(mut s: ShellState, path: str, stage: bool) needs { std.sys.Fs, std.sys.Process } {
+    let result = shell_git_run(s.git.top, if stage { sitecrafter.app.git_stage_args(path) }
+        else { sitecrafter.app.git_unstage_args(path, s.git.has_commits) })
+    s.git.notice = ""
+    s.git.error = match result {
+        .Ok(_) => "",
+        .Err(detail) => detail.clone(),
+    }
+    // Git knows a renamed file by two names, and both have to leave the next commit.
+    if !stage && s.git.error.is_empty() {
+        for change in s.git.changes.staged {
+            if change.path == path && !change.old_path.is_empty() {
+                let _ = shell_git_run(s.git.top, sitecrafter.app.git_unstage_args(change.old_path, s.git.has_commits))
+            }
+        }
+    }
+    if s.git.path == path { s.git.staged = stage }
+    shell_git_reload(mut s)
+}
+
+/// "main, 2 commits to push".
+fn shell_git_branch_label(changes: sitecrafter.app.GitChanges) -> str {
+    let name = if changes.branch == "(detached)" { "No branch" } else { "Branch ${changes.branch}" }
+    let ahead = if changes.ahead == 0u64 { "" } else if changes.ahead == 1u64 { ", 1 commit not pushed" } else { ", ${changes.ahead} commits not pushed" }
+    let behind = if changes.behind == 0u64 { "" } else if changes.behind == 1u64 { ", 1 commit to pull" } else { ", ${changes.behind} commits to pull" }
+    "${name}${ahead}${behind}"
+}
+
+priv fn shell_git_rows(mut v: ui.View<Msg>, s: ShellGitState, staged: bool) needs { serum.Appearance } {
+    let list = if staged { s.changes.staged } else { s.changes.changed }
+    let group = if staged { "staged" } else { "changed" }
+    for i in 0..list.len() {
+        let change = list[i]
+        v.row("git_${group}_${i}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            v.col("pick", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                serum.components.choice_row(mut v, "file", serum.components.one_line(change.path, 160.0, 6.6), sitecrafter.app.git_change_label(change.kind),
+                    s.path == change.path && s.staged == staged, Msg.Git(.Select { path: change.path.clone(), staged }))
+            }
+            if staged {
+                serum.components.action(mut v, "unstage", "Unstage", .Ghost, Msg.Git(.Unstage(change.path.clone())))
+            } else {
+                serum.components.action(mut v, "stage", "Stage", .Secondary, Msg.Git(.Stage(change.path.clone())))
+            }
+        }
+    }
+}
+
+pub fn shell_git_draw(mut v: ui.View<Msg>, s: ShellGitState) needs { serum.Appearance } {
+    let detail = if s.missing.is_empty() { shell_git_branch_label(s.changes) } else { "What changed since the last commit." }
+    shell_page_frame(mut v, "Changes", detail,
+        |mut v| serum.components.action(mut v, "git_refresh", "Refresh", .Ghost, Msg.Git(.Refresh)),
+        |mut v| {
+            if !s.missing.is_empty() {
+                shell_page_empty(mut v, "git_missing", .Inbox, "No changes to show", s.missing) { mut v =>
+                    serum.components.action(mut v, "git_help", "Help", .Secondary, Msg.Help(.Topic("git-changes")))
+                }
+                return
+            }
+            if s.changes.staged.is_empty() && s.changes.changed.is_empty() {
+                let text = "Everything you saved is in the last commit."
+                shell_page_empty(mut v, "git_clean", .Inbox, "Nothing changed", if s.notice.is_empty() { text } else { s.notice }) { mut v =>
+                    serum.components.action(mut v, "git_back", "Back to the file", .Secondary, Msg.ShowEditor)
+                }
+                return
+            }
+            shell_page_split(mut v,
+                |mut v| {
+                    shell_page_caption(mut v, "git_staged_title", "In the next commit (${s.changes.staged.len()})")
+                    shell_git_rows(mut v, s, true)
+                    shell_page_caption(mut v, "git_changed_title", "Changed (${s.changes.changed.len()})")
+                    shell_git_rows(mut v, s, false)
+                    if s.changes.hidden > 0u64 {
+                        serum.components.hint(mut v, "git_hidden", "Built pages and app files are left out.")
+                    }
+                },
+                |mut v| {
+                    shell_page_scroll(mut v, "git_detail", 14.0) { mut v =>
+                        shell_page_error(mut v, "git_error", "Not done", s.error)
+                        if !s.notice.is_empty() { serum.components.hint(mut v, "git_notice", s.notice) }
+                        if s.unsaved > 0u64 { serum.components.hint(mut v, "git_unsaved", "Some open files have unsaved edits. Only saved text can be committed.") }
+                        v.row("git_commit_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            serum.components.field(mut v, "git_message", "What changed?", s.message,
+                                ui.FieldSpec { w: .Fill, h: .Fixed { pt: serum.scaled(serum.components.CONTROL_HEIGHT) } },
+                                |move value| Msg.Git(.Message(move value)))
+                            serum.components.action(mut v, "git_commit", "Commit", .Primary, Msg.Git(.Commit))
+                        }
+                        if s.path.is_empty() {
+                            serum.components.hint(mut v, "git_pick", "Choose a file to see what changed in it.")
+                            return
+                        }
+                        if !s.diff_note.is_empty() { serum.components.hint(mut v, "git_diff_note", s.diff_note) }
+                        if !s.diff.rows.is_empty() { shell_code_diff(mut v, "git_diff", s.path, s.diff, 0.0, shell_ui_theme()) }
+                    }
+                })
+        })
+}

@@ -123,6 +123,55 @@ pub fn media_normalize_relative_path(raw: str) -> Option<str> {
     .Some(std.text.join(segments, "/"))
 }
 
+/// The name a copy gets in the site: "My cat (é).png" becomes "My-cat-e.png". Bouze only finds
+/// a file from a link when its name has nothing that has to be written as %20 or the like.
+pub fn media_web_file_name(file_name: str) -> str {
+    let dot = media_last_dot(file_name) ?? file_name.len()
+    let stem = ""
+    let gap = false
+    let i = 0u64
+    while i < dot {
+        let end = i + 1u64
+        while end < dot && !sitecrafter.editor.is_utf8_boundary(file_name, end) { end += 1u64 }
+        let letter = file_name[i..end].clone()
+        i = end
+        // Dropped, so that "Anna's" stays one word. The last is the accent of a split "é".
+        if letter == "'" || letter == "’" || media_combining_accent(letter) { continue }
+        let plain = if letter.len() == 1u64 && media_reference_unreserved(letter.byte(0u64)) { letter } else { media_plain_letter(letter) }
+        if plain.is_empty() {
+            gap = true
+            continue
+        }
+        if gap && !stem.is_empty() && !stem.ends_with("-") && plain != "-" { stem.push("-") }
+        gap = false
+        stem.push(plain)
+    }
+    // A name written only in letters that can't be used still needs one.
+    if stem.replace("-", "").replace(".", "").is_empty() { stem = "file" }
+    "${stem}${file_name[dot..file_name.len()]}"
+}
+
+/// Marks that follow a letter, U+0300 to U+036F, as in names that come from a Mac.
+priv fn media_combining_accent(letter: str) -> bool {
+    letter.len() == 2u64 && (letter.byte(0u64) == 204u8 || (letter.byte(0u64) == 205u8 && letter.byte(1u64) < 176u8))
+}
+
+/// A Latin letter without its accent, or "" for anything else.
+priv fn media_plain_letter(letter: str) -> str {
+    let groups: Vec<(str, str)> = [
+        ("a", "àáâãåāăą"), ("A", "ÀÁÂÃÅĀĂĄ"), ("ae", "æä"), ("Ae", "ÆÄ"), ("c", "çćĉċč"), ("C", "ÇĆĈĊČ"),
+        ("d", "ďđð"), ("D", "ĎĐÐ"), ("e", "èéêëēĕėęě"), ("E", "ÈÉÊËĒĔĖĘĚ"), ("g", "ĝğġģ"), ("G", "ĜĞĠĢ"),
+        ("h", "ĥħ"), ("H", "ĤĦ"), ("i", "ìíîïĩīĭįı"), ("I", "ÌÍÎÏĨĪĬĮİ"), ("j", "ĵ"), ("J", "Ĵ"), ("k", "ķ"), ("K", "Ķ"),
+        ("l", "ĺļľł"), ("L", "ĹĻĽŁ"), ("n", "ñńņň"), ("N", "ÑŃŅŇ"), ("o", "òóôõøōŏő"), ("O", "ÒÓÔÕØŌŎŐ"),
+        ("oe", "œö"), ("Oe", "ŒÖ"), ("r", "ŕŗř"), ("R", "ŔŖŘ"), ("s", "śŝşšș"), ("S", "ŚŜŞŠȘ"), ("ss", "ß"),
+        ("t", "ţťŧț"), ("T", "ŢŤŦȚ"), ("th", "þ"), ("Th", "Þ"), ("u", "ùúûũūŭůűų"), ("U", "ÙÚÛŨŪŬŮŰŲ"), ("ue", "ü"), ("Ue", "Ü"),
+        ("w", "ŵ"), ("W", "Ŵ"), ("y", "ýÿŷ"), ("Y", "ÝŸŶ"), ("z", "źżž"), ("Z", "ŹŻŽ"),
+    ]
+    if letter.len() < 2u64 { return "" }
+    for group in groups { if group.1.contains(letter) { return group.0.clone() } }
+    ""
+}
+
 /// Choose a unique destination under asset_folder without overwriting any supplied existing path.
 /// Collisions append '-1', '-2', ... to the file stem (photo.png -> photo-1.png -> photo-2.png).
 /// Existing paths are compared project-relative and ASCII case-insensitively so Windows and
@@ -297,7 +346,7 @@ pub fn media_plan_import(
         return .Rejected(.UnsupportedExtension { extension })
     }
     let kind = kind_opt ?? .Image
-    let destination_opt = media_choose_destination(folder, file_name, existing_paths)
+    let destination_opt = media_choose_destination(folder, media_web_file_name(file_name), existing_paths)
     if destination_opt is .None { return .Rejected(.InvalidAssetFolder) }
     let destination = destination_opt ?? MediaDestination {
         relative_path: "",
@@ -311,7 +360,7 @@ pub fn media_plan_import(
         source_path: source_path.clone(),
         destination_path: destination.relative_path.clone(),
         file_name: destination.file_name.clone(),
-        renamed: destination.renamed,
+        renamed: destination.file_name != file_name,
         reference_path,
         kind,
     })

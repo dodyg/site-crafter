@@ -1,0 +1,148 @@
+namespace sitecrafter.app
+
+// J3: when a page moves, a redirect from its old address. Only for sites whose workflow has
+// Bouze's `redirects` step, and only when its list is written the simple way.
+
+@derive(Eq, Show)
+pub enum PageRedirectOffer {
+    /// The site has no working `redirects` step.
+    NotSetUp
+    /// The address stays the same, or is not known before a build.
+    NotNeeded
+    /// The list is not in a form that can be changed safely.
+    ByHand { path: str }
+    Ready(PageRedirectPlan)
+}
+
+@derive(Eq, Show)
+pub struct PageRedirectPlan {
+    /// The list, relative to the site.
+    pub path: str
+    pub text: str
+    pub from: str
+    pub to: str
+    /// Older redirects that now go straight to the new address.
+    pub retargeted: u64
+    /// A redirect away from the new address, which would hide the page or go in a circle.
+    pub removed: bool
+}
+
+priv fn page_redirect_unquote(raw: str) -> str {
+    let text = raw.trim()
+    if text.len() >= 2u64 && (text.byte(0u64) == 34u8 || text.byte(0u64) == 39u8) && text.byte(text.len() - 1u64) == text.byte(0u64) {
+        return text[1u64..(text.len() - 1u64)].clone()
+    }
+    let hash = try { text.find(" #")? } catch { std.NotFound => text.len() }
+    text[0u64..hash].trim().clone()
+}
+
+priv fn page_redirect_indent(line: str) -> u64 {
+    let n = 0u64
+    while n < line.len() && line.byte(n) == 32u8 { n += 1u64 }
+    n
+}
+
+/// The list that the site's `redirects` step reads, or None when no such step is on.
+pub fn page_redirect_data_path(config_text: str) -> Option<str> {
+    let model = workflow_model_parse_source_steps(config_text)
+    for i in 0..model.steps.len() {
+        let step = model.steps[i]
+        if step.uses != "redirects" || !step.enabled || step.source_line == 0u64 { continue }
+        let lines = config_text.lines()
+        let first = step.source_line - 1u64
+        if first >= lines.len() { continue }
+        let indent = page_redirect_indent(lines[first])
+        let j = first
+        while j < lines.len() {
+            let line = lines[j]
+            let text = line.trim()
+            if j > first && !text.is_empty() && !text.starts_with("#") && page_redirect_indent(line) <= indent { break }
+            j += 1u64
+            let value = if text.starts_with("data:") {
+                page_redirect_unquote(text[5u64..text.len()])
+            } else if text.starts_with("with:") && text.contains("data") {
+                page_redirect_inline_data(text)
+            } else { "" }
+            if !value.is_empty() { return .Some(value) }
+        }
+    }
+    .None
+}
+
+/// `with: {data: _data/redirects.yml, …}`, as the recipe writes it.
+priv fn page_redirect_inline_data(text: str) -> str {
+    let open = try { text.find("{")? } catch { std.NotFound => return "" }
+    let inner = text[(open + 1u64)..text.len()].clone().replace("}", "")
+    for part in inner.split(",") {
+        let pair = part.trim()
+        let colon = try { pair.find(":")? } catch { std.NotFound => continue }
+        if page_redirect_unquote(pair[0u64..colon]) == "data" { return page_redirect_unquote(pair[(colon + 1u64)..pair.len()]) }
+    }
+    ""
+}
+
+priv fn page_redirect_plain(url: str) -> bool {
+    if !url.starts_with("/") { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 34u8 || b == 92u8 || b == 42u8 || b == 123u8 || b == 125u8 { return false }
+    }
+    true
+}
+
+priv fn page_redirect_same(a: str, b: str) -> bool {
+    a == b || "${a}/" == b || a == "${b}/"
+}
+
+/// What to offer for a page whose address changes. `list_text` is None when the list is missing.
+pub fn page_redirect_offer(config_text: str, list_text: Option<str>, old_url: Option<str>, new_url: Option<str>) -> PageRedirectOffer {
+    if old_url is .None || new_url is .None { return .NotNeeded }
+    let from = (old_url ?? "").clone()
+    let to = (new_url ?? "").clone()
+    if page_redirect_same(from, to) { return .NotNeeded }
+    let .Some(path) = page_redirect_data_path(config_text) else { return .NotSetUp }
+    if !page_redirect_plain(from) || !page_redirect_plain(to) { return .ByHand { path } }
+    let text = list_text ?? ""
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let kept: Vec<str> = []
+    let entry: Vec<str> = []
+    let drop_entry = false
+    let in_list = false
+    let retargeted = 0u64
+    let removed = false
+    for raw in text.replace("\r\n", "\n").split("\n") {
+        let line = raw.clone()
+        let body = line.trim()
+        if body == "[]" && !in_list { continue }
+        if line.starts_with("- ") {
+            if !drop_entry { for part in entry { kept.push(part.clone()) } }
+            entry = []
+            drop_entry = false
+            in_list = true
+        } else if !(body.is_empty() || body.starts_with("#") || (in_list && line.starts_with("  "))) {
+            return .ByHand { path }
+        }
+        let item = if line.starts_with("- ") { line[2u64..line.len()].trim() } else { body }
+        if item.starts_with("{") || item.contains("&") || item == "|" { return .ByHand { path } }
+        let top = line.starts_with("- ") || (page_redirect_indent(line) == 2u64)
+        if top && item.starts_with("from:") {
+            let value = page_redirect_unquote(item[5u64..item.len()])
+            // The page lives there now, and the old address gets a fresh entry below.
+            if page_redirect_same(value, to) || page_redirect_same(value, from) {
+                drop_entry = true
+                if page_redirect_same(value, to) { removed = true }
+            }
+        }
+        if top && item.starts_with("to:") && page_redirect_same(page_redirect_unquote(item[3u64..item.len()]), from) {
+            let lead = if line.starts_with("- ") { "- " } else { "  " }
+            line = "${lead}to: ${to}"
+            if !drop_entry { retargeted += 1u64 }
+        }
+        entry.push(line)
+    }
+    if !drop_entry { for part in entry { kept.push(part.clone()) } }
+    while !kept.is_empty() && kept[kept.len() - 1u64].trim().is_empty() { kept.truncate(kept.len() - 1u64) }
+    kept.push("- from: ${from}")
+    kept.push("  to: ${to}")
+    .Ready(PageRedirectPlan { path, text: "${std.text.join(kept, newline)}${newline}", from, to, retargeted, removed })
+}

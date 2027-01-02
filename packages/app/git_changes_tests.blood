@@ -1,0 +1,32 @@
+namespace sitecrafter.app
+
+test "git status is read with spaces, renames, conflicts and both halves of a file" {
+    let text = "# branch.oid abc\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -1\01 MM N... 100644 100644 100644 aa bb _content/my page.md\02 R. N... 100644 100644 100644 aa bb R100 new name.md\0old name.md\01 .D N... 100644 100644 000000 aa bb gone.md\0u UU N... 100644 100644 100644 100644 a b c fight.md\0? photo é.png\0? .bouze/preview/index.html\0? _site/index.html\0"
+    let changes = git_changes_parse(text, [".bouze", "_site"])
+    assert changes.branch == "main" && changes.upstream == "origin/main"
+    assert changes.ahead == 2u64 && changes.behind == 1u64
+    assert changes.staged.len() == 2u64
+    assert changes.staged[0u64].path == "_content/my page.md"
+    assert changes.staged[1u64] == GitChange { path: "new name.md", old_path: "old name.md", kind: .Renamed }
+    assert changes.changed.len() == 4u64
+    assert changes.changed[1u64] == GitChange { path: "gone.md", kind: .Deleted }
+    assert changes.changed[2u64] == GitChange { path: "fight.md", kind: .Conflict }
+    assert changes.changed[3u64] == GitChange { path: "photo é.png", kind: .Untracked }
+    assert changes.hidden == 2u64
+}
+
+test "a commit needs staged files, a message and no conflicts" {
+    let ready = GitChanges { staged: [GitChange { path: "a", kind: .Changed }] }
+    assert git_commit_problem(ready, "Say hello").is_empty()
+    assert !git_commit_problem(ready, "  ").is_empty()
+    assert !git_commit_problem(GitChanges {}, "x").is_empty()
+    assert !git_commit_problem(GitChanges { staged: [GitChange { path: "a", kind: .Changed }], changed: [GitChange { path: "b", kind: .Conflict }] }, "x").is_empty()
+}
+
+test "git is only ever asked to read, stage, unstage or commit what was chosen" {
+    for args in [git_status_args(), git_top_args(), git_stage_args("a b.md"), git_unstage_args("a", true), git_unstage_args("a", false), git_diff_args("a", true), git_commit_args("m")] {
+        for word in args { assert word != "push" && word != "reset" && word != "-A" && word != "--amend" && word != "checkout" && word != "-a" }
+    }
+    let stage = git_stage_args("-rf")
+    assert stage[stage.len() - 2u64] == "--"
+}

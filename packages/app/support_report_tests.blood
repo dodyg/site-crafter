@@ -1,0 +1,46 @@
+namespace sitecrafter.app
+
+test "a build message keeps its meaning and loses names and text" {
+    assert support_redact_line("error _content/Jane Doe/secret-plan.md:2:1: unterminated flow collection")
+        == "error [path] [file.md]:2:1: unterminated flow collection"
+    assert support_redact_line("error: unknown key 'mySecret' in 'site'") == "error: unknown key [hidden] in 'site'"
+    assert support_redact_line("frontmatter: /_content/jane.md: yaml(2:1): unterminated") == "frontmatter: [file.md]: yaml(2:1): unterminated"
+    assert support_redact_line("frontmatter: jane(2:1): secret(x)") == "frontmatter: [hidden]): [hidden])"
+    assert support_redact_line("✓ write   8 files   0.00 s") == "✓ write 8 files 0.00 s"
+    assert support_redact_line("Build succeeded: 11 steps, 8 files written in 0.06 s") == "Build succeeded: 11 steps, 8 files written in 0.06 s"
+    assert support_redact_line("broken link https://example.com/x?key=1 (jane@example.com)") == "broken link [hidden] ([hidden])"
+}
+
+test "nothing recognisable from the site gets into the default report" {
+    let log = "error C:\\Users\\jane\\Sites\\Müller GmbH\\_content\\kündigung.md:4: 'Herr Schmidt owes 300'\nundefined variable customerList in \"Anna's page\nstep price-list: failed\ntoken sk_live_123abc"
+    let report = support_report(SupportReportInput {
+        builds: [SupportBuild { kind: "Preview build", exit_code: 1i64, log }]
+        project_root: "C:/Users/jane/Sites/Müller GmbH", home: "C:/Users/jane"
+    })
+    for word in ["jane", "Sites", "ller", "GmbH", "ndigung", "Schmidt", "owes", "customerList", "Anna", "price", "sk_live", "123abc"] {
+        assert !report.contains(word)
+    }
+    assert report.contains("Preview build, failed, exit code 1")
+    assert report.contains("undefined variable [hidden] in [hidden]")
+    assert report.contains("[file.md]:4:")
+}
+
+test "names are included only when asked, still without the person's folders" {
+    let report = support_report(SupportReportInput {
+        builds: [SupportBuild { kind: "Preview build", exit_code: 1i64, log: "error c:\\users\\Jane\\site\\_content\\é about.md:1: bad\nsee C:/Users/Jane/notes.txt" }]
+        project_root: "C:/Users/Jane/site", home: "C:\\Users\\Jane", include_names: true
+    })
+    assert report.contains("error [site]\\_content\\é about.md:1: bad")
+    assert report.contains("see [home]/notes.txt")
+    assert !media_lower_ascii(report).contains("jane")
+}
+
+test "a long log keeps its end and only the last builds are listed" {
+    let lines: Vec<str> = []
+    for i in 0..500u64 { lines.push("step ${i}") }
+    let builds: Vec<SupportBuild> = []
+    for _ in 0..8u64 { builds.push(SupportBuild { kind: "Build", exit_code: 0i64, log: std.text.join(lines, "\n") }) }
+    let report = support_report(SupportReportInput { builds })
+    assert report.contains("step 499") && !report.contains("step 299\n") && report.contains("earlier lines left out")
+    assert report.split("--- Build").len() == SUPPORT_BUILDS + 1u64
+}

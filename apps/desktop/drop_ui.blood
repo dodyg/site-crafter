@@ -1,0 +1,99 @@
+namespace sitecrafter.desktop
+
+// AUT-06: files dropped on the window from Explorer.
+
+/// What a drop does, decided by what is on screen.
+@derive(Copy, Eq, Show)
+enum ShellDropUse {
+    /// Fill in the open Import dialog.
+    Dialog
+    /// Copy into the site and show in the library.
+    Library
+    /// Copy into the site and put into the open page.
+    Page
+    /// Another dialog is waiting for an answer.
+    Busy
+    /// Nothing on screen can take a file.
+    Nowhere
+}
+
+fn shell_drop_use(importing: bool, other_dialog: bool, page: ShellPage, has_target: bool) -> ShellDropUse {
+    if importing { return .Dialog }
+    if other_dialog { return .Busy }
+    if page is .Media { return .Library }
+    if page is .Editor && has_target { return .Page }
+    .Nowhere
+}
+
+/// The notice's second line: what was added, and the first thing that went wrong.
+fn shell_drop_summary(paths: [str], problems: [str]) -> str {
+    let text = if paths.is_empty() { "" }
+        else if paths.len() == 1u64 { paths[0u64].clone() }
+        else { "${paths.len()} files" }
+    if problems.is_empty() { return text }
+    let rest = if problems.len() == 1u64 { problems[0u64].clone() }
+        else { "${problems.len()} files were left out. ${problems[0u64]}" }
+    if text.is_empty() { rest } else { "${text}. ${rest}" }
+}
+
+fn shell_drop_files(mut s: ShellState, paths: Vec<str>, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    if paths.is_empty() { return }
+    let target = shell_insert_target(s)
+    match shell_drop_use(s.media.open, shell_modal_open(s), s.page, !target.is_empty()) {
+        .Dialog => {
+            s.media.source_path = paths[0u64].clone()
+            s.media.error = ""
+            s.media.info = shell_media_source_info(paths[0u64])
+            s.media.note = if paths.len() > 1u64 { "This dialog takes one file. Close it to drop several at once." } else { "" }
+        },
+        .Busy => shell_ui_show_toast(mut s.ui, .Info, "Nothing was added", "Close the dialog first, then drop the files again."),
+        .Nowhere => shell_ui_show_toast(mut s.ui, .Info, "Nothing was added", "Open a Markdown or HTML page, or Media, and drop the files there."),
+        .Library => {
+            let added = sitecrafter.app.media_flow_add_files(s.project_root, "page.md", s.content_roots.content, shell_media_folder(s), paths)
+            shell_refresh_content_tree(mut s)
+            shell_library_reload(mut s)
+            if !added.paths.is_empty() { shell_library_select_path(mut s.library, added.paths[added.paths.len() - 1u64]) }
+            shell_drop_report(mut s, "Added to the site", added)
+        },
+        .Page => shell_drop_on_page(mut s, target, paths, mut cmds),
+    }
+}
+
+priv fn shell_drop_report(mut s: ShellState, title: str, added: sitecrafter.app.MediaFlowAdded) {
+    let summary = shell_drop_summary(added.paths, added.problems)
+    if added.paths.is_empty() {
+        shell_ui_show_toast(mut s.ui, .Danger, "Nothing was added", summary)
+    } else {
+        shell_ui_show_toast(mut s.ui, if added.problems.is_empty() { .Success } else { .Info }, title, summary)
+    }
+}
+
+priv fn shell_drop_on_page(mut s: ShellState, target: str, paths: Vec<str>, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    let added = sitecrafter.app.media_flow_add_files(s.project_root, target, s.content_roots.content, shell_media_folder(s), paths)
+    if added.paths.is_empty() {
+        shell_drop_report(mut s, "", added)
+        return
+    }
+    shell_refresh_content_tree(mut s)
+    let text = sitecrafter.app.TabSession.tab_text(s.session, s.active_id) ?? ""
+    let selection = sitecrafter.editor.Span.new(
+        std.num.min(s.selection_anchor, s.selection_caret), std.num.max(s.selection_anchor, s.selection_caret))
+    let plan_opt = sitecrafter.app.media_flow_references_plan(target, text, selection, added.references)
+    let revision = sitecrafter.app.TabSession.tab_revision(s.session, s.active_id) ?? 0u64
+    let .Some(plan) = plan_opt else {
+        shell_ui_show_toast(mut s.ui, .Info, "Copied, but not added to the page", "Use Media to insert the files.")
+        return
+    }
+    if !(sitecrafter.app.TabSession.apply_edits(mut s.session, s.active_id, revision, plan.edits) is .Applied { .. }) {
+        shell_ui_show_toast(mut s.ui, .Info, "Copied, but not added to the page", "The page changed. Use Media to insert the files.")
+        return
+    }
+    s.selection_anchor = plan.selection.start
+    s.selection_caret = plan.selection.end
+    let _ = shell_reload_editor(mut s, s.editor_generation + 1u64)
+    if s.mode == .Source { cmds.focus(shell_editor_field_key()) }
+    let has_image = false
+    for i in 0..added.references.len() { if added.references[i].kind is .Image { has_image = true } }
+    s.editor_note = if has_image { "Describe each image for people who can't see it. Save to refresh the preview." } else { "Save to refresh the preview." }
+    shell_drop_report(mut s, "Added to the page", added)
+}

@@ -50,7 +50,7 @@ pub fn shell_media_draw(mut v: ui.View<Msg>, s: ShellMediaState) needs { serum.A
         Msg.Media(ShellMediaMsg.Close),
         |mut v| {
             blood_ui.components.dialog.dialog_header(mut v, "header", "Import media",
-                if s.insert { "Copy an image or file into the site and insert it into the open page." }
+                if s.insert { "Copy an image or file into the site and insert it into the open page. You can also drop files on the page." }
                     else { "Copy an image or file into the site. You can insert it into a page afterwards." }, theme)
             v.row("media_source_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                 serum.components.field(mut v, "media_source", "Source file path", s.source_path,
@@ -107,7 +107,18 @@ priv fn shell_media_kind_label(kind: sitecrafter.app.MediaKind) -> str {
     }
 }
 
+/// The line under the file in the Import dialog, with the copy's name when it gets another one.
 priv fn shell_media_source_info(path: str) -> str needs { std.sys.Fs } {
+    let info = shell_media_file_info(path)
+    if info.is_empty() || sitecrafter.app.media_classify_path(path.trim()) is .None { return info }
+    let posix = path.trim().replace("\\", "/")
+    let parts = posix.split("/")
+    let name = parts[parts.len() - 1u64].clone()
+    let copy = sitecrafter.app.media_web_file_name(name)
+    if copy == name { info } else { "${info}. The copy is named ${copy}, so links to it work." }
+}
+
+priv fn shell_media_file_info(path: str) -> str needs { std.sys.Fs } {
     let trimmed = path.trim()
     if trimmed.is_empty() { return "" }
     let kind_opt = sitecrafter.app.media_classify_path(trimmed)
@@ -246,6 +257,12 @@ priv fn shell_media_import(mut s: ShellState, mut cmds: ui.Cmds<Msg>) needs { st
     let _ = cmds
 }
 
+/// Where files go when nobody chose a folder.
+fn shell_media_folder(s: ShellState) -> str {
+    let content = s.content_roots.content.trim()
+    if content.is_empty() { "_content/assets" } else { "${content}/assets" }
+}
+
 pub fn shell_media_handle(
     mut s: ShellState,
     move message: ShellMediaMsg,
@@ -253,12 +270,7 @@ pub fn shell_media_handle(
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match move message {
         ShellMediaMsg.Open => {
-            let folder = if s.content_roots.content.trim().is_empty() {
-                "_content/assets"
-            } else {
-                "${s.content_roots.content.trim()}/assets"
-            }
-            shell_media_open(mut s.media, folder, !(s.page is .Media))
+            shell_media_open(mut s.media, shell_media_folder(s), !(s.page is .Media))
             s.authoring.dialog = ShellAuthoringDialog.None
             s.production.dialog = ShellProductionDialog.None
             s.workspace.projects_open = false

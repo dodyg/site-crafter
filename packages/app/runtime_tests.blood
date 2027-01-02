@@ -93,3 +93,14 @@ test "runtime selection reports actionable missing unrecognized and incompatible
     assert exact.status is .Ready
     assert exact.version == .Some(BouzeVersion { major: 0u64, minor: 1u64, patch: 0u64 })
 }
+
+test "a build server never gets a release older than the baseline" {
+    // The published 0.2.0 program prints 0.1.0.
+    let reported = bouze_parse_version_output("bouze 0.1.0\n")
+    assert reported is .Some(_)
+    assert bouze_release_to_pin(reported) == "0.2.0"
+    assert bouze_release_to_pin(.None) == "0.2.0"
+    assert bouze_release_to_pin(bouze_parse_version_output("bouze 0.3.1")) == "0.3.1"
+    assert bouze_runtime_select("bouze", "", .Some("bouze 0.1.0")).message.contains("Bouze 0.2.0 gives this number too")
+    assert !bouze_runtime_select("bouze", "", .Some("bouze 0.2.1")).message.contains("gives this number too")
+}

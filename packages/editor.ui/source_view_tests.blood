@@ -56,6 +56,7 @@ priv enum SourceClickMsg {
     Source(SourceMsg)
     Caret(u64)
     Focus
+    Key
 }
 
 priv struct SourceClickState {
@@ -64,6 +65,7 @@ priv struct SourceClickState {
     outline: Vec<sitecrafter.editor.OutlineItem>
     caret: u64 = 0u64
     focused: bool = false
+    keys: u64 = 0u64
 }
 
 priv fn source_click_draw(s: SourceClickState, mut v: ui.View<SourceClickMsg>) needs { serum.Appearance } {
@@ -78,7 +80,11 @@ priv fn source_click_draw(s: SourceClickState, mut v: ui.View<SourceClickMsg>) n
         |move input: SourceInput| -> ui.Reply<SourceClickMsg> {
             match move input {
                 .Caret { offset, .. } => .Send(.Caret(offset)),
-                .Event(event) => if event.kind is .Focus { .Send(.Focus) } else { .Pass },
+                .Event(event) => match event.kind {
+                    .Focus => .Send(.Focus),
+                    .Key { .. } => .Send(.Key),
+                    _ => .Pass,
+                },
                 _ => .Pass,
             }
         },
@@ -94,6 +100,7 @@ priv fn source_click_on(
     match move msg {
         .Caret(offset) => s.caret = offset,
         .Focus => s.focused = true,
+        .Key => s.keys += 1u64,
         .Source(_) => (),
     }
     cmds
@@ -122,6 +129,10 @@ test "source view pointer hit testing routes grapheme-aware source offsets" {
     }
     w.input_with(mut app, .Focus { id: field }, source_click_draw, source_click_on)
     assert app.focused
+    // The host hears keys before the native field's own editing does.
+    w.input_with(mut app, .Key { key: .Char { ch: 'x' } }, source_click_draw, source_click_on)
+    w.input_with(mut app, .Key { key: .Backspace }, source_click_draw, source_click_on)
+    assert app.keys == 2u64
     }
 }
 
