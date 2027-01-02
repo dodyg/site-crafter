@@ -1,0 +1,94 @@
+namespace sitecrafter.app
+
+// Paths that come from outside, such as from an agent. They must stay in the site's folder.
+
+/// A path inside a site, as it is written on disk.
+@derive(Eq, Show)
+pub struct SitePath {
+    /// From the site's folder, with forward slashes.
+    pub path: str
+    pub disk: str
+    pub exists: bool
+    pub is_folder: bool
+}
+
+/// Find a path below `root`, or say why it can't be used. Each part is looked up in its folder's
+/// own listing. That finds links, which could lead out of the site, and a second name that
+/// Windows gives a file, such as `GIT~1` for `.git`.
+pub fn site_path_find(root: str, raw: str) -> Result<SitePath, str> needs { std.sys.Fs } {
+    let text = raw.trim().replace("\\", "/")
+    if text.is_empty() || text == "." { return .Ok(SitePath { path: "", disk: root.clone(), exists: true, is_folder: true }) }
+    if text.starts_with("/") || text.contains(":") { return .Err("`${raw}` is a full path. Give a path that starts at the site's folder, such as `_content/about.md`.") }
+    if text.len() > 400u64 { return .Err("This path is too long.") }
+    let parts: Vec<str> = []
+    for part in text.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { return .Err("`${raw}` leaves the site's folder.") }
+        if export_zip_name_problem(part) is .Some(_) || plugin_reserved_name(part) { return .Err("`${raw}` has a name that Windows does not allow: `${part}`.") }
+        parts.push(part.clone())
+    }
+    let path = ""
+    let disk = root.clone()
+    let exists = true
+    let is_folder = true
+    for part in parts {
+        if !exists {
+            path = "${path}/${part}"
+            disk = "${disk}/${part}"
+            continue
+        }
+        if !is_folder { return .Err("`${path}` is a file, not a folder.") }
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(disk)? } catch {
+            std.sys.IoError { .. } => return .Err("The folder `${if path.is_empty() { "." } else { path }}` could not be read."),
+        }
+        let at: Option<u64> = .None
+        for i in 0..entries.len() {
+            if entries[i].name == part { at = .Some(i) } else if at is .None && std.text.eq_ignore_ascii_case(entries[i].name, part) { at = .Some(i) }
+        }
+        let name = match at {
+            .Some(i) => {
+                match entries[i].kind {
+                    .File => is_folder = false,
+                    .Dir => is_folder = true,
+                    .Symlink | .Other => return .Err("`${part}` is a link. Files behind links can't be used, as they may be outside the site."),
+                }
+                entries[i].name.clone()
+            },
+            .None => {
+                if site_file_exists("${disk}/${part}") { return .Err("`${part}` is another name for a file or folder. Use the name that the file list shows.") }
+                exists = false
+                is_folder = false
+                part.clone()
+            },
+        }
+        path = if path.is_empty() { name.clone() } else { "${path}/${name}" }
+        disk = "${disk}/${name}"
+    }
+    .Ok(SitePath { path, disk, exists, is_folder })
+}
+
+/// A short mark of a file's content, to notice that it changed.
+pub fn site_text_revision(text: str) -> str { sha256_hex(std.bytes.of_str(text))[0u64..16u64].clone() }
+
+/// Why a build of this workflow could start a program or reach outside the site. Empty when it
+/// can't. `file` is the name to use in the messages.
+pub fn site_workflow_risks(file: str, config_text: str) -> Vec<str> {
+    let (_paths, issues) = plugin_starter_config(file, config_text)
+    let out: Vec<str> = []
+    for issue in issues { out.push(if issue.line == 0u64 { issue.message.clone() } else { "${issue.file}:${issue.line}: ${issue.message}" }) }
+    out
+}
+
+/// Files and folders in the built site that the workflow's steps make, as the steps name them.
+pub fn site_made_by_steps(file: str, config_text: str) -> Vec<str> {
+    let (root, _issues) = plugin_yaml_read(file, config_text)
+    let out: Vec<str> = []
+    if plugin_node_get(root, "steps") is .Some(steps) {
+        for step in steps.items {
+            let .Some(settings) = plugin_node_get(step, "with") else { continue }
+            let .Some(made) = plugin_node_get(settings, "output") else { continue }
+            if made.kind == .Text && !made.text.is_empty() { out.push(made.text.clone()) }
+        }
+    }
+    out
+}

@@ -1,0 +1,138 @@
+namespace sitecrafter.mcp
+
+// The list of tools: what an agent is told about each, and which function does it.
+
+struct ToolInfo {
+    name: str
+    title: str
+    description: str
+    /// JSON Schema of the arguments.
+    input: str
+    read_only: bool = false
+    /// Can take something away that was there before.
+    destructive: bool = false
+}
+
+const INSTRUCTIONS: str = "Builds one website with the Bouze static site generator. Start with describe_site. All paths start at the site's folder and use forward slashes, such as `_content/about.md`. Pages are Markdown or HTML files in the content folder, with YAML front matter; layouts are in the includes folder, and menus and other data in the data folder. To change a file, read it first and pass on its revision: a change is refused when the file is no longer the version you read, as a person may be editing the same site. Every change returns the new revision and any likely mistakes. Call build_site when you are done: only the build shows whether everything works. This server does not publish, commit or push."
+
+priv const NO_INPUT: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+
+fn tool_list() -> Vec<ToolInfo> {
+    let recipes: Vec<str> = []
+    let recipe_ids: Vec<str> = []
+    for one in sitecrafter.app.feature_recipes() {
+        recipes.push("- ${one.id}: ${one.description}")
+        recipe_ids.push("\"${one.id}\"")
+    }
+    [
+        ToolInfo {
+            name: "describe_site", title: "Describe the site", read_only: true, input: NO_INPUT
+            description: "Show the site: its folders, pages with their addresses, collections, layouts, data files, build steps and settings, and whether Bouze is ready. Call this first. When the folder has no site yet, it lists the starters for create_site."
+        },
+        ToolInfo {
+            name: "create_site", title: "Create a site"
+            description: "Start a new site from a starter: `landing` (a small business site), `blog` or `docs` (documentation). Works only while the server's folder is empty or does not exist. The result is a complete site that builds, with sample text to replace."
+            input: r#"{"type":"object","properties":{"starter":{"type":"string","enum":["landing","blog","docs"]}},"required":["starter"],"additionalProperties":false}"#
+        },
+        ToolInfo {
+            name: "list_files", title: "List files", read_only: true
+            description: "List the site's files with their kind and size, and for pages the title, address and whether they are drafts. The built site and other tools' folders are left out."
+            input: r#"{"type":"object","properties":{"folder":{"type":"string","description":"Only files in this folder and below, such as `_content/posts`. Leave out for the whole site."}},"additionalProperties":false}"#
+        },
+        ToolInfo {
+            name: "read_file", title: "Read a file", read_only: true
+            description: "Read a text file: a page, layout, style sheet, data file or `bouze.yml`. Returns the text, its `revision` (needed to change the file), a page's address and front matter fields, and likely mistakes. Also reads the built files in the output folder of build_site."
+            input: r#"{"type":"object","properties":{"path":{"type":"string"},"first_line":{"type":"integer","minimum":1,"default":1},"line_count":{"type":"integer","minimum":1,"maximum":5000,"default":2000}},"required":["path"],"additionalProperties":false}"#
+        },
+        ToolInfo {
+            name: "search_site", title: "Search", read_only: true
+            description: "Find text in the site's file names, page titles and text files. Returns the file, line and the text around it."
+            input: r#"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200,"default":50}},"required":["query"],"additionalProperties":false}"#
+        },
+        ToolInfo {
+            name: "create_page", title: "Create a page"
+            description: "Add a Markdown page with front matter. The file name comes from the title unless you give one. Never replaces a page. Look at a similar page first, to use the same layout and fields. Use write_file for HTML pages and other files."
+            input: r#"{"type":"object","properties":{"title":{"type":"string"},"folder":{"type":"string","description":"Folder inside the content folder, such as `posts`. Leave out for the top."},"file_name":{"type":"string","description":"Such as `about` or `about.md`."},"layout":{"type":"string","description":"File name of a layout in the includes folder, if the page's folder does not set one."},"collection":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"date":{"type":"string","description":"YYYY-MM-DD"},"draft":{"type":"boolean","default":false},"body":{"type":"string","description":"The page's text in Markdown, without front matter."}},"required":["title"],"additionalProperties":false}"#
+        },
+        ToolInfo {
+            name: "write_file", title: "Write a file", destructive: true
+            description: "Write a whole text file. Without `revision` it creates a new file and refuses when there is one. With the `revision` from read_file it replaces that version. For a small change, edit_file is better."
+            input: r#"{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"},"revision":{"type":"string","description":"The revision you read. Leave out to create a new file."}},"required":["path","text"],"additionalProperties":false}"#
+        },
+        ToolInfo {
+            name: "edit_file", title: "Edit a file", destructive: true
+            description: "Replace pieces of a text file, such as a page, layout, style sheet or data file. Each `old_text` must be in the file exactly once. The edits are made in order, and all of them or none."
+            input: r#"{"type":"object","properties":{"path":{"type":"string"},"revision":{"type":"string","description":"The revision you read."},"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"],"additionalProperties":false}}},"required":["path","revision","edits"],"additionalProperties":false}"#
+        },
+        ToolInfo {
+            name: "set_page_fields", title: "Set a page's fields", destructive: true
+            description: "Set front matter fields of a page, such as title, description, date, draft, tags, layout or permalink. Leaves the other fields and the text as they are. A value is text, a number, true or false, or a list of texts; null removes the field."
+            input: r#"{"type":"object","properties":{"path":{"type":"string"},"revision":{"type":"string","description":"The revision you read."},"fields":{"type":"object","additionalProperties":{"type":["string","number","boolean","array","null"],"items":{"type":["string","number"]}}}},"required":["path","revision","fields"],"additionalProperties":false}"#
+        },
+        ToolInfo {
+            name: "move_page", title: "Move or rename a page", destructive: true
+            description: "Give a page another file name or folder. Updates the links to it in other pages and, when the site has a `redirects` step, adds a redirect from its old address. Tells which links it could not update and which other files, such as menus, still have the old address."
+            input: r#"{"type":"object","properties":{"path":{"type":"string"},"new_path":{"type":"string","description":"The whole new path, such as `_content/company/about.md`."},"update_links":{"type":"boolean","default":true},"add_redirect":{"type":"boolean","default":true},"preview":{"type":"boolean","default":false,"description":"Only tell what would change."}},"required":["path","new_path"],"additionalProperties":false}"#
+        },
+        ToolInfo {
+            name: "delete_page", title: "Delete a page", destructive: true
+            description: "Take a page out of the site. The file is kept in `.bouze/trash`, where a person can get it back. Tells which files still link to the page."
+            input: r#"{"type":"object","properties":{"path":{"type":"string"},"revision":{"type":"string","description":"The revision you read."}},"required":["path","revision"],"additionalProperties":false}"#
+        },
+        ToolInfo {
+            name: "add_media", title: "Add an image or file"
+            description: "Copy an image, font, document or other media file into the site. Send it as `data_base64` with a `file_name`, or name a `source` file in a folder the server may copy from. Never replaces a file: it gets another name if needed, and names are made safe for web addresses. With `page`, also returns the text to put in that page with edit_file."
+            input: r#"{"type":"object","properties":{"file_name":{"type":"string","description":"Name with its ending, such as `team.jpg`. Needed with data_base64."},"data_base64":{"type":"string"},"source":{"type":"string","description":"Full path of a file on this computer."},"alt":{"type":"string","description":"Describes an image for people who can't see it."},"page":{"type":"string","description":"Path of the page that will show it."},"folder":{"type":"string","description":"Where to put it. The `assets` folder of the content folder if left out."}},"additionalProperties":false}"#
+        },
+        ToolInfo {
+            name: "set_site_settings", title: "Change site settings", destructive: true
+            description: "Change settings in `bouze.yml`, such as `site.url`. describe_site lists their names. Keeps comments and the rest of the file. The title and menu of a starter are in its data files instead, such as `_data/site.yml`."
+            input: r#"{"type":"object","properties":{"settings":{"type":"object","description":"Such as {\"site.url\": \"https://example.com\"}.","additionalProperties":{"type":["string","integer","boolean","array"],"items":{"type":"string"}}},"change_folders":{"type":"boolean","default":false,"description":"Allow a change of the site's folders. The files are not moved."}},"required":["settings"],"additionalProperties":false}"#
+        },
+        ToolInfo {
+            name: "add_recipe", title: "Add a feature"
+            description: "Add a ready-made feature to the site: build steps in `bouze.yml` and the files they need. Returns what is left to do by hand, such as links in a layout. The recipes are:\n${std.text.join(recipes, "\n")}"
+            input: "{\"type\":\"object\",\"properties\":{\"recipe\":{\"type\":\"string\",\"enum\":[${std.text.join(recipe_ids, ",")}]},\"preview\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Only tell what would change.\"}},\"required\":[\"recipe\"],\"additionalProperties\":false}"
+        },
+        ToolInfo {
+            name: "check_site", title: "Check for mistakes", read_only: true
+            description: "Look for likely mistakes without building: missing layouts and includes, links and images that lead nowhere, and errors in YAML and settings. Quicker than build_site, but it does not find everything."
+            input: r#"{"type":"object","properties":{"path":{"type":"string","description":"Check only this file. Leave out for the whole site."}},"additionalProperties":false}"#
+        },
+        ToolInfo {
+            name: "build_site", title: "Build the site"
+            description: "Build the site with Bouze and return whether it worked. Each error names the file, line and text that caused it, when Bouze says so; otherwise read `log`. The result goes to `.bouze/mcp-build`, which read_file can read; the site's own output folder is not touched."
+            input: r#"{"type":"object","properties":{"drafts":{"type":"boolean","default":false,"description":"Also build drafts."}},"additionalProperties":false}"#
+        },
+    ]
+}
+
+/// Do what the agent asks. The answer is JSON, or a sentence that says what went wrong. None when
+/// there is no such tool.
+fn tool_run(c: ServerConfig, name: str, args: str) -> Option<Result<str, str>> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    .Some(match name {
+        "describe_site" => tool_describe_site(c, args),
+        "create_site" => tool_create_site(c, args),
+        "list_files" => tool_list_files(c, args),
+        "read_file" => tool_read_file(c, args),
+        "search_site" => tool_search_site(c, args),
+        "create_page" => tool_create_page(c, args),
+        "write_file" => tool_write_file(c, args),
+        "edit_file" => tool_edit_file(c, args),
+        "set_page_fields" => tool_set_page_fields(c, args),
+        "move_page" => tool_move_page(c, args),
+        "delete_page" => tool_delete_page(c, args),
+        "add_media" => tool_add_media(c, args),
+        "set_site_settings" => tool_set_site_settings(c, args),
+        "add_recipe" => tool_add_recipe(c, args),
+        "check_site" => tool_check_site(c, args),
+        "build_site" => tool_build_site(c, args),
+        _ => return .None,
+    })
+}
+
+fn read_args<T: std.Json>(args: str) -> Result<T, str> {
+    try {
+        .Ok(std.json.decode<T>(if args.trim().is_empty() { "{}" } else { args })?)
+    } catch { bad => .Err("The arguments don't fit this tool: ${bad.format()}") }
+}

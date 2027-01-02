@@ -61,6 +61,8 @@ pub struct MediaFlowRequest {
     pub alt: str
     pub existing_paths: Option<Vec<str>> = .None
     pub max_bytes: u64 = 33554432u64
+    /// The file's content, when it is not read from `source_path`. That is then only its name.
+    pub source_data: Option<Vec<u8>> = .None
 }
 
 /// Non-mutating plan for importing a media asset and editing the active page.
@@ -394,6 +396,101 @@ pub fn media_flow_import(request: MediaFlowRequest) -> MediaFlowOutcome needs { 
     }
 }
 
+/// Read the file to import, or say why that is not possible.
+priv fn media_flow_read_source(source: str, source_path: str, limit: u64) -> Result<Vec<u8>, MediaFlowDiagnostic> needs { std.sys.Fs } {
+    if !production_path_is_absolute(source) {
+        return .Err(media_flow_diag(
+            .Error,
+            .InvalidSource,
+            source,
+            "Source asset path '${source_path}' must be an absolute path.",
+            "Pick the source asset from the file picker so an absolute path is provided.",
+        ))
+    }
+
+    let exists_opt: Option<bool> = try {
+        Option.Some(std.sys.Fs.exists(source)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if exists_opt is .None {
+        return .Err(media_flow_diag(
+            .Error,
+            .SourceInspectFailed,
+            source,
+            "Could not inspect source asset '${source}'.",
+            "Check that the source file is accessible and retry the import.",
+        ))
+    }
+    let source_exists = exists_opt ?? false
+    if !source_exists {
+        return .Err(media_flow_diag(
+            .Error,
+            .SourceMissing,
+            source,
+            "Source asset '${source}' does not exist.",
+            "Choose an existing file on disk and retry the import.",
+        ))
+    }
+    let stat_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.lstat(source)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let stat = match stat_opt {
+        Option.Some(stat) => stat,
+        Option.None => {
+            return .Err(media_flow_diag(
+                .Error,
+                .SourceInspectFailed,
+                source,
+                "Could not inspect source asset '${source}'.",
+                "Check that the source file is accessible and retry the import.",
+            ))
+        },
+    }
+    if !(stat.kind is .File) {
+        return .Err(media_flow_diag(
+            .Error,
+            .SourceNotFile,
+            source,
+            "Source asset '${source}' is not a regular file.",
+            "Choose a regular image or static asset file, not a folder.",
+        ))
+    }
+    if stat.len > limit {
+        return .Err(media_flow_too_large(source, limit))
+    }
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        Option.Some(std.sys.Fs.read_regular_bounded_nofollow(source, limit)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let bytes = match bytes_opt {
+        Option.Some(bytes) => bytes,
+        Option.None => {
+            return .Err(media_flow_diag(
+                .Error,
+                .SourceReadFailed,
+                source,
+                "Could not read source asset '${source}' within the ${limit} byte import limit.",
+                "Check that the source file is readable and not larger than the import limit.",
+            ))
+        },
+    }
+    .Ok(bytes.into_vec())
+}
+
+priv fn media_flow_too_large(source: str, limit: u64) -> MediaFlowDiagnostic {
+    media_flow_diag(
+        .Error,
+        .SourceTooLarge,
+        source,
+        "Source asset '${source}' is larger than the ${limit} byte import limit.",
+        "Choose a smaller file; asset optimization and resizing are not part of the import.",
+    )
+}
+
 priv fn media_flow_prepare(request: MediaFlowRequest) -> (MediaFlowPlan, Vec<u8>) needs { std.sys.Fs } {
     let diagnostics = Vec<MediaFlowDiagnostic>.new()
     let project = production_normalize_path(request.project_root.trim())
@@ -525,102 +622,19 @@ priv fn media_flow_prepare(request: MediaFlowRequest) -> (MediaFlowPlan, Vec<u8>
         },
     }
 
-    if !production_path_is_absolute(source) {
-        diagnostics.push(media_flow_diag(
-            .Error,
-            .InvalidSource,
-            source,
-            "Source asset path '${request.source_path}' must be an absolute path.",
-            "Pick the source asset from the file picker so an absolute path is provided.",
-        ))
-        return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
-    }
-
-    let exists_opt: Option<bool> = try {
-        Option.Some(std.sys.Fs.exists(source)?)
-    } catch {
-        std.sys.IoError { .. } => Option.None,
-    }
-    if exists_opt is .None {
-        diagnostics.push(media_flow_diag(
-            .Error,
-            .SourceInspectFailed,
-            source,
-            "Could not inspect source asset '${source}'.",
-            "Check that the source file is accessible and retry the import.",
-        ))
-        return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
-    }
-    let source_exists = exists_opt ?? false
-    if !source_exists {
-        diagnostics.push(media_flow_diag(
-            .Error,
-            .SourceMissing,
-            source,
-            "Source asset '${source}' does not exist.",
-            "Choose an existing file on disk and retry the import.",
-        ))
-        return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
-    }
-    let stat_opt: Option<std.sys.Stat> = try {
-        Option.Some(std.sys.Fs.lstat(source)?)
-    } catch {
-        std.sys.IoError { .. } => Option.None,
-    }
-    let stat = match stat_opt {
-        Option.Some(stat) => stat,
-        Option.None => {
-            diagnostics.push(media_flow_diag(
-                .Error,
-                .SourceInspectFailed,
-                source,
-                "Could not inspect source asset '${source}'.",
-                "Check that the source file is accessible and retry the import.",
-            ))
-            return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
-        },
-    }
-    if !(stat.kind is .File) {
-        diagnostics.push(media_flow_diag(
-            .Error,
-            .SourceNotFile,
-            source,
-            "Source asset '${source}' is not a regular file.",
-            "Choose a regular image or static asset file, not a folder.",
-        ))
-        return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
-    }
     let limit = if request.max_bytes == 0u64 { MEDIA_FLOW_DEFAULT_MAX_BYTES } else { request.max_bytes }
-    if stat.len > limit {
-        diagnostics.push(media_flow_diag(
-            .Error,
-            .SourceTooLarge,
-            source,
-            "Source asset '${source}' is larger than the ${limit} byte import limit.",
-            "Choose a smaller file; asset optimization and resizing are not part of the import.",
-        ))
-        return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
+    let read: Result<Vec<u8>, MediaFlowDiagnostic> = match request.source_data {
+        .Some(given) => if given.len() > limit { .Err(media_flow_too_large(source, limit)) } else { .Ok(given.clone()) },
+        .None => media_flow_read_source(source, request.source_path, limit),
     }
-    let bytes_opt: Option<std.bytes.Bytes> = try {
-        Option.Some(std.sys.Fs.read_regular_bounded_nofollow(source, limit)?)
-    } catch {
-        std.sys.IoError { .. } => Option.None,
-    }
-    let bytes = match bytes_opt {
-        Option.Some(bytes) => bytes,
-        Option.None => {
-            diagnostics.push(media_flow_diag(
-                .Error,
-                .SourceReadFailed,
-                source,
-                "Could not read source asset '${source}' within the ${limit} byte import limit.",
-                "Check that the source file is readable and not larger than the import limit.",
-            ))
+    let data = match move read {
+        .Ok(found) => found,
+        .Err(problem) => {
+            diagnostics.push(problem)
             return media_flow_prepared_failure(request, project, page_relative, source, diagnostics)
         },
     }
-    let byte_size = bytes.len()
-    let data = bytes.into_vec()
+    let byte_size = data.len()
 
     let destination_full = production_resolve_path(project, planned.destination_path)
     if !production_path_is_within(destination_full, project) {

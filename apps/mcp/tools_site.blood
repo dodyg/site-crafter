@@ -1,0 +1,329 @@
+namespace sitecrafter.mcp
+
+// Tools for the site as a whole: starting one, its settings, recipes, media and the build.
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct CreateSiteArgs { starter: str }
+
+@derive(Eq, Show, std.Json)
+struct CreateSiteResult { root: str, starter: str, files: u64, next: str }
+
+fn tool_create_site(c: ServerConfig, args: str) -> Result<str, str> needs { std.sys.Fs } {
+    let wanted: CreateSiteArgs = read_args(args)?
+    if c.templates.is_empty() { return .Err("The starters were not found. The person who runs this server can name their folder with --templates.") }
+    let .Some(starter) = sitecrafter.app.starter_descriptor(wanted.starter) else { return .Err("There is no starter `${wanted.starter}`. Choose blog, docs or landing.") }
+    let .Some(folder) = sitecrafter.app.starter_resolve_template_root(c.templates, starter.id) else { return .Err("The files of the starter `${starter.id}` were not found.") }
+    let result = sitecrafter.app.starter_create(folder, c.root)
+    if !result.ok {
+        return .Err(if result.diagnostics.is_empty() { "The site could not be created." } else { "${result.diagnostics[0u64].message} ${result.diagnostics[0u64].guidance}" })
+    }
+    .Ok(std.json.encode(CreateSiteResult {
+        root: c.root.clone()
+        starter: starter.id.clone()
+        files: result.file_count
+        next: "Call describe_site to see its pages and settings. The starter's text is sample text: replace it."
+    }))
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct SettingsArgs { settings: std.json.Value, change_folders: bool = false }
+
+@derive(Eq, Show, std.Json)
+struct SettingsResult { config_file: str, revision: str, changed: Vec<str>, notes: Vec<str>, problems: Vec<Problem> }
+
+fn tool_set_site_settings(c: ServerConfig, args: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let wanted: SettingsArgs = read_args(args)?
+    let s = site_open(c)?
+    let edits: Vec<sitecrafter.app.SiteConfigEdit> = []
+    match wanted.settings {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let value: sitecrafter.app.SiteConfigEditValue = match values[i] {
+                    .Str { value } => .Text { value: value.clone() },
+                    .Bool { value } => .Bool { value },
+                    .Number { value } => .Integer { value: try { std.num.parse_u64(value.text)? } catch {
+                        std.Malformed { .. } | std.Overflow => return .Err("`${keys[i]}` must be a whole number of 0 or more. Nothing was written."),
+                    } },
+                    .List { items } => {
+                        let list: Vec<str> = []
+                        for k in 0..items.len() {
+                            match items[k] {
+                                .Str { value } => list.push(value.clone()),
+                                _ => return .Err("The list `${keys[i]}` can only hold text. Nothing was written."),
+                            }
+                        }
+                        .List { items: list }
+                    },
+                    _ => return .Err("`${keys[i]}` needs a text, number, list, true or false. Nothing was written."),
+                }
+                edits.push(sitecrafter.app.SiteConfigEdit { key: keys[i].clone(), value })
+            }
+        },
+        _ => return .Err("`settings` must be an object with a value for each setting."),
+    }
+    if edits.is_empty() { return .Err("Give at least one setting.") }
+    let plan = sitecrafter.app.site_config_plan_edits(s.config_text, c.root, edits)
+    if !plan.ok {
+        let said: Vec<str> = []
+        for problem in plan.errors { said.push("`${problem.key}`: ${problem.message} ${problem.guidance}") }
+        return .Err("${std.text.join(said, " ")} Nothing was written.")
+    }
+    let notes: Vec<str> = []
+    for change in plan.directory_changes { notes.push(change.message.clone()) }
+    if plan.requires_confirmation && !wanted.change_folders {
+        return .Err("${std.text.join(notes, " ")} Nothing was written. To do this anyway, give change_folders as true.")
+    }
+    let at = writable_file(c, s, s.config_path)?
+    let revision = ""
+    if at.exists {
+        revision = save_change(c, s, file_now(at)?, plan.text)?
+    } else {
+        if workflow_problem(c, s, at.path, plan.text) is .Some(problem) { return .Err(problem) }
+        if !sitecrafter.app.write_new_text_file(at.disk, plan.text) { return .Err("`${at.path}` could not be written.") }
+        revision = sitecrafter.app.site_text_revision(plan.text)
+    }
+    .Ok(std.json.encode(SettingsResult { config_file: at.path.clone(), revision, changed: plan.applied_keys.clone(), notes, problems: file_problems(s, at.path, plan.text, false) }))
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct RecipeArgs { recipe: str, preview: bool = false }
+
+@derive(Eq, Show, std.Json)
+struct RecipeFile { path: str, text: str }
+
+@derive(Eq, Show, std.Json)
+struct RecipeResult {
+    recipe: str
+    applied: bool
+    message: str
+    @std.Json(omit_empty: true)
+    new_files: Vec<str> = []
+    @std.Json(omit_empty: true)
+    settings_change: str = ""
+    @std.Json(omit_empty: true)
+    what_to_do_next: Vec<str> = []
+}
+
+/// The lines of a diff that are new or gone, without the rest of the file.
+priv fn changed_lines(diff: str) -> str {
+    let kept: Vec<str> = []
+    for line in diff.lines() { if line.starts_with("+") || line.starts_with("-") { kept.push(line.clone()) } }
+    std.text.join(kept, "\n")
+}
+
+fn tool_add_recipe(c: ServerConfig, args: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let wanted: RecipeArgs = read_args(args)?
+    let .Some(recipe) = sitecrafter.app.feature_recipe(wanted.recipe) else {
+        return .Err("There is no recipe `${wanted.recipe}`. Choose one of: ${std.text.join(sitecrafter.app.feature_recipe_ids(), ", ")}.")
+    }
+    let s = site_open(c)?
+    let existing: Vec<str> = []
+    for file in s.files { existing.push(file.path.clone()) }
+    let context = sitecrafter.app.feature_recipe_context_from_config(s.config_text, existing, s.config_path)
+    let plan = sitecrafter.app.feature_recipe_plan(recipe.id, s.config_text, context)
+    if !plan.ok {
+        let said: Vec<str> = [plan.reason.clone()]
+        for issue in plan.issues { said.push(issue.message.clone()) }
+        return .Err("${std.text.join(said, " ").trim()} Nothing was written.")
+    }
+    let out = RecipeResult { recipe: recipe.id.clone(), applied: false, message: recipe.effect.clone(), settings_change: changed_lines(plan.diff_preview), what_to_do_next: plan.notes.clone() }
+    if !plan.changed {
+        out.message = if plan.reason.is_empty() { "This site already has it." } else { plan.reason.clone() }
+        return .Ok(std.json.encode(out))
+    }
+    for file in plan.file_changes {
+        let at = writable_file(c, s, file.path)?
+        if at.exists { return .Err("The recipe adds `${at.path}`, but there is a file with that name. Nothing was written.") }
+        out.new_files.push(at.path.clone())
+    }
+    if workflow_problem(c, s, s.config_path, plan.config_text) is .Some(problem) { return .Err(problem) }
+    if wanted.preview { return .Ok(std.json.encode(out)) }
+    let config = writable_file(c, s, s.config_path)?
+    let now = sitecrafter.app.read_text_file(config.disk) ?? ""
+    if now != s.config_text { return .Err("`${s.config_path}` changed just now. Nothing was written. Try again.") }
+    let problem = sitecrafter.app.site_apply_recipe(c.root, config.disk, s.config_text, plan.config_text, plan.file_changes)
+    if !problem.is_empty() { return .Err(problem) }
+    out.applied = true
+    .Ok(std.json.encode(out))
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct MediaArgs {
+    file_name: str = ""
+    data_base64: Option<str> = .None
+    source: Option<str> = .None
+    alt: str = ""
+    page: Option<str> = .None
+    folder: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+struct MediaResult {
+    path: str
+    bytes: u64
+    @std.Json(omit_empty: true)
+    size: str = ""
+    /// To put in the page that was given.
+    @std.Json(omit_empty: true)
+    markup: str = ""
+    @std.Json(omit_empty: true)
+    note: str = ""
+}
+
+/// The file to copy, if it is in a folder that media may come from.
+priv fn media_source(c: ServerConfig, raw: str) -> Result<str, str> needs { std.sys.Fs } {
+    let path = sitecrafter.app.project_normalize_path(raw.trim())
+    for folder in c.media_folders {
+        let prefix = if folder.ends_with("/") { folder.clone() } else { "${folder}/" }
+        if path.len() <= prefix.len() || !std.text.ascii_lower_str(path).starts_with(std.text.ascii_lower_str(prefix)) { continue }
+        let found = sitecrafter.app.site_path_find(folder, path[prefix.len()..])?
+        if !found.exists || found.is_folder { return .Err("There is no file `${raw}`.") }
+        return .Ok(found.disk)
+    }
+    .Err(if c.media_folders.is_empty() {
+        "This server may not copy files from outside the site. Send the file itself as data_base64. The person who runs the server can allow a folder with --media-from."
+    } else {
+        "`${raw}` is not in a folder that media may come from: ${std.text.join(c.media_folders, ", ")}."
+    })
+}
+
+fn tool_add_media(c: ServerConfig, args: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let wanted: MediaArgs = read_args(args)?
+    let s = site_open(c)?
+    let name = wanted.file_name.trim()
+    if name.contains("/") || name.contains("\\") || name.contains(":") { return .Err("`file_name` is only a name, without folders. Use `folder` for the place.") }
+    let source = ""
+    let data: Option<Vec<u8>> = .None
+    match (wanted.data_base64, wanted.source) {
+        (.Some(text), .None) => {
+            if name.is_empty() { return .Err("Give a `file_name` with its ending, such as `team.jpg`.") }
+            source = name.clone()
+            data = try { .Some(std.enc.base64_decode_vec(std.bytes.of_str(text.trim()), .Standard)?) } catch { std.Malformed { .. } => return .Err("`data_base64` is not valid Base64.") }
+        },
+        (.None, .Some(path)) => source = media_source(c, path)?,
+        _ => return .Err("Give either `data_base64` or `source`."),
+    }
+    let folder = match wanted.folder {
+        .Some(given) => given.clone(),
+        .None => "${if s.folders.content.is_empty() { "_content" } else { s.folders.content }}/assets",
+    }
+    // Checks the folder for links and other tools' places.
+    let place = writable_file(c, s, "${folder}/new-file")?
+    let page = "page.md"
+    if wanted.page is .Some(given) {
+        let at = readable_file(c, given)?
+        if !sitecrafter.app.media_flow_page_supported(at.path) { return .Err("`${at.path}` is not a Markdown or HTML page.") }
+        page = at.path.clone()
+    }
+    let outcome = sitecrafter.app.media_flow_import(sitecrafter.app.MediaFlowRequest {
+        project_root: c.root.clone()
+        page_path: page.clone()
+        page_text: ""
+        selection: sitecrafter.editor.Span.new(0u64, 0u64)
+        source_path: source
+        asset_folder: sitecrafter.app.site_parent_path(place.path)
+        alt: wanted.alt.clone()
+        source_data: data
+    })
+    if !outcome.ok {
+        return .Err(if outcome.diagnostics.is_empty() { "The file could not be added." } else { "${outcome.diagnostics[0u64].message} ${outcome.diagnostics[0u64].guidance}" })
+    }
+    let out = MediaResult { path: outcome.destination_path.clone(), bytes: outcome.byte_size }
+    if outcome.image is .Some(image) { out.size = image.dimensions_label.clone() }
+    if wanted.page is .Some(_) {
+        let plan = sitecrafter.app.media_flow_reference_plan(page, "", sitecrafter.editor.Span.new(0u64, 0u64), outcome.kind, wanted.alt, outcome.reference_path)
+        if plan is .Some(found) { for edit in found.edits { out.markup = "${out.markup}${edit.text}" } }
+        if outcome.kind is .Image && wanted.alt.trim().is_empty() { out.note = "The image has no description yet. Put one between the square brackets, for people who can't see it." }
+    } else {
+        out.note = "Not on a page yet. Give `page` to get the text to put there."
+    }
+    .Ok(std.json.encode(out))
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+struct BuildArgs { drafts: bool = false }
+
+@derive(Eq, Show, std.Json)
+struct BuildMessage {
+    severity: str
+    message: str
+    /// The file to change. Left out when Bouze does not say.
+    @std.Json(omit_empty: true)
+    path: str = ""
+    @std.Json(omit_empty: true)
+    line: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    column: Option<u64> = .None
+    /// That line, as it is in the file.
+    @std.Json(omit_empty: true)
+    line_text: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+struct BuildResult {
+    ok: bool
+    /// Where the built site is. read_file can read it.
+    output_folder: str
+    files: Vec<str>
+    @std.Json(omit_empty: true)
+    more_files: Option<u64> = .None
+    messages: Vec<BuildMessage>
+    /// What Bouze printed, when it failed.
+    @std.Json(omit_empty: true)
+    log: str = ""
+}
+
+const BUILD_TIMEOUT_MS: u64 = 300_000u64
+
+fn tool_build_site(c: ServerConfig, args: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let wanted: BuildArgs = read_args(args)?
+    let s = site_open(c)?
+    // Writing is checked too, but a person or another program can have changed the file.
+    if workflow_problem(c, s, s.config_path, s.config_text) is .Some(problem) { return .Err(problem.replace("was not saved", "was not built")) }
+    let runtime = bouze_now(c)
+    if !(runtime.status is .Ready) { return .Err("The site can't be built. ${runtime.message}") }
+    let out_at = sitecrafter.app.site_path_find(c.root, BUILD_FOLDER)?
+    let prepared = try {
+        if out_at.exists { std.sys.Fs.remove_tree(out_at.disk)? }
+        std.sys.Fs.make_dir_all(out_at.disk)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !prepared { return .Err("The folder `${BUILD_FOLDER}` could not be emptied for the build. Another program may have it open.") }
+    let options = sitecrafter.app.PreviewOptions { include_drafts: wanted.drafts, workflow_path: if s.config_exists { s.config_path.clone() } else { "" } }
+    let output = sitecrafter.app.run_build_command(runtime.program, c.root, out_at.disk, options, BUILD_TIMEOUT_MS)?
+    let entries = site_entries(s)
+    let out = BuildResult { ok: !output.failed, output_folder: BUILD_FOLDER, files: [], messages: [] }
+    for item in sitecrafter.app.diagnostics_with_pages(output, entries, c.root) { out.messages.push(build_message(c, item)) }
+    if output.failed {
+        out.log = output.raw_log.replace(c.root, ".").replace(c.root.replace("/", "\\"), ".")
+        if out.log.len() > 8000u64 { out.log = "${out.log[0u64..out.log.floor_char_boundary(8000u64)]}…" }
+        return .Ok(std.json.encode(out))
+    }
+    for path in sitecrafter.app.production_host_scan_files(out_at.disk) ?? [] {
+        if out.files.len() < 500u64 { out.files.push(path.clone()) } else { out.more_files = .Some((out.more_files ?? 0u64) + 1u64) }
+    }
+    .Ok(std.json.encode(out))
+}
+
+priv fn build_message(c: ServerConfig, item: sitecrafter.app.Diagnostic) -> BuildMessage needs { std.sys.Fs } {
+    let out = BuildMessage { severity: if item.severity is .Error { "error" } else { "warning" }, message: item.message.clone() }
+    let place = sitecrafter.app.diagnostic_nav_path(item, c.root)
+    if place.relative_path.is_empty() { return out }
+    out.path = place.relative_path.clone()
+    if item.line == 0u64 { return out }
+    out.line = .Some(item.line)
+    if item.column > 0u64 { out.column = .Some(item.column) }
+    // Only a line that the agent could read itself.
+    if readable_file(c, out.path) is .Ok(at) {
+        if sitecrafter.app.read_text_file(at.disk) is .Some(text) {
+            let lines = text.lines()
+            if item.line <= lines.len() { out.line_text = lines[item.line - 1u64].clone() }
+        }
+    }
+    out
+}

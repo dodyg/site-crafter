@@ -1,0 +1,240 @@
+namespace sitecrafter.app
+
+// Reading and changing the files of a site. The desktop app and the MCP server both use this.
+
+/// The text files of a site above this size are not read for search.
+priv const SITE_TEXT_MAX_BYTES: u64 = 2_097_152u64
+
+/// The site's files, with the text of its pages. Links are left out.
+pub fn site_collect_content_files(
+    disk_dir: str,
+    rel_dir: str,
+    roots: sitecrafter.editor.ContentRoots,
+    rules: PreviewWatchRules,
+    mut files: Vec<sitecrafter.editor.ContentFileInput>,
+) needs { std.sys.Fs } {
+    for entry in site_list(disk_dir) {
+        let name = entry.name.clone()
+        // Tool folders at the project root (.git, .bouze) are not site content.
+        // Deeper dotfiles such as _content/.nojekyll are.
+        if rel_dir.is_empty() && name.starts_with(".") { continue }
+        let disk_child = if disk_dir.is_empty() || disk_dir == "." { name.clone() } else { "${disk_dir}/${name}" }
+        let rel_child = if rel_dir.is_empty() { name.clone() } else { "${rel_dir}/${name}" }
+        if !preview_should_watch(rules, disk_child) { continue }
+        match entry.kind {
+            .Dir => site_collect_content_files(disk_child, rel_child, roots, rules, mut files),
+            .File => {
+                let kind = sitecrafter.editor.content_classify_path_with_roots(rel_child, roots)
+                let text = if kind == .Page { read_text_file(disk_child) ?? "" } else { "" }
+                files.push(sitecrafter.editor.ContentFileInput.new(rel_child, text))
+            },
+            .Symlink | .Other => (),
+        }
+    }
+}
+
+/// Every text file of a site that search looks at, with its text.
+pub fn site_collect_text_files(project_root: str, rel_dir: str, depth: u64, mut files: Vec<ProjectSearchFile>) needs { std.sys.Fs } {
+    if depth > 12u64 { return }
+    for entry in site_list(site_disk_path(project_root, rel_dir)) {
+        let rel = if rel_dir.is_empty() { entry.name.clone() } else { "${rel_dir}/${entry.name}" }
+        if project_search_should_skip(rel) { continue }
+        if entry.kind is .Dir {
+            site_collect_text_files(project_root, rel, depth + 1u64, mut files)
+            continue
+        }
+        if !(entry.kind is .File) { continue }
+        let disk_path = site_disk_path(project_root, rel)
+        let size: Option<u64> = try { .Some(std.sys.Fs.lstat(disk_path)?.len) } catch { std.sys.IoError { .. } => .None }
+        if (size ?? std.u64.MAX) > SITE_TEXT_MAX_BYTES { continue }
+        if read_text_file(disk_path) is .Some(text) { files.push(ProjectSearchFile { path: rel, text: text.clone(), title: "" }) }
+    }
+}
+
+priv fn site_list(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+}
+
+/// The place on disk of a path that starts at the site's folder.
+pub fn site_disk_path(project_root: str, relative_path: str) -> str {
+    if relative_path.is_empty() { return project_root.clone() }
+    if project_root.is_empty() || project_root == "." { return relative_path.clone() }
+    if project_root.ends_with("/") { "${project_root}${relative_path}" } else { "${project_root}/${relative_path}" }
+}
+
+/// Whether something is at this path. False also when that can't be found out.
+pub fn site_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// The folder part of a path, or nothing.
+pub fn site_parent_path(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 || path.byte(i) == 92u8 { return path[0u64..i].clone() }
+    }
+    ""
+}
+
+priv fn site_make_parent(path: str) -> bool needs { std.sys.Fs } {
+    let parent = site_parent_path(path)
+    if parent.is_empty() { return true }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Write a new file and the folders above it. Never replaces a file.
+pub fn write_new_text_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    // Not being able to look counts as taken.
+    let taken = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true }
+    if taken || !site_make_parent(path) { return false }
+    write_text_atomic(path, text)
+}
+
+/// Move a file, making the folders above its new place. Copies it when it can't be renamed.
+/// Never replaces another file. A new name that differs only in capitals is the same file.
+pub fn move_file(from: str, to: str) -> bool needs { std.sys.Fs } {
+    if std.text.lower(from) != std.text.lower(to) && site_file_exists(to) { return false }
+    if !site_make_parent(to) { return false }
+    let renamed = try {
+        std.sys.Fs.rename(from, to)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if renamed { return true }
+    try {
+        let _ = std.sys.Fs.copy_file(from, to)?
+        std.sys.Fs.remove(from)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// A free path in the trash folder: `page.md`, then `page-1.md` and so on.
+pub fn site_trash_path(project_root: str, base: str) -> str needs { std.sys.Fs } {
+    let slash = site_parent_path(base)
+    let name = if slash.is_empty() { base.clone() } else { base[slash.len() + 1u64..].clone() }
+    let dot = name.len()
+    for i in 0..name.len() { if name.byte(i) == 46u8 { dot = i } }
+    let counter = 0u64
+    while true {
+        let file = if counter == 0u64 { name.clone() } else { "${name[0u64..dot]}-${counter}${name[dot..]}" }
+        let candidate = if slash.is_empty() { file } else { "${slash}/${file}" }
+        if !site_file_exists(site_disk_path(project_root, candidate)) { return candidate }
+        counter += 1u64
+    }
+    base.clone()
+}
+
+/// Put link updates in the site's files. Returns the paths that were changed.
+pub fn site_apply_link_patches(project_root: str, patches: Vec<PageOpsFilePatch>) -> Vec<str> needs { std.sys.Fs } {
+    let changed: Vec<str> = []
+    for patch in patches {
+        let disk = site_disk_path(project_root, patch.path)
+        let .Some(original) = read_text_file(disk) else { continue }
+        let .Some(updated) = page_ops_apply_patch(original, patch) else { continue }
+        if write_text_atomic(disk, updated) { changed.push(patch.path.clone()) }
+    }
+    changed
+}
+
+/// A redirect from a page's old address, when the site is set up for it.
+pub fn site_redirect_offer(project_root: str, config_path: str, old_url: Option<str>, new_url: Option<str>) -> PageRedirectOffer needs { std.sys.Fs } {
+    let config = read_text_file(config_path) ?? ""
+    let list: Option<str> = .None
+    if page_redirect_data_path(config) is .Some(path) {
+        let disk = site_disk_path(project_root, path)
+        list = read_text_file(disk)
+        // A list that is there but can't be read must not be replaced.
+        if list is .None && site_file_exists(disk) { return .ByHand { path } }
+    }
+    page_redirect_offer(config, list, old_url, new_url)
+}
+
+/// An existing folder by its full path, or None.
+pub fn site_existing_folder(path: str) -> Option<str> needs { std.sys.Fs } {
+    let normalized = preferences_normalize_path(path)
+    if normalized.is_empty() { return .None }
+    try {
+        if !(std.sys.Fs.stat(normalized)?.kind is .Dir) { return .None }
+        .Some(if production_path_is_absolute(normalized) { normalized.clone() } else { preferences_normalize_path(std.path.resolve(normalized)?) })
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The folder with the starters: the one asked for, or `templates` near the program.
+pub fn starter_templates_folder(wanted: str, program: str) -> Option<str> needs { std.sys.Fs } {
+    if !wanted.trim().is_empty() && site_existing_folder(wanted) is .Some(found) { return .Some(found) }
+    let candidates: Vec<str> = ["templates"]
+    let folder = site_parent_path(preferences_normalize_path(program))
+    for _up in 0u64..3u64 {
+        if folder.is_empty() { break }
+        candidates.push("${folder}/templates")
+        folder = site_parent_path(folder)
+    }
+    for candidate in candidates {
+        if site_existing_folder(candidate) is .Some(found) {
+            if site_existing_folder("${found}/landing") is .Some(_) { return .Some(found) }
+        }
+    }
+    .None
+}
+
+/// Where this program is, or None when the system does not say.
+pub fn own_program_path() -> Option<str> needs { std.sys.Process } {
+    try { .Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The Bouze program beside this one, or the one on PATH.
+pub fn bouze_beside(program: str) -> str needs { std.sys.Fs } {
+    let folder = site_parent_path(preferences_normalize_path(program))
+    if folder.is_empty() { return "bouze" }
+    let beside = "${folder}/bouze.exe"
+    if site_file_exists(beside) { beside } else { "bouze" }
+}
+
+/// What `bouze --version` prints, or None when the program does not start.
+pub fn bouze_version_probe(program: str) -> Option<str> needs { std.sys.Process } {
+    if program.trim().is_empty() { return .None }
+    let command = std.sys.command(program.trim())
+    command.args = ["--version"]
+    let output: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run(command)?)
+    } catch {
+        std.sys.Nonzero { output } => .Some(output),
+        std.sys.IoError { .. } => .None,
+    }
+    match output {
+        .Some(found) => .Some(if found.stdout.is_empty() { found.stderr.clone() } else { found.stdout.clone() }),
+        .None => .None,
+    }
+}
+
+/// Put a recipe's files and workflow in place. Returns why not, or nothing when it worked. The new
+/// files go first; if anything fails they are taken away, so the site is as it was.
+pub fn site_apply_recipe(project_root: str, config_path: str, config_before: str, config_after: str, files: Vec<FeatureRecipeFile>) -> str needs { std.sys.Fs } {
+    for file in files {
+        if site_file_exists(site_disk_path(project_root, file.path)) { return "Recipe file '${file.path}' already exists; recipe was not applied to preserve it." }
+    }
+    let failed = ""
+    let written = 0u64
+    for file in files {
+        if !write_new_text_file(site_disk_path(project_root, file.path), file.content) {
+            failed = file.path.clone()
+            break
+        }
+        written += 1u64
+    }
+    if failed.is_empty() && config_before != config_after && !write_text_atomic(config_path, config_after) { failed = config_path.clone() }
+    if failed.is_empty() { return "" }
+    let left: Vec<str> = []
+    for i in 0..written {
+        let gone = try {
+            std.sys.Fs.remove(site_disk_path(project_root, files[i].path))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !gone { left.push(files[i].path.clone()) }
+    }
+    if !left.is_empty() { return "Could not write ${failed}. These new files could not be taken away again: ${std.text.join(left, ", ")}." }
+    "Could not write ${failed}, so nothing was changed."
+}

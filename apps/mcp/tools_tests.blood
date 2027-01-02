@@ -1,0 +1,423 @@
+namespace sitecrafter.mcp
+
+// Each tool against real files in a temporary folder, starting from the real starters.
+
+priv fn answer(code: u8, stdout: str, stderr: str) -> std.sys.Output { std.sys.Output { status: std.sys.Exit.Code { code }, stdout: stdout.clone(), stderr: stderr.clone() } }
+
+/// Answers as Bouze would. Gives an error when a page has `BROKEN` in it.
+priv layer FakeBouze(root: str): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.args.contains("--version") { return answer(0, "bouze 0.1.0\n", "") }
+        let page = sitecrafter.app.read_text_file("${root}/_content/about.md") ?? ""
+        if page.contains("BROKEN") { return answer(1, "", "error: _content/about.md:7:3: unknown tag 'BROKEN'\n") }
+        let _ = sitecrafter.app.write_text_atomic("${root}/${BUILD_FOLDER}/index.html", "<h1>Built</h1>\n")
+        answer(0, "Built 1 page\n", "")
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+/// An answer that a test did not expect.
+@derive(Eq, Show)
+priv struct Unexpected { text: str }
+
+priv fn unexpected(text: str) -> Unexpected needs { std.test.Asserts } {
+    std.test.assert_eq(text, 1u64, 2u64)
+    Unexpected { text: text.clone() }
+}
+
+priv fn says<T: std.Json>(c: ServerConfig, name: str, args: str) -> T needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.Asserts } fails { Unexpected } {
+    match tool_run(c, name, args) {
+        .Some(.Ok(text)) => try { std.json.decode<T>(text)? } catch { bad => fail unexpected("${name}: ${bad.format()} in ${text}") },
+        .Some(.Err(problem)) => fail unexpected("${name}: ${problem}"),
+        .None => fail unexpected("no tool ${name}"),
+    }
+}
+
+/// What a tool says when it refuses.
+priv fn refuses(c: ServerConfig, name: str, args: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.Asserts } fails { Unexpected } {
+    match tool_run(c, name, args) {
+        .Some(.Err(problem)) => problem,
+        .Some(.Ok(text)) => fail unexpected("${name} ${args} did not refuse: ${text}"),
+        .None => fail unexpected("no tool ${name}"),
+    }
+}
+
+/// The test runner removes it afterwards.
+priv fn temp_folder() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.r#test.TempDir.keep(std.r#test.TempDir.new()?).replace("\\", "/")
+}
+
+priv fn same(got: str, want: str) needs { std.test.Asserts } { std.test.assert_eq("got ${got}, want ${want}", got == want, true) }
+
+priv fn q(text: str) -> str { std.json.encode(text) }
+
+priv fn starter_site(root: str, starter: str) -> ServerConfig needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.Asserts } fails { Unexpected } {
+    let c = ServerConfig { root: sitecrafter.app.project_normalize_path(root), templates: "templates" }
+    let made: CreateSiteResult = says(c, "create_site", "{\"starter\":${q(starter)}}")?
+    assert made.files > 5u64
+    c
+}
+
+priv fn disk(c: ServerConfig, path: str) -> str needs { std.sys.Fs } { sitecrafter.app.read_text_file("${c.root}/${path}") ?? "<none>" }
+
+priv fn revision(c: ServerConfig, path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.Asserts } fails { Unexpected } {
+    let now: ReadResult = says(c, "read_file", "{\"path\":${q(path)}}")?
+    now.revision
+}
+
+test "a site starts from a starter only in an empty folder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = temp_folder()?
+        let root = "${dir}/My Site"
+        let c = ServerConfig { root: sitecrafter.app.project_normalize_path(root), templates: "templates" }
+        let before: SiteInfo = says(c, "describe_site", "{}")?
+        assert !before.has_site && before.starters.len() == 3u64
+        same(refuses(c, "list_files", "{}")?, "There is no site in this folder yet. Call create_site to start one.")
+        assert refuses(c, "create_site", "{\"starter\":\"shop\"}")?.contains("Choose blog, docs or landing")
+        assert refuses(c, "create_site", "{}")?.contains("starter")
+        let made: CreateSiteResult = says(c, "create_site", "{\"starter\":\"landing\"}")?
+        assert made.starter == "landing"
+        let after: SiteInfo = says(c, "describe_site", "")?
+        assert after.has_site && after.config_file == .Some("bouze.yml") && after.starters.is_empty()
+        std.test.assert_eq("${after}", after.pages.len() > 1u64, true)
+        assert !after.build_steps.is_empty() && !after.layouts_and_includes.is_empty() && !after.data_files.is_empty()
+        same("${after.settings_problems}", "[]")
+        let kept = disk(c, "bouze.yml")
+        let _ = refuses(c, "create_site", "{\"starter\":\"blog\"}")?
+        assert disk(c, "bouze.yml") == kept
+        assert refuses(ServerConfig { root: c.root.clone() }, "create_site", "{\"starter\":\"blog\"}")?.contains("--templates")
+    }
+}
+
+test "every starter is free of likely mistakes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = temp_folder()?
+        for id in ["landing", "blog", "docs"] {
+            let c = starter_site("${dir}/${id}", id)?
+            let found: CheckResult = says(c, "check_site", "{}")?
+            assert found.checked > 5u64
+            std.test.assert_eq("${id} ${found.problems}", found.problems.len(), 0u64)
+        }
+    }
+}
+
+test "files are listed, read in parts and searched" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = temp_folder()?
+        // A root with backslashes, as Windows programs give it.
+        let c = starter_site("${dir}/site".replace("/", "\\"), "landing")?
+        let all: ListResult = says(c, "list_files", "{}")?
+        let some: ListResult = says(c, "list_files", "{\"folder\":\"_content\"}")?
+        assert some.files.len() > 1u64 && some.files.len() < all.files.len()
+        for file in some.files { assert file.path.starts_with("_content/") }
+        let _ = refuses(c, "list_files", "{\"folder\":\"nothing\"}")?
+        assert sitecrafter.app.write_text_atomic("${c.root}/_content/poem.md", "---\ntitle: Poem\n---\none\r\ntwo\nthree\n")
+        let whole: ReadResult = says(c, "read_file", "{\"path\":\"_content/poem.md\"}")?
+        assert whole.complete && whole.total_lines == 6u64 && whole.text.ends_with("three\n") && whole.url == .Some("/poem/")
+        assert whole.fields == [FieldInfo { name: "title", value: "Poem" }]
+        let part: ReadResult = says(c, "read_file", "{\"path\":\"_content/poem.md\",\"first_line\":4,\"line_count\":2}")?
+        same(part.text, "one\r\ntwo")
+        assert !part.complete && part.revision == whole.revision
+        let past: ReadResult = says(c, "read_file", "{\"path\":\"_content/poem.md\",\"first_line\":400}")?
+        assert past.text.is_empty()
+        let _ = refuses(c, "read_file", "{\"path\":\"_content/none.md\"}")?
+        let _ = refuses(c, "read_file", "{\"path\":\"_content\"}")?
+        let _ = refuses(c, "read_file", "{\"path\":\"\"}")?
+        std.sys.Fs.write("${c.root}/_content/assets/x.png", [137u8, 80u8, 0u8, 255u8])?
+        assert refuses(c, "read_file", "{\"path\":\"_content/assets/x.png\"}")?.contains("not a text file")
+        let hits: SearchResult = says(c, "search_site", "{\"query\":\"three\"}")?
+        assert hits.hits.len() > 0u64
+        let one: SearchResult = says(c, "search_site", "{\"query\":\"title\",\"limit\":1}")?
+        assert one.hits.len() == 1u64 && one.more > 0u64
+        let _ = refuses(c, "search_site", "{\"query\":\" \"}")?
+    }
+}
+
+test "no tool leaves the site" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = temp_folder()?
+        let c = starter_site("${dir}/site", "landing")?
+        let outside = "${dir}/secret.md"
+        assert sitecrafter.app.write_text_atomic(outside, "secret")
+        std.sys.Fs.make_dir_all("${c.root}/.git")?
+        assert sitecrafter.app.write_text_atomic("${c.root}/.git/config", "[core]")
+        for path in ["../secret.md", "..\\secret.md", "_content/../../secret.md", outside.clone(), "/etc/passwd", "C:secret.md", "\\\\server\\share\\a.md", "_content/a.md:stream", "_content/NUL", "_content/a.md.", ".git/config", ".GIT/config", ".bouze/x.md", "file:///c:/a.md"] {
+            let p = q(path)
+            let _ = refuses(c, "read_file", "{\"path\":${p}}")?
+            let _ = refuses(c, "check_site", "{\"path\":${p}}")?
+            let _ = refuses(c, "write_file", "{\"path\":${p},\"text\":\"x\"}")?
+            let _ = refuses(c, "edit_file", "{\"path\":${p},\"revision\":\"1\",\"edits\":[{\"old_text\":\"s\",\"new_text\":\"x\"}]}")?
+            let _ = refuses(c, "set_page_fields", "{\"path\":${p},\"revision\":\"1\",\"fields\":{\"title\":\"x\"}}")?
+            let _ = refuses(c, "move_page", "{\"path\":${p},\"new_path\":\"_content/new.md\"}")?
+            let _ = refuses(c, "move_page", "{\"path\":\"_content/about.md\",\"new_path\":${p}}")?
+            let _ = refuses(c, "delete_page", "{\"path\":${p},\"revision\":\"1\"}")?
+            let _ = refuses(c, "add_media", "{\"file_name\":\"a.png\",\"data_base64\":\"iVBORw0KGgo=\",\"folder\":${p}}")?
+            let _ = refuses(c, "add_media", "{\"source\":${p}}")?
+        }
+        let _ = refuses(c, "list_files", "{\"folder\":\"..\"}")?
+        let _ = refuses(c, "create_page", "{\"title\":\"x\",\"folder\":\"../..\"}")?
+        let _ = refuses(c, "create_page", "{\"title\":\"x\",\"file_name\":\"../../x\"}")?
+        assert sitecrafter.app.read_text_file(outside) == .Some("secret")
+        assert disk(c, ".git/config") == "[core]" && disk(c, "_content/new.md") == "<none>"
+        let hits: SearchResult = says(c, "search_site", "{\"query\":\"[core]\"}")?
+        assert hits.hits.is_empty()
+        // The built site is replaced by every build.
+        assert refuses(c, "write_file", "{\"path\":\"_site/a.html\",\"text\":\"x\"}")?.contains("built site")
+        // Settings that point outside are not followed either.
+        assert sitecrafter.app.write_text_atomic("${c.root}/bouze.yml", "site:\n  content: ../\n")
+        let _ = refuses(c, "list_files", "{}")?
+    }
+}
+
+test "pages are created, never replaced" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = temp_folder()?
+        let c = starter_site("${dir}/site", "blog")?
+        let made: Written = says(c, "create_page", "{\"title\":\"Our café: \\\"new\\\" menu\",\"folder\":\"posts\",\"file_name\":\"menu\",\"tags\":[\"food\"],\"date\":\"2026-05-01\",\"body\":\"Hello.\"}")?
+        same(made.path, "_content/posts/menu.md")
+        assert made.revision == revision(c, made.path)?
+        let text = disk(c, made.path)
+        assert text.contains("Hello.") && text.contains("2026-05-01")
+        let back: ReadResult = says(c, "read_file", "{\"path\":\"_content/posts/menu.md\"}")?
+        let title = for field in back.fields { if field.name == "title" { break field.value.clone() } } else { "" }
+        assert title.contains("café")
+        assert refuses(c, "create_page", "{\"title\":\"Menu\",\"folder\":\"posts\"}")?.contains("already")
+        assert disk(c, made.path) == text
+        let _ = refuses(c, "create_page", "{\"title\":\"\"}")?
+        let _ = refuses(c, "create_page", "{\"title\":\"x\",\"date\":\"soon\"}")?
+        assert refuses(c, "create_page", "{\"title\":\"x\",\"colour\":\"red\"}")?.contains("colour")
+    }
+}
+
+test "a file changes only when it is the version that was read" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = temp_folder()?
+        let c = starter_site("${dir}/site", "landing")?
+        let made: Written = says(c, "write_file", "{\"path\":\"_data/hours.yml\",\"text\":\"mon: 9\\r\\ntue: 9\\r\\n\"}")?
+        assert refuses(c, "write_file", "{\"path\":\"_data/hours.yml\",\"text\":\"x: 1\"}")?.contains("already exists")
+        // On Windows this is the same file.
+        let _ = refuses(c, "write_file", "{\"path\":\"_DATA/Hours.yml\",\"text\":\"x: 1\"}")?
+        // Edits follow the file's line endings.
+        let edited: Written = says(c, "edit_file", "{\"path\":\"_data/hours.yml\",\"revision\":${q(made.revision)},\"edits\":[{\"old_text\":\"mon: 9\\ntue\",\"new_text\":\"mon: 8\\nwed: 8\\ntue\"}]}")?
+        same(disk(c, "_data/hours.yml"), "mon: 8\r\nwed: 8\r\ntue: 9\r\n")
+        assert refuses(c, "edit_file", "{\"path\":\"_data/hours.yml\",\"revision\":${q(made.revision)},\"edits\":[{\"old_text\":\"wed\",\"new_text\":\"thu\"}]}")?.contains("not the version")
+        let r = q(edited.revision)
+        assert refuses(c, "edit_file", "{\"path\":\"_data/hours.yml\",\"revision\":${r},\"edits\":[{\"old_text\":\"8\",\"new_text\":\"7\"}]}")?.contains("more than once")
+        assert refuses(c, "edit_file", "{\"path\":\"_data/hours.yml\",\"revision\":${r},\"edits\":[{\"old_text\":\"wed\",\"new_text\":\"thu\"},{\"old_text\":\"wed\",\"new_text\":\"fri\"}]}")?.contains("edit 2")
+        let _ = refuses(c, "edit_file", "{\"path\":\"_data/hours.yml\",\"revision\":${r},\"edits\":[]}")?
+        let _ = refuses(c, "edit_file", "{\"path\":\"_data/hours.yml\",\"revision\":${r},\"edits\":[{\"old_text\":\"\",\"new_text\":\"fri\"}]}")?
+        assert disk(c, "_data/hours.yml").contains("wed: 8")
+        // A person saves the file in the meantime.
+        assert sitecrafter.app.write_text_atomic("${c.root}/_data/hours.yml", "closed: true\n")
+        let _ = refuses(c, "write_file", "{\"path\":\"_data/hours.yml\",\"text\":\"x: 1\",\"revision\":${r}}")?
+        assert disk(c, "_data/hours.yml") == "closed: true\n"
+        let now = q(revision(c, "_data/hours.yml")?)
+        let replaced: Written = says(c, "write_file", "{\"path\":\"_data/hours.yml\",\"text\":\"x: [1\\n\",\"revision\":${now}}")?
+        assert !replaced.problems.is_empty()
+    }
+}
+
+test "front matter fields keep their kind and the rest of the page" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = temp_folder()?
+        let c = starter_site("${dir}/site", "landing")?
+        let page: Written = says(c, "write_file", "{\"path\":\"_content/a.md\",\"text\":\"---\\ntitle: A # note\\norder: 3\\nold: x\\n---\\n\\n# Text\\n\"}")?
+        let _: Written = says(c, "set_page_fields", "{\"path\":\"_content/a.md\",\"revision\":${q(page.revision)},\"fields\":{\"title\":\"Yes: no\",\"draft\":true,\"order\":12,\"tags\":[\"a b\",\"c\"],\"zip\":\"01234\",\"old\":null}}")?
+        let text = disk(c, "_content/a.md")
+        assert text.contains("draft: true") && text.contains("order: 12") && !text.contains("old:") && text.ends_with("---\n\n# Text\n")
+        assert !text.contains("zip: 01234\n")
+        let back: ReadResult = says(c, "read_file", "{\"path\":\"_content/a.md\"}")?
+        assert "${back.fields}".contains("Yes: no")
+        let r = q(back.revision)
+        let _ = refuses(c, "set_page_fields", "{\"path\":\"_content/a.md\",\"revision\":${r},\"fields\":{\"a\":{\"b\":1}}}")?
+        let _ = refuses(c, "set_page_fields", "{\"path\":\"_content/a.md\",\"revision\":${r},\"fields\":[1]}")?
+        let _ = refuses(c, "set_page_fields", "{\"path\":\"_content/a.md\",\"revision\":${r},\"fields\":{\"bad\\nkey\":\"x\"}}")?
+        let _ = refuses(c, "set_page_fields", "{\"path\":\"bouze.yml\",\"revision\":${q(revision(c, "bouze.yml")?)},\"fields\":{\"a\":\"x\"}}")?
+        assert disk(c, "_content/a.md") == text
+    }
+}
+
+test "moving a page updates links, adds a redirect and names what is left" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = temp_folder()?
+        let c = starter_site("${dir}/site", "landing")?
+        let _: Written = says(c, "write_file", "{\"path\":\"_content/team.md\",\"text\":\"---\\ntitle: Team\\n---\\n\\nTeam. [About](about.md)\\n\"}")?
+        let _: Written = says(c, "write_file", "{\"path\":\"_content/jobs.md\",\"text\":\"---\\ntitle: Jobs\\n---\\n\\n[Team](team.md)\\n\"}")?
+        let _: Written = says(c, "write_file", "{\"path\":\"_data/extra.yml\",\"text\":\"link: /team/\\nother: /team/old/\\n\"}")?
+        let _: RecipeResult = says(c, "add_recipe", "{\"recipe\":\"redirects\"}")?
+        let plan: MoveResult = says(c, "move_page", "{\"path\":\"_content/team.md\",\"new_path\":\"_content/about-us/people.md\",\"preview\":true}")?
+        assert !plan.moved && plan.links_updated_in == ["_content/jobs.md", "_content/about-us/people.md"] && disk(c, "_content/team.md") != "<none>"
+        let done: MoveResult = says(c, "move_page", "{\"path\":\"_content/team.md\",\"new_path\":\"_content/about-us/people.md\"}")?
+        assert done.moved && done.old_url == .Some("/team/") && done.new_url == .Some("/about-us/people/")
+        assert disk(c, "_content/team.md") == "<none>" && disk(c, "_content/about-us/people.md").contains("Team.")
+        assert disk(c, "_content/jobs.md").contains("people")
+        same("${done.old_address_also_in}", "[_data/extra.yml]")
+        // The moved page's own link fits its new folder.
+        assert done.links_updated_in == plan.links_updated_in && done.problems.is_empty()
+        assert disk(c, "_content/about-us/people.md").contains("[About](../about.md)")
+        assert done.redirect.contains("/team/") && disk(c, "_data/redirects.yml").contains("/team/")
+        let _ = refuses(c, "move_page", "{\"path\":\"_content/jobs.md\",\"new_path\":\"_content/about-us/people.md\"}")?
+        let _ = refuses(c, "move_page", "{\"path\":\"_content/none.md\",\"new_path\":\"_content/x.md\"}")?
+        let _ = refuses(c, "move_page", "{\"path\":\"_content/jobs.md\",\"new_path\":\"jobs.md\"}")?
+        assert disk(c, "_content/jobs.md") != "<none>"
+    }
+}
+
+test "a deleted page is kept in the trash folder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = temp_folder()?
+        let c = starter_site("${dir}/site", "landing")?
+        let page: Written = says(c, "write_file", "{\"path\":\"_content/old.md\",\"text\":\"---\\ntitle: Old\\n---\\n\\nOld.\\n\"}")?
+        let _: Written = says(c, "write_file", "{\"path\":\"_content/new.md\",\"text\":\"---\\ntitle: New\\n---\\n\\n[Old](old.md)\\n\"}")?
+        let _ = refuses(c, "delete_page", "{\"path\":\"_content/old.md\"}")?
+        let _ = refuses(c, "delete_page", "{\"path\":\"_content/old.md\",\"revision\":\"0\"}")?
+        let gone: DeleteResult = says(c, "delete_page", "{\"path\":\"_content/old.md\",\"revision\":${q(page.revision)}}")?
+        assert gone.still_linked_from == ["_content/new.md"]
+        assert disk(c, "_content/old.md") == "<none>" && disk(c, gone.kept_in).contains("Old.")
+        let _ = refuses(c, "delete_page", "{\"path\":\"bouze.yml\",\"revision\":${q(revision(c, "bouze.yml")?)}}")?
+    }
+}
+
+priv const PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+test "media is added from data or an allowed folder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = temp_folder()?
+        let c = starter_site("${dir}/site", "landing")?
+        let first: MediaResult = says(c, "add_media", "{\"file_name\":\"Our Café.png\",\"data_base64\":\"${PNG}\",\"alt\":\"The team\",\"page\":\"_content/about.md\"}")?
+        assert first.path.starts_with("_content/assets/") && first.path.ends_with(".png") && first.path.is_ascii() && !first.path.contains(" ")
+        assert first.markup.starts_with("![The team](") && first.size.contains("1") && first.bytes == 70u64
+        // The same name again gets its own file.
+        let second: MediaResult = says(c, "add_media", "{\"file_name\":\"Our Café.png\",\"data_base64\":\"${PNG}\"}")?
+        assert second.path != first.path && second.markup.is_empty()
+        let _ = refuses(c, "add_media", "{\"file_name\":\"a.exe\",\"data_base64\":\"${PNG}\"}")?
+        let _ = refuses(c, "add_media", "{\"file_name\":\"a.png\",\"data_base64\":\"***\"}")?
+        let _ = refuses(c, "add_media", "{\"file_name\":\"../a.png\",\"data_base64\":\"${PNG}\"}")?
+        let _ = refuses(c, "add_media", "{\"data_base64\":\"${PNG}\"}")?
+        let _ = refuses(c, "add_media", "{}")?
+        let _ = refuses(c, "add_media", "{\"file_name\":\"a.png\",\"data_base64\":\"${PNG}\",\"page\":\"_content/none.md\"}")?
+        let photos = sitecrafter.app.project_normalize_path("${dir}/photos")
+        std.sys.Fs.make_dir_all(photos)?
+        std.sys.Fs.write("${photos}/p.png", std.enc.base64_decode_vec(std.bytes.of_str(PNG), .Standard)?)?
+        assert refuses(c, "add_media", "{\"source\":${q("${photos}/p.png")}}")?.contains("--media-from")
+        c.media_folders = [photos.clone()]
+        let copied: MediaResult = says(c, "add_media", "{\"source\":${q("${photos}/p.png".replace("/", "\\"))}}")?
+        assert copied.path == "_content/assets/p.png"
+        let _ = refuses(c, "add_media", "{\"source\":${q("${photos}/../site/bouze.yml")}}")?
+        let _ = refuses(c, "add_media", "{\"source\":${q("${photos}-2/p.png")}}")?
+    }
+}
+
+test "settings are changed in place" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = temp_folder()?
+        let c = starter_site("${dir}/site", "landing")?
+        let before = disk(c, "bouze.yml")
+        let done: SettingsResult = says(c, "set_site_settings", "{\"settings\":{\"site.url\":\"https://example.org\"}}")?
+        assert done.changed == ["site.url"] && disk(c, "bouze.yml").contains("https://example.org") && disk(c, "bouze.yml").contains("steps:") == before.contains("steps:")
+        let info: SiteInfo = says(c, "describe_site", "{}")?
+        assert info.url == .Some("https://example.org")
+        let kept = disk(c, "bouze.yml")
+        let _ = refuses(c, "set_site_settings", "{\"settings\":{\"site.nothing\":\"x\"}}")?
+        let _ = refuses(c, "set_site_settings", "{\"settings\":{}}")?
+        let _ = refuses(c, "set_site_settings", "{\"settings\":{\"site.url\":{\"a\":1}}}")?
+        let _ = refuses(c, "set_site_settings", "{\"settings\":{\"site.content\":\"pages\"}}")?
+        let _ = refuses(c, "set_site_settings", "{\"settings\":{\"site.content\":\"../x\"},\"change_folders\":true}")?
+        assert disk(c, "bouze.yml") == kept
+    }
+}
+
+test "recipes add their steps and files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let dir = temp_folder()?
+        for id in sitecrafter.app.feature_recipe_ids() {
+            let c = starter_site("${dir}/${id}", "landing")?
+            let before = disk(c, "bouze.yml")
+            let args = "{\"recipe\":${q(id)}}"
+            let plan: RecipeResult = says(c, "add_recipe", "{\"recipe\":${q(id)},\"preview\":true}")?
+            assert !plan.applied && disk(c, "bouze.yml") == before
+            let done: RecipeResult = says(c, "add_recipe", args)?
+            let again: RecipeResult = says(c, "add_recipe", args)?
+            assert !again.applied
+            if done.applied { for file in done.new_files { assert disk(c, file) != "<none>" } }
+        }
+        let c = ServerConfig { root: sitecrafter.app.project_normalize_path("${dir}/search"), templates: "templates" }
+        assert refuses(c, "add_recipe", "{\"recipe\":\"shop\"}")?.contains("sitemap-robots")
+    }
+}
+
+test "a build step that starts a program is never saved or run" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let dir = temp_folder()?
+        let c = starter_site_plain("${dir}/site")?
+        provide { FakeBouze(c.root.clone()) } {
+            let evil = "site:\n  content: _content\nsteps:\n  - name: x\n    run: calc.exe\n"
+            let r = q(revision(c, "bouze.yml")?)
+            let before = disk(c, "bouze.yml")
+            assert refuses(c, "write_file", "{\"path\":\"bouze.yml\",\"text\":${q(evil)},\"revision\":${r}}")?.contains("--allow-programs")
+            let _ = refuses(c, "write_file", "{\"path\":\"other.yml\",\"text\":${q(evil)}}")?
+            assert disk(c, "bouze.yml") == before
+            // Someone else put it there.
+            assert sitecrafter.app.write_text_atomic("${c.root}/bouze.yml", evil)
+            assert refuses(c, "build_site", "{}")?.contains("not built")
+            c.allow_programs = true
+            let built: BuildResult = says(c, "build_site", "{}")?
+            assert built.ok
+        }
+    }
+}
+
+priv fn starter_site_plain(root: str) -> ServerConfig needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { Unexpected } {
+    provide { std.sys.Process.Test } { starter_site(root, "landing")? }
+}
+
+test "a build returns its files, or the place of each error" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let dir = temp_folder()?
+        let c = starter_site_plain("${dir}/site")?
+        provide { std.sys.Process.Test } {
+            // A program that says nothing about its version is not Bouze.
+            let _ = refuses(c, "build_site", "{}")?
+        }
+        provide { FakeBouze(c.root.clone()) } {
+            std.sys.Fs.make_dir_all("${c.root}/${BUILD_FOLDER}")?
+            assert sitecrafter.app.write_text_atomic("${c.root}/${BUILD_FOLDER}/old.html", "old")
+            let built: BuildResult = says(c, "build_site", "{\"drafts\":true}")?
+            assert built.ok && built.files == ["index.html"] && built.messages.is_empty()
+            let page: ReadResult = says(c, "read_file", "{\"path\":\"${BUILD_FOLDER}/index.html\"}")?
+            assert page.text.contains("Built")
+            let _ = refuses(c, "write_file", "{\"path\":\"${BUILD_FOLDER}/index.html\",\"text\":\"x\",\"revision\":${q(page.revision)}}")?
+            assert sitecrafter.app.write_text_atomic("${c.root}/_content/about.md", "---\ntitle: A\n---\n\n\n\n  BROKEN\n")
+            let failed: BuildResult = says(c, "build_site", "{}")?
+            assert !failed.ok && failed.files.is_empty() && !failed.log.is_empty()
+            let m = failed.messages[0u64]
+            same("${m.severity} ${m.path} ${m.line ?? 0u64} ${m.column ?? 0u64} ${m.line_text}", "error _content/about.md 7 3   BROKEN")
+        }
+    }
+}
+
+test "the list of tools matches what can be called" {
+    let names: Vec<str> = []
+    for one in tool_list() {
+        assert !names.contains(one.name) && !one.description.is_empty() && !one.title.is_empty()
+        names.push(one.name.clone())
+        let .Object { keys, .. } = std.json.decode<std.json.Value>(one.input)? else { assert false; return }
+        assert one.input.contains("\"properties\"") && keys.len() > 1u64
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+            let c = ServerConfig { root: "C:/none" }
+            assert tool_run(c, one.name, "{\"no such argument\":1}") is .Some(.Err(_))
+            assert tool_run(c, one.name, "[1]") is .Some(.Err(_))
+        }
+    }
+    assert names.len() == 16u64
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } { assert tool_run(ServerConfig { root: "C:/none" }, "publish", "{}") is .None }
+}
+
+test "an address is only found as a whole" {
+    assert names_address("url: /team/", "/team/") && names_address("<a href=\"/team\">", "/team/") && names_address("(/team/#top)", "/team/")
+    assert !names_address("/team/old/", "/team/") && !names_address("/our/team/", "/team/") && !names_address("/teams/", "/team/")
+}

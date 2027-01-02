@@ -74,6 +74,43 @@ blood build sitecrafter.desktop.main --target windows-arm64 -o .build/desktop.ex
 .\.build\desktop.exe
 ```
 
+### The server for AI agents
+
+A second program lets an AI agent build and change a site through the [Model Context Protocol](https://modelcontextprotocol.io) (MCP). It has no window. Build it like this:
+
+```powershell
+blood build sitecrafter.mcp.main --target windows-arm64 -o .build/sitecrafter-mcp.exe
+```
+
+Then add it to your MCP client, one entry for each site. Most clients read a JSON file like this one:
+
+```json
+{
+  "mcpServers": {
+    "my-site": {
+      "command": "C:\\path\\to\\sitecrafter-mcp.exe",
+      "args": ["--root", "C:\\path\\to\\my-site", "--templates", "C:\\path\\to\\site-crafter\\templates"]
+    }
+  }
+}
+```
+
+With Claude Code you can add it from the command line:
+
+```powershell
+claude mcp add my-site -- C:\path\to\sitecrafter-mcp.exe --root C:\path\to\my-site --templates C:\path\to\site-crafter\templates
+```
+
+| Option | What it does |
+| --- | --- |
+| `--root` | The site's folder. The agent can't read or change anything outside it. The folder may be empty or not exist yet. |
+| `--templates` | The folder with the starters. Needed only to start a new site. |
+| `--bouze` | The Bouze program. Without it, the one next to the server is used, or the one on your `PATH`. |
+| `--media-from` | A folder that images and other files may be copied from. You can give it more than once. |
+| `--allow-programs` | Allow build steps that start other programs, or that reach outside the site. Leave it out unless you trust everything the agent reads. |
+
+The agent can start a site from a starter, read and change its files, move pages and update the links to them, add images and features, look for mistakes, and build the site. It can't publish, commit or push. It has to read a file before it changes it, and a change is refused if the file was saved by someone else in the meantime, so you can keep the same site open in the app.
+
 ### If fetching fails
 
 `unable to access 'NUL': Invalid argument` means your version of Git doesn't get along with Blood. We've seen it with Git for Windows 2.50.1. You don't have to replace your Git: download `MinGit-2.56.1.2-arm64.zip` from [this release](https://github.com/git-for-windows/git/releases/tag/v2.56.1.windows.2), unzip it to `%LOCALAPPDATA%\Programs\MinGit`, and tell Blood to use that copy:
@@ -87,7 +124,7 @@ blood pkg fetch
 
 Run `blood test` as you go, and `blood check` and `blood lint` before you commit.
 
-The app itself is in `apps/desktop`. Behind it, `packages/editor` handles text and languages, `packages/editor.ui` draws the editor, and `packages/app` looks after projects, builds, previews and exports. `packages/file_drop` is the small piece of C that lets Windows drop files on the window. The buttons, dialogs and other controls are in `packages/serum_ui` and `packages/blood_ui`.
+The app itself is in `apps/desktop`, and the server for AI agents in `apps/mcp`. Behind them, `packages/editor` handles text and languages, `packages/editor.ui` draws the editor, and `packages/app` looks after projects, builds, previews and exports. `packages/file_drop` is the small piece of C that lets Windows drop files on the window. The buttons, dialogs and other controls are in `packages/serum_ui` and `packages/blood_ui`.
 
 [The requirements](docs/requirements.md) say what we're aiming for, and [the editor plan](docs/editor-control-plan.md) keeps track of how far along it is.
 

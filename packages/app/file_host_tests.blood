@@ -31,3 +31,23 @@ test "file host opens edits saves atomically and reads back" {
         assert save_tab(mut session, 999u64) is .Missing
     }
 }
+
+test "saving does not replace what another program just wrote" {
+    provide { std.sys.MemFs } {
+        assert write_text_atomic("page.md", "one\r\n")
+        let session = TabSession.new()
+        let id = file_opened_id(open_file_tab(mut session, "page.md"))
+        assert TabSession.apply_edits(mut session, id, 0u64, [sitecrafter.editor.Edit.insert(0u64, "my ")]) is .Applied { .. }
+        assert write_text_atomic("page.md", "theirs\r\n")
+        assert save_tab(mut session, id) is .ChangedOnDisk
+        assert read_text_file("page.md") == .Some("theirs\r\n") && TabSession.tab_is_dirty(session, id) == .Some(true)
+        // The same text again is no change.
+        assert write_text_atomic("page.md", "one\r\n")
+        assert save_tab(mut session, id) is .Saved { .. }
+        assert read_text_file("page.md") == .Some("my one\r\n")
+        // A file that was deleted is written again.
+        assert TabSession.apply_edits(mut session, id, 1u64, [sitecrafter.editor.Edit.insert(0u64, "x")]) is .Applied { .. }
+        std.sys.Fs.remove("page.md")?
+        assert save_tab(mut session, id) is .Saved { .. }
+    }
+}

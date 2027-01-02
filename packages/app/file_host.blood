@@ -5,6 +5,8 @@ pub enum SaveOutcome {
     Saved { id: u64, revision: u64 }
     Missing
     Stale
+    /// Another program changed the file since it was opened or saved. Nothing was written.
+    ChangedOnDisk
     IoFailed
 }
 
@@ -51,6 +53,7 @@ pub fn save_tab(mut session: TabSession, id: u64) -> SaveOutcome needs { std.sys
     let request_opt = TabSession.prepare_save(session, id)
     if request_opt is .None { return .Missing }
     let request = request_opt ?? SaveRequest { id, path: "", revision: 0u64, text: "" }
+    if read_text_file(request.path) is .Some(disk) { if TabSession.disk_differs(session, id, disk) { return .ChangedOnDisk } }
     if !write_text_atomic(request.path, request.text) { return .IoFailed }
     if TabSession.mark_saved(mut session, request.id, request.revision) {
         .Saved { id: request.id, revision: request.revision }

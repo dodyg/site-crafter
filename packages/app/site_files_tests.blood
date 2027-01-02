@@ -1,0 +1,66 @@
+namespace sitecrafter.app
+
+test "a new file never replaces another" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/site")?
+        assert write_new_text_file("C:/site/a/b/c.md", "one")
+        assert !write_new_text_file("C:/site/a/b/c.md", "two")
+        assert read_text_file("C:/site/a/b/c.md") == .Some("one")
+        assert site_file_exists("C:/site/a/b/c.md") && !site_file_exists("C:/site/a/b/d.md")
+    }
+}
+
+test "a file moves to a new folder, but not onto another file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/site")?
+        assert write_new_text_file("C:/site/a.md", "a") && write_new_text_file("C:/site/b.md", "b")
+        assert !move_file("C:/site/a.md", "C:/site/b.md")
+        assert read_text_file("C:/site/b.md") == .Some("b")
+        assert move_file("C:/site/a.md", "C:/site/new/folder/a.md")
+        assert read_text_file("C:/site/new/folder/a.md") == .Some("a") && !site_file_exists("C:/site/a.md")
+        assert !move_file("C:/site/none.md", "C:/site/c.md")
+    }
+}
+
+test "link updates reach the moved page at its new place" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/site")?
+        let team = "[About](about.md)\r\n![x](assets/a.png) [me](team.md)\r\n"
+        let about = "[Team](team.md)\r\n"
+        assert write_new_text_file("C:/site/_content/team.md", team) && write_new_text_file("C:/site/_content/about.md", about)
+        let files: Vec<sitecrafter.editor.ContentFileInput> = [
+            sitecrafter.editor.ContentFileInput.new("_content/team.md", team),
+            sitecrafter.editor.ContentFileInput.new("_content/about.md", about),
+            sitecrafter.editor.ContentFileInput.new("_content/assets/a.png", ""),
+        ]
+        let .Planned(plan) = page_ops_plan_relocate(sitecrafter.editor.ContentRoots.new(), files, "_content/team.md", "_content/company/team.md") else {
+            assert false
+            return
+        }
+        assert move_file("C:/site/_content/team.md", "C:/site/_content/company/team.md")
+        assert site_apply_link_patches("C:/site", plan.link_updates) == ["_content/about.md", "_content/company/team.md"]
+        assert read_text_file("C:/site/_content/company/team.md") == .Some("[About](../about.md)\r\n![x](../assets/a.png) [me](team.md)\r\n")
+        assert read_text_file("C:/site/_content/about.md") == .Some("[Team](company/team.md)\r\n")
+    }
+}
+
+test "the trash keeps every deleted file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/site")?
+        let first = site_trash_path("C:/site", ".bouze/trash/a.md")
+        assert write_new_text_file("C:/site/${first}", "1")
+        assert site_trash_path("C:/site", ".bouze/trash/a.md") != first
+    }
+}
+
+test "a recipe whose file is taken changes nothing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:\\site")?
+        assert write_new_text_file("C:\\site\\bouze.yml", "before") && write_new_text_file("C:\\site\\taken.yml", "mine")
+        let files: Vec<FeatureRecipeFile> = [FeatureRecipeFile { path: "new.yml", content: "n" }, FeatureRecipeFile { path: "taken.yml", content: "t" }]
+        assert !site_apply_recipe("C:\\site", "C:\\site\\bouze.yml", "before", "after", files).is_empty()
+        assert read_text_file("C:\\site\\bouze.yml") == .Some("before") && read_text_file("C:\\site\\taken.yml") == .Some("mine") && !site_file_exists("C:\\site\\new.yml")
+        assert site_apply_recipe("C:\\site", "C:\\site\\bouze.yml", "before", "after", [FeatureRecipeFile { path: "sub/new.yml", content: "n" }]).is_empty()
+        assert read_text_file("C:\\site\\bouze.yml") == .Some("after") && read_text_file("C:\\site\\sub\\new.yml") == .Some("n")
+    }
+}

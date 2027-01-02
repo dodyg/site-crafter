@@ -13,6 +13,26 @@ pub fn run_production_command(program: str, project_root: str, staging_root: str
     run_bouze_command(program, args, project_root)
 }
 
+/// Build into `staging_root` and wait for it, for at most `timeout_ms`. Says why when Bouze did not run.
+pub fn run_build_command(program: str, project_root: str, staging_root: str, options: PreviewOptions, timeout_ms: u64) -> Result<BuildOutput, str> needs { std.sys.Process } {
+    let args = preview_args(project_root, staging_root, options)
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.cwd = project_root.clone()
+    command.timeout_ns = timeout_ms * 1_000_000u64
+    let output = try {
+        std.sys.Process.run(command)?
+    } catch {
+        std.sys.Nonzero { output } => output,
+        std.sys.IoError { kind, .. } => return .Err(if kind is .TimedOut {
+            "The build was stopped after ${timeout_ms / 1000u64} seconds."
+        } else {
+            "Bouze could not be started from `${program}`."
+        }),
+    }
+    .Ok(parse_build_output(process_command_line(program, args), process_exit_code(output.status), output.stdout, output.stderr, project_root))
+}
+
 /// Render the preview command line used for diagnostics and host display.
 pub fn preview_command_line(program: str, project_root: str, staging_root: str, options: PreviewOptions) -> str {
     process_command_line(program, preview_args(project_root, staging_root, options))
